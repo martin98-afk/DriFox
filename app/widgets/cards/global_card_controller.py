@@ -606,7 +606,7 @@ class GlobalCardController:
             except Exception:
                 pass
 
-        from qfluentwidgets import InfoBar, InfoBarPosition
+        from app.ui import InfoBar, InfoBarPosition
 
         InfoBar.success(
             "已保存",

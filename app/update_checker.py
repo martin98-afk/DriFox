@@ -11,7 +11,7 @@ import weakref
 from loguru import logger
 from PyQt5.QtCore import pyqtSignal
 from PyQt5.QtWidgets import QApplication, QWidget
-from qfluentwidgets import InfoBar, InfoBarPosition
+from app.ui import InfoBar, InfoBarPosition
 
 from app.utils import update_proxy
 from app.utils.config import Settings

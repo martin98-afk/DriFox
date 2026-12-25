@@ -41,9 +41,9 @@ from app.utils.theme_manager import theme_manager
 
 print(f"step6: theme_manager is_light={theme_manager.is_light_theme()}", flush=True)
 
-from qfluentwidgets.common.config import isDarkTheme, qconfig
+from app.ui.config import isDarkTheme, qconfig
 
-print(f"step7: qfluent isDark={isDarkTheme()} qconfig.theme={qconfig.theme}", flush=True)
+print(f"step7: UI isDark={isDarkTheme()} qconfig.theme={qconfig.theme}", flush=True)
 
 from app.widgets.tab_manager_window import TabManagerWindow
 

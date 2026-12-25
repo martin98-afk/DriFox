@@ -18,7 +18,7 @@ from typing import Any, Dict, List, Optional
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtGui import QColor
 from PyQt5.QtWidgets import QHBoxLayout, QLabel, QLineEdit, QVBoxLayout, QWidget
-from qfluentwidgets import (
+from app.plugins.sdk import (
     BodyLabel,
     CaptionLabel,
     StrongBodyLabel,

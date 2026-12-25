@@ -151,7 +151,7 @@ def test_restore_enabled_plugins_marks_new_members_live(monkeypatch):
     UI 上表现为「没停用却显示已停用」。
     """
     from app.plugins.managers.plugin_manager import PluginManager
-    from qfluentwidgets.common.config import ConfigItem, QConfig
+    from app.ui.config import ConfigItem, QConfig
 
     class _Cfg(QConfig):
         enabled_plugins = ConfigItem("Plugin", "EnabledPlugins", ["existing"])

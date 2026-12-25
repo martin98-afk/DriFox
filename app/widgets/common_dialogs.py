@@ -7,13 +7,13 @@
 - 内部 widget 按内容自适应（最小尺寸保底，最大尺寸防撑爆）
 - 可拖拽、可点击遮罩关闭
 
-推荐优先使用本模块替代 QMessageBox / qfluentwidgets MessageBox / QInputDialog。
+推荐优先使用本模块替代 QMessageBox / QInputDialog。
 """
 
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtGui import QColor
 from PyQt5.QtWidgets import QHBoxLayout, QPushButton, QVBoxLayout
-from qfluentwidgets import BodyLabel, LineEdit, MaskDialogBase, PrimaryPushButton, PushButton
+from app.ui import BodyLabel, LineEdit, MaskDialogBase, PrimaryPushButton, PushButton, themeColor
 
 from app.utils.design_tokens import Colors, font_size_css
 from app.utils.utils import get_font_family_css
@@ -37,7 +37,7 @@ def _fit_dialog_widget(widget, min_w: int, min_h: int, max_w: int, max_h: int):
 
 
 class ConfirmDialog(MaskDialogBase):
-    """通用确认弹框 — 替代 QMessageBox.question / qfluentwidgets MessageBox
+    """通用确认弹框 — 替代 QMessageBox.question
 
     统一 MaskDialogBase 风格：半透明遮罩 + 圆角卡片 + 可拖拽 + 可遮罩关闭。
 
@@ -94,7 +94,6 @@ class ConfirmDialog(MaskDialogBase):
         layout.setSpacing(0)
 
         # 标题
-        # 标题（兼容 qfluentwidgets 旧版：BodyLabel 仅接受 parent，文本用 setText 设置）
         title_label = BodyLabel(self.widget)
         title_label.setText(title)
 
@@ -323,6 +322,7 @@ class SingleInputDialog(MaskDialogBase):
             }}
             LineEdit:focus {{
                 border-color: {Colors.INFO};
+                border-bottom: 2px solid {themeColor().name()};
             }}
         """)
         # 回车键确认
@@ -337,6 +337,7 @@ class SingleInputDialog(MaskDialogBase):
 
         # 取消按钮
         cancel_btn = PushButton(cancel_text, self.widget)
+        cancel_btn.setMinimumHeight(30)
         cancel_btn.setStyleSheet(f"""
             PushButton {{
                 background-color: {Colors.CARD_BG.format(alpha=180)};
@@ -355,6 +356,7 @@ class SingleInputDialog(MaskDialogBase):
 
         # 确认按钮
         confirm_btn = PrimaryPushButton(confirm_text, self.widget)
+        confirm_btn.setMinimumHeight(30)
         confirm_btn.setStyleSheet(f"""
             PrimaryPushButton {{
                 background-color: {Colors.INFO};
@@ -414,7 +416,7 @@ class SingleInputDialog(MaskDialogBase):
 
 
 class InfoDialog(MaskDialogBase):
-    """通用信息提示弹框 — 单按钮确认，替代 qfluentwidgets MessageBox（仅确认按钮场景）
+    """通用信息提示弹框 — 单按钮确认
 
     统一 MaskDialogBase 风格。
     可选传 dismiss_text 增加次级「不再提醒」按钮（点击 emit dismissed）。
@@ -460,7 +462,6 @@ class InfoDialog(MaskDialogBase):
         layout.setSpacing(0)
 
         # 标题
-        # 标题（兼容 qfluentwidgets 旧版：BodyLabel 仅接受 parent，文本用 setText 设置）
         title_label = BodyLabel(self.widget)
         title_label.setText(title)
 

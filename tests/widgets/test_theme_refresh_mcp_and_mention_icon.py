@@ -8,10 +8,10 @@
 
 根因：
 1. MCPServerRow 的名称 QLabel 只设了 ``font-weight: 600``，没设 color，
-   而它是纯 QLabel（不是 qfw 的 FluentLabelBase 子类），拿不到
-   ``FluentLabelBase { color: ... }`` 的主题 QSS，只能吃 palette 默认黑字。
+   而它是纯 QLabel（不是 qfw 的 TextLabel 子类），拿不到
+   ``TextLabel { color: ... }`` 的主题 QSS，只能吃 palette 默认黑字。
    分组标题旧列表卡（MCPListSettingCard）已随能力管理迁 Servo 移除。
-2. ``FileMentionObject._icon_cache`` 缓存的是 ``FluentIcon.icon()`` 的返回值，
+2. ``FileMentionObject._icon_cache`` 缓存的是 ``AppIcon.icon()`` 的返回值，
    该调用在当刻就按主题解析成具体 SVG 资源（``X_black.svg`` / ``X_white.svg``），
    缓存后主题切换仍取旧色。改用 ``qicon()``（包 FluentIconEngine，每次绘制
    按当前主题重新取路径）后缓存恒有效。
@@ -93,7 +93,7 @@ class TestMentionPillIconFollowsTheme:
         旧实现缓存 ``icon()``（当刻解析成 black/white SVG），两次读取同一对象
         颜色恒等 → 深色主题下深色图标隐形。
         """
-        import qfluentwidgets.common.icon as qicon_mod
+        import app.ui.icon as qicon_mod
 
         from app.widgets.bottom_input_area import FileMentionObject
 

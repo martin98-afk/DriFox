@@ -51,7 +51,7 @@ from app.plugins.registries.sidebar_entries import (
     set_plugin_pinned as _set_plugin_pinned,
 )
 from app.utils.app_icon import AppIcon as FIF
-from qfluentwidgets import (
+from app.ui import (
     TransparentToolButton,
     isDarkTheme,
 )
@@ -1965,7 +1965,7 @@ class TabItem(_SidebarRow):
             self._confirming_close = True
             self._close_btn.setIcon(QIcon())  # 清除图标，文字占位
             self._close_btn.setText("确认关闭")
-            # ⚠️ 必须显式透明背景 + TextOnly：局部 stylesheet 会覆盖 qfluentwidgets
+            # ⚠️ 必须显式透明背景 + TextOnly：局部 stylesheet 会覆盖界面控件
             # 全局样式（原背景半透明白），若只设 color 则 Qt 回退默认深色底 → 全黑；
             # 且 ToolButton 默认 IconOnly 不绘制 setText 文字。
             self._close_btn.setToolButtonStyle(Qt.ToolButtonTextOnly)
@@ -2005,7 +2005,7 @@ class TabItem(_SidebarRow):
         close_btn.setIcon(FIF.CLOSE)
         close_btn.setText("")
         close_btn.setFixedSize(20, 20)
-        # 还原 qfluentwidgets 全局样式（不能 setStyleSheet("")，否则连全局样式一起清掉）
+        # 还原 控件原有样式（不能 setStyleSheet("")，否则连全局样式一起清掉）
         close_btn.setStyleSheet(self.__dict__.get("_close_btn_orig_ss", ""))
         close_btn.setToolButtonStyle(Qt.ToolButtonIconOnly)
         close_btn.setToolTip("")
@@ -4080,7 +4080,7 @@ class TabPanel(QWidget):
         close_btn.setToolTip("关闭团队")
         close_btn.setVisible(False)
         close_btn.setAttribute(Qt.WA_NoMousePropagation, True)
-        # 保存 qfluentwidgets 控件级样式，解散确认态回退时还原（同 TabItem._close_btn_orig_ss）
+        # 保存控件样式，解散确认态回退时还原（同 TabItem._close_btn_orig_ss）
         grp._team_close_btn_orig_ss = close_btn.styleSheet()
         # clicked 信号会带 bool 参数（checked 状态），用 *args 忽略；
         # 解散是重操作：走内联二次确认（TabItem._on_close_btn_clicked 同范式）
@@ -4264,7 +4264,7 @@ class TabPanel(QWidget):
         grp._team_close_confirming = True
         btn.setIcon(QIcon())  # 清图标，文字占位（与 TabItem 确认态一致）
         btn.setText("⚠")
-        # ⚠️ 必须显式透明背景 + TextOnly：局部 stylesheet 会覆盖 qfluentwidgets
+        # ⚠️ 必须显式透明背景 + TextOnly：局部 stylesheet 会覆盖界面控件
         # 全局样式（若只设 color 则 Qt 回退默认深色底）；IconOnly 不绘制 setText 文字。
         btn.setToolButtonStyle(Qt.ToolButtonTextOnly)
         btn.setStyleSheet(
@@ -4299,7 +4299,7 @@ class TabPanel(QWidget):
         btn.setIcon(FIF.CLOSE)
         btn.setText("")
         btn.setToolButtonStyle(Qt.ToolButtonIconOnly)
-        # 还原创建时保存的 qfluentwidgets 样式（不能 setStyleSheet("")，否则连全局样式一起清）
+        # 还原创建时保存的界面控件样式（不能 setStyleSheet("")，否则连全局样式一起清）
         btn.setStyleSheet(getattr(grp, "_team_close_btn_orig_ss", ""))
         btn.setToolTip("解散团队")
 

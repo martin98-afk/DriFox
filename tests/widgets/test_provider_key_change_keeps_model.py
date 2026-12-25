@@ -89,7 +89,7 @@ def cc(_qapp, monkeypatch):
     monkeypatch.setattr("app.widgets.cards.card_manager.CardManager.get_instance", lambda: MagicMock())
     monkeypatch.setattr(Settings, "get_instance", classmethod(lambda cls: _FakeCfg({})))
     monkeypatch.setattr(
-        "qfluentwidgets.InfoBar.success", lambda *a, **kw: None, raising=False
+        "app.ui.InfoBar.success", lambda *a, **kw: None, raising=False
     )
 
     from PyQt5.QtWidgets import QWidget

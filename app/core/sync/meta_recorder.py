@@ -364,7 +364,7 @@ def bind_settings(cfg, device: str = "") -> SyncMetaRecorder:
     if _recorder_singleton is not None:
         return _recorder_singleton
 
-    from qfluentwidgets.common.config import ConfigItem
+    from app.ui.config import ConfigItem
 
     rec = SyncMetaRecorder(device)
     rec.attach(cfg.toDict(serialize=False), getattr(cfg, "sync_meta").value)

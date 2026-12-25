@@ -981,7 +981,7 @@ def main() -> int:
             f"--live 需要真实 Windows 平台，当前 platformName={platform_name!r}"
         )
 
-    from qfluentwidgets import Theme, setFontFamilies, setTheme
+    from app.ui import Theme, setFontFamilies, setTheme
     from app.utils.config import Settings
     from app.widgets.tab_manager_window import TabManagerWindow
     from app.main_widget import OpenAIChatToolWindow

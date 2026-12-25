@@ -297,7 +297,7 @@ def main() -> int:
         QApplication.setAttribute(Qt.AA_ShareOpenGLContexts)
     app = QApplication.instance() or QApplication(["idle-burn"])
 
-    from qfluentwidgets import Theme, setFontFamilies, setTheme
+    from app.ui import Theme, setFontFamilies, setTheme
 
     from app.utils.config import Settings
     from app.widgets.tab_manager_window import TabManagerWindow

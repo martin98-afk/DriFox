@@ -37,9 +37,9 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 from loguru import logger
-from qfluentwidgets import (
-    FluentIcon,
-    FluentLabelBase,
+from app.plugins.sdk import (
+    AppIcon,
+    TextLabel,
     IconWidget,
     InfoBar,
     ScrollArea,
@@ -103,8 +103,8 @@ _DEFAULT_THEME: Dict[str, Any] = {
 # ════════════════════════════════════════════════════════════
 
 # 类型图标（矢量图标，随主题动态取色）
-_TYPE_ICONS = {"session": FluentIcon.CHAT, "project": FluentIcon.ZIP_FOLDER}
-_TYPE_ICON_FALLBACK = FluentIcon.DOCUMENT
+_TYPE_ICONS = {"session": AppIcon.CHAT, "project": AppIcon.ZIP_FOLDER}
+_TYPE_ICON_FALLBACK = AppIcon.DOCUMENT
 _TYPE_LABELS = {"session": "会话", "project": "项目"}
 
 
@@ -291,32 +291,32 @@ class _RecordItem(QFrame):
         importable = self._is_importable()
 
         if has_file:
-            self._open_btn = QPushButton(FluentIcon.FOLDER.icon(), "打开", self)
+            self._open_btn = QPushButton(AppIcon.FOLDER.icon(), "打开", self)
             self._open_btn.setFixedHeight(26)
             self._open_btn.setCursor(Qt.PointingHandCursor)
             self._open_btn.clicked.connect(lambda: self._open_file(self._record.get("file_path", "")))
             row.addWidget(self._open_btn)
         elif has_url:
-            self._download_btn = QPushButton(FluentIcon.DOWNLOAD.icon(), "下载", self)
+            self._download_btn = QPushButton(AppIcon.DOWNLOAD.icon(), "下载", self)
             self._download_btn.setFixedHeight(26)
             self._download_btn.setCursor(Qt.PointingHandCursor)
             self._download_btn.clicked.connect(lambda: self._download_file(upload_url))
             row.addWidget(self._download_btn)
         else:
-            self._missing_btn = QPushButton(FluentIcon.DOCUMENT.icon(), "文件缺失", self)
+            self._missing_btn = QPushButton(AppIcon.DOCUMENT.icon(), "文件缺失", self)
             self._missing_btn.setFixedHeight(26)
             self._missing_btn.setEnabled(False)
             row.addWidget(self._missing_btn)
 
         if importable and (has_file or has_url):
-            self._import_btn = QPushButton(FluentIcon.DOWNLOAD.icon(), "导入", self)
+            self._import_btn = QPushButton(AppIcon.DOWNLOAD.icon(), "导入", self)
             self._import_btn.setFixedHeight(26)
             self._import_btn.setCursor(Qt.PointingHandCursor)
             self._import_btn.clicked.connect(self._on_import_clicked)
             row.addWidget(self._import_btn)
 
         if has_url:
-            self._copy_btn = QPushButton(FluentIcon.LINK.icon(), "复制链接", self)
+            self._copy_btn = QPushButton(AppIcon.LINK.icon(), "复制链接", self)
             self._copy_btn.setFixedHeight(26)
             self._copy_btn.setCursor(Qt.PointingHandCursor)
             self._copy_btn.clicked.connect(lambda: self._copy_link(upload_url))
@@ -324,7 +324,7 @@ class _RecordItem(QFrame):
 
         # 删除按钮：普通 QToolButton（Fluent 版每次构造 ~0.55ms，行多时是主成本）
         self._delete_btn = QToolButton(self)
-        self._delete_btn.setIcon(FluentIcon.DELETE.icon())
+        self._delete_btn.setIcon(AppIcon.DELETE.icon())
         self._delete_btn.setIconSize(QSize(16, 16))
         self._delete_btn.setFixedSize(32, 26)
         self._delete_btn.setCursor(Qt.PointingHandCursor)
@@ -359,12 +359,12 @@ class _RecordItem(QFrame):
         # 图标：Fluent 图标按当前主题取色，普通 QPushButton/QToolButton 不会自动
         # 跟随主题刷新，主题变更时在这里重设（构造时也会走一次）。
         for btn, icon in (
-            (self._open_btn, FluentIcon.FOLDER),
-            (self._download_btn, FluentIcon.DOWNLOAD),
-            (self._missing_btn, FluentIcon.DOCUMENT),
-            (self._copy_btn, FluentIcon.LINK),
-            (self._import_btn, FluentIcon.DOWNLOAD),
-            (self._delete_btn, FluentIcon.DELETE),
+            (self._open_btn, AppIcon.FOLDER),
+            (self._download_btn, AppIcon.DOWNLOAD),
+            (self._missing_btn, AppIcon.DOCUMENT),
+            (self._copy_btn, AppIcon.LINK),
+            (self._import_btn, AppIcon.DOWNLOAD),
+            (self._delete_btn, AppIcon.DELETE),
         ):
             if btn is not None:
                 btn.setIcon(icon.icon())
@@ -845,7 +845,7 @@ class ShareHistoryCard(QWidget):
             try:
                 if isinstance(child.parentWidget(), _RecordItem):
                     continue
-                if isinstance(child, FluentLabelBase) and ff:
+                if isinstance(child, TextLabel) and ff:
                     child.setFont(QFont(ff, fs))
 
                 ss = child.styleSheet()
@@ -951,13 +951,13 @@ class ShareHistoryCard(QWidget):
         hly.addStretch(1)
 
         # 清空按钮
-        self._clear_btn = TransparentToolButton(FluentIcon.DELETE, header)
+        self._clear_btn = TransparentToolButton(AppIcon.DELETE, header)
         self._clear_btn.setToolTip("清空全部记录")
         self._clear_btn.clicked.connect(self._on_clear_all)
         hly.addWidget(self._clear_btn)
 
         # 刷新按钮
-        self._refresh_btn = TransparentToolButton(FluentIcon.SYNC, header)
+        self._refresh_btn = TransparentToolButton(AppIcon.SYNC, header)
         self._refresh_btn.setToolTip("刷新")
         self._refresh_btn.clicked.connect(self._load_records)
         hly.addWidget(self._refresh_btn)
@@ -972,7 +972,7 @@ class ShareHistoryCard(QWidget):
         layout.setContentsMargins(12, 4, 12, 2)
         layout.setSpacing(6)
 
-        self._search_icon = IconWidget(FluentIcon.SEARCH, container)
+        self._search_icon = IconWidget(AppIcon.SEARCH, container)
         self._search_icon.setFixedSize(16, 16)
         layout.addWidget(self._search_icon)
 

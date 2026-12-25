@@ -113,3 +113,45 @@ def test_tail_tip_moves_while_root_stays_in_place(qtbot):
     low, high = tail(0, 1), tail(pi, 1)
     assert low.pixelColor(60, 150).alpha() == high.pixelColor(60, 150).alpha() == 255
     assert low.pixelColor(150, 72).alpha() == 0 < high.pixelColor(150, 72).alpha()
+
+
+def test_ears_sweep_back_without_moving_their_roots(qtbot):
+    from app.widgets.fox_run import draw_ears
+
+    def ears(sweep):
+        image = QImage(100, 100, QImage.Format_ARGB32_Premultiplied)
+        image.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(image)
+        draw_ears(painter, sweep, sweep, 0)
+        painter.end()
+        return image
+
+    idle, swept = ears(0), ears(1)
+    # 近、远耳尖均进入原先的空白区域，耳根仍压在头部下方。
+    for x, y in ((31, 56), (44, 40)):
+        assert idle.pixelColor(x, y).alpha() == 0 < swept.pixelColor(x, y).alpha()
+    for x, y in ((45, 69), (74, 62)):
+        assert idle.pixelColor(x, y).alpha() == swept.pixelColor(x, y).alpha() == 255
+
+
+def test_peak_turn_sweeps_tail_above_nose_and_keeps_ears_distinct(qtbot):
+    fox = WelcomeFox(None)
+    qtbot.addWidget(fox)
+    image = QImage(200, 200, QImage.Format_ARGB32_Premultiplied)
+    image.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(image)
+    painter.setRenderHint(QPainter.Antialiasing)
+    # 抵消半圈旋转，只检查狐狸相对自身的姿势。忽略半透明的光晕。
+    painter.translate(200, 200)
+    painter.rotate(180)
+    fox._draw(painter, 750, fox.FADE_OUT_MS + fox.TURN_MS / 2)
+    painter.end()
+
+    def spans(y):
+        filled = [image.pixelColor(x, y).alpha() > 200 for x in range(image.width())]
+        return sum(b and not a for a, b in zip(filled, filled[1:]))
+
+    # 上方依次为两只耳朵和白尾尖，下方鼻尖与尾巴之间仍留有空隙。
+    assert spans(38) == 3
+    assert image.pixelColor(128, 38).blue() > 150
+    assert spans(89) == 2

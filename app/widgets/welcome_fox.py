@@ -9,13 +9,12 @@ from PyQt5.QtSvg import QSvgRenderer
 from PyQt5.QtWidgets import QAbstractButton
 
 from app.utils.design_tokens import Animations
-from app.widgets.fox_run import draw_back, draw_tail
+from app.widgets.fox_run import draw_back, draw_ears, draw_tail
 
 # 坐标与原画统一，按各部位的旋转中心独立绘制。
 _ART = b"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200">
 <defs>
 <linearGradient id="fxBody" x1="0" y1="0" x2=".8" y2="1"><stop stop-color="#ffad38"/><stop offset=".53" stop-color="#ff6716"/><stop offset="1" stop-color="#e84510"/></linearGradient>
-<linearGradient id="fxEar" x1=".2" y1="0" x2=".7" y2="1"><stop stop-color="#ff8224"/><stop offset="1" stop-color="#eb4109"/></linearGradient>
 <linearGradient id="fxBubble" x1=".6" y1="0" x2=".4" y2="1"><stop stop-color="#fff"/><stop offset="1" stop-color="#fff1df"/></linearGradient>
 <radialGradient id="fxAura"><stop stop-color="#ff9d28" stop-opacity=".24"/><stop offset="1" stop-color="#ff9d28" stop-opacity="0"/></radialGradient>
 <radialGradient id="fxShadow"><stop stop-color="#ff7819" stop-opacity=".3"/><stop offset="1" stop-color="#fc812a" stop-opacity="0"/></radialGradient>
@@ -25,12 +24,6 @@ _ART = b"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200">
 </g>
 <g id="shadow">
 <ellipse cx="98" cy="183" rx="50" ry="5" fill="url(#fxShadow)"/>
-</g>
-<g id="farEar">
-<path d="M59 60Q64 41 83 36Q79 47 81 65Z" fill="url(#fxEar)"/>
-</g>
-<g id="ear">
-<path d="M41 76C38 63 42 45 52 33Q59 52 71 60Z" fill="url(#fxBody)"/><path d="M46 66Q45 57 51 46L57 62Z" fill="#ffb057"/>
 </g>
 <g id="face">
 <path fill="url(#fxBody)" d="M32 107C29 79 46 53 65 54C86 54 89 73 98 82Q104 89 113 90Q105 100 96 99C81 98 71 86 59 93Q44 100 46 124L37 115Z"/>
@@ -55,8 +48,8 @@ class WelcomeFox(QAbstractButton):
     IDLE_MS = 33
     INTERACTIVE_MS = 16
     FADE_OUT_MS = 160
-    TURN_MS = 1840
-    FADE_IN_MS = 220
+    TURN_MS = 1760
+    FADE_IN_MS = 320
     SPIN_MS = FADE_OUT_MS + TURN_MS + FADE_IN_MS
 
     def __init__(self, parent):
@@ -66,7 +59,7 @@ class WelcomeFox(QAbstractButton):
         self.setFixedSize(128, 128)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self._svg = QSvgRenderer(_ART, self)
-        names = ("aura", "shadow", "star", "farEar", "ear", "face", "eye", "bubble")
+        names = ("aura", "shadow", "star", "face", "eye", "bubble")
         self._bounds = {name: self._svg.boundsOnElement(name) for name in names}
         self._clock = QElapsedTimer()
         self._clock.start()
@@ -91,15 +84,15 @@ class WelcomeFox(QAbstractButton):
 
     @staticmethod
     def _spin_angle(progress: float) -> float:
-        # 前后各用四分之一的时间平滑加减速，中间匀速，避免过快掠过。
-        ramp = 0.25
-        edge = min(progress, 1 - progress)
-        if edge < ramp:
-            distance = (edge - ramp / pi * sin(pi * edge / ramp)) / 2
-        else:
-            distance = edge - ramp / 2
-        angle = 360 * distance / (1 - ramp)
-        return angle if progress <= 0.5 else 360 - angle
+        # 五次平滑步进，首尾角速度、角加速度均为零，中途没有匀速段。
+        t = min(1.0, max(0.0, progress))
+        return 360 * t**3 * (10 + t * (6 * t - 15))
+
+    @staticmethod
+    def _turn_speed(progress: float) -> float:
+        """角速度相对于峰值的比例，控制身体伸展和耳朵后掠。"""
+        t = min(1.0, max(0.0, progress))
+        return (4 * t * (1 - t)) ** 2
 
     @classmethod
     def _spin_pose(cls, ms: float) -> tuple[float, float]:
@@ -172,7 +165,15 @@ class WelcomeFox(QAbstractButton):
         phase = t * 2 * pi
         wave = cos(phase)
         progress, opacity = self._spin_pose(spin_ms)
-        arc = sin(pi * progress) ** 2
+        # 未截断的时间让头部在淡出时先动、尾尖在淡入时继续回摆。
+        time = (spin_ms - self.FADE_OUT_MS) / self.TURN_MS
+        turn = self._spin_angle(progress)
+        reach = self._turn_speed(time)
+        # 同一条角度曲线按部位错时采样，转得越快，头尾的角度差越大。
+        lead = self._spin_angle(time + 0.036) - turn
+        tail_time = time - 0.075
+        release = self._turn_speed((time - 0.73) / 0.45)
+        lag = turn - self._spin_angle(tail_time) - 14 * release
 
         def pose(x, y, angle=0.0, sx=1.0, sy=1.0):
             p.translate(x, y)
@@ -187,24 +188,14 @@ class WelcomeFox(QAbstractButton):
             p.restore()
 
         layer("aura")
-        layer("shadow", 98, 183, sx=0.85 + wave * 0.14 - arc * 0.24)
-
-        # 同一条缓入缓出曲线沿脊背传递，尾尖比头部晚 90 毫秒收回。
-        def stretch(delay_ms=0):
-            local = (spin_ms - self.FADE_OUT_MS - delay_ms) / self.TURN_MS
-            edge = max(0.0, min(local, 1 - local))
-            return (1 - cos(pi * min(1.0, edge / 0.30))) / 2
-
-        reach = stretch()
-        tail_reach = stretch(90)
+        layer("shadow", 98, 183, sx=0.85 + wave * 0.14 - reach * 0.24)
 
         # 追尾时光点留在外围，避免遮住耳尖。
-        turn = self._spin_angle(progress)
-        spread = 1 + 0.15 * reach
-        for i, (x, y) in enumerate(((24, 72), (178, 123), (95, 23))):
+        spread = 1 + 0.16 * (1 - (1 - reach) ** 3)
+        for i, (x, y) in enumerate(((24, 72), (178, 123), (89, 20))):
             shimmer = 0.34 + 0.18 * sin(phase * 2 + i * 2.1) - reach * 0.07
             p.save()
-            pose(100, 100, 16 * arc, spread, spread)
+            pose(100, 100, -12 * reach, spread, spread)
             p.translate(x, y)
             p.scale(shimmer, shimmer)
             p.rotate(phase * 180 / pi)
@@ -212,34 +203,37 @@ class WelcomeFox(QAbstractButton):
             layer("star")
             p.restore()
 
-        # 气泡淡出时先轻轻蓄力，转完后沿同一条曲线卸力，保留待机的呼吸节奏。
-        tuck = (1 - opacity) * (1 - reach)
-        stride = 3 * turn * pi / 180
+        # 起步和落地都略微屈身，空中由肩颈领转，尾根随腰转。
+        tuck = (1 - opacity) * (1 - reach) ** 4
+        stride = turn * pi / 180
         scale = 1 + self._hover * 0.04 * (1 - reach) - 0.055 * reach
         p.save()
         p.translate(0, (wave * 5 - 1 + sin(phase * 2)) * (1 - reach))
         pose(100, 100, turn, scale, scale)
-        pose(100, 160, 0, 1 + 0.018 * tuck, 1 - 0.04 * tuck)
+        pose(100, 160, 0, 1 + 0.026 * tuck, 1 - 0.06 * tuck)
 
-        # 头先前探，弓背和耳朵依次跟上。步幅按走过的弧长计算。
-        neck = QPointF(reach * (12 + 6 * cos(stride)) - 2 * tuck, reach * (-5 + 3 * sin(stride)) + 3 * tuck)
-        draw_back(p, neck, reach * (7 + 4 * cos(stride - 1.1)))
+        neck = QPointF(12 * reach - 3 * tuck, -5 * reach + 4 * tuck)
+        draw_back(p, neck, 10 * reach, lead)
         p.save()
+        pose(100, 100, lead)
         p.translate(neck)
         tilt = 4 * (wave - 1) - 3 * self._hover + 1.8 * sin(phase * 2)
-        pose(58, 100, tilt * (1 - reach) + 4 * tuck + reach * (-9 + 5 * sin(stride - 0.4)))
-        ear_height = 1 - 0.14 * reach
-        layer("farEar", 68, 61, -reach * (8 + 4 * sin(stride - 0.6)), sy=ear_height)
+        pose(58, 100, tilt * (1 - reach) + 5 * tuck - 10 * reach)
+
+        # 近耳稍晚压低，停转时先越过直立位置再回稳。
         flick = max(0.0, 1 - abs(t - 0.6) * 12)
         ear = -15 * flick * sin(phase * 12 + 0.3)
-        layer("ear", 56, 66, ear * (1 - reach) - reach * (16 + 7 * sin(stride - 0.8)), sy=ear_height)
+        spring = self._turn_speed((time - 0.79) / 0.38)
+        far = self._turn_speed(time - 0.015) - 0.15 * release
+        near = self._turn_speed(time - 0.045) - 0.20 * spring
+        draw_ears(p, far, near, ear * opacity)
         layer("face")
         blink = min(1.0, min(abs(t - 0.14), abs(t - 0.74)) * 48)
         layer("eye", 78, 78, sy=1 - (1 - reach) * (1 - max(0.1, blink)))
         p.restore()
         tail = 6 * cos(phase + 0.5) + 2.5 * sin(phase * 3) - 2
-        pose(77, 150, tail * (1 - tail_reach) + 3 * tuck)
-        draw_tail(p, stride, tail_reach)
+        pose(77, 150, tail * opacity + 4 * tuck)
+        draw_tail(p, stride, self._turn_speed(tail_time), lag)
         p.restore()
 
         if opacity <= 0:

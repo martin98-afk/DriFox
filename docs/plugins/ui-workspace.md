@@ -84,7 +84,7 @@ def register_ui(registry):
 
 ### Pivot 交互
 
-`CardStackContainer`（`app/widgets/cards/card_stack_container.py`）使用 qfluentwidgets Pivot + QStackedWidget 渲染多卡：
+`CardStackContainer`（`app/widgets/cards/card_stack_container.py`）使用 app.ui.Pivot + QStackedWidget 渲染多卡：
 
 - 默认 order = 注册顺序
 - 点击 Pivot 切换激活卡，触发 `set_active_card`（仅状态切换，无 show/hide 回调风暴）

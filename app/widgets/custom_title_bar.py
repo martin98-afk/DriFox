@@ -618,7 +618,7 @@ class CustomTabButton(QWidget):
 
         ★ 颜色不能走 QPalette：label 由 QSS 管辖（字体声明），父级/全局
         styleSheet repolish（主题刷新链里 ``CustomTitleBar.refresh_style`` /
-        ``_tab_container.setStyleSheet`` / qfw setTheme 都会做）会用 QSS 缓存的
+        ``_tab_container.setStyleSheet`` / setTheme 都会做）会用 QSS 缓存的
         palette 重写 widget palette，把新主题色打回旧值。实测：切主题后 tab
         文字保持旧色，hover 触发下一次写入才变（用户感知为「鼠标划过才刷新」）。
         颜色与字体同走 QSS，repolish 后仍以 QSS 的 color 为准，主题切换即时生效。

@@ -8,7 +8,7 @@ from PyQt5.QtWidgets import QApplication, QWidget
 
 app = QApplication(sys.argv)
 
-from qfluentwidgets import Theme, setTheme
+from app.ui import Theme, setTheme
 
 from app.utils.design_tokens import Colors
 from app.widgets.tab_manager_window import TabManagerWindow

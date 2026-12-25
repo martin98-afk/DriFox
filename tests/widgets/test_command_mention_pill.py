@@ -38,7 +38,7 @@ def editor(qapp, monkeypatch):
 
 def _doc_text(editor) -> str:
     """原始文档文本（胶囊 = U+FFFC，不经展开）"""
-    from qfluentwidgets import TextEdit
+    from app.ui import TextEdit
 
     return TextEdit.toPlainText(editor)
 

@@ -33,7 +33,7 @@ from app.utils.design_tokens import Colors, font_size_css, get_unified_scrollbar
 from app.utils.utils import get_font_family_css, get_icon
 from app.widgets.cards.card_container import CardContainer
 from app.widgets.elided_label import _ElidedLabel
-from qfluentwidgets import TransparentToolButton
+from app.ui import TransparentToolButton
 
 
 def summarize_entry_text(text: str, limit: int = 80) -> str:

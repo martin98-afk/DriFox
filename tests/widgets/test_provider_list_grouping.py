@@ -18,7 +18,7 @@ from app.plugins.registries.provider_registry import ProviderDef, ProviderRegist
 @pytest.fixture()
 def card_factory(monkeypatch, qapp):
     """构造 ProviderListSettingCard，注册表与配置项均为隔离替身"""
-    from qfluentwidgets import ConfigItem
+    from app.ui import ConfigItem
 
     from app.widgets.cards.settings import provider_setting_card as mod
 

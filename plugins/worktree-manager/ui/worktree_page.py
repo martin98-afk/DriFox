@@ -23,7 +23,7 @@ from loguru import logger
 
 from PyQt5.QtCore import QObject, QRunnable, QThreadPool, Qt, QTimer, pyqtSignal
 from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QScrollArea, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget
-from qfluentwidgets import BodyLabel, FluentIcon, IconWidget, TransparentPushButton, TransparentToolButton, isDarkTheme
+from app.plugins.sdk import BodyLabel, AppIcon, IconWidget, TransparentPushButton, TransparentToolButton, isDarkTheme
 
 from app.plugins.sdk import Colors, WorkspaceSelector, font_size_css
 from app.plugins.sdk import GitWorktreeDetector
@@ -182,7 +182,7 @@ class WorkdirCard(QWidget):
         )
         change.setToolTip("选择其它文件夹作为工作目录")
         change.mousePressEvent = lambda e: self._on_change()
-        self._turns = TransparentPushButton(FluentIcon.HISTORY, "回合改动", self)
+        self._turns = TransparentPushButton(AppIcon.HISTORY, "回合改动", self)
         self._turns.setFixedHeight(28)
         self._turns.setVisible(self._is_git)
         self._turns.clicked.connect(lambda: self.turnsRequested.emit(self._workdir))
@@ -370,7 +370,7 @@ class SystemWorktreePage(QWidget):
         # 头部图标：插件目录自带的 icon.svg / icon_dark.svg
         self._header_icon = IconWidget(self)
         self._header_icon.setFixedSize(22, 22)
-        self._back = TransparentToolButton(FluentIcon.RETURN, self)
+        self._back = TransparentToolButton(AppIcon.RETURN, self)
         self._back.setToolTip("返回工作树")
         self._back.setAccessibleName("返回工作树")
         self._back.clicked.connect(self._leave_turns)

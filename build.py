@@ -239,7 +239,8 @@ def hidden_imports():
     # 外置插件经 SDK 懒加载宿主模块，PyInstaller 无法静态发现这些依赖。
     sdk_modules = sorted({module for module, _ in _SYMBOLS.values() if module.startswith("app.")})
     return list(dict.fromkeys(
-        collect_submodules("app.core") + collect_submodules("app.plugins") + _hidden_imports + sdk_modules
+        collect_submodules("app.core") + collect_submodules("app.plugins") + collect_submodules("app.ui")
+        + _hidden_imports + sdk_modules
     ))
 
 

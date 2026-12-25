@@ -134,7 +134,7 @@ def bench_window(qapp):
     from PyQt5.QtWidgets import QWidget
 
     from app.utils.config import Settings
-    from qfluentwidgets import Theme, setTheme
+    from app.ui import Theme, setTheme
 
     setTheme(Theme.DARK)
     class _FakePage(QWidget):

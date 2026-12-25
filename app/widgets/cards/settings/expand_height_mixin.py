@@ -1,27 +1,8 @@
 # -*- coding: utf-8 -*-
 """ExpandSettingCard 动态高度接管 + 高度动画（mixin）
 
-## 背景
-
-qfluentwidgets 的 `ExpandSettingCard` 用这套机制做展开/折叠：
-
-1. 内容下方塞一个等高的 `spaceWidget` 占位；
-2. 用动画驱动 `verticalScrollBar().value`（展开时 h→0，折叠时 0→maximum）；
-3. `_onExpandValueChanged` 用 `fixedHeight = cardH + contentH - scrollValue` 反推高度。
-
-隐含前提是**动画那 200ms 里内容高度不变**。卡片内容是动态挂载时（分批构建、
-可展开的子区域、搜索过滤）这个前提就不成立——scrollBar 的 maximum 与实际内容
-高度失配，表现为折叠后残留大片空白、或展开后底部被裁掉。
-
-## 本 mixin 的做法
-
-- 停掉基类的滚动动画，`spaceWidget` 归零；
-- 折叠 = `fixedHeight` 只留 header，展开 = header + 内容实测高度；
-- 展开/折叠改走高度动画（`_EXPAND_DURATION` ms）：逐帧 `setFixedHeight`，
-  每帧同步滚动条（展开贴顶 / 折叠贴底），结束后再按实测内容高定格——
-  观感与基类动画一致，又不依赖 spaceWidget 占位；
-- 内容在动画期间继续增长（分批构建）时不打断动画，动画结束统一收敛到实测高度；
-- 把被基类 `wheelEvent` 空实现吞掉的滚轮事件 `ignore()` 掉，交还外层滚动区。
+展开前先显示内容再测量，折叠时保留内容到动画结束。分批挂载、搜索过滤
+和子行展开可能在动画期间改变布局，结束时按实测高度重新校正。
 
 使用方只需保证：**任何改变内容的操作之后调一次 `_adjust_view_size()`**。
 
@@ -164,13 +145,10 @@ class DynamicHeightExpandCardMixin:
     def setExpand(self, isExpand: bool):  # noqa: N802 - 与基类同名
         if self.isExpand == isExpand:
             return
-        self.expandAni.stop()
         self.isExpand = isExpand
         self.setProperty("isExpand", isExpand)
         self.setStyle(QApplication.style())
         self.card.expandButton.setExpand(isExpand)
-        # spaceWidget 是基类滚动动画的占位件，接管后不再需要
-        self.spaceWidget.setFixedHeight(0)
         if isExpand:
             # 量高度前内容必须可见（QLayout.sizeHint 忽略隐藏控件）
             self.view.setVisible(True)

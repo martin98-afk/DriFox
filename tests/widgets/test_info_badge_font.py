@@ -8,14 +8,14 @@ UI.FontSize=5 时 19px、胶囊宽 44px，挂在 28px 按钮上盖住相邻图�
 
 from PyQt5.QtWidgets import QWidget
 
-from qfluentwidgets import FluentIcon, InfoBadge, InfoBadgePosition, TransparentToolButton
+from app.ui import AppIcon, InfoBadge, InfoBadgePosition, TransparentToolButton
 
 from app.utils.design_tokens import apply_font_size_to_widget, scale_font_size
 
 
 def test_info_badge_keeps_11px(qapp):
     host = QWidget()
-    btn = TransparentToolButton(FluentIcon.MESSAGE, host)
+    btn = TransparentToolButton(AppIcon.MESSAGE, host)
     btn.setFixedSize(28, 28)
     badge = InfoBadge.attension(3, parent=host, target=btn, position=InfoBadgePosition.LEFT)
 
@@ -30,7 +30,7 @@ def test_info_badge_keeps_11px(qapp):
 
 def test_info_badge_restored_after_being_scaled(qapp):
     host = QWidget()
-    btn = TransparentToolButton(FluentIcon.MESSAGE, host)
+    btn = TransparentToolButton(AppIcon.MESSAGE, host)
     btn.setFixedSize(28, 28)
     badge = InfoBadge.attension(3, parent=host, target=btn, position=InfoBadgePosition.LEFT)
 

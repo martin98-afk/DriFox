@@ -38,7 +38,7 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import (
+from app.ui import (
     CardWidget,
     ExpandSettingCard,
     PushButton,

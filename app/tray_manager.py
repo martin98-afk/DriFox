@@ -247,7 +247,7 @@ class TrayManager(QObject):
         裸 QListWidgetItem，反复重建会累积分隔线。详见
         app/widgets/modules/tray_menu.py 模块注释。
         """
-        # 延迟导入：qfluentwidgets 较重，不占用启动关键路径
+        # 延迟导入：界面控件较重，不占用启动关键路径
         from app.utils.app_icon import AppIcon
 
         from app.widgets.modules.tray_menu import TrayContextMenu

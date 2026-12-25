@@ -7621,7 +7621,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         """显示「正在准备会话…」空壳占位（覆盖在内容区上，不动 Tab 栈索引）"""
         if getattr(self, "_boot_placeholder", None) is not None:
             return
-        from qfluentwidgets import IndeterminateProgressRing
+        from app.ui import IndeterminateProgressRing
 
         from app.utils.design_tokens import Colors, font_size_css
         from app.utils.utils import get_font_family_css, get_unified_font
@@ -8355,7 +8355,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 elif msg_id == self._WM_MOVING:
                     # ★ 纯移动：客户区内容不随位置变化，禁用整窗重绘。
                     # DWM 仅平移已有纹理即可，无需 app 重绘；这能消除拖拽时标题栏
-                    # SVG 按钮（qfluentwidgets）每次 paintEvent 现场 new QSvgRenderer
+                    # SVG 按钮每次 paintEvent 现场 new QSvgRenderer
                     # 解析 SVG 的昂贵同步开销（见 [DRAG-PROF] 热点 #2），拖拽丝滑。
                     # 仅对"移动"生效；"缩放"走 _resize_blocking 独立机制，互不干扰。
                     self.setUpdatesEnabled(False)

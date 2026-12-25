@@ -285,7 +285,7 @@ def register_ui(registry) -> None:
     for k in stale:
         del sys.modules[k]
 
-    # 延迟 import — card widget 依赖 qfluentwidgets / PyQt5，注册期不必即时加载
+    # 延迟 import — card widget 依赖 PyQt5，注册期不必即时加载
     from .trace_card import TraceCardWidget
 
     icons_dir = _plugin_icons_dir()

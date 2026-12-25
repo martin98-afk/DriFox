@@ -30,7 +30,7 @@ from PyQt5.QtWidgets import (
 if TYPE_CHECKING:
     pass
 
-from qfluentwidgets import ScrollArea
+from app.ui import ScrollArea
 from app.utils.design_tokens import CardStyles, Colors, font_size_css, get_unified_scrollbar_style
 from app.utils.scroll_tuning import install_fast_wheel
 from app.utils.utils import get_font_family_css, get_icon

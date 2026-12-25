@@ -11,7 +11,8 @@
   ``UIPluginRegistry.register_workbench_tab(plugin_name, page_id, label, widget_class, metadata=...)``
   注册 —— 注册只进入开始页的插件清单，**不再默认全部铺成页签**；
 - 从开始页点插件：直接加载到当前开始页页签（原位变身为插件页，不新开 tab）；
-- 页签行尾 ``+`` 新建一个开始页；每个页签都可关闭，关掉最后一个回落新开始页；
+- 页签行尾 ``+`` 新建一个开始页；每个页签都可关闭，关掉最后一个内容页回落新开始页，
+  只剩开始页页签时关闭它则收起右侧边栏（再次展开仍从开始页落点恢复）；
 - 右侧容器卡片（``register_floating_card(container="right")``）经 open_card_tab
   打开：当前是开始页时同样原位加载，否则追加新页签。
 
@@ -1072,6 +1073,10 @@ class WorkbenchPanel(QWidget):
             self._close_start_tab(tab_id)
 
     def _close_start_tab(self, tab_id: str, *, user: bool = True) -> None:
+        if user and len(self._tab_order) == 1 and tab_id in self._start_tabs:
+            # 只关唯一的开始页页签：直接收起右侧栏，保留面板开始页供下次展开
+            self.close_requested.emit()
+            return
         widget = self._start_tabs.pop(tab_id, None)
         if widget is None:
             return
@@ -2224,10 +2229,10 @@ class WorkbenchPanel(QWidget):
             f" QScrollBar::handle:vertical {{ background: {Colors.BORDER}; border-radius: 3px; min-height: 22px; }}"
             " QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }"
         )
-        from qfluentwidgets import FluentIcon
-        self._more_tabs_button.setIcon(FluentIcon.MORE.icon(color=qcolor_from_token(Colors.TEXT_SECONDARY)))
+        from app.ui import AppIcon
+        self._more_tabs_button.setIcon(AppIcon.MORE.icon(color=qcolor_from_token(Colors.TEXT_SECONDARY)))
         self._more_tabs_button.setIconSize(QSize(14, 14))
-        self._new_tab_button.setIcon(FluentIcon.ADD.icon(color=qcolor_from_token(Colors.TEXT_SECONDARY)))
+        self._new_tab_button.setIcon(AppIcon.ADD.icon(color=qcolor_from_token(Colors.TEXT_SECONDARY)))
         self._new_tab_button.setIconSize(QSize(14, 14))
         if hasattr(self, "_tab_drop_indicator"):
             self._tab_drop_indicator.setStyleSheet(

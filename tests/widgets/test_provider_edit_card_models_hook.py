@@ -149,13 +149,13 @@ def test_on_fetch_failed_shows_reason(monkeypatch):
     card = mod.ProviderEditCard(provider_name="测试服务商", provider_info={}, is_new=False)
     shown = {}
 
-    import qfluentwidgets
+    import app.ui as desktop_ui
 
     def fake_error(title, content, **kwargs):
         shown["title"] = title
         shown["content"] = content
 
-    monkeypatch.setattr(qfluentwidgets.InfoBar, "error", staticmethod(fake_error))
+    monkeypatch.setattr(desktop_ui.InfoBar, "error", staticmethod(fake_error))
     card._on_fetch_failed("刷新失败: {'code': 401}")
 
     assert shown["content"] == "刷新失败: {'code': 401}"

@@ -6,9 +6,10 @@ import json
 from concurrent.futures import Future, InvalidStateError
 
 from loguru import logger
-from PyQt5.QtCore import QObject, Qt, QThread, pyqtSignal
+from PyQt5 import sip
+from PyQt5.QtCore import QObject, Qt, QThread, pyqtSignal, pyqtSlot
 from PyQt5.QtWidgets import QApplication, QHBoxLayout, QWidget
-from qfluentwidgets import InfoBar, InfoBarIcon, InfoBarPosition, PushButton
+from app.ui import InfoBar, InfoBarIcon, InfoBarPosition, PushButton
 
 
 class _ConfirmBridge(QObject):
@@ -24,6 +25,21 @@ class _ConfirmBridge(QObject):
         self.requested.connect(self._show, Qt.QueuedConnection)
         self.dismissed.connect(self._close, Qt.QueuedConnection)
         parent.aboutToQuit.connect(self._cancel_all)
+
+    @pyqtSlot()
+    def _retire_bar(self):
+        # 闭包会在 Qt 延迟销毁通知时回调已析构的桥。使用绑定槽，桥销毁时由 Qt 自动断开。
+        source = self.sender()
+        for name, bar in list(self._failures.items()):
+            if bar is source or sip.isdeleted(bar):
+                self._failures.pop(name, None)
+        for reply, bar in list(self._bars.items()):
+            if bar is source or sip.isdeleted(bar):
+                self._bars.pop(reply, None)
+                try:
+                    reply.set_result(None)
+                except InvalidStateError:
+                    pass  # 已经答复或请求已撤销
 
     def _show_failure(self, name, hint, recovery):
         from app.widgets.tab_manager_window import TabManagerWindow
@@ -45,7 +61,8 @@ class _ConfirmBridge(QObject):
         bar.titleLabel.setTextFormat(Qt.PlainText)
         bar.contentLabel.setTextFormat(Qt.PlainText)
         self._failures[name] = bar
-        bar.destroyed.connect(lambda: self._failures.pop(name, None))
+        bar.closedSignal.connect(self._retire_bar)
+        bar.destroyed.connect(self._retire_bar)
 
         def inspect():
             from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
@@ -106,11 +123,8 @@ class _ConfirmBridge(QObject):
             bar.contentLabel.setTextFormat(Qt.PlainText)
             self._bars[reply] = bar
 
-            def destroyed():
-                self._bars.pop(reply, None)
-                answer(None)
-
-            bar.destroyed.connect(destroyed)
+            bar.closedSignal.connect(self._retire_bar)
+            bar.destroyed.connect(self._retire_bar)
             buttons = QWidget(bar)
             layout = QHBoxLayout(buttons)
             layout.setContentsMargins(0, 0, 0, 0)

@@ -21,7 +21,6 @@ import time
 import pytest
 from PyQt5.QtCore import QObject, pyqtSignal
 
-pytest.importorskip("qfluentwidgets")
 
 PLUGIN_UI = "plugins/agent_trace"
 

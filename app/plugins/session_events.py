@@ -157,7 +157,7 @@ def sid_of(window):
 
 
 def notice(window, text):
-    from qfluentwidgets import InfoBar, InfoBarPosition
+    from app.ui import InfoBar, InfoBarPosition
 
     if text:
         InfoBar.info("会话", str(text), parent=window.window(), duration=6500, position=InfoBarPosition.BOTTOM)

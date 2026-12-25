@@ -636,7 +636,7 @@ def register_ui(registry):
 
     registry.register_settings_tab(
         "my-plugin", "advanced", "高级配置", AdvancedPage,
-        icon="工具",       # 资源名或 FluentIcon 枚举；None 用默认应用图标
+        icon="工具",       # 资源名或 AppIcon 枚举；None 用默认应用图标
         priority=0,
     )
 ```

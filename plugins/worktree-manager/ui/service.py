@@ -603,7 +603,7 @@ def _notify_switch_failed(path: str, reason: str) -> None:
     失败若只落日志，会话 cwd 会静默停在旧目录（后续工具全部报路径无效）。
     """
     try:
-        from qfluentwidgets import InfoBar, InfoBarPosition
+        from app.plugins.sdk import InfoBar, InfoBarPosition
 
         parent = _resolve_tab_manager()
         if parent is None:

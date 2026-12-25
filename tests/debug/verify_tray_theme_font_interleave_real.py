@@ -18,7 +18,7 @@ from PyQt5.QtWidgets import QApplication
 app = QApplication(["probe", "-platform", "offscreen"])
 
 import app.utils.design_tokens as design_tokens
-from qfluentwidgets import Action, FluentIcon, Theme, setTheme
+from app.ui import Action, AppIcon, Theme, setTheme
 
 from app.widgets.modules.tray_menu import TrayContextMenu
 
@@ -39,10 +39,10 @@ def state(menu):
 
 set_font("微软雅黑")
 menu = TrayContextMenu()
-menu.add_hint_action(FluentIcon.UPDATE, "检查更新", "v0.6.1", lambda: None)
-menu.addAction(Action(FluentIcon.HOME, "打开主界面", menu))
+menu.add_hint_action(AppIcon.UPDATE, "检查更新", "v0.6.1", lambda: None)
+menu.addAction(Action(AppIcon.HOME, "打开主界面", menu))
 
-setTheme(Theme.LIGHT, lazy=True)
+setTheme(Theme.LIGHT)
 menu.aboutToShow.emit()
 menu.show()
 app.processEvents()
@@ -51,7 +51,7 @@ menu.hide()
 app.processEvents()
 
 # 切深色主题（框架重设 menu QSS）
-setTheme(Theme.DARK, lazy=True)
+setTheme(Theme.DARK)
 print("2. 切 DARK 未弹出:", state(menu))
 menu.aboutToShow.emit()  # 真实弹出路径
 menu.show()
@@ -70,7 +70,7 @@ menu.hide()
 app.processEvents()
 
 # 再切主题（框架重设 menu QSS —— 会不会冲掉 view 字体 QSS？）
-setTheme(Theme.LIGHT, lazy=True)
+setTheme(Theme.LIGHT)
 menu.aboutToShow.emit()
 menu.show()
 app.processEvents()

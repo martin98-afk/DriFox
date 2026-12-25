@@ -85,7 +85,7 @@ def test_reopen_editor_uses_latest_text_after_edit_save(qapp):
     # 模拟编辑保存后的刷新路径：同 id 复用行，只更新文本
     card.set_entries([{"id": "q1", "text": "编辑后的新内容"}])
     row = card._rows()[0]
-    from qfluentwidgets import TransparentToolButton
+    from app.ui import TransparentToolButton
 
     edit_btn = next(b for b in row.findChildren(TransparentToolButton) if b.toolTip() == "编辑消息")
     edit_btn.click()

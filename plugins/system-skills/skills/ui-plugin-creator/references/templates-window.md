@@ -79,7 +79,7 @@ class MyToolPage(QWidget):
 ```python
 def _ctx_colors(ctx) -> dict:
     colors = (ctx or {}).get("colors", {}) or {}
-    dark = isDarkTheme()   # from qfluentwidgets
+    dark = isDarkTheme()   # from app.plugins.sdk
     return {
         "text_primary": colors.get("text_primary") or ("rgba(255,255,255,0.9)" if dark else "rgba(0,0,0,0.85)"),
         "text_secondary": colors.get("text_secondary") or ("rgba(255,255,255,0.55)" if dark else "rgba(0,0,0,0.45)"),

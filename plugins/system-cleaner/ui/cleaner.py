@@ -17,7 +17,7 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import BodyLabel, MaskDialogBase, TransparentPushButton, isDarkTheme
+from app.plugins.sdk import BodyLabel, MaskDialogBase, TransparentPushButton, isDarkTheme
 
 from .icons import svg_pixmap
 from .scanner import _format_size

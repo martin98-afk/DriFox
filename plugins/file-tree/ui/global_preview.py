@@ -15,7 +15,7 @@ from typing import Optional
 from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QColor
 from PyQt5.QtWidgets import QApplication, QVBoxLayout, QWidget
-from qfluentwidgets import MaskDialogBase
+from app.plugins.sdk import MaskDialogBase
 
 from .preview import FilePreviewPage
 

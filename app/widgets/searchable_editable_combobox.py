@@ -1,6 +1,6 @@
 from PyQt5.QtCore import QStringListModel, Qt
 from PyQt5.QtWidgets import QCompleter
-from qfluentwidgets import EditableComboBox
+from app.ui import EditableComboBox
 
 from app.utils.design_tokens import Colors, font_size_css, readable_text_on
 from app.utils.utils import get_font_family_css
@@ -30,10 +30,12 @@ class SearchableEditableComboBox(EditableComboBox):
 
         # 内部维护一个纯文本列表用于同步
         self._item_texts = []
+        self._completion_model = QStringListModel(self._search_completer)
+        self._search_completer.setModel(self._completion_model)
 
         # 限制下拉列表同时显示的最大项数
         try:
-            self.view().setMaxVisibleItems(self._max_visible_items)
+            self.setMaxVisibleItems(self._max_visible_items)
         except Exception:
             pass
 
@@ -64,7 +66,7 @@ class SearchableEditableComboBox(EditableComboBox):
         Colors.refresh()
         selected_fg = readable_text_on(Colors.TEXT_ACCENT, Colors.BUTTON_TEXT_ON_ACCENT)
         return f"""
-            QListWidget#comboListWidget {{
+            QAbstractItemView {{
                 background-color: {Colors.CONTENT_BG};
                 color: {Colors.TEXT_PRIMARY};
                 border: 1px solid {Colors.BORDER};
@@ -72,16 +74,16 @@ class SearchableEditableComboBox(EditableComboBox):
                 padding: 4px;
                 outline: none;
             }}
-            QListWidget#comboListWidget::item {{
+            QAbstractItemView::item {{
                 padding: 6px 14px 6px 12px;
                 min-height: 36px;
                 border-radius: 3px;
                 color: {Colors.TEXT_PRIMARY};
             }}
-            QListWidget#comboListWidget::item:hover {{
+            QAbstractItemView::item:hover {{
                 background-color: {Colors.HOVER_BG};
             }}
-            QListWidget#comboListWidget::item:selected {{
+            QAbstractItemView::item:selected {{
                 background-color: {Colors.TEXT_ACCENT};
                 color: {selected_fg};
             }}
@@ -121,8 +123,7 @@ class SearchableEditableComboBox(EditableComboBox):
         self._style_completer_popup()
         # 刷新已存在的下拉菜单样式
         try:
-            if hasattr(self, "_combo_menu") and self._combo_menu:
-                self._combo_menu.view.setStyleSheet(self._dropdown_style())
+            self.view().setStyleSheet(self._dropdown_style())
         except Exception:
             pass
 
@@ -160,19 +161,16 @@ class SearchableEditableComboBox(EditableComboBox):
     def _apply_max_visible(self):
         """应用最大显示项数限制"""
         try:
-            self.view().setMaxVisibleItems(self._max_visible_items)
+            self.setMaxVisibleItems(self._max_visible_items)
         except Exception:
             pass
 
     def _update_completer_model(self):
         """更新补全器的数据源"""
-        model = QStringListModel(self._item_texts, self._search_completer)
-        self._search_completer.setModel(model)
+        self._completion_model.setStringList(self._item_texts)
 
     def clear(self):
         """重写清空方法"""
-        # 注意：qfluentwidgets 的 EditableComboBox.clear()
-        # 内部可能只清空了菜单，我们也需要清空 LineEdit 内容和补全器
         super().clear()
         self._item_texts = []
         self._update_completer_model()
@@ -186,14 +184,3 @@ class SearchableEditableComboBox(EditableComboBox):
             if text:
                 models.append(text)
         return models
-
-    # ── 下拉菜单 ───────────────────────────────────────────
-
-    def _createComboMenu(self):
-        """重写：创建下拉菜单时注入主题感知样式"""
-        menu = super()._createComboMenu()
-        try:
-            menu.view.setStyleSheet(self._dropdown_style())
-        except Exception:
-            pass
-        return menu

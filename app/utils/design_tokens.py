@@ -202,10 +202,6 @@ def set_style_sheet_if_changed(widget, css: str) -> None:
 def apply_font_size_to_widget(widget, base_size: int = 14):
     """递归设置 widget 及其所有子控件的字体像素大小
 
-    用于解决 qfluentwidgets 组件字体不随配置变化的问题。
-    qfluentwidgets 的 QSS 使用硬编码字体大小（如 font: 14px），
-    setFont() 无法覆盖，必须通过 stylesheet 强制覆盖。
-
     Args:
         widget: 要设置字体的 widget
         base_size: 基础字体大小（会经过 scale_font_size 缩放）
@@ -218,16 +214,10 @@ def apply_font_size_to_widget(widget, base_size: int = 14):
 
     # ── 单次遍历，同时完成：setFont + 按类型分类 ──
     # 替代之前 4 次独立 findChildren（QWidget / SettingCard / ExpandSettingCard / SwitchButton）
-    from qfluentwidgets.components.settings.setting_card import SettingCard
-    from qfluentwidgets.components.settings.expand_setting_card import ExpandSettingCard
-    from qfluentwidgets.components.widgets.switch_button import SwitchButton
-    from qfluentwidgets.components.widgets.info_badge import InfoBadge
+    from app.ui import InfoBadge, SettingCard, SwitchButton
 
     setting_cards = []
     switches = []
-    expand_cards = []
-    # findChildren 不含 widget 自身；若 widget 自身就是 ExpandSettingCard（如直接对一张 OptionsSettingCard 调），
-    # 仍需进 expand_cards 处理链，所以候选集合里把 widget 自身也带上
     _seen: set = set()
     candidates = [widget]
     candidates.extend(widget.findChildren(QWidget))
@@ -236,7 +226,7 @@ def apply_font_size_to_widget(widget, base_size: int = 14):
         if id(child) in _seen:
             continue
         _seen.add(id(child))
-        # 角标不跟随正文字号：InfoBadge 是图标级微排版，qfluentwidgets 构造时固定
+        # 角标不跟随正文字号：InfoBadge 是图标级微排版，构造时固定
         # setFont(11)，其 qss 只有 padding/color（无 font-size），一旦被下面统一
         # setFont 覆盖，胶囊会按正文字号撑大（UI.FontSize=5 时 11px→19px，宽度
         # 44px 挂到 28px 按钮上盖住相邻图标）。这里钉回 11px，幂等。
@@ -263,65 +253,14 @@ def apply_font_size_to_widget(widget, base_size: int = 14):
             setting_cards.append(child)
         if isinstance(child, SwitchButton):
             switches.append(child)
-        if isinstance(child, ExpandSettingCard):
-            expand_cards.append(child)
 
-    # ── SettingCard / ExpandSettingCard ──
-    # ExpandSettingCard 继承 SettingCard，已被 setting_cards 包含
+    # 展开卡片的标题栏也是 SettingCard，已在遍历中收集。
     for card in setting_cards:
         set_style_sheet_if_changed(card.titleLabel, f"QLabel {{ font-size: {scaled}px; font-family: '{font_family}'; }}")
         set_style_sheet_if_changed(
             card.contentLabel,
             f"QLabel#contentLabel {{ font-size: {content_scaled}px; font-family: '{font_family}'; }}",
         )
-
-        # ExpandSettingCard 内部的 HeaderSettingCard 需额外覆盖
-        if isinstance(card, ExpandSettingCard):
-            if hasattr(card, "card") and hasattr(card.card, "titleLabel"):
-                set_style_sheet_if_changed(
-                    card.card.titleLabel,
-                    f"QLabel#titleLabel {{ font-size: {scaled}px; font-family: '{font_family}'; }}",
-                )
-            if hasattr(card, "card") and hasattr(card.card, "contentLabel"):
-                set_style_sheet_if_changed(
-                    card.card.contentLabel,
-                    f"QLabel#contentLabel {{ font-size: {content_scaled}px; font-family: '{font_family}'; }}",
-                )
-
-    # ── ExpandSettingCard / OptionsSettingCard QSS 硬编码覆盖 ──
-    # qfluentwidgets 的 EXPAND_SETTING_CARD QSS 硬编码：
-    #   QLabel#titleLabel   { font: 14px --FontFamilies; ... }
-    #   QLabel#contentLabel { font: 11px --FontFamilies; ... }
-    # specificity (1,0,1) 压过 setFont；与同 specificity 规则 cascade 时
-    # `font:` shorthand 会胜出我们的 `font-size:` 单属性。
-    # 唯一可靠修复：在内层 widget 自身的 stylesheet 末尾追加带 `!important` 的规则，
-    # 并用 marker 防重入。
-    # 范围：
-    #   - inner HeaderSettingCard：覆盖 inner.titleLabel / inner.contentLabel（卡片头）
-    #   - ExpandSettingCard 自身：覆盖 OptionsSettingCard.choiceLabel
-    #     （choiceLabel.parent 是 OptionsSettingCard，不走 inner.card 的 cascade，
-    #      必须在自身追加规则才能命中）
-    override_marker = "/* drifox_font_override */"
-    inner_title_rule = (
-        f"QLabel#titleLabel {{ font-size: {scaled}px !important; font-family: '{font_family}' !important; }}"
-    )
-    inner_content_rule = (
-        f"QLabel#contentLabel {{ font-size: {content_scaled}px !important; font-family: '{font_family}' !important; }}"
-    )
-    for ec in expand_cards:
-        # 1) inner HeaderSettingCard 的 QSS 覆盖（影响 inner.titleLabel / inner.contentLabel）
-        inner = getattr(ec, "card", None)
-        if inner is not None:
-            old_inner = inner.styleSheet() or ""
-            if override_marker not in old_inner:
-                inner.setStyleSheet(
-                    old_inner.rstrip() + "\n" + override_marker + "\n" + inner_title_rule + "\n" + inner_content_rule
-                )
-
-        # 2) ExpandSettingCard 自身的 QSS 覆盖（命中 choiceLabel）
-        old_self = ec.styleSheet() or ""
-        if override_marker not in old_self:
-            ec.setStyleSheet(old_self.rstrip() + "\n" + override_marker + "\n" + inner_title_rule)
 
     # ── SwitchButton ──
     for switch in switches:
@@ -1630,11 +1569,6 @@ def readable_text_on(bg_spec: str, preferred: str | None = None, min_ratio: floa
     return _ON_COLOR_DARK if _contrast_ratio(dark, bg) >= _contrast_ratio(light, bg) else _ON_COLOR_LIGHT
 
 
-# 模块级状态：供 monkey-patched qfluentwidgets ToolTip.showEvent 读取当前主题色
-_tooltip_theme: dict = {}
-_tooltip_qf_patched: bool = False
-
-
 def _apply_tooltip_style() -> None:
     """用当前主题色设置全局 tooltip 样式
 
@@ -1644,14 +1578,7 @@ def _apply_tooltip_style() -> None:
     - 边框：主题 divider_color 细线 + 6px 圆角，悬浮感克制
     - 内边距：4px 8px，文字不贴边
 
-    覆盖两种 tooltip 系统：
-    1) 原生 QToolTip（widget.setToolTip() → 无 ToolTipFilter）
-       → QToolTip.setPalette() 设色 + QToolTip.setFont() 设字体。
-         故意不设 qapp.setStyleSheet()：stylesheet 会将 Qt 拖入 "stylesheet mode"，
-         导致 palette 被 QStyleSheetStyle 忽略，亮/暗主题下颜色错乱。
-    2) qfluentwidgets 自定义 ToolTip（经 ToolTipFilter → ToolTip widget）
-       → monkey-patch ToolTip.showEvent，每次显示前用 self.setStyleSheet()
-         完全替换 FluentStyleSheet.TOOL_TIP
+    原生 QToolTip 使用 palette 和 font，避免全局样式表干扰控件主题。
 
     以下特殊 tooltip 不受此全局样式影响（各自独立绘制）：
     - ContextBreakdownTooltip（上下文占比条）
@@ -1673,23 +1600,11 @@ def _apply_tooltip_style() -> None:
         theme = current_theme()
         bg = theme.get("card_bg_solid", "rgba(30, 30, 32, 240)")
         tc = theme.get("text_primary", "#ffffff")
-        border_c = theme.get("divider_color", "rgba(128,128,128,0.15)")
         ff = _get_global_font()
         fs = scale_font_size(11)
 
         _log.debug(f"[tooltip] apply: bg={bg[:40]} tc={tc} fs={fs} ff={ff}")
 
-        # ── 1) 更新模块级主题字典（供 monkey-patch 读取） ──
-        global _tooltip_theme
-        _tooltip_theme = {
-            "bg": bg,
-            "tc": tc,
-            "border_c": border_c,
-            "ff": ff,
-            "fs": fs,
-        }
-
-        # ── 2) 原生 QToolTip —— 用主题色样式化（备选兜底）──
         # 此处用主题色配置 QToolTip palette 和 font，
         # 确保直接调用 QToolTip.showText() 的组件（如图表）显示正确主题色，
         # 也作为任何未安装自绘 tooltip 的 widget 的兜底样式。
@@ -1702,64 +1617,8 @@ def _apply_tooltip_style() -> None:
         _QToolTip.setPalette(_pal)
         _QToolTip.setFont(_QFont(ff, fs))
 
-        # ── 3) qfluentwidgets ToolTip：monkey-patch showEvent ──
-        _ensure_qfluentwidgets_tooltip_patch()
     except Exception:
         pass
-
-
-def _ensure_qfluentwidgets_tooltip_patch() -> None:
-    """对 qfluentwidgets ToolTip.showEvent 做一次性 monkey-patch。
-
-    qfluentwidgets 的 ToolTip 在 __init__ 中通过 FluentStyleSheet.TOOL_TIP.apply()
-    给自己设置了 widget 级样式表（ToolTip / ToolTip>#container / QLabel），
-    导致 qapp.setStyleSheet() 对它无效。
-
-    此处 monkey-patch showEvent，每次显示前直接替换 ToolTip 自身的整个样式表
-    （self.setStyleSheet），用 DriFox 主题色覆盖 FluentStyleSheet 的默认值。
-    样式结构保持与 FluentStyleSheet 一致（ToolTip / ToolTip>#container / QLabel），
-    仅颜色/字号/圆角替换为主题感知值。
-    """
-    global _tooltip_qf_patched
-    if _tooltip_qf_patched:
-        return
-    _tooltip_qf_patched = True
-
-    try:
-        from qfluentwidgets.components.widgets.tool_tip import ToolTip
-
-        _original_show = ToolTip.showEvent
-
-        def _patched_show_event(self, event):
-            tt = _tooltip_theme  # 模块级 dict，主题切换时由 _apply_tooltip_style 更新
-            if tt:
-                # 完全替换 ToolTip 的样式表（覆盖 FluentStyleSheet.TOOL_TIP）
-                self.setStyleSheet(f"""
-                    ToolTip {{ border-radius: {BorderRadius.SM}; }}
-                    ToolTip>#container {{
-                        background-color: {tt["bg"]};
-                        border: 1px solid {tt["border_c"]};
-                        border-radius: {BorderRadius.SM};
-                    }}
-                    ToolTip>#container[transparent=true] {{
-                        background-color: transparent;
-                    }}
-                    QLabel {{
-                        color: {tt["tc"]};
-                        background-color: transparent;
-                        font-size: {tt["fs"]}px;
-                        font-family: '{tt["ff"]}';
-                        border: none;
-                    }}
-                """)
-            _original_show(self, event)
-
-        ToolTip.showEvent = _patched_show_event
-    except Exception:
-        pass
-
-
-# 从 utils 导入字体家族 CSS 函数供复用
 
 
 # ── 滚动性能：不透明内容层底色 ──────────────────────────

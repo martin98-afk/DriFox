@@ -15,7 +15,7 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import (
+from app.ui import (
     BodyLabel,
     InfoBarPosition,
     LineEdit,
@@ -461,7 +461,7 @@ class ProviderEditCard(QWidget):
         key_row.addWidget(self.apiKeyEdit, 1)
         # 「获取 API KEY」（打开注册页）与「登录」（OAuth 类）互斥显示，同在 Key 行。
         # 按钮层级：次级样式（PushButton），强调色留给壳标题栏的「保存」（P2 美化）
-        from qfluentwidgets import PushButton
+        from app.ui import PushButton
 
         self.getKeyBtn = PushButton("获取 API KEY")
         self.getKeyBtn.clicked.connect(self._open_register_url)
@@ -577,8 +577,7 @@ class ProviderEditCard(QWidget):
         model_row.addWidget(BodyLabel("模型管理:"))
         model_row.addStretch(1)
 
-        # 双开关用 _RowSwitch（无文字间隔）：qfw SwitchButton 空文本时
-        # setText 仍会自适应回 12px spacing，开关右侧留悬空空白
+        # 两列开关使用相同的无文字行控件。
         from app.widgets.model_list_edit_dialog import _RowSwitch
 
         auto_label = BodyLabel("自动刷新模型")
@@ -822,7 +821,7 @@ class ProviderEditCard(QWidget):
         # 关了授权页就只能干等 5 分钟）。两字文案不会像「授权中」那样被截字。
         self.loginBtn.setText("中止")
         self.loginBtn.setToolTip("正在等待浏览器授权，点击中止")
-        from qfluentwidgets import InfoBar
+        from app.ui import InfoBar
         from app.widgets.tab_manager_window import TabManagerWindow
 
         parent = TabManagerWindow.get_instance() or self.window()
@@ -849,7 +848,7 @@ class ProviderEditCard(QWidget):
             self._login_cancel.set()
             self._login_cancel = None
         self._reset_login_btn()
-        from qfluentwidgets import InfoBar
+        from app.ui import InfoBar
         from app.widgets.tab_manager_window import TabManagerWindow
 
         parent = TabManagerWindow.get_instance() or self.window()
@@ -915,7 +914,7 @@ class ProviderEditCard(QWidget):
             return
         self._reset_login_btn()
         self.apiKeyEdit.setText(api_key)
-        from qfluentwidgets import InfoBar
+        from app.ui import InfoBar
         from app.widgets.tab_manager_window import TabManagerWindow
 
         parent = TabManagerWindow.get_instance() or self.window()
@@ -932,7 +931,7 @@ class ProviderEditCard(QWidget):
         if self._disposed:
             return
         self._reset_login_btn()
-        from qfluentwidgets import InfoBar
+        from app.ui import InfoBar
         from app.widgets.tab_manager_window import TabManagerWindow
 
         parent = TabManagerWindow.get_instance() or self.window()
@@ -968,7 +967,7 @@ class ProviderEditCard(QWidget):
 
     def _on_fetch_models(self):
         """获取模型列表"""
-        from qfluentwidgets import InfoBar
+        from app.ui import InfoBar
         from app.widgets.tab_manager_window import TabManagerWindow
 
         parent = TabManagerWindow.get_instance() or self.window()
@@ -1074,7 +1073,7 @@ class ProviderEditCard(QWidget):
 
         if not self._fetched_models:
             try:
-                from qfluentwidgets import InfoBar, InfoBarPosition
+                from app.ui import InfoBar, InfoBarPosition
                 from app.widgets.tab_manager_window import TabManagerWindow
 
                 parent = TabManagerWindow.get_instance() or self.window()
@@ -1089,7 +1088,7 @@ class ProviderEditCard(QWidget):
                 pass
             return
         try:
-            from qfluentwidgets import InfoBar, InfoBarPosition
+            from app.ui import InfoBar, InfoBarPosition
             from app.widgets.tab_manager_window import TabManagerWindow
 
             parent = TabManagerWindow.get_instance() or self.window()
@@ -1124,7 +1123,7 @@ class ProviderEditCard(QWidget):
         from app.core.modelmeta.model_refresh_service import STATUS_UNREACHABLE, now_ts_str
 
         self._fetch_meta = {"ts": now_ts_str(), "status": STATUS_UNREACHABLE}
-        from qfluentwidgets import InfoBar
+        from app.ui import InfoBar
         from app.widgets.tab_manager_window import TabManagerWindow
 
         parent = TabManagerWindow.get_instance() or self.window()

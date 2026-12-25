@@ -9,7 +9,7 @@
 
 设计约束（闭包）：
 - 不导入 app.core / app.widgets 内部的任何模块（与 cards.py / tree_widget.py 同规则）
-- 纯 PyQt5 + qfluentwidgets，文件读写走 stdlib
+- 纯 PyQt5 + 插件 SDK，文件读写走 stdlib
 """
 
 import base64
@@ -92,8 +92,8 @@ try:
 except Exception:  # pragma: no cover
     QGraphicsVideoItem = None
     QVideoWidget = None
-from qfluentwidgets import TransparentToolButton
-from qfluentwidgets import FluentIcon
+from app.plugins.sdk import TransparentToolButton
+from app.plugins.sdk import AppIcon
 from app.plugins.sdk import caps_for
 
 from .diffview import (
@@ -107,7 +107,7 @@ from .diffview import (
 )
 from .highlight import CodeHighlighter, analyze
 
-icons = caps_for("ui.icons", plugin="file-tree", surface="ui") or FluentIcon
+icons = caps_for("ui.icons", plugin="file-tree", surface="ui") or AppIcon
 
 # ── 限流阈值 ──────────────────────────────────────────────
 

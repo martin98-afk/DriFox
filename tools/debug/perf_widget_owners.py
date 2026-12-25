@@ -11,7 +11,6 @@ def _collect_widget_owners():
 
     import sip
     from PyQt5.QtWidgets import QApplication
-    from qfluentwidgets.common.style_sheet import styleSheetManager
 
     start = time.perf_counter()
     owners = {}
@@ -46,7 +45,7 @@ def _collect_widget_owners():
             parent = parent.parentWidget()
     for row in owners.values():
         row["classes"] = row["classes"].most_common(12)
-    style_widgets = list(styleSheetManager.widgets)
+    style_widgets = [w for w in QApplication.allWidgets() if w.styleSheet()]
     result = {
         "pid": os.getpid(),
         "duration_ms": round((time.perf_counter() - start) * 1000, 1),

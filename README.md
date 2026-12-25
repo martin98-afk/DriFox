@@ -484,7 +484,7 @@ Windows 上，`bash` 可直接运行 Git 和构建程序，管道与重定向采
 
 | 技术 | 用途 |
 |------|------|
-| PyQt5 + PyQt-Fluent-Widgets | GUI 框架 |
+| PyQt5 + DriFox UI | GUI 框架 |
 | Servo 0.8 + DriFox Rust 宿主 | 聊天正文、Mermaid、ECharts、插件网页视图 |
 | ECharts 5 | 交互式图表、词云 |
 | SQLite | 持久化存储 |

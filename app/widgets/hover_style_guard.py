@@ -2,8 +2,7 @@
 """hover 热路径样式防抖原语
 
 背景：Qt 对 ``setStyleSheet`` 无论内容是否变化都会全量重解析 QSS +
-unpolish/polish + relayout。平滑滚动区（qfw SmoothScroll 引擎 60fps 合成
-wheel 事件）里，滚动时鼠标下的行持续变化，enterEvent/leaveEvent 若无条件
+unpolish/polish + relayout。滚动区里，滚动时鼠标下的行持续变化，enterEvent/leaveEvent 若无条件
 setStyleSheet 会放大成每帧两次的样式风暴，表现为滚动掉帧。
 
 统一约定：三态样式收敛到一个纯函数（state → 样式串），enter/leave 各调

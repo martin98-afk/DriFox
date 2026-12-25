@@ -14,7 +14,6 @@ import sys
 import pytest
 
 pytest.importorskip("PyQt5.QtWidgets")
-pytest.importorskip("qfluentwidgets")
 
 from PyQt5.QtCore import QObject, pyqtSignal  # noqa: E402
 

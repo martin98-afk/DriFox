@@ -156,7 +156,9 @@
     SCROLL_MAX_CACHE_TTL / JUMP_SETTLE_* / JUMP_SCROLL_LOCK_*（main_widget 同名 re-export）；
   - `helpers.py`：`image_path_to_data_uri`（原 `_image_path_to_data_uri`）；
   - `history_first_paint_mixin.py`（7 方法）：首屏揭示胶水（`MessageCard` 走 `_message_card_cls()` 动态解析，
-    保持 `patch("app.main_widget.MessageCard")` 有效）；
+    保持 `patch("app.main_widget.MessageCard")` 有效）。视口内的历史占位计入未就绪项，定位后触发可见区同步。
+    驻留会话跳过首屏等待，切回时若还有占位也主动同步一次，覆盖滚动条值未变化的情况。
+    未渲染的卡片随会话驻留，切回并校准尾段后，只恢复仍在布局中且未渲染的卡片。
   - `reading_position_mixin.py`（4 方法）：会话阅读位置记忆/恢复；
   - `scroll_follow_mixin.py`（33 方法）：贴底判定/跟随、跳转锁、用户滚动输入、回到底部胶囊（`time` 走代理，
     保持 `patch.object(mw, "time")` 有效）；

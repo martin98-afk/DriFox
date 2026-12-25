@@ -4,7 +4,7 @@ import asyncio
 
 import pytest
 from PyQt5.QtWidgets import QWidget
-from qfluentwidgets import PushButton
+from app.ui import PushButton
 
 from app.widgets import mcp_confirm_bar
 from app.widgets.tab_manager_window import TabManagerWindow
@@ -113,8 +113,8 @@ def test_recovery_button_authorizes_or_opens_configured_page(qapp, qtbot, monkey
     oauth = Mock()
     oauth.authorize.return_value = SimpleNamespace(status="cancelled" if flow=="cancelled" else "done", error="")
     monkeypatch.setattr("app.core.mcp_oauth.McpOAuthManager.get_instance", lambda: oauth)
-    monkeypatch.setattr("qfluentwidgets.InfoBar.success", Mock())
-    monkeypatch.setattr("qfluentwidgets.InfoBar.info", Mock())
+    monkeypatch.setattr("app.ui.InfoBar.success", Mock())
+    monkeypatch.setattr("app.ui.InfoBar.info", Mock())
     bridge = mcp_confirm_bar._bridge
     try:
         msg = _connection_feedback("docs", "HTTP 401 private-token", on_demand=True, config=config)
@@ -152,4 +152,24 @@ def test_recovery_button_authorizes_or_opens_configured_page(qapp, qtbot, monkey
         manager.call_tool_sync.assert_not_called()
     finally:
         qapp.processEvents()
+        bridge.deleteLater()
+
+
+def test_parent_deletion_cancels_pending_prompt(qapp, monkeypatch):
+    """销毁窗口时，仍在等待选择的启动请求应结束，不得默认授权。"""
+    from concurrent.futures import Future
+
+    from PyQt5 import sip
+
+    parent = QWidget()
+    bridge = mcp_confirm_bar._ConfirmBridge(qapp)
+    monkeypatch.setattr(TabManagerWindow, "get_instance", lambda: parent)
+    reply = Future()
+    try:
+        bridge._show("demo", ["node"], "demo/.mcp.json", reply)
+        assert not reply.done()
+        sip.delete(parent)
+        assert reply.done() and reply.result() is None
+        assert not bridge._bars
+    finally:
         bridge.deleteLater()

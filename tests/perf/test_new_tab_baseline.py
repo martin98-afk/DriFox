@@ -61,7 +61,7 @@ class FakePage(QWidget):
     def __init__(self):
         super().__init__()
         from app.utils.config import Settings
-        from qfluentwidgets import setFontFamilies
+        from app.ui import setFontFamilies
 
         self.cfg = Settings.get_instance()
         setFontFamilies([self.cfg.llm_font_family.value])

@@ -23,7 +23,7 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import (
+from app.ui import (
     BodyLabel,
     CardWidget,
     InfoBar,
@@ -860,7 +860,7 @@ class MCPServerRow(CardWidget):
         name_label.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
         name_label.setMinimumWidth(100)
         name_label.setMaximumWidth(260)
-        # 显式取主题文字色：纯 QLabel 不匹配 qfw 的 FluentLabelBase QSS，默认色
+        # 显式取主题文字色：纯 QLabel 不匹配 TextLabel QSS，默认色
         # 是 palette 黑字，深色主题下等于隐形（用户实测「MCP 名称没随主题切换」）。
         name_label.setStyleSheet(f"color: {Colors.TEXT_PRIMARY}; font-weight: 600;")
         self._name_label = name_label
@@ -1028,8 +1028,8 @@ class MCPServerRow(CardWidget):
     def _apply_cred_row_style(self):
         """credential 行三控件按当前主题上色（构造时与 refresh_style 共用）。
 
-        三处都不能依赖 qfluentwidgets 主题广播：label 原实现的手动
-        setStyleSheet(字体) 会整体覆盖 FluentLabelBase qss，颜色落到
+        三处都不能依赖界面控件主题广播：label 原实现的手动
+        setStyleSheet(字体) 会整体覆盖 TextLabel qss，颜色落到
         调色板（恒为系统黑）；输入框是原生 QLineEdit，不注册 fluent
         样式表，颜色恒随系统；按钮在收起的展开卡里切主题时只能靠
         lazy 补刷，时序不保证。统一走 Colors token，由 refresh_style

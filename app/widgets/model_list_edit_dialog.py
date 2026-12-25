@@ -27,7 +27,7 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import CheckBox, PushButton, SwitchButton, TransparentToolButton
+from app.ui import CheckBox, PushButton, SwitchButton, TransparentToolButton
 from app.utils.app_icon import AppIcon
 
 from app.utils.design_tokens import Colors, font_size_css, get_unified_scrollbar_style, scale_font_size
@@ -38,12 +38,7 @@ from app.widgets.flow_layout import FlowLayout  # noqa: F401  （候选区/外�
 _DUP_COLOR = "#e05656"  # 重复项前景色
 
 _ROW_H = 62  # 行高：名称行 + 元信息行（上下文 + 能力胶囊 + 铅笔）+ 分隔线（实测自然高）
-# 行控件分批异步构建：单行 ~7ms（qfluentwidgets 开关 4.5ms 占大头），几百行同步建
-# 会冻结 UI 数秒（用户实测「模型列表多时进卡卡很久」）。item（纯数据）同步全建，
-# 行控件超出阈值的部分入队由 QTimer 分批建，拍间事件循环呼吸，UI 全程可响应。
-# [PERF] 同步建行上限 12：单行实测 7.4ms（qfluentwidgets 开关 ~2ms 占大头），
-# 旧值 30 = 进卡首帧固定冻 220ms。留 12 行（≈1 屏可见量）同步保证首屏即时可见，
-# 其余走下面的分批队列。
+# 同步创建列表数据及首屏行，剩余控件由 QTimer 分批构建，避免阻塞界面。
 _DEFER_ROW_THRESHOLD = 12  # 同步建行上限
 _ROW_BUILD_BATCH = 6  # 每拍建行数（~45ms/拍，低于 50ms 可感卡顿阈值；旧值 40 ≈ 280ms/拍）
 # 表格列宽（行控件与表头共用）：价格/开关列固定；徽章列随字号缩放（_badges_col_width）
@@ -115,22 +110,11 @@ class _ElidedLabel(QLabel):
             self.setText(elided)
 
 class _RowSwitch(SwitchButton):
-    """无文字间隔开关：qfw 的 SWITCH_BUTTON.qss 带 ``qproperty-spacing: 12``，
-    polish / 主题刷新时 Qt 在 C++ 元对象层直写 spacing（setSpacing/property
-    都拦不住），空文本 label 会被推开，开关右侧留 12px 悬空空白（用户实测）。
-    治法：直接隐藏空 label——hBox 只剩 indicator 一个元素，spacing 无作用
-    对象，qss 写多少都无视觉影响。"""
+    """模型行仅显示开关，保持列宽固定。"""
 
     def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setOnText("")
-        self.setOffText("")
-        self.label.hide()
-        # 定宽 = indicator 实宽（2 + 42）：无文字后不再吃 adjustSize 的动态宽度，
-        # 右对齐放置时指示器始终贴列右缘
+        super().__init__(parent=parent)
         self.setFixedWidth(44)
-        # 触发一次 _updateText → setText("")+adjustSize：同步布局状态
-        self._updateText()
 
 
 class _ModelRowWidget(QWidget):

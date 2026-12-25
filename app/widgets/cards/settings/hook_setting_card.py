@@ -14,7 +14,7 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import (
+from app.ui import (
     BodyLabel,
     SwitchButton,
 )
@@ -376,7 +376,7 @@ class HookItem(QWidget):
             agent_names = [a.name for a in agents]
             if agent_names:
                 combo.addItems(agent_names)
-                # 逐个设置 tooltip（qfluentwidgets.ComboBox.setItemData 只支持 2 参数，
+                # 逐个设置 tooltip（app.ui.ComboBox.setItemData 只支持 2 参数，
                 # 需要用 setItemData(i, value) + 默认 role，或直接用 item(i).setData）
                 for i, a in enumerate(agents):
                     desc = a.description if isinstance(a.description, str) else ""

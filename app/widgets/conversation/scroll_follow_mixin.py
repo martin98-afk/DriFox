@@ -656,8 +656,7 @@ class ScrollFollowMixin:
         """把「真实用户滚动输入」接入 away 状态机（幂等）。
 
         away 置位只认这条链（见 `_on_scroll_changed`）：
-        - 滚轮 / 触控板：Wheel 事件。qfw 平滑滚动把一次滚轮拆成 400ms 内
-          逐拍发给**内置条**的合成 Wheel；
+        - 滚轮 / 触控板：捕获视口和滚动条的 Wheel 事件。
         - 卡片转发的滚轮：viewer / MessageCard 到边界后直接调
           ``scroll_wheel_to`` 滚外层，**不经过** viewport 过滤器 —— 靠接管器
           上的输入回调补上（漏掉这一条时，鼠标停在卡片上滚轮永远不算用户
@@ -680,17 +679,7 @@ class ScrollFollowMixin:
             bar.actionTriggered.connect(self._on_scroll_action_triggered)
             bar.sliderPressed.connect(self._on_scroll_slider_pressed)
             bar.sliderReleased.connect(self._on_scroll_slider_released)
-            # viewport 也要装：高精度滚轮（触控板 / delta 非 120 倍数）在 qfw
-            # 里走 QAbstractScrollArea.wheelEvent 直接落到内置条，**不经**内置条
-            # 的事件过滤器（探针实测 filter 命中 0），只有发给 viewport 的那次
-            # Wheel 能被过滤到。
             self.chat_scroll_area.viewport().installEventFilter(self)
-            vbar = getattr(self.chat_scroll_area, "vScrollBar", None)
-            if vbar is not None:
-                vbar.installEventFilter(self)
-                # qfluentwidgets 的 ScrollBar 是 QWidget，只提供滑块信号。
-                vbar.sliderPressed.connect(self._on_scroll_slider_pressed)
-                vbar.sliderReleased.connect(self._on_scroll_slider_released)
             self._user_scroll_input_wired = True
         except (AttributeError, RuntimeError):
             # 装配期对象未就绪 / 桩实例：留待下次调用重试
@@ -705,7 +694,6 @@ class ScrollFollowMixin:
         try:
             if (
                 obj is area.verticalScrollBar()
-                or obj is getattr(area, "vScrollBar", None)
                 or (include_viewport and obj is area.viewport())
             ):
                 self._mark_user_scroll_input()

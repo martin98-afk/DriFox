@@ -126,7 +126,7 @@ class TestWelcomeTabBar:
             assert getattr(card, "_welcome_tab_host", None) is not None
             assert card._welcome_tab_ids[0] == "sessions"
             # 旧组件不应再出现在卡片子树里
-            from qfluentwidgets import SegmentedWidget
+            from app.ui import SegmentedWidget
 
             assert not card.findChildren(SegmentedWidget)
         finally:
@@ -165,7 +165,7 @@ class TestWelcomeTabBar:
 
     def test_header_separator_removed(self, _qt_app):
         """welcome 卡片不再有头部/底部分隔线"""
-        from qfluentwidgets.components.widgets.card_widget import CardSeparator
+        from app.ui import CardSeparator
 
         card = _make_card(_qt_app)
         try:

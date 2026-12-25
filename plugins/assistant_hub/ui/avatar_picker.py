@@ -25,7 +25,7 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import MaskDialogBase
+from app.plugins.sdk import MaskDialogBase
 
 from app.plugins.sdk import Colors, font_size_css
 from app.plugins.sdk import get_font_family_css

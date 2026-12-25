@@ -69,7 +69,7 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import (
+from app.ui import (
     TransparentToolButton,
 )
 from app.core.infra.telemetry import perf_jsonl
@@ -804,7 +804,7 @@ def _export_segment_offsets(total_height: int, viewport_height: int, overlap: in
 def _show_export_info_bar(widget, ok: bool, title: str, msg: str) -> None:
     """导出结果 InfoBar 提示（CodeWebViewer/PlainTextViewer 共用）。"""
     try:
-        from qfluentwidgets import InfoBar, InfoBarPosition
+        from app.ui import InfoBar, InfoBarPosition
 
         main_window = widget.window()
         if main_window:
@@ -13163,7 +13163,7 @@ class CodeWebViewer(ServoView):
         """激活态裁决：内部优先，卡内到边界才交外层（链式，不锁死）。
 
         与未激活态 ``_route_wheel_to_chat_area`` 的差别只有优先级方向；
-        外层转发走同一条 SmoothScroll 路径，手感一致。
+        外层转发走同一条滚轮处理路径，手感一致。
         返回 True = 事件已消费（调用方应拦截），False = 放行给 Chromium。
         """
         dy = event.angleDelta().y() or event.pixelDelta().y()
@@ -13639,8 +13639,6 @@ class PlainTextViewer(QWidget):
         self.text_edit.setLineWrapMode(QTextEdit.WidgetWidth)
         self._install_mention_handler(self.text_edit.document())
         self._apply_text_style()
-        # [I3] QTextEdit 内部滚轮改走 install_fast_wheel：关 qfw SmoothScrollDelegate
-        # 400ms/24 帧平滑动画（T5 实证内滚叠加透明层 667 paint/格），一次到位。
         # step_ratio 1.0 = Qt 原生速度（20px×3 行×1.0 = 60px/格，约 5 格翻一屏）；
         # 曾用 0.4 压缩重绘，代价是每格 24px、翻一屏要 12 格，与输入框同病。
         # 到顶/到底放行语义保留：边界冒泡仍靠外层 MessageCard.wheelEvent 接管；

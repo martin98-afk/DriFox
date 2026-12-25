@@ -930,7 +930,7 @@ class SettingsTabInfo:
         tab_id: 插件内唯一 ID（与 plugin_name 组成全局 key，防跨插件冲突）
         title: 导航显示名
         widget_class: QWidget 子类（构造支持 parent 参数）
-        icon: 图标源（资源名字符串 / FluentIcon 枚举；None 用默认应用图标）
+        icon: 图标源（资源名字符串 / AppIcon 枚举；None 用默认应用图标）
         priority: 优先级（同 key 时高者覆盖低者；导航内按降序排列）
         metadata: 附加元数据
     """
@@ -3093,7 +3093,7 @@ class UIPluginRegistry:
             tab_id: 插件内唯一 ID（注册表 key 为 {plugin_name}:{tab_id}，防跨插件冲突）
             title: 导航显示名
             widget_class: QWidget 子类（构造支持 parent 参数；懒实例化，首次进入该页才构造）
-            icon: 图标源（资源名字符串 / FluentIcon 枚举；None 用默认应用图标）
+            icon: 图标源（资源名字符串 / AppIcon 枚举；None 用默认应用图标）
             priority: 优先级（同 key 高者覆盖；导航内降序排列）
             metadata: 附加元数据
         """

@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 LLM Chatter 主入口
-以独立弹窗模式启动，无需 FluentWindow 框架
+以独立弹窗模式启动
 """
 
 import os
@@ -52,28 +52,15 @@ _startup_mark_stderr("shell_core_import")
 # 拨动自启开关时主进程通过 runas 以管理员身份把本进程再次拉起，
 # 命令行携带 --configure-auto-start=on|off。helper 写完 HKLM 注册表
 # 立即退出，成败通过 --startup-error-file 回传（见 app/utils/startup_manager.py）。
-# 必须放在 qfluentwidgets/Qt 导入之前：helper 进程无需也不应加载 GUI 栈。
+# 必须放在 Qt 导入之前：helper 进程无需也不应加载 GUI 栈。
 if os.name == "nt" and any(arg.startswith("--configure-auto-start=") for arg in sys.argv[1:]):
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     from app.utils.startup_manager import maybe_handle_startup_helper
 
     sys.exit(maybe_handle_startup_helper(sys.argv[1:]) or 0)
 
-# Windows 版 Fluent 控件加载 NumPy 作图像处理。OpenBLAS 默认给每个工作线程
-# 提交约 32 MiB 工作区；聊天界面不做大矩阵乘法。只在宿主首次导入期间给出默认值，
-# 显式配置优先，外部工具和插件子进程仍继承用户原有环境。
-_blas_thread_options = ("OPENBLAS_NUM_THREADS", "OPENBLAS_DEFAULT_NUM_THREADS", "GOTO_NUM_THREADS", "OMP_NUM_THREADS")
-_limit_ui_blas = sys.platform == "win32" and not any(key in os.environ for key in _blas_thread_options)
-if _limit_ui_blas:
-    os.environ["OPENBLAS_NUM_THREADS"] = "1"
-try:
-    from qfluentwidgets import setFontFamilies
-finally:
-    if _limit_ui_blas:
-        del os.environ["OPENBLAS_NUM_THREADS"]
-
 warnings.filterwarnings("ignore")
-_startup_mark_stderr("shell_qfluentwidgets_import")
+
 
 # TLS 根证书兜底：打包环境默认 CA 路径可能失效，导致进程内所有 HTTPS/wss
 # 校验失败（飞书 WS 长连接即挂、urllib 报 self-signed certificate in chain）。
@@ -113,23 +100,6 @@ _FRESH_INSTALL = not os.path.isfile(default_config_path())
 for _env_key in ("QSG_RHI", "QSG_RHI_BACKEND"):
     os.environ.pop(_env_key, None)
 
-
-# ========== qfluentwidgets RoundMenu 缺陷补丁 ==========
-# 上游 removeAction 只清 item 属性、不断开 changed 信号，退出清理期偶发
-# AttributeError（menu.py:764 item 为 None）。必须早于任何菜单实例化，
-# 机理与调用时机见 app/core/infra/qfluentwidgets_compat.py。
-try:
-    from app.core.infra.qfluentwidgets_compat import (
-        patch_qfluentwidgets_icon_cache,
-        patch_qfluentwidgets_menu,
-    )
-
-    patch_qfluentwidgets_menu()
-    # 图标缓存：上游 icon(color=) 每次都 QDomDocument 解析 SVG 并新建
-    # SvgIconEngine，主题切换时每个彩色图标重走一遍（实测单次 52.6ms）。
-    patch_qfluentwidgets_icon_cache()
-except Exception:
-    pass
 
 # ========== qframelesswindow macOS 标题栏缺陷补丁 ==========
 # 上游 paintEvent 每帧都重跑 7 次 AppKit 调用设置幂等窗口属性；用户点最大化
@@ -356,10 +326,7 @@ def main():
         except Exception:  # noqa: BLE001 - 诊断设施绝不能阻断启动
             pass
 
-    # 🛡️ InfoBar 系统级守卫：死壳清洗 + notify 主线程投递桥预热。
-    # 只在 GUI 分支装（qfluentwidgets 仅 GUI 需要）；CLI 不加载。
-    # 背景：后台线程直弹 InfoBar 被析构后 manager 列表留死壳，新 InfoBar
-    # 弹出时 _pos 遍历死壳崩溃（2026-10-24，详见 app/utils/info_bar_guard.py）。
+    # 在主线程提前建立通知投递桥，后台任务通过排队信号显示通知。
     from app.utils.info_bar_guard import install_guard as _install_info_bar_guard
 
     _install_info_bar_guard()
@@ -405,10 +372,7 @@ def main():
 
     _install_wheel_guard(app)
 
-    # 🧯 qfluentwidgets 事件类型混淆守卫：底层事件可能出现「包装类型与
-    # type() 错位」的对象——Resize/Wheel 取错接口、DynamicPropertyChange
-    # 取 propertyName() 均会崩（2026-11-02、2026-12-13 复发）。详见
-    # app/utils/scrollbar_guard.py。
+    # 过滤误标为 Resize 的输入事件。
     from app.utils.scrollbar_guard import install_guard as _install_scrollbar_guard
 
     _install_scrollbar_guard()
@@ -425,14 +389,6 @@ def main():
     # 补齐 ⌘⌫/⌘⌦/⌃K/⌥⌦（按视觉行，软换行一致）。详见 app/utils/mac_text_keys.py。
     from app.utils.mac_text_keys import install_guard as _install_mac_text_keys
     _install_mac_text_keys(app)
-    # 🪟 MaskDialog 关闭兜底：qfluentwidgets 的 done() 把真正的关闭推迟到淡出
-    # 动画 finished；effect 被替换或 done 被重入打断时该信号永不发射，QDialog.done
-    # 不执行 → exec_ 不返回、窗口保持模态，表现为「按钮点不动、遮罩也点不掉」。
-    # 兜底保证 400ms 内一定收尾。详见 app/utils/mask_dialog_guard.py。
-    from app.utils.mask_dialog_guard import install_guard as _install_mask_dialog_guard
-
-    _install_mask_dialog_guard()
-
     # [T24] openai 资源预导入**不**在此处启动：预热线程会与主线程随后的
     # main_widget 级联 import 争 Python import 锁，实测拖慢主线程 26%
     # （首窗就绪 1948ms → 1433ms）。现推迟到首窗就绪之后启动，见 _show_popup
@@ -712,7 +668,7 @@ def main():
     _guard.show_requested.connect(_on_show_requested)
 
     # 外观模式（自动跟随系统）对齐，必须在首次 setTheme 之前：
-    # qfluentwidgets 首帧深浅由当前主题决定，晚了对不上会先渲染一帧旧配色
+    # 界面控件首帧深浅由当前主题决定，晚了对不上会先渲染一帧旧配色
     try:
         from app.utils.theme_mode import reconcile_on_startup
 
@@ -720,8 +676,8 @@ def main():
     except Exception as exc:
         logger.warning(f"外观模式初始化失败: {exc}")
 
-    # 设置 qfluentwidgets 主题 — 跟随 DriFox 主题的 mode
-    from qfluentwidgets import Theme, setTheme
+    # 设置控件主题 — 跟随 DriFox 主题的 mode
+    from app.ui import Theme, setTheme, setFontFamilies
 
     _probe("p1a.before_setTheme")
     try:
@@ -906,7 +862,7 @@ def main():
         preheat_process_level()
         _smark("preheat_process")
         # [PERF T7] 巨型 import 后移：main_widget 级联 import（message_card/cards/
-        # tab_manager_window/qfluentwidgets，历史实测 ~3s）原在顶层，挡住启动壳；
+        # tab_manager_window/界面控件，历史实测 ~3s）原在顶层，挡住启动壳；
         # 现移到壳显示 + 应用级服务启动 + 进程级预热之后、首窗构造前。
         # 时序安全：WebEngine 已在启动早期预导入；首窗构造本就要求在
         # ensure_started/preheat 之后（见上方时序约束注释），import 与首窗

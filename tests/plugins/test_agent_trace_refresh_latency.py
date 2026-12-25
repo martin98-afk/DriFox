@@ -34,7 +34,6 @@ import pytest
 from PyQt5.QtCore import QObject, pyqtSignal
 from PyQt5.QtTest import QTest
 
-pytest.importorskip("qfluentwidgets")
 
 
 # ──────────────────── 模块加载 ────────────────────

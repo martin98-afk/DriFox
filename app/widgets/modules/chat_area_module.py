@@ -162,7 +162,7 @@ class ChatAreaModule(UIModule):
         from PyQt5.QtCore import Qt, QTimer
         from PyQt5.QtGui import QKeySequence
         from PyQt5.QtWidgets import QShortcut, QSizePolicy, QWidget
-        from qfluentwidgets import SingleDirectionScrollArea
+        from app.ui import SingleDirectionScrollArea
 
         # CHAT_SCROLL_STYLE 单一数据源在 ui_helpers（2026-09-29 断反向 import）
         from app.widgets.ui_helpers import CHAT_SCROLL_STYLE
@@ -181,7 +181,7 @@ class ChatAreaModule(UIModule):
         host.chat_scroll_area.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
         host.chat_scroll_area.setStyleSheet(CHAT_SCROLL_STYLE)
         host.chat_scroll_area.setWidgetResizable(True)
-        # 右保留 6 = qfluent 浮层滚动条等宽（原 10 使文字区右缘比左缘宽 8px，
+        # 右保留 6 = 滚动条等宽（原 10 使文字区右缘比左缘宽 8px，
         # 用户反馈「右侧多一点」后收敛）
         # 顶部不留 viewport 空白：标题条已经是独立的实心一行，再留 2px
         # 会透出窗口底色，在标题条下方形成一条白线。消息距标题条的 8px

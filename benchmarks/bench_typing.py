@@ -145,7 +145,7 @@ def main() -> int:
 
     app = QApplication.instance() or QApplication(["typing"])
 
-    from qfluentwidgets import Theme, setFontFamilies, setTheme
+    from app.ui import Theme, setFontFamilies, setTheme
 
     from app.utils.config import Settings
 

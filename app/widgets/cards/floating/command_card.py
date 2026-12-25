@@ -24,7 +24,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from qfluentwidgets import ScrollArea, TransparentToolButton
+from app.ui import ScrollArea, TransparentToolButton
 from app.core.commands.command_manager import CommandManager, CommandParameter, CommandType
 from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
 from app.utils import app_state as _app_state

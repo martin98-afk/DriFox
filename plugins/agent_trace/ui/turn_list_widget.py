@@ -22,7 +22,7 @@ from typing import List, Optional, Tuple
 
 from PyQt5.QtCore import QRect, QRectF, QSize, Qt, pyqtSignal
 from PyQt5.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen
-from qfluentwidgets import SmoothScrollDelegate
+from app.plugins.sdk import install_fast_wheel
 from PyQt5.QtWidgets import (
     QButtonGroup,
     QFrame,
@@ -538,7 +538,7 @@ class TurnListWidget(QWidget):
         # 右键复制菜单（Name / 入参 / 结果 / tool_call_id）
         self._list.setContextMenuPolicy(Qt.CustomContextMenu)
         self._list.customContextMenuRequested.connect(self._on_context_menu)
-        SmoothScrollDelegate(self._list)  # 平滑滚动（与主程序同款引擎）
+        install_fast_wheel(self._list)  # 平滑滚动（与主程序同款引擎）
         outer.addWidget(self._list, 1)
 
         # 空态提示（无脚本运行时）

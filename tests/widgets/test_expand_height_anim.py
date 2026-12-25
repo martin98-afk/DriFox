@@ -21,7 +21,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QLabel
-from qfluentwidgets import ExpandSettingCard, FluentIcon
+from app.ui import ExpandSettingCard, AppIcon
 
 from app.widgets.cards.settings.expand_height_mixin import (
     DynamicHeightExpandCardMixin,
@@ -34,7 +34,7 @@ class _DemoCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
     """最小动态内容卡：mixin 接管高度 + 动画"""
 
     def __init__(self, parent=None):
-        super().__init__(FluentIcon.SETTING, "标题", "副标题", parent)
+        super().__init__(AppIcon.SETTING, "标题", "副标题", parent)
         self.viewLayout.addWidget(QLabel("内容行"))
 
 
@@ -42,7 +42,7 @@ class _PlainCard(ExpandSettingCard):
     """不用 mixin、只调 animate_expand_height 的卡（插件配置卡的路径）"""
 
     def __init__(self, parent=None):
-        super().__init__(FluentIcon.SETTING, "标题", "副标题", parent)
+        super().__init__(AppIcon.SETTING, "标题", "副标题", parent)
         self.viewLayout.addWidget(QLabel("内容行"))
 
 

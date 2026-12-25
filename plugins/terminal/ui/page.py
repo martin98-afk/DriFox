@@ -357,7 +357,7 @@ class TerminalGroup(QWidget):
         self._task_timer.start()
 
     def apply_appearance(self, appearance):
-        from qfluentwidgets import FluentIcon
+        from app.plugins.sdk import AppIcon
 
         if getattr(self, "appearance", None) == appearance:
             return
@@ -374,9 +374,9 @@ class TerminalGroup(QWidget):
         self.setFont(font)
         self.menu.setFont(font)
         for button, icon in (
-            (self.selector, FluentIcon.COMMAND_PROMPT),
-            (self.add_button, FluentIcon.ADD),
-            (self.close_button, FluentIcon.CLOSE),
+            (self.selector, AppIcon.COMMAND_PROMPT),
+            (self.add_button, AppIcon.ADD),
+            (self.close_button, AppIcon.CLOSE),
         ):
             button.setFont(font)
             button.setIcon(icon.icon(color=accent if button is self.selector else QColor(muted)))

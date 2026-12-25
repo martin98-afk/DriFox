@@ -18,7 +18,7 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import InfoBar, InfoBarPosition, SwitchButton, TransparentToolButton
+from app.ui import InfoBar, InfoBarPosition, SwitchButton, TransparentToolButton
 from app.utils.app_icon import AppIcon
 
 from app.core.infra import window_registry
@@ -479,14 +479,14 @@ class PersonalAccountRow(QFrame):
         from app.utils.app_icon import AppIcon as _FIF
 
         muted = QColor(Colors.TEXT_MUTED)
-        self._update_btn.setIcon(_FIF.DOWNLOAD.colored(muted, muted))
+        self._update_btn.setIcon(_FIF.DOWNLOAD.icon(color=muted))
         self._update_btn.setStyleSheet("""
             TransparentToolButton {
                 background: transparent;
                 border: none;
             }
         """)
-        self._settings_btn.setIcon(_FIF.SETTING.colored(muted, muted))
+        self._settings_btn.setIcon(_FIF.SETTING.icon(color=muted))
         self._settings_btn.setStyleSheet("""
             TransparentToolButton {
                 background: transparent;
@@ -780,7 +780,7 @@ class _MenuRow(QPushButton):
 
 
 # ── 主题切换刷新：走 UIEventBus 的 EV_THEME_CHANGED，不用 qconfig.themeChanged ──
-# qconfig.themeChanged 只在 qfluentwidgets 的 Theme 枚举真变化时发射：深色主题之间
+# qconfig.themeChanged 只在 Theme 枚举真变化时发射：深色主题之间
 # 互切（true-black → midnight）时 setTheme 命中幂等短路，信号不发 → 弹窗停在旧配色
 # （真机反馈"主题刷新了，弹窗没刷，关掉重开才对"）。
 # UIEventBus 强引用回调，所以只订阅模块级函数 + WeakSet 登记实例，避免弹窗泄漏。
@@ -993,7 +993,7 @@ class _PersonalMorePopup(QWidget):
         """主题切换后重刷整卡
 
         弹窗内的颜色全部写在构造期（容器背景、标签、行 hover 底色、图标位图），
-        QLabel 与自绘控件不会自动跟随 qfluentwidgets 的 setTheme，必须显式重写。
+        QLabel 与自绘控件不会自动跟随 setTheme，必须显式重写。
         解绑按钮的配色按绑定状态生成，交给 _refresh_account_state 覆盖。
         """
         Colors.refresh()

@@ -81,23 +81,6 @@ class _StubController(QObject):
         return {}
 
 
-def _qconfig_alive() -> bool:
-    """qfluentwidgets 全局 qconfig 存活检测。
-
-    同进程先跑重 WebEngine 测试（tests/perf）时 qconfig 的 C++ 对象会被
-    Qt 清理（qfluentwidgets 全局单例生命周期限制，非业务回归）；此时
-    qfw 组件构造类断言无法执行，显式跳过并注明。
-    """
-    try:
-        from qfluentwidgets import qconfig
-
-        from PyQt5 import sip
-
-        return not sip.isdeleted(qconfig)
-    except Exception:
-        return False
-
-
 class _Host(QWidget):
     """最小宿主 stub：build + ensure 方法所需的属性/回调面"""
 
@@ -167,8 +150,6 @@ def test_ensure_tool_control_card_binds_controller(fresh_registry, qapp):
     ctrl = _StubController()
     host._tool_permission_controller = ctrl
 
-    if not _qconfig_alive():
-        pytest.skip("qconfig 已被同进程重 WebEngine 测试删除（测试基建限制，非回归）")
     OpenAIChatToolWindow._ensure_tool_control_card(host)
     assert host._tool_control_card is not None
     assert host._tool_control_card._controller is ctrl
@@ -189,8 +170,6 @@ def test_toggle_without_ensure_no_throw(fresh_registry, qapp):
     host._tool_permission_controller = _StubController()
 
     assert host._tool_control_card is None
-    if not _qconfig_alive():
-        pytest.skip("qconfig 已被同进程重 WebEngine 测试删除（测试基建限制，非回归）")
     # unbound 调用真实方法：ensure 与 toggle 同在 OpenAIChatToolWindow 类，
     # stub host 需把 ensure 绑定到实例（模拟真实窗口的方法解析）
     host._ensure_tool_control_card = types.MethodType(OpenAIChatToolWindow._ensure_tool_control_card, host)

@@ -82,7 +82,7 @@ def test_sdk_import_is_lazy_no_qt():
     """sdk 采用延迟导入：光 import 不得拉起 Qt 栈（否则纯值插件被迫吃全量开销）。
 
     实测基线：import 只 +36 模块且不碰 QtWidgets；若有人改回顶层 import，
-    这里会立刻失败（历史上曾 +420 模块并连带 qfluentwidgets）。
+    这里会立刻失败（历史上曾多加载 420 个模块）。
     """
     import subprocess
     import sys
@@ -91,9 +91,9 @@ def test_sdk_import_is_lazy_no_qt():
         "import sys; n0=len(sys.modules); import app.plugins.sdk; "
         "added=len(sys.modules)-n0; "
         "qt=any('PyQt5.QtWidgets' in m for m in sys.modules); "
-        "qf=any('qfluentwidgets' in m for m in sys.modules); "
-        "print(added, qt, qf); "
-        "assert not qt and not qf, f'sdk 顶层拉起了 Qt: {qt}/{qf}'; "
+        "controls='app.ui.controls' in sys.modules; "
+        "print(added, qt, controls); "
+        "assert not qt and not controls, f'sdk 顶层拉起了 Qt: {qt}/{controls}'; "
         "assert added < 120, f'sdk import 过重: {added} 模块'"
     )
     r = subprocess.run(

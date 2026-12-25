@@ -92,7 +92,7 @@ def test_on_enhance_clicked_injects(fresh_ui_registry, copied_plugin, monkeypatc
         def error(*a, **k):
             pass
 
-    monkeypatch.setattr("qfluentwidgets.InfoBar", _NoOpInfoBar)
+    monkeypatch.setattr("app.ui.InfoBar", _NoOpInfoBar)
 
     captured = {}
 

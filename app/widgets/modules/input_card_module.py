@@ -31,7 +31,7 @@ class InputCardModule(UIModule):
     def build(self, host) -> None:
         from PyQt5.QtCore import Qt
         from PyQt5.QtWidgets import QSizePolicy, QVBoxLayout, QWidget
-        from qfluentwidgets import setFont
+        from app.ui import setFont
 
         from app.utils.design_tokens import scale_font_size
         from app.widgets.bottom_input_area import SendableTextEdit

@@ -23,7 +23,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from qfluentwidgets import ScrollArea
+from app.ui import ScrollArea
 from app.utils.design_tokens import CardStyles, Colors, readable_text_on
 from app.utils.motion import LoopTimer
 from app.utils.scroll_tuning import install_fast_wheel

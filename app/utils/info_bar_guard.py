@@ -1,63 +1,14 @@
-# -*- coding: utf-8 -*-
-"""InfoBar 系统级守卫 — 死壳清洗 + 主线程投递桥
-
-背景（2026-10-24 崩溃）：
-    InfoBarManager 是全局单例，按 parent 分组管理 InfoBar；条目摘除的唯一
-    通道是 closeEvent → closedSignal → remove()。任何绕过 closeEvent 的析构
-    （后台线程创建后 GC、父链连带删除、跨线程 parenting 半失败）都会让
-    infoBars[parent] 残留死壳（C++ 已析构、wrapper 还在）。
-    之后同 parent 弹新 InfoBar 时：showEvent → add → _pos 遍历兄弟条 →
-    访问死壳 height() → RuntimeError: wrapped C/C++ object ... deleted。
-
-两层防护：
-1. install_guard()：monkeypatch InfoBarManager.add，入口清洗死壳。
-   插件可绕过宿主 API 直弹 InfoBar，通道不可枚举，必须在 manager 单点拦。
-2. post_to_main(fn)：QObject 信号桥，把 callable 投递到主线程执行
-   （跨线程 emit 自动走 QueuedConnection）。
-"""
+"""主线程通知投递桥。通知组自身负责在布局时剔除已经销毁的窗口。"""
 
 import threading
 from typing import Callable, Optional
 
 from PyQt5.QtCore import QObject, pyqtSignal
 from PyQt5.QtWidgets import QApplication
-from PyQt5 import sip
-from qfluentwidgets.components.widgets.info_bar import InfoBarManager
-
-
-def _cpp_alive(bar) -> bool:
-    """C++ 对象存活判定（wrapper 可能是已析构的空壳）"""
-    try:
-        return not sip.isdeleted(bar)
-    except Exception:  # noqa: BLE001
-        return False
 
 
 def install_guard() -> None:
-    """安装 InfoBarManager 死壳清洗守卫（幂等，可多次调用）
-
-    add 是新 InfoBar showEvent → 布局定位的唯一入口，在入口把同 parent 组内
-    已析构的条目摘除，_pos 的兄弟遍历就永远摸不到尸体。
-    顺带在主线程预热 post_to_main 投递桥（重复调用也补预热）。
-    """
     _ensure_dispatcher()
-    if getattr(InfoBarManager.add, "_drifox_guarded", False):
-        return
-
-    original_add = InfoBarManager.add
-
-    def _safe_add(self, infoBar):
-        parent = infoBar.parent()
-        if parent is not None:
-            bars = self.infoBars.get(parent)
-            if bars:
-                alive = [bar for bar in bars if _cpp_alive(bar)]
-                if len(alive) != len(bars):
-                    self.infoBars[parent] = alive
-        return original_add(self, infoBar)
-
-    _safe_add._drifox_guarded = True
-    InfoBarManager.add = _safe_add
 
 
 class _MainDispatcher(QObject):

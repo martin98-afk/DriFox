@@ -139,7 +139,7 @@ def _disable_codebuddy_refresh_loop():
 
 @pytest.fixture(scope="session", autouse=True)
 def _setup_qt_attributes():
-    """qfluentwidgets SingleDirectionScrollArea 需在 QApplication 创建前设置 Qt::AA_ShareOpenGLContexts"""
+    """在测试 QApplication 创建前统一设置 Qt::AA_ShareOpenGLContexts"""
     from PyQt5.QtCore import QCoreApplication, Qt
 
     QCoreApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)

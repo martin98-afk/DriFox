@@ -168,14 +168,7 @@ class TestConfigFileHasNoGeometryKeys:
         except Exception:
             pytest.skip("当前环境无法写配置（只读/无 qconfig）")
 
-        cfg_path = None
-        try:
-            from qfluentwidgets.common.config import CONFIG_PATH
-
-            cfg_path = Path(CONFIG_PATH)
-        except Exception:
-            pass
-
+        cfg_path = Path(settings.file)
         if cfg_path is None or not cfg_path.exists():
             pytest.skip("找不到 qfluentwidgets 配置文件路径")
 

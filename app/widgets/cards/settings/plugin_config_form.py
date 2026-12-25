@@ -24,7 +24,7 @@ from typing import Any, Dict, Tuple
 
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtWidgets import QHBoxLayout, QVBoxLayout, QWidget
-from qfluentwidgets import (
+from app.ui import (
     BodyLabel,
     CaptionLabel,
     ComboBox,
@@ -48,7 +48,7 @@ from app.widgets.cards.settings.model_picker import FOLLOW_LABEL, ModelPickerRow
 class _PlainEdit(TextEdit):
     """带 editingFinished 信号的多行输入（focus 离开时触发，与 LineEdit 语义一致）。
 
-    继承 qfluentwidgets TextEdit（QSS 随深浅主题），而非 Qt 原生 QPlainTextEdit。
+    继承 TextEdit（QSS 随深浅主题），而非 Qt 原生 QPlainTextEdit。
     """
 
     editingFinished = pyqtSignal()
@@ -59,7 +59,7 @@ class _PlainEdit(TextEdit):
 
 
 class SelectComboRow(QWidget):
-    """select 字段下拉选择控件（qfluentwidgets ComboBox，随主题自适配）。
+    """select 字段下拉选择控件（ComboBox，随主题自适配）。
 
     API 兼容旧版胶囊/单选实现：currentData()/setCurrentData() 读写当前值，
     valueChanged 信号仅在用户切换时发射；setCurrentData 内部阻断信号，

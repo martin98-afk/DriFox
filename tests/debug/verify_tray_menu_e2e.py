@@ -22,7 +22,7 @@ from PyQt5.QtWidgets import QApplication
 app = QApplication(["probe", "-platform", "offscreen"])
 
 import app.utils.design_tokens as design_tokens
-from qfluentwidgets import FluentIcon
+from app.ui import AppIcon
 
 from app.widgets.modules.tray_menu import TrayContextMenu
 
@@ -52,13 +52,13 @@ def snapshot(tag, menu):
 
 set_font("微软雅黑", 0)
 menu = TrayContextMenu()
-menu.add_hint_action(FluentIcon.UPDATE, "检查更新", "v0.6.1", lambda: None)
-from qfluentwidgets import Action
+menu.add_hint_action(AppIcon.UPDATE, "检查更新", "v0.6.1", lambda: None)
+from app.ui import Action
 
-a1 = Action(FluentIcon.HOME, "打开主界面", menu)
+a1 = Action(AppIcon.HOME, "打开主界面", menu)
 menu.addAction(a1)
 menu.addSeparator()
-menu.addAction(Action(FluentIcon.DOCUMENT, "打开日志", menu))
+menu.addAction(Action(AppIcon.DOCUMENT, "打开日志", menu))
 
 menu.aboutToShow.emit()
 snapshot("1. 初始(14px 微软雅黑)", menu)

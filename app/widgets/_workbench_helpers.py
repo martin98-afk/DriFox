@@ -10,7 +10,7 @@ from typing import Optional
 
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel
-from qfluentwidgets import TransparentToolButton
+from app.ui import TransparentToolButton
 
 from app.utils.design_tokens import Colors, font_size_css
 from app.utils.utils import get_font_family_css, get_icon

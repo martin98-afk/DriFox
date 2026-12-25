@@ -17,7 +17,7 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import MaskDialogBase
+from app.ui import MaskDialogBase
 
 from app.utils.app_paths import normalize_workspace_paths
 from app.utils.design_tokens import Colors, font_size_css, get_unified_scrollbar_style, scale_font_size

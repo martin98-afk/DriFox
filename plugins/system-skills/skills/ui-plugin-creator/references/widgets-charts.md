@@ -922,7 +922,7 @@ def leaveEvent(self, event):
 ```
 widgets-charts.md
 ├─ 依赖 PyQt5.QtCore / QtGui / QtWidgets（含 QToolTip）
-├─ 依赖 qfluentwidgets（仅 _ProjectBarWidget 间接通过 paintEvent）
+├─ 依赖 app.plugins.sdk（仅 _ProjectBarWidget 间接通过 paintEvent）
 ├─ 依赖 widgets-utils.md: _format_number
 └─ 依赖 widgets-theme.md: _default_chart_colors()
 ```

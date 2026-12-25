@@ -245,7 +245,7 @@ def _action_run_command(text: str) -> Optional[Dict[str, Any]]:
 
 
 def _action_notify(title: str, message: str, kind: str = "success", duration: int = 5000) -> None:
-    from qfluentwidgets import InfoBar, InfoBarPosition
+    from app.ui import InfoBar, InfoBarPosition
 
     parent = _resolve_tab_window() or _resolve_widget()
     if parent is None:

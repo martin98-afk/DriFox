@@ -216,7 +216,7 @@ def test_provider_edit_card_embedded_into_same_web_page(qapp, monkeypatch):
 
 
 def test_fetch_success_merges_to_model_list(qapp, monkeypatch):
-    import qfluentwidgets
+    import app.ui as desktop_ui
 
     class _Bar:
         @staticmethod
@@ -225,7 +225,7 @@ def test_fetch_success_merges_to_model_list(qapp, monkeypatch):
 
         error = info = warning = success
 
-    monkeypatch.setattr(qfluentwidgets, "InfoBar", _Bar)
+    monkeypatch.setattr(desktop_ui, "InfoBar", _Bar)
     card, _fake = _provider_card(monkeypatch)
     before = list(card._models)
     card._section.events.clear()
@@ -706,7 +706,7 @@ def test_system_web_drag_sort_shared_by_start_page_and_models():
 
 
 def test_provider_list_move_only_within_same_group(monkeypatch, qapp):
-    import qfluentwidgets
+    import app.ui as desktop_ui
     from PyQt5.QtCore import QObject
 
     from app.utils.config import Settings
@@ -734,7 +734,7 @@ def test_provider_list_move_only_within_same_group(monkeypatch, qapp):
         def set(item, value, save=False):
             saved.append((item, list(value.keys()), save))
 
-    monkeypatch.setattr(qfluentwidgets, "qconfig", _QConfig())
+    monkeypatch.setattr(desktop_ui, "qconfig", _QConfig())
 
     bridge = _ProviderListBridge(QObject())
     refreshed = []

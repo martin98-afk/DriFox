@@ -14,7 +14,7 @@
 """
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtWidgets import QLabel, QVBoxLayout, QWidget
-from qfluentwidgets import isDarkTheme
+from app.plugins.sdk import isDarkTheme
 
 
 def _text_color() -> str:

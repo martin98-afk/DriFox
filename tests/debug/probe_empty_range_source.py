@@ -26,8 +26,6 @@ print("native vsb: min", vsb.minimum(), "max", vsb.maximum(), "value", vsb.value
 print("viewport h:", box.viewport().height(), "doc h:", box.document().size().height())
 print("box h:", box.height(), "min:", box.minimumHeight(), "max:", box.maximumHeight())
 
-# 量一下 Fluent 条的 partnerBar 是不是同一个对象
-vf = box.scrollDelegate.vScrollBar
-print("fluent partnerBar is native vsb:", vf.partnerBar is vsb)
-print("fluent bar max:", vf.maximum(), "visible:", vf.isVisible())
+vf = box.verticalScrollBar()
+print("native bar max:", vf.maximum(), "visible:", vf.isVisible())
 print("hbar policy:", box.verticalScrollBarPolicy())

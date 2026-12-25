@@ -9,7 +9,7 @@
 
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QWidget
-from qfluentwidgets import (
+from app.ui import (
     BodyLabel,
     ExpandSettingCard,
     InfoBar,

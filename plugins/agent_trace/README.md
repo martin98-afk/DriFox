@@ -78,7 +78,7 @@
 
 ## 依赖
 
-- PyQt5、qfluentwidgets、loguru
+- PyQt5、app.plugins.sdk、loguru
 - 主程序 `app.core.backend.ChatBackend`、`app.plugins.registries.ui_plugin_registry`
 
 ## 手工验证

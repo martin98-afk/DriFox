@@ -55,7 +55,7 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import (
+from app.ui import (
     BodyLabel,
     CaptionLabel,
     IconWidget,
@@ -2359,7 +2359,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             except BaseException:
                 pass
             try:
-                from qfluentwidgets import InfoBar, InfoBarPosition
+                from app.ui import InfoBar, InfoBarPosition
 
                 InfoBar.error(
                     "复制失败",
@@ -3134,8 +3134,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             # 上界可能已被预抬，实际高度落地时不会再次发出 rangeChanged。
             self._follow_landed_bottom()
         # ── 真实滚动输入标记 ──
-        # away 状态机只认真实输入（见 `_on_scroll_changed`）：滚轮（qfw 平滑
-        # 滚动会逐拍把合成 Wheel 发给内置条，天然一并覆盖）、拖滑块 / 点页槽。
+        # away 状态机只认滚轮、拖滑块和点击页槽等真实输入。
         if event.type() == QEvent.Wheel and (event.pixelDelta().y() or event.angleDelta().y()):
             self._mark_user_scroll_input_if_scroll_bar(obj)
         elif event.type() == QEvent.MouseButtonPress:
@@ -4271,7 +4270,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     logger.debug(f"[MainWidget] watcher 基线期收口失败（不影响启动）: {e}")
 
                 # 自动设置卡回放：PluginManager 扫描期只登记 schema（不能 import
-                # UI 链，否则把 Qt/qfluentwidgets 级联拖进 initialize 同步段），
+                # UI 链，否则把 Qt 级联拖进 initialize 同步段），
                 # 此处 UI 栈已就绪，统一注册（幂等；失败项留 pending 待下次）
                 try:
                     from app.plugins.managers.plugin_manager import PluginManager
@@ -4799,7 +4798,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         try:
             from app.utils.theme_manager import theme_manager
             from app.utils.design_tokens import get_ui_font_size, _get_global_font
-            from qfluentwidgets import isDarkTheme
+            from app.ui import isDarkTheme
 
             theme_id = theme_manager.get_current_theme_id()
             theme_data = theme_manager.get_current_theme()
@@ -11490,27 +11489,16 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             pass  # 快照失败不阻塞主题切换
         Colors.refresh()
         try:
-            from qfluentwidgets import Theme, setTheme
+            from app.ui import Theme, setTheme
 
-            # [PERF] lazy=True：qfluentwidgets 默认对**所有**已注册控件逐个
-            # setStyleSheet（含隐藏的设置弹窗 1087 控件、未打开的工作台页），
-            # 实测 295ms。lazy=True 时不可见控件（visibleRegion 为空）跳过
-            # 重设、只置 dirty-qss 属性，由框架自带的 DirtyStyleSheetWatcher
-            # 在恢复可见时补刷。
-            # 验证：整窗逐像素比对（eager vs lazy，含 6 帧稳定窗口与弹窗填充
-            # 场景）0/768000 差异；成本 295ms → 8.6ms（probe_settheme_lazy.py）。
-            # 补刷链由框架保证：style_sheet.py:402 `widget.visibleRegion().isNull()`
-            # → `register(file, widget)` + dirty 标记，显示时重放。
             if theme_manager.is_light_theme():
-                setTheme(Theme.LIGHT, lazy=True)
+                setTheme(Theme.LIGHT)
             else:
-                setTheme(Theme.DARK, lazy=True)
+                setTheme(Theme.DARK)
         except Exception:
             pass
         # [T12] on_theme_changed（EV_THEME_CHANGED publish）移到 setTheme 之后：
-        # setTheme 触发 qfluentwidgets 全系组件框架级重刷，插件卡若在 setTheme
-        # 前收到 EV 派发 refresh_style，随后又被框架重刷覆盖一遍 → 双刷。
-        # 先框架后派发，插件卡一次刷在最终主题态上。
+        # 先同步控件主题，再让插件卡按最终主题刷新。
         # 铁律：仍居全局段（先于 per-window 循环）、无条件 publish（勿加 scope 过滤）
         ThemeRefreshCoordinator.timer_start("ev_publish")
         theme_manager.on_theme_changed()
@@ -11596,7 +11584,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
     def _execute_skill_toggle(self, skill_name: str, enable: bool):
         """执行技能启用/禁用（FUNCTION 命令，不发送消息给 LLM）"""
-        from qfluentwidgets import InfoBar, InfoBarPosition
+        from app.ui import InfoBar, InfoBarPosition
 
         from app.utils.config import Settings
 
@@ -12165,7 +12153,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         else:
             _message_cards = []
         _base_settings = [w for w in _all_widgets if isinstance(w, BaseSettingsCard)]
-        from qfluentwidgets import SettingCard
+        from app.ui import SettingCard
 
         if is_font_size:
             _setting_cards = [w for w in _all_widgets if isinstance(w, SettingCard)]
@@ -12182,16 +12170,15 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._first_run_guide.refresh_style()
         if is_color:
             if not _skip_global:
-                # 同步 qfluentwidgets 基础主题
-                # [PERF] lazy=True 同 _execute_batched_theme_refresh 的全局段
+                # 同步基础主题
                 # （批处理路径已刷，此处是非批处理/单窗口直调兜底，语义一致）
                 try:
-                    from qfluentwidgets import Theme, setTheme
+                    from app.ui import Theme, setTheme
 
                     if theme_manager.is_light_theme():
-                        setTheme(Theme.LIGHT, lazy=True)
+                        setTheme(Theme.LIGHT)
                     else:
-                        setTheme(Theme.DARK, lazy=True)
+                        setTheme(Theme.DARK)
                 except Exception:
                     pass
 
@@ -12280,7 +12267,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             elif hasattr(self, "input_area"):
                 setFont(self.input_area, scale_font_size(15))
 
-            # 递归刷新所有 qfluentwidgets 组件字体大小
+            # 递归刷新所有控件字号
             apply_font_size_to_widget(self, 14)
 
             # 欢迎卡片 tab 条显式适配：CustomTabButton 的文字样式由
@@ -13315,6 +13302,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 # 校准，不等下一次高度事件（后台静默时可能永远不来）。
                 self._reset_bottom_follow()
                 self._calibrate_scroll_on_reshow()
+            if self._batch_placeholders:
+                # 驻留时可能还没补齐首屏。切回后滚动值未必变化，布局更新后主动检查一次。
+                self._scroll_sync_timer.start(0)
             if previous_frame is not None:
                 self._history_first_paint_gate().transition_to_ready(previous_frame)
             self._update_node_preview()
@@ -16294,6 +16284,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             "running": running,
             "stream_snapshot": self._capture_kept_stream_snapshot(sid) if running else None,
             "active_card": active_card,
+            "pending_lazy_cards": tuple(self._pending_lazy_cards),
         }
         # 占位登记随驻留树归档：当前会话上下文已不复用这些占位控件
         self._batch_placeholders = {}
@@ -16363,6 +16354,13 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 驻留期间后台可能有新消息落库：只重建发生变化的尾段批次，前缀卡片原样保留
         if self._reconcile_restored_kept_batches(session_id, kept):
             kept["stream_snapshot"] = None
+        # 切走会清空窗口的懒渲染队列。尾段校准后，只续排仍在当前布局中的旧卡。
+        if pending := kept.pop("pending_lazy_cards", ()):
+            self._pending_lazy_cards.extend(
+                card for card in pending
+                if self._is_widget_alive(card) and not card._lazy_rendered and self.chat_layout.indexOf(card) >= 0
+            )
+            self._resume_pending_lazy_cards()
         self._pending_kept_restore = kept if kept.get("running") else None
         return True
 
@@ -19306,7 +19304,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     def _report_history_write_failure(self):
         if getattr(self, "_history_write_warning", False):
             return
-        from qfluentwidgets import InfoBar
+        from app.ui import InfoBar
 
         self._history_write_warning = True
         InfoBar.error(
@@ -20072,7 +20070,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         session = self.session_manager.get_current_session()
         if not session:
-            from qfluentwidgets import InfoBar, InfoBarPosition
+            from app.ui import InfoBar, InfoBarPosition
 
             InfoBar.warning(
                 title="",
@@ -20085,7 +20083,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         record = self._load_session_export_record(session)
         if not record.get("messages"):
-            from qfluentwidgets import InfoBar, InfoBarPosition
+            from app.ui import InfoBar, InfoBarPosition
 
             InfoBar.warning(
                 title="",
@@ -30127,7 +30125,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         """主题快照（theme.read 能力的实现，与 _build_ui_context 共用）。"""
         from app.utils.design_tokens import _get_global_font, get_ui_font_size, scale_font_size
         from app.utils.theme_manager import theme_manager
-        from qfluentwidgets import isDarkTheme
+        from app.ui import isDarkTheme
 
         theme_data = theme_manager.get_current_theme()
         return {

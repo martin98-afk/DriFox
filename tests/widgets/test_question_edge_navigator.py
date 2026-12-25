@@ -42,7 +42,7 @@ def test_navigation_keeps_chat_geometry_and_browses_all_rows(qapp):
 
 
 def test_native_rail_yields_to_overlapping_notification(qapp, qtbot):
-    from qfluentwidgets import InfoBar, InfoBarPosition
+    from app.ui import InfoBar, InfoBarPosition
 
     viewport = QWidget()
     qtbot.addWidget(viewport)

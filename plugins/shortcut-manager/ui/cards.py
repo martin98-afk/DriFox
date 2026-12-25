@@ -18,19 +18,19 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import (
-    FluentLabelBase,
+from app.plugins.sdk import (
+    TextLabel,
     IconWidget,
     ScrollArea,
     StrongBodyLabel,
     TransparentToolButton,
     isDarkTheme,
 )
-from qfluentwidgets import FluentIcon
+from app.plugins.sdk import AppIcon
 from app.plugins.sdk import caps_for
 from loguru import logger
 
-icons = caps_for("ui.icons", plugin="shortcut-manager", surface="ui") or FluentIcon
+icons = caps_for("ui.icons", plugin="shortcut-manager", surface="ui") or AppIcon
 
 
 # ── 路径常量 ──────────────────────────────────────────────
@@ -704,7 +704,7 @@ class ShortcutManagerCard(QWidget):
                 offset = self._CMD_ROW_SIZE_OFFSETS.get(child.objectName(), 0)
                 target_fs = max(8, fs + offset) if fs > 0 else 14 + offset
 
-                if isinstance(child, FluentLabelBase) and ff:
+                if isinstance(child, TextLabel) and ff:
                     child.setFont(QFont(ff, target_fs))
 
                 ss = child.styleSheet()

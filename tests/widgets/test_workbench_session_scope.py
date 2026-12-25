@@ -120,6 +120,23 @@ def test_manual_expanded_workbench_stays_on_start_page(tm_window, add_chat, qtbo
     assert panel.current_tab_id() in panel._start_tabs
 
 
+def test_only_start_tab_close_collapses_manually_opened_workbench(tm_window, add_chat, qtbot):
+    add_chat("A")
+    panel = tm_window.workbench_panel
+    tm_window.set_workbench_visible(True, animate=False, auto=False)
+    assert tm_window.is_workbench_visible() is True
+    assert len(panel._tab_order) == 1 and panel.current_tab_id() in panel._start_tabs
+
+    panel._on_tab_close_requested(panel.current_tab_id())
+    assert tm_window.is_workbench_visible() is False
+    assert tm_window._wb_visible_by_scope.get("A") is False
+
+    # 再次展开仍有开始页可显示
+    tm_window.set_workbench_visible(True, animate=False, auto=False)
+    assert tm_window.is_workbench_visible() is True
+    assert panel.current_tab_id() in panel._start_tabs
+
+
 def test_open_workbench_tab_is_auto_and_collapses_on_content_close(tm_window, add_chat, qtbot):
     """点消息卡片文件路径打开文件树预览：自动展开，关闭预览后自动收起。"""
     add_chat("A")

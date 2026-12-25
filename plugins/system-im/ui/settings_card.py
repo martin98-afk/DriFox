@@ -17,19 +17,19 @@ from typing import Any, Dict, Optional
 from loguru import logger
 from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtWidgets import QHBoxLayout, QSizePolicy, QVBoxLayout, QWidget
-from qfluentwidgets import (
+from app.plugins.sdk import (
     BodyLabel,
     CaptionLabel,
     StrongBodyLabel,
     SwitchButton,
     TransparentToolButton,
 )
-from qfluentwidgets import FluentIcon
+from app.plugins.sdk import AppIcon
 from app.plugins.sdk import bind_theme_qss, caps_for
 
 from app.utils.design_tokens import Colors, font_size_css
 
-icons = caps_for("ui.icons", plugin="system-im", surface="ui") or FluentIcon
+icons = caps_for("ui.icons", plugin="system-im", surface="ui") or AppIcon
 
 SERVICE_KEY = "im_gateway"
 _PLUGIN_NAME = "system-im"

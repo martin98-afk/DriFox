@@ -123,7 +123,7 @@
 
 - [ ] **第 1 层（QFont 级联）**：`self.setFont(QFont(family, size))` — 参数用 `font_size if font_size else 14`，**不是** `0 if font_size else 0`
 - [ ] **第 2 层（QSS 替换）**：`_retheme()` 中用 `re.sub` 替换 QSS 中的 `font-size` 为 `{fs}px`，因为 QSS 优先级高于 QFont
-- [ ] **第 3 层（FluentLabelBase 覆盖）**：对 `StrongBodyLabel` 等，`isinstance(child, FluentLabelBase)` 时直接 `setFont(QFont(ff, fs))`
+- [ ] **第 3 层（TextLabel 覆盖）**：对 `StrongBodyLabel` 等，`isinstance(child, TextLabel)` 时直接 `setFont(QFont(ff, fs))`
 
 > 三层缺一不可！只做第 1 层 → QSS 的 `font-size: 11px` 保持极小；
 > 只做第 1+2 层 → StrongBodyLabel 内部 `setFont()` 覆盖父级；

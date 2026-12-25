@@ -24,8 +24,8 @@ def phantom(label, setup):
     app.processEvents()
     setup(box)
     app.processEvents()
-    vf = box.scrollDelegate.vScrollBar
-    print(f"[{label}] vsb.max={box.verticalScrollBar().maximum()} fluent_visible={vf.isVisible()}")
+    vf = box.verticalScrollBar()
+    print(f"[{label}] vsb.max={box.verticalScrollBar().maximum()} native_visible={vf.isVisible()}")
     # 原生 range 因 QSS padding 恒为 2，判据只看 Fluent 条是否可见
     assert not vf.isVisible(), f"{label}: 出现假滚轮"
     box.close()

@@ -91,7 +91,7 @@
 | — | `QPropertyAnimation(card, b"maximumHeight")` 跑完高度纹丝不动 | 改上限只让**父布局**有机会重排；控件脱离布局（或无父级）时高度不变，动画等于没跑 | 动画驱动中间对象属性、逐帧 `setFixedHeight`，不依赖外部布局（offscreen 单测也能验证） |
 | — | 折叠动画途中内容凭空消失 / 展开后底部被裁 | 折叠时立即 `view.setVisible(False)`；或动画前不先 `setVisible(True)` 就量内容高度（`QLayout.sizeHint()` 忽略隐藏控件） | 折叠保持内容可见到高度收完再隐藏；展开先显示再量高度 |
 
-> 模式总结：**qfluentwidgets 的 `ExpandSettingCard` 动画与「内容高度会变」天然冲突**（动画驱动滚动条 + spaceWidget 占位）。要么像 LSP 卡那样「展开前把内容建完再 `super().setExpand()`」，要么像 mixin 这样自己动画高度。别只停动画不加替代。
+> 动态内容卡使用 `DynamicHeightExpandCardMixin`，在内容变化时调用 `_adjust_view_size()`，动画结束后按实测高度定格。
 
 ## 八、往坑点库写条目的格式
 

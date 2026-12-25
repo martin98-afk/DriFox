@@ -32,7 +32,7 @@ def _app_keepalive():
     同一实例，不再销毁重建。
     """
     # qrc 编译资源「导入即注册」；正常应用由 main.py 注册，测试进程须显式导入，
-    # 否则 get_icon 找不到 :/icons/*.svg 资源，全部回退 FluentIcon.APPLICATION
+    # 否则 get_icon 找不到 :/icons/*.svg 资源，全部回退 AppIcon.APPLICATION
     from app.utils import icons_light_rc as _icons_light_rc  # noqa: F401
     from app.utils import icons_rc as _icons_rc  # noqa: F401
 

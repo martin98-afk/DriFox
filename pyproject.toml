@@ -23,7 +23,7 @@ classifiers = [
 # 核心运行时依赖
 dependencies = [
     "PyQt5>=5.15.0,<5.15.16",
-    "PyQt-Fluent-Widgets",
+    "PyQt5-Frameless-Window>=0.8.1",
     "loguru>=0.7.0",
     "openai>=1.0.0",
     "httpx>=0.25.0",

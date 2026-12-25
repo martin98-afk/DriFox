@@ -32,7 +32,7 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import (
+from app.plugins.sdk import (
     InfoBar,
     InfoBarPosition,
     MaskDialogBase,
@@ -360,7 +360,9 @@ class AssistantCardWidget(QWidget):
         scroll.setWidget(content)
         # 透明背景：scroll 与内容容器都显式透明（viewport palette 底是插件内
         # 白色面板的根因，原生 QScrollArea 的后代选择器盖不住它）
-        scroll.enableTransparentBackground()
+        scroll.viewport().setAutoFillBackground(False)
+        content.setAutoFillBackground(False)
+        scroll.setStyleSheet("background: transparent; border: none;")
 
         # ── 子代理页（与助手页同卡互斥，外层自带滚动）──
         try:

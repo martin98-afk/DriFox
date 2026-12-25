@@ -23,7 +23,7 @@ from PyQt5.QtWidgets import (
     QWidget,
     QFrame,
 )
-from qfluentwidgets import (
+from app.plugins.sdk import (
     BodyLabel,
     CaptionLabel,
     MaskDialogBase,
@@ -31,12 +31,12 @@ from qfluentwidgets import (
     SimpleCardWidget,
     TransparentToolButton,
 )
-from qfluentwidgets import FluentIcon
+from app.plugins.sdk import AppIcon
 from app.plugins.sdk import caps_for
 
 from app.plugins.sdk import ElidedLabel as _ElidedLabel
 
-icons = caps_for("ui.icons", plugin="history-manager", surface="ui") or FluentIcon
+icons = caps_for("ui.icons", plugin="history-manager", surface="ui") or AppIcon
 
 # ── 分页常量 ──
 _PAGE_SIZE = 30  # 每页显示的会话数（含当前会话）
@@ -2415,7 +2415,7 @@ class HistoryCard(QWidget):
     def _on_url_import_result(self, content: str, error: str):
         """后台导入线程完成后的回调（主线程执行）"""
         if error:
-            from qfluentwidgets import InfoBar, InfoBarPosition
+            from app.plugins.sdk import InfoBar, InfoBarPosition
             # 挂到宿主顶层窗口（未就绪时兜底卡片所在窗口）
             _host = _caps("window.host")
             bar_parent = (_host() if _host else None) or self.window()

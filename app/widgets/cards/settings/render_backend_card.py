@@ -11,7 +11,7 @@ sizeHint 会沿布局链把设置弹窗顶宽（见 render_status_card 的同类
 
 from __future__ import annotations
 
-from qfluentwidgets import OptionsSettingCard, qconfig
+from app.ui import OptionsSettingCard, qconfig
 from app.utils.app_icon import AppIcon
 
 DESCRIPTIONS = {

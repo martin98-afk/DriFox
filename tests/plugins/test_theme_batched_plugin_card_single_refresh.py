@@ -45,9 +45,9 @@ def test_batched_publish_after_settheme(monkeypatch):
     monkeypatch.setattr(Colors, "refresh", classmethod(lambda cls: calls.append("colors")))
     monkeypatch.setattr(window_registry, "alive_window_instances", lambda: [])
 
-    import qfluentwidgets
+    import app.ui as desktop_ui
 
-    monkeypatch.setattr(qfluentwidgets, "setTheme", lambda theme, **k: calls.append("settheme"))
+    monkeypatch.setattr(desktop_ui, "setTheme", lambda theme, **k: calls.append("settheme"))
 
     OpenAIChatToolWindow._theme_batch_timer = None
     OpenAIChatToolWindow._theme_batch_scope = None
@@ -110,9 +110,9 @@ def test_batched_scope_merge_mixed_types_becomes_full(monkeypatch, qapp):
     monkeypatch.setattr(Colors, "refresh", classmethod(lambda cls: None))
     monkeypatch.setattr(tm_module.theme_manager, "is_light_theme", lambda theme_id=None: False)
     monkeypatch.setattr(tm_module.theme_manager, "on_theme_changed", lambda: None)
-    import qfluentwidgets
+    import app.ui as desktop_ui
 
-    monkeypatch.setattr(qfluentwidgets, "setTheme", lambda theme, **k: None)
+    monkeypatch.setattr(desktop_ui, "setTheme", lambda theme, **k: None)
     monkeypatch.setattr(
         "app.widgets.tab_manager_window.TabManagerWindow.get_instance", staticmethod(lambda: None)
     )

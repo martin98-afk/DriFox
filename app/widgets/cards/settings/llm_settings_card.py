@@ -33,7 +33,7 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import (
+from app.ui import (
     ExpandSettingCard,
     SearchLineEdit,
     OptionsSettingCard,
@@ -521,7 +521,7 @@ class _McpListBridge(QObject):
             logger.info(f"[MCP] '{name}' 热连接成功")
             return
         from app.widgets.tab_manager_window import TabManagerWindow
-        from qfluentwidgets import InfoBar, InfoBarPosition
+        from app.ui import InfoBar, InfoBarPosition
 
         parent = TabManagerWindow.get_instance() or self._card.window()
         hint = error_msg or "未知错误"
@@ -576,7 +576,7 @@ class _McpListBridge(QObject):
     def _on_authorize_server(self, name: str) -> None:
         from pathlib import Path
 
-        from qfluentwidgets import InfoBar, InfoBarPosition
+        from app.ui import InfoBar, InfoBarPosition
 
         server_cfg = next((s for s in self._get_servers() if s.get("name", "") == name), None)
         if not server_cfg:
@@ -633,7 +633,7 @@ class _McpListBridge(QObject):
             logger.warning(f"[MCP] 中止授权失败 {name}: {e}")
 
     def _on_authorize_done(self, name: str, ok: bool, error: str, cancelled: bool = False) -> None:
-        from qfluentwidgets import InfoBar, InfoBarPosition
+        from app.ui import InfoBar, InfoBarPosition
 
         if ok:
             self._clear_probe(name)
@@ -674,7 +674,7 @@ class _McpListBridge(QObject):
     def _on_unbind_server(self, name: str) -> None:
         from pathlib import Path
 
-        from qfluentwidgets import InfoBar, InfoBarPosition
+        from app.ui import InfoBar, InfoBarPosition
 
         from app.widgets.common_dialogs import ConfirmDialog
 
@@ -724,7 +724,7 @@ class _McpListBridge(QObject):
         threading.Thread(target=_work, name=f"mcp-oauth-unbind-{name}", daemon=True).start()
 
     def _on_unbind_done(self, name: str, ok: bool, error: str) -> None:
-        from qfluentwidgets import InfoBar, InfoBarPosition
+        from app.ui import InfoBar, InfoBarPosition
 
         if ok:
             self._clear_probe(name)
@@ -758,7 +758,7 @@ class _McpListBridge(QObject):
         if set_credential(plugin, name, value.strip()):
             self._on_credential_saved(name)
         else:
-            from qfluentwidgets import InfoBar
+            from app.ui import InfoBar
 
             InfoBar.error(
                 title="保存失败",
@@ -843,7 +843,7 @@ class _McpListBridge(QObject):
             enabled = mode is True or mode == "always"
             fields = {"enabled": enabled, "onDemand": mode == "auto"}
             if pm.update_mcp_server(name, {"_source": previous.get("_source", ""), **fields}) is False:
-                from qfluentwidgets import InfoBar
+                from app.ui import InfoBar
 
                 self._refresh_if_visible()
                 InfoBar.error(
@@ -861,7 +861,7 @@ class _McpListBridge(QObject):
     # ── 增删改 ──────────────────────────────────────
 
     def _on_remove_server(self, name: str) -> None:
-        from qfluentwidgets import InfoBar
+        from app.ui import InfoBar
 
         from app.widgets.common_dialogs import ConfirmDialog
 
@@ -898,7 +898,7 @@ class _McpListBridge(QObject):
         return Path(str(source)).parent.name == "user-custom"
 
     def _show_edit_dialog(self, name: str) -> None:
-        from qfluentwidgets import InfoBar
+        from app.ui import InfoBar
 
         server_data = next((s for s in self._get_servers() if s.get("name") == name), None)
         if not server_data:
@@ -1135,7 +1135,7 @@ class _ProviderListBridge(QObject):
             return
         keys.insert(target_idx if before else target_idx + 1, name)
         new_providers = {k: providers[k] for k in keys}
-        from qfluentwidgets import qconfig
+        from app.ui import qconfig
 
         qconfig.set(self.cfg.llm_saved_providers, new_providers, save=True)
         self.providerChanged.emit(new_providers)
@@ -1149,7 +1149,7 @@ class _ProviderListBridge(QObject):
             return
         if self._default_provider() == config_id:
             return
-        from qfluentwidgets import qconfig
+        from app.ui import qconfig
 
         qconfig.set(self.cfg.llm_selected_model, config_id, save=True)
         section = self._section()
@@ -1189,7 +1189,7 @@ class _ProviderListBridge(QObject):
 
         self._is_deleting = True
         try:
-            from qfluentwidgets import qconfig
+            from app.ui import qconfig
 
             del providers[config_id]
             qconfig.set(self.cfg.llm_saved_providers, providers, save=True)
@@ -1361,7 +1361,7 @@ class CapabilityActions:
 
         name = data.get("name", "")
         try:
-            from qfluentwidgets import isDarkTheme
+            from app.ui import isDarkTheme
 
             key = (name, bool(isDarkTheme()))
         except Exception:  # noqa: BLE001
@@ -1846,7 +1846,7 @@ class CapabilityActions:
 
     def _lsp_install(self, name: str) -> None:
         """安装 LSP 服务器：复用原卡的 pip→uv 替换与确认框"""
-        from qfluentwidgets import Dialog, InfoBar, InfoBarPosition
+        from app.ui import Dialog, InfoBar, InfoBarPosition
 
         from app.widgets.tab_manager_window import TabManagerWindow
 
@@ -3007,7 +3007,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
     def _provider_icon_uri(cls, provider_name: str) -> str:
         """服务商图标 → PNG data URI（插件图标体系，取不到返回空走字母回退）"""
         try:
-            from qfluentwidgets import isDarkTheme
+            from app.ui import isDarkTheme
 
             key = (provider_name, bool(isDarkTheme()))
         except Exception:  # noqa: BLE001
@@ -3227,7 +3227,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             except Exception as e:  # noqa: BLE001
                 logger.warning(f"[ProviderPage] 刷新表单模型能力失败: {e}")
         try:
-            from qfluentwidgets import InfoBar, InfoBarPosition
+            from app.ui import InfoBar, InfoBarPosition
             from app.widgets.tab_manager_window import TabManagerWindow
 
             parent = TabManagerWindow.get_instance() or self.window()
@@ -3497,7 +3497,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         from pathlib import Path
 
         from PyQt5.QtWidgets import QFileDialog
-        from qfluentwidgets import InfoBar, InfoBarPosition
+        from app.ui import InfoBar, InfoBarPosition
 
         from app.utils.app_paths import get_default_workspaces_dir
 
@@ -3726,7 +3726,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         restart_application()
 
     def _copy_render_detail(self) -> None:
-        from qfluentwidgets import InfoBar, InfoBarPosition
+        from app.ui import InfoBar, InfoBarPosition
         from PyQt5.QtWidgets import QApplication
 
         QApplication.clipboard().setText(str(self._render_values().get("render_detail") or ""))
@@ -3739,7 +3739,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         )
 
     def _reset_render_defaults(self) -> None:
-        from qfluentwidgets import InfoBar, InfoBarPosition
+        from app.ui import InfoBar, InfoBarPosition
 
         for item in self._render_items:
             self.cfg.set(item, item.defaultValue, save=True)
@@ -4248,7 +4248,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
 
     def _clean_backups(self) -> None:
         """立即清理编辑类备份（不含删除快照）"""
-        from qfluentwidgets import InfoBar, InfoBarPosition
+        from app.ui import InfoBar, InfoBarPosition
 
         from app.utils.utils import get_app_data_dir
 
@@ -4873,7 +4873,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
 
     def _write_proxy_addr(self, item, mode: str, raw: str) -> None:
         """代理地址提交：空值允许（运行时退化为直连），非空必须过校验"""
-        from qfluentwidgets import InfoBar, InfoBarPosition
+        from app.ui import InfoBar, InfoBarPosition
 
         from app.utils import update_proxy
 
@@ -4898,7 +4898,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         import threading
 
         from PyQt5.QtCore import QMetaObject, Qt
-        from qfluentwidgets import InfoBar, InfoBarPosition
+        from app.ui import InfoBar, InfoBarPosition
 
         from app.utils import update_proxy
 
@@ -4940,7 +4940,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
     @pyqtSlot()
     def _on_proxy_test_done(self) -> None:
         """测试线程回到主线程：恢复按钮并提示结果"""
-        from qfluentwidgets import InfoBar, InfoBarPosition
+        from app.ui import InfoBar, InfoBarPosition
 
         action, label, passed, message = getattr(self, "_proxy_test_result", ("", "", False, ""))
         section = getattr(self, "updateWebSection", None)
@@ -4980,7 +4980,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
 
     def _on_update_error(self, msg: str) -> None:
         """检查失败的用户提示（UpdateChecker 只发信号，不自弹）"""
-        from qfluentwidgets import InfoBar, InfoBarPosition
+        from app.ui import InfoBar, InfoBarPosition
 
         InfoBar.error(
             title="检查更新失败",
@@ -5107,7 +5107,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             # 展开后等动画/布局稳定，再把卡片内的「焦点 item」滚到弹窗顶部
             # 例如：ProviderListSettingCard 滚到默认 provider；其他卡片 fallback 到第一项
             if is_expand:
-                # qfluentwidgets 展开动画通常 200ms+，等动画结束再算坐标
+                # 界面控件展开动画通常 200ms+，等动画结束再算坐标
                 QTimer.singleShot(350, lambda c=_card: self._scroll_focus_item_to_top(c))
 
         card.setExpand = _wrapped_set_expand
@@ -5336,8 +5336,8 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             return icon_src.qicon()
         if isinstance(icon_src, str):
             return get_icon(icon_src)
-        # FluentIconBase.icon() 在调用瞬间把当前主题烧进静态 QIcon（文件名含颜色），
-        # 主题切换后颜色不更新；qicon() 返回 FluentIconEngine 动态包装，绘制时按主题取色
+        # ThemeIcon.icon() 在调用瞬间把当前主题烧进静态 QIcon（文件名含颜色），
+        # 主题切换后颜色不更新；qicon() 返回 QIconEngine 动态包装，绘制时按主题取色
         if hasattr(icon_src, "qicon"):
             return icon_src.qicon()
         return icon_src.icon() if hasattr(icon_src, "icon") else icon_src
@@ -5348,7 +5348,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         if info.icon is not None:
             return cls._resolve_nav_icon(info.icon)
         try:
-            from qfluentwidgets import isDarkTheme
+            from app.ui import isDarkTheme
 
             from app.plugins.managers.plugin_manager import PluginManager
 
@@ -5881,7 +5881,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             if getattr(card, "_skip_auto_expand", False):
                 continue
             try:
-                # qfluentwidgets ExpandSettingCard 的展开状态属性是 isExpand
+                # ExpandSettingCard 的展开状态属性是 isExpand
                 if not getattr(card, "isExpand", False):
                     # ★ 同一 tick 内「刚填完内容就展开」必须先让 QScrollArea 定尺：
                     # ExpandSettingCard.setExpand(True) 内部拿
@@ -6011,7 +6011,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
 
     @staticmethod
     def _accent_tinted_icon(icon) -> QIcon:
-        """返回按钮图标染成主题强调色（QSS color 不影响 FluentIcon 绘制色）。"""
+        """返回按钮图标染成主题强调色（QSS color 不影响 AppIcon 绘制色）。"""
         from PyQt5.QtGui import QImage, QPixmap
 
         color = qcolor_from_token(Colors.TEXT_ACCENT)
@@ -6371,7 +6371,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
 
                 if os.name != "nt":
                     self._sync_common_value("auto_start", False)
-                    from qfluentwidgets import InfoBar, InfoBarPosition
+                    from app.ui import InfoBar, InfoBarPosition
                     from app.widgets.tab_manager_window import TabManagerWindow
 
                     # InfoBar 统一挂到 tab 管理器顶层窗口（未就绪时兜底卡片所在窗口）
@@ -6407,7 +6407,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                 # 注册表写入失败 → 回退 UI 和配置
                 self._sync_common_value("auto_start", not enabled)
                 self.cfg.set(self.cfg.auto_start, not enabled, save=True)
-                from qfluentwidgets import InfoBar, InfoBarPosition
+                from app.ui import InfoBar, InfoBarPosition
                 from app.widgets.tab_manager_window import TabManagerWindow
 
                 # InfoBar 统一挂到 tab 管理器顶层窗口（未就绪时兜底卡片所在窗口）
@@ -6458,7 +6458,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
 
     def _on_lock_remote_toggled(self, enabled: bool):
         """锁屏远程开关：开启时保持系统/屏幕唤醒并锁屏，关闭时恢复休眠策略"""
-        from qfluentwidgets import InfoBar, InfoBarPosition
+        from app.ui import InfoBar, InfoBarPosition
         from app.widgets.tab_manager_window import TabManagerWindow
 
         from app.core.system.lock_screen_remote import get_lock_screen_remote_manager

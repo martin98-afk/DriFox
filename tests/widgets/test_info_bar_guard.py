@@ -7,7 +7,7 @@ _pos 遍历兄弟条时访问死壳 height() 抛
 ``RuntimeError: wrapped C/C++ object of type InfoBar has been deleted``。
 
 两层防护：
-1. info_bar_guard.install_guard：monkeypatch InfoBarManager.add，入口清洗死壳
+1. InfoBarManager 布局时剔除已销毁的通知
 2. ui_core._ui_notify：后台线程调用时投递主线程执行
 """
 
@@ -16,8 +16,8 @@ import threading
 import pytest
 import sip
 from PyQt5.QtCore import Qt
-from qfluentwidgets import InfoBar, InfoBarIcon, InfoBarPosition
-from qfluentwidgets.components.widgets.info_bar import InfoBarManager
+from app.ui import InfoBar, InfoBarIcon, InfoBarPosition
+from app.ui import InfoBarManager
 
 from app.utils import info_bar_guard
 
@@ -52,13 +52,13 @@ def _new_bottom_bar(parent):
 # ── 防线：add 入口清洗死壳 ──────────────────────────────
 
 
-def test_install_guard_idempotent():
+def test_install_guard_idempotent(qapp):
     """重复安装不叠加 patch"""
     info_bar_guard.install_guard()
     once = InfoBarManager.add
     info_bar_guard.install_guard()
     assert InfoBarManager.add is once
-    assert getattr(InfoBarManager.add, "_drifox_guarded", False)
+    assert info_bar_guard._dispatcher is not None
 
 
 def test_add_purges_dead_sibling_and_survives(qtbot, parent_widget):

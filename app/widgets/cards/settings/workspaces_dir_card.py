@@ -16,7 +16,7 @@ from pathlib import Path
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QFileDialog
 from loguru import logger
-from qfluentwidgets import InfoBar, InfoBarPosition, PushButton, SettingCard
+from app.ui import InfoBar, InfoBarPosition, PushButton, SettingCard
 
 from app.utils.app_icon import AppIcon
 from app.utils.app_paths import get_default_workspaces_dir
@@ -92,7 +92,7 @@ class WorkspacesDirCard(SettingCard):
         )
 
     def refresh_style(self) -> None:
-        """主题/字号刷新：设置卡本体由 qfw 处理，自绘路径行手写 QSS"""
+        """主题/字号刷新：设置卡本体由宿主处理，自绘路径行手写 QSS"""
         self.pathLabel.setStyleSheet(
             f"color: {Colors.TEXT_SECONDARY}; background: transparent; "
             f"{font_size_css(11)} {get_font_family_css()}"

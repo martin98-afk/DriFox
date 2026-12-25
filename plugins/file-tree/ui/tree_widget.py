@@ -48,10 +48,10 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from qfluentwidgets import FluentIcon
+from app.plugins.sdk import AppIcon
 from app.plugins.sdk import caps_for
 
-icons = caps_for("ui.icons", plugin="file-tree", surface="ui") or FluentIcon
+icons = caps_for("ui.icons", plugin="file-tree", surface="ui") or AppIcon
 
 # ══════════════════════════════════════════════════════════
 # 文件图标 — 后台加载 + 超时熔断

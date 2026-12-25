@@ -15,7 +15,7 @@ from __future__ import annotations
 from typing import Any, Callable, Dict, List, Sequence, Tuple
 
 from PyQt5.QtCore import Qt, pyqtSignal
-from PyQt5.QtWidgets import QPushButton, QSizePolicy, QVBoxLayout, QWidget
+from PyQt5.QtWidgets import QStyle, QStyleOptionComboBox, QStylePainter, QSizePolicy, QVBoxLayout, QWidget
 
 from app.widgets.cards.settings.settings_form_widgets import NoWheelComboBox
 
@@ -32,36 +32,21 @@ _COMBO_TEXT_INSET = 44
 
 
 class _ElidedComboBox(NoWheelComboBox):
-    """长文本省略显示的 ComboBox（宽度由布局分配，不被文本撑开）。
+    """原生组合框绘制省略文本，保留完整选择值和 tooltip。"""
 
-    qfluentwidgets 的 ``ComboBoxBase.setText`` 末尾会 ``adjustSize()``，长模型名
-    （如 ``deepseek/deepseek-v4.1-flash``）会把控件撑到 490px 以上，进而挤掉
-    左侧字段名/说明列。这里改为按当前可用宽度省略，完整值放 tooltip。
-    """
+    def fullText(self) -> str:
+        return self.currentText()
 
-    def __init__(self, parent: QWidget | None = None):
-        super().__init__(parent)
-        self._full_text = ""
+    def text(self) -> str:
+        return self.fontMetrics().elidedText(self.currentText(), Qt.ElideRight, max(0, self.width() - _COMBO_TEXT_INSET))
 
-    def setText(self, text: str) -> None:  # noqa: N802 - Qt 命名
-        self._full_text = text or ""
-        self._apply_elided()
-
-    def fullText(self) -> str:  # noqa: N802 - Qt 命名
-        """未省略的完整文本（currentText 仍返回完整项文本，此处供 tooltip 用）。"""
-        return self._full_text
-
-    def resizeEvent(self, event):  # noqa: N802 - Qt 命名
-        super().resizeEvent(event)
-        self._apply_elided()
-
-    def _apply_elided(self) -> None:
-        avail = self.width() - _COMBO_TEXT_INSET
-        text = self._full_text
-        if avail > 0 and text:
-            text = self.fontMetrics().elidedText(text, Qt.ElideRight, avail)
-        # 绕过 ComboBoxBase.setText 的 adjustSize，宽度交回布局
-        QPushButton.setText(self, text)
+    def paintEvent(self, event):
+        option = QStyleOptionComboBox()
+        self.initStyleOption(option)
+        option.currentText = self.text()
+        painter = QStylePainter(self)
+        painter.drawComplexControl(QStyle.CC_ComboBox, option)
+        painter.drawControl(QStyle.CE_ComboBoxLabel, option)
 
 
 def build_model_tree(

@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """应用数据目录解析（纯路径模块，零重依赖）。
 
-从 app.utils.utils 拆出的动机：utils 顶层 import Settings → qfluentwidgets →
+从 app.utils.utils 拆出的动机：utils 顶层 import Settings → Qt →
 AppKit(pyobjc)，core.store 等无 GUI 场景 import 该链路会被动拉起 AppKit
 （实测 import 期 RSS +134MB）。本模块只允许 os/sys/pathlib 级依赖，
 AppKit 延迟 import 保留在函数体内（仅打包环境调用时触发）。

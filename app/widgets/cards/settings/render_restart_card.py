@@ -11,7 +11,7 @@ Qt 桌面图形属性在 QApplication 创建前生效。本卡把这件事摆在
 from __future__ import annotations
 
 from PyQt5.QtCore import Qt
-from qfluentwidgets import ConfigItem, PrimaryPushButton, SettingCard
+from app.ui import ConfigItem, PrimaryPushButton, SettingCard
 from app.utils.app_icon import AppIcon
 
 from app.utils.app_restart import restart_application

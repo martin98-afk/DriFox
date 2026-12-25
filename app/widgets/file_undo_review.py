@@ -5,7 +5,7 @@ from pathlib import Path
 from PyQt5 import sip
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtWidgets import QHBoxLayout, QListWidgetItem, QStackedWidget, QVBoxLayout, QWidget
-from qfluentwidgets import BodyLabel, CheckBox, ListWidget, PrimaryPushButton, PushButton
+from app.ui import BodyLabel, CheckBox, ListWidget, PrimaryPushButton, PushButton
 
 from app.widgets.diff_review_tab import DiffReviewView
 from app.widgets.ui_helpers import generate_diff_html

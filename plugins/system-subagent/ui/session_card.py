@@ -17,7 +17,7 @@ from typing import Any, Callable, Dict, List, Optional
 from loguru import logger
 from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtWidgets import QFrame, QHBoxLayout, QInputDialog, QLabel, QPushButton, QSizePolicy, QVBoxLayout, QWidget
-from qfluentwidgets import ComboBox, LineEdit, PrimaryPushButton
+from app.plugins.sdk import ComboBox, LineEdit, PrimaryPushButton
 
 from app.utils.design_tokens import Colors, scale_font_size
 from app.plugins.sdk import ElidedLabel, WebView, is_light_theme, qcolor_from_token
@@ -229,8 +229,7 @@ class SubAgentSessionCard(BaseSettingsCard):
     def _setup_ui(self):
         """初始化内容区：摘要信息栏 + 日志内容 WebView"""
         Colors.refresh()
-        # 会话正文按普通聊天卡片从顶部开始排列。QFluentWidgets 的 ScrollArea
-        # 默认会居中尺寸不足的内容，短日志因此会被推到视口中部。
+        # 短日志也从顶部开始排列。
         self.scroll_area.setAlignment(Qt.AlignTop)
 
         self.layout().setContentsMargins(10, 8, 10, 7)

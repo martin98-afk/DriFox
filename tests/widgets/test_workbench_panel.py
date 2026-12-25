@@ -282,6 +282,24 @@ def test_close_start_tab_then_plus_creates_new(panel):
     assert panel.current_tab_id() == "start-3"
 
 
+def test_close_only_start_tab_emits_close_requested_without_removing_tab(panel):
+    requested: list = []
+    panel.close_requested.connect(lambda: requested.append(True))
+    assert panel._tab_ids == ["start-1"]
+
+    panel._on_tab_close_requested("start-1")
+    assert requested == [True]
+    assert panel._tab_ids == ["start-1"]
+    assert panel.start_tab_id() == "start-1"
+    assert panel.current_tab_id() == "start-1"
+
+    # 非用户路径（作用域收敛等）保持在只有开始页时的兜底行为
+    requested.clear()
+    panel._close_start_tab("start-1", user=False)
+    assert requested == []
+    assert panel._tab_ids[0].startswith("start-")
+
+
 def test_unregister_closes_open_plugin_tab(panel):
     panel.sync_plugin_pages([_info("a", "A页")])
     panel.open_plugin_page("a")

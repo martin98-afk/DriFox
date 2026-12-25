@@ -9,7 +9,7 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import (
+from app.ui import (
     ConfigItem,
     ExpandSettingCard,
     IconWidget,
@@ -388,7 +388,7 @@ class ProviderListSettingCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
         self.title = title
         self.configItem = configItem
         self.defaultProviderItem = defaultProviderItem
-        self.addProviderButton = PushButton("添加", self, AppIcon.ADD)
+        self.addProviderButton = PushButton(AppIcon.ADD, "添加", self)
         self.providers = qconfig.get(configItem).copy() if isinstance(qconfig.get(configItem), dict) else {}
         self.default_provider = qconfig.get(defaultProviderItem) or ""
         # 搜索关键词（空 = 不过滤）与无匹配空态标签（惰性创建）

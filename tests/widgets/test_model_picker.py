@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from PyQt5.QtWidgets import QHBoxLayout, QSizePolicy, QVBoxLayout, QWidget
 
-from qfluentwidgets import BodyLabel
+from app.ui import BodyLabel
 
 from app.widgets.cards.settings.model_picker import ModelPickerRow, build_model_tree
 

@@ -472,7 +472,7 @@ class PluginManager:
         # [PERF 2026-10-24] 待回放的自动设置卡：扫描期只登记 schema，不 import UI 链。
         # 原实现 _register_config_schema 在扫描循环里直接 import
         # app.plugins.registries.ui_plugin_registry + app.widgets.cards.settings.
-        # plugin_config_card（Qt/qfluentwidgets 级联），把 UI 依赖拖进
+        # plugin_config_card（Qt 级联），把 UI 依赖拖进
         # PluginManager.initialize 的同步段（实测 ~166ms）。改为登记 + 由
         # main_widget._after_plugins_loaded 调 replay_config_cards() 统一回放。
         self._pending_config_cards: Dict[str, Any] = {}
@@ -2011,7 +2011,7 @@ class PluginManager:
         """回放待注册的自动设置卡（UI 栈就绪后调用，幂等），返回成功注册数。
 
         与 ``_register_config_schema`` 的分工：扫描期只登记 schema（零 UI import），
-        本方法才真正 import 卡类并注册。两步分离把 Qt/qfluentwidgets 级联从
+        本方法才真正 import 卡类并注册。两步分离把 Qt 级联从
         ``PluginManager.initialize`` 同步段摘出去（实测 ~166ms）。
 
         幂等：重复调用对同名 card_id 是覆盖注册（UIPluginRegistry 内部语义），

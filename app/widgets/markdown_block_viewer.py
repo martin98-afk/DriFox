@@ -73,7 +73,7 @@ except Exception:  # pragma: no cover
 
 import html as _html_mod
 
-from qfluentwidgets import ScrollArea
+from app.ui import ScrollArea
 from app.utils.design_tokens import (
     Animations,
     Colors,

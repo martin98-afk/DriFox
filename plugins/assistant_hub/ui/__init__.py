@@ -743,7 +743,7 @@ def register_ui(registry) -> None:
     for k in stale:
         del sys.modules[k]
 
-    # 延迟 import — 卡片依赖 qfluentwidgets / PyQt5
+    # 延迟 import — 卡片依赖 PyQt5
     from .assistant_card import AssistantCardWidget
 
     icons_dir = _plugin_icons_dir()

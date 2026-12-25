@@ -19,7 +19,7 @@ Ctrl+Backspace（DeleteStartOfWord）只删一个词。这些都是 Qt 跨平台
 - ⌃K ：删到当前视觉行尾（Cocoa 的 deleteToEndOfLine）
 - ⌥⌦：删到下一个词尾（QLineEdit 缺失；文本域 Qt 已正确处理）
 只处理可编辑的 ``QLineEdit`` / ``QTextEdit`` / ``QPlainTextEdit``（含子类，
-覆盖 qfluentwidgets 与插件内的输入框）。其余按键与平台一律不拦截。
+覆盖界面控件与插件内的输入框）。其余按键与平台一律不拦截。
 """
 
 import sys

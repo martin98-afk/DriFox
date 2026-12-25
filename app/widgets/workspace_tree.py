@@ -40,7 +40,7 @@ from PyQt5.QtCore import (
 from PyQt5.QtGui import QColor, QPainter, QPainterPath
 from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QSizePolicy, QVBoxLayout, QWidget
 from app.utils.app_icon import AppIcon as FIF
-from qfluentwidgets import TransparentToolButton, isDarkTheme
+from app.ui import TransparentToolButton, isDarkTheme
 
 from app.utils.color_parse import parse_color as _parse_color_shared
 from app.utils.design_tokens import Animations, Colors, font_size_css, scale_icon_size
@@ -67,7 +67,7 @@ _SESSION_ROW_HEIGHT = 44  # 会话行（两行式：标题 / 预览·时间）
 # 各自整行画同一 x 的竖线，相邻行自然拼成一整条；内容左缘 = 竖线 + 12px
 _GUIDE_X = 18
 _CONTENT_GAP = 12
-# 右缘避让：qfluentwidgets 浮层滚动条（ScrollBarGroove）贴右缘占 12px，
+# 右缘避让：滚动条贴右缘占 12px，
 # 不从内容里让出空间就会压住副行右侧的时间文字（history_page 同口径 14px）
 _SCROLLBAR_RESERVE = 14
 _GUIDE_COLOR_CACHE: dict = {}

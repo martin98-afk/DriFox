@@ -17,7 +17,7 @@
   ≥ 24h」既能抗漂移，又能让用户在睡眠唤醒后较快看到刷新。
 - **线程红线**：`QTimer` 与 `cfg.set/save` **只在主线程**。后台线程只做
   HTTP + 读写内存 + `emit` 信号；落盘在主线程槽 `_on_refresh_result` 内做。
-  qfluentwidgets / QConfig 均非线程安全，越界即随机崩溃（本模块最大翻车源）。
+  QConfig 需在主线程使用，越界即随机崩溃（本模块最大翻车源）。
 - **落盘不走 `provider_save_plan` / `apply_provider_save`**：那套是表单语义
   （用户显式编辑、冲突弹窗、config_id 重算）。这里是服务端静默更新，按
   config_id 原地更新即可，不重算 hash（避免无谓的条目搬迁）。
@@ -127,7 +127,7 @@ class ModelRefreshService(QObject):
         self._stopped = False
         # ⚠ 跨线程信号：后台线程 emit → Qt 队列投递 → 主线程槽执行落盘。
         # 默认 AutoConnection 在同线程时是直连（会变成后台线程里落盘），故显式声明
-        # QueuedConnection 保证落盘恒在主线程（QConfig/qfluentwidgets 非线程安全）。
+        # QueuedConnection 保证落盘恒在主线程（QConfig 非线程安全）。
         self.refresh_finished.connect(self._on_refresh_result, Qt.QueuedConnection)
         # 实时校准：chat_worker 后台线程回写请求结果（queued → 主线程落盘）
         self.health_reported.connect(self._on_health_reported, Qt.QueuedConnection)

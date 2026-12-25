@@ -142,10 +142,10 @@ QApplication.clipboard().setPixmap(pixmap)            # ❌ DriFox 内粘贴无�
 
 **原因**：主程序源码明确注释「绕开 QToolTip 样式问题」，DriFox 内 QToolTip 不可靠。
 
-**修法**：提示统一走 `qfluentwidgets.InfoBar`：
+**修法**：提示统一走 `app.plugins.sdk.InfoBar`：
 
 ```python
-from qfluentwidgets import InfoBar, InfoBarPosition
+from app.plugins.sdk import InfoBar, InfoBarPosition
 InfoBar.success("标题", "内容", parent=main_widget,
                 position=InfoBarPosition.BOTTOM, duration=2500)
 ```
@@ -186,29 +186,9 @@ target = max(36, min(max(1, lines) * fm.lineSpacing() + 24, 160))
 
 验证：用 D:\work\DriFox\.venv 的 python（带完整 PyQt5）写 QTimer 序列脚本离线实测，见 plugin-creator troubleshooting.md「热重载」条。
 
-## 10. ExpandSettingCard 覆写 _adjustViewSize 后展开收不回
+## 10. 动态设置卡展开后裁切
 
-**症状**：qfluentwidgets ExpandSettingCard 为消除展开大空白覆写 `_adjustViewSize` 把 `spaceWidget.setFixedHeight(0)`，结果展开后点折叠没反应。
-
-**原因**：原版折叠动画靠 spaceWidget 占位提供滚动余量（scrollbar value 从 0 动画到 maximum）。占位归零后 maximum=0，动画失效，`setFixedHeight` 停在展开高度。
-
-**修法**：连 `setExpand` 一起覆写，绕开滚动动画直接切高度：
-
-```python
-def setExpand(self, isExpand: bool):
-    if self.isExpand == isExpand:
-        return
-    self.isExpand = isExpand
-    self.setProperty("isExpand", isExpand)
-    self.setStyle(QApplication.style())
-    self.card.expandButton.setExpand(isExpand)
-    self._adjustViewSize()
-
-def _adjustViewSize(self):
-    h = self.viewLayout.sizeHint().height()
-    self.spaceWidget.setFixedHeight(0)
-    self.setFixedHeight(self.card.height() + h if self.isExpand else self.card.height())
-```
+显示内容后再测量布局高度，折叠动画结束后再隐藏内容。分批加载或过滤列表后需要重新测量高度。
 
 ## 11. retheme 重涂陷阱：选择器类型不匹配静默失效
 
@@ -973,7 +953,7 @@ while block.isValid():
 
 **症状**：空闲态「跑一轮」切到运行态「值班中…（约 5-20 分钟）」时按钮变宽，右侧图标被挤走；字号档调大后文案又变成「值班…」。
 
-**原因**：qfluentwidgets 按钮宽度跟 `sizeHint` 走，`setMinimumWidth(96)` 只保底、不封顶；文案长度随状态变化就会重新排版。
+**原因**：app.plugins.sdk 按钮宽度跟 `sizeHint` 走，`setMinimumWidth(96)` 只保底、不封顶；文案长度随状态变化就会重新排版。
 
 **修法**：按**最长文案**用实际字体度量定宽（字号随宿主变化也能跟上），长说明挪到 hint 标签里，不要塞进按钮。
 

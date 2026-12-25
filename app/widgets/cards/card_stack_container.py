@@ -9,7 +9,7 @@
 from typing import Dict, Optional
 
 from PyQt5.QtWidgets import QStackedWidget, QVBoxLayout, QWidget
-from qfluentwidgets import Pivot
+from app.ui import Pivot
 
 from app.widgets.cards.card_manager import CardManager, ContainerType
 
@@ -47,7 +47,7 @@ class CardStackContainer(QWidget):
         if card_id in self._widgets:
             return
         self._widgets[card_id] = widget
-        self._pivot.addItem(routeKey=card_id, text=card_id, onClick=lambda k=card_id: self._on_pivot_changed(k))
+        self._pivot.addItem(routeKey=card_id, text=card_id)
         self._stack.addWidget(widget)
         self.sync_from_manager()
 
@@ -55,18 +55,7 @@ class CardStackContainer(QWidget):
         w = self._widgets.pop(card_id, None)
         if w is not None:
             self._stack.removeWidget(w)
-        # qfluentwidgets Pivot 无 removeItem API：清理 items 列表后重建（最小化实现）
-        try:
-            self._pivot.clear()
-        except AttributeError:
-            # 老版本无 clear：尝试 removeWidget
-            try:
-                self._pivot.removeWidget()
-            except Exception:
-                pass
-        # 重新 addItem
-        for cid, cw in self._widgets.items():
-            self._pivot.addItem(routeKey=cid, text=cid, onClick=lambda k=cid: self._on_pivot_changed(k))
+            self._pivot.removeItem(card_id)
         self.sync_from_manager()
 
     # ── 状态同步 ──

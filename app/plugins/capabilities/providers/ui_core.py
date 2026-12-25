@@ -1858,7 +1858,7 @@ def _ui_card_show(host: Any):
 
 def _ui_notify(host: Any):
     def notify(title: str, message: str, kind: str = "success", duration: int = 5000) -> None:
-        from qfluentwidgets import InfoBar, InfoBarPosition
+        from app.ui import InfoBar, InfoBarPosition
 
         def _show() -> None:
             bar_cls = getattr(InfoBar, kind, None)
@@ -2101,7 +2101,7 @@ def _plugin_entries(host: Any):
         def icon_path(plugin_name: str) -> str:
             """插件当前主题图标路径（与 TabPanel 侧栏同源解析）"""
             try:
-                from qfluentwidgets import isDarkTheme
+                from app.ui import isDarkTheme
 
                 from app.plugins.managers.plugin_manager import PluginManager
 

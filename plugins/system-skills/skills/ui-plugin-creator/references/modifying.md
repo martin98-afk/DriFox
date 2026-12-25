@@ -55,7 +55,7 @@ def register_ui(registry):
 ```python
 # ui/cards.py
 # 1. 在 _setup_ui 的头部布局加按钮
-self._export_btn = ToolButton(FluentIcon.SHARE, header)
+self._export_btn = ToolButton(AppIcon.SHARE, header)
 self._export_btn.setToolTip("导出数据")
 self._export_btn.clicked.connect(self._on_export)
 hly.addWidget(self._export_btn)  # 在 close_btn 之前

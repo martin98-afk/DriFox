@@ -28,7 +28,7 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import ComboBox
+from app.plugins.sdk import ComboBox
 
 from app.plugins.sdk import Colors, font_size_css, readable_text_on
 from app.plugins.sdk import GitWorktreeDetector
@@ -165,7 +165,7 @@ def _show_infobar(widget, text: str, success: bool = True, tip: str = "", durati
     失败时把 git 原始错误塞进 tooltip，正文只留一行摘要。
     """
     try:
-        from qfluentwidgets import InfoBar, InfoBarPosition
+        from app.plugins.sdk import InfoBar, InfoBarPosition
 
         parent = None
         try:

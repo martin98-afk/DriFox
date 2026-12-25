@@ -16,7 +16,7 @@ from typing import Optional
 
 from PyQt5.QtCore import QObject, pyqtSignal
 from PyQt5.QtWidgets import QHBoxLayout, QLabel, QWidget
-from qfluentwidgets import IconWidget, TransparentToolButton
+from app.ui import IconWidget, TransparentToolButton
 from app.utils.app_icon import AppIcon
 
 from app.utils.design_tokens import Colors, _get_global_font, scale_font_size

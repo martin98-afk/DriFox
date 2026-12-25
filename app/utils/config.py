@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-全局配置管理 - 基于 qfluentwidgets QConfig
+全局配置管理 - 基于 app.ui.config
 
 使用单例模式管理全局配置，包括：
 - LLM 模型配置（API URL、模型名称、认证方式）
@@ -24,7 +24,7 @@ from loguru import logger
 
 from app.utils.secret_store import MODE_KEYRING, MODE_NONE, MODE_PASSWORD
 
-from qfluentwidgets import (
+from app.ui.config import (
     BoolValidator,
     ConfigItem,
     ConfigSerializer,
@@ -51,7 +51,7 @@ class ListDictValidator(ConfigValidator):
 class OptionalFolderPathValidator(ConfigValidator):
     """可空目录路径：空 = 用内置默认；非空时按存在性校验，但**不自动建目录**。
 
-    不用 qfluentwidgets 的 FolderValidator：它的 correct() 会就地 mkdir。配置可能
+    校验目录时只读，不创建目录。配置可能
     随云同步落到另一台机器，加载时就地建目录会在别人的盘符上造出一堆空目录。
     路径失效时不改值（保留用户设置），运行时由 get_default_workspaces_dir()
     回退内置默认。
@@ -254,19 +254,10 @@ class Settings(QConfig):
             except Exception:
                 logger.exception("无法加载配置文件")
                 cls._config_loaded = False
-            # 把 qfluentwidgets 全局 qconfig 指向本单例
-            # 原因：SwitchSettingCard / SwitchButton 等内置控件内部用 qconfig.set(item, value)
-            # 写入 item.value 后调 qconfig.save()；若 qconfig._cfg 仍是默认 QConfig 实例，
-            # save() 会写到错误的 config/config.json，导致 UI 改动不持久化。
-            # 替换后，qconfig.set / save / toDict 都走 Settings 单例，写入真正的 app.config。
-            try:
-                from qfluentwidgets import qconfig
+            from app.ui.config import qconfig
 
-                qconfig._cfg = cls._instance
-            except Exception:
-                pass
-            # 立即绑定同步记账器：晚绑会产生「配置改了但没打 t」的窗口，
-            # 期间云端更高 t 的旧内容会把这期间用户的改动整份回滚。
+            qconfig.bind(cls._instance)
+
             # 必须在 load 之后（拿到磁盘条目表）、qconfig 接管之后（信号链就绪）。
             try:
                 cls._bind_sync_recorder(cls._instance)
@@ -459,7 +450,7 @@ class Settings(QConfig):
         copy: bool
             whether to deep copy the new value
         """
-        # 与 qfluentwidgets 的 QConfig.set() 保持一致：值未变化时不触发信号或写盘
+        # 值未变化时不触发信号或写盘
         if item.value == value:
             return
 

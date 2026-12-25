@@ -117,7 +117,7 @@ class TestProviderLoginCancel:
         card._login_cancel = ev
         card._login_running = True
 
-        with patch("qfluentwidgets.InfoBar"):
+        with patch("app.ui.InfoBar"):
             card._abort_login()
 
         assert ev.is_set() is True

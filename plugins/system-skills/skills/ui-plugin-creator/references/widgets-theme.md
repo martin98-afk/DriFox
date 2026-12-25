@@ -29,7 +29,7 @@
   - 6.1 ctx 字段缺失的防御写法 — L297–L314
   - 6.2 主题切换的响应 — L315–L330
 - **七、与主程序 ctx 结构的约定** — L331–L354
-- **八、为什么不直接用 qfluentwidgets.isDarkTheme()** — L355–L364
+- **八、为什么不直接用 app.plugins.sdk.isDarkTheme()** — L355–L364
 ## 一、问题背景
 
 UI 插件运行在浮动卡片里，卡片背景可能很暗（半透明黑），而主程序的主题色是给"普通界面"用的。如果直接用 `isDarkTheme()` 或主程序的 `text_primary`，会出现：
@@ -143,7 +143,7 @@ def _default_chart_colors() -> dict:
     - 卡片首次显示但还没拉到 ctx
 
     注意：浮动卡片背景偏暗，text 颜色固定用白色，
-    不依赖 isDarkTheme()，避免 qfluentwidgets 主题状态不同步导致黑色字。
+    不依赖 isDarkTheme()，避免 app.plugins.sdk 主题状态不同步导致黑色字。
     """
     return {
         "bar_fill": QColor(98, 160, 234, 200),
@@ -352,7 +352,7 @@ ctx = {
 
 > 插件只用关心的字段，其他忽略即可。**永远不要假设某个键一定存在**——用 `.get()` + fallback。
 
-## 八、为什么不直接用 qfluentwidgets.isDarkTheme()
+## 八、为什么不直接用 app.plugins.sdk.isDarkTheme()
 
 | 场景 | `isDarkTheme()` | ctx.colors |
 |------|----------------|------------|

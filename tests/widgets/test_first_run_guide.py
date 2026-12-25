@@ -6,7 +6,7 @@ from unittest.mock import Mock
 import pytest
 from PyQt5.QtCore import QObject, pyqtSignal
 from PyQt5.QtTest import QSignalSpy
-from qfluentwidgets import PushButton
+from app.ui import PushButton
 
 from app.widgets import first_run_guide as onboarding
 

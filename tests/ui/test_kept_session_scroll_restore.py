@@ -261,3 +261,88 @@ def test_kept_restore_replaces_previous_session_cards(flow):
     except Exception:
         pass
     qtbot.wait(100)
+
+
+@pytest.mark.parametrize("stage", ["history", "placeholder", "queued"])
+def test_visible_questions_load_without_scrolling(flow, monkeypatch, stage):
+    """两轮都在一屏内。首屏和驻留切回都不能依赖滚动或点击刻度补建第一问。"""
+    from tests.ui.test_history_first_paint import _card_state
+
+    mw, qtbot = flow["mw"], flow["qtbot"]
+    monkeypatch.setenv("DRIFOX_FIRST_PAINT_BATCHES", "2")
+    switch_away = stage != "history"
+    sid = "ui-questions-a"
+    messages = [
+        {"role": "user", "content": "第一问"},
+        {"role": "assistant", "content": "第一答"},
+        {"role": "user", "content": "第二问"},
+        {"role": "assistant", "content": "第二答", "_partial": switch_away},
+    ]
+    _seed_session(mw, sid, "会话A", messages)
+    flow["seeded"].add(sid)
+    if switch_away:
+        _seed_session(mw, "ui-questions-b", "会话B", messages[:2])
+        flow["seeded"].add("ui-questions-b")
+    mw._switch_to_session_by_id(sid)
+    assert 0 in mw._batch_placeholders
+    gate = mw._history_first_paint_gate()
+    if switch_away:
+        # 分别在仍是占位、已建卡但正文尚未渲染时切走。
+        if stage == "queued":
+            qtbot.waitUntil(lambda: bool(mw._batch_cards[1]))
+            assert mw._batch_cards[1][0] in mw._pending_lazy_cards
+        session = mw.session_manager.get_current_session()
+        engine, _ = _start_running_session(flow, session, sid)
+        mw._switch_to_session_by_id("ui-questions-b")
+        qtbot.waitUntil(lambda: not mw._virtual_scroll_timer.isActive() and not mw._scroll_sync_timer.isActive())
+        assert sid in mw._kept_session_tabs
+        mw._switch_to_session_by_id(sid)
+        qtbot.waitUntil(lambda: bool(mw._batch_cards[0]), timeout=2000)
+    else:
+        qtbot.waitUntil(lambda: not gate.is_waiting, timeout=2500)
+        assert mw._batch_cards[0], "首屏揭示时第一问仍为空白占位"
+
+    assert mw.chat_scroll_area.verticalScrollBar().maximum() == 0
+    viewport = mw.chat_scroll_area.viewport()
+    qtbot.waitUntil(lambda: [c["idx"] for c in _card_state(mw, viewport) if c["in_view"]] == [0, 1, 2, 3])
+    assert mw._batch_cards[0][0].get_plain_text() == "第一问"
+    qtbot.waitUntil(lambda: mw._batch_cards[1][0].viewer is not None, timeout=2000)
+    if switch_away:
+        engine.emit("stream_finished", "done")
+        qtbot.wait(100)
+
+
+def test_switch_back_restores_question_above_live_answer(flow):
+    """后台保留流式回答，已回收的同轮提问应随它一起恢复。"""
+    from tests.ui.test_history_first_paint import _card_state
+
+    mw, qtbot = flow["mw"], flow["qtbot"]
+    sid = "ui-live-answer"
+    _seed_session(
+        mw,
+        sid,
+        "会话A",
+        [{"role": "user", "content": "正在回答的问题"}, {"role": "assistant", "content": "正在回答", "_partial": True}],
+    )
+    _seed_session(mw, "ui-other", "会话B", [{"role": "user", "content": "另一会话"}])
+    flow["seeded"].update((sid, "ui-other"))
+    mw._switch_to_session_by_id(sid)
+    qtbot.waitUntil(lambda: not mw._history_first_paint_gate().is_waiting)
+    engine, worker = _start_running_session(flow, mw.session_manager.get_current_session(), sid)
+    answer = mw._current_assistant_card = mw._batch_cards[1][0]
+    # 模拟隐藏页回收，只有正在接收流式事件的回答必须保留。
+    mw._unload_batch(0)
+    assert 0 in mw._batch_placeholders
+    mw._switch_to_session_by_id("ui-other")
+    qtbot.waitUntil(lambda: not mw._virtual_scroll_timer.isActive() and not mw._scroll_sync_timer.isActive())
+    assert sid in mw._kept_session_tabs
+    worker._response_content_blocks = [{"type": "text", "text": "后台新增"}]
+    mw._switch_to_session_by_id(sid)
+    assert mw._current_assistant_card is answer
+    viewport = mw.chat_scroll_area.viewport()
+    qtbot.waitUntil(lambda: [c["idx"] for c in _card_state(mw, viewport) if c["in_view"]] == [0, 1], timeout=2000)
+    assert mw._batch_cards[0][0].get_plain_text() == "正在回答的问题"
+    engine.emit("content_received", "继续输出")
+    qtbot.waitUntil(lambda: "继续输出" in answer.get_plain_text(), timeout=2000)
+    engine.emit("stream_finished", "done")
+    qtbot.wait(100)

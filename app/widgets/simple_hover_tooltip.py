@@ -2,7 +2,7 @@
 """
 轻量级 hover tooltip — 自绘主题色气泡，定位在目标正上方。
 
-完全绕过 Qt 原生 QToolTip / qfluentwidgets ToolTip 的样式表/调色板体系，
+完全绕过 Qt 原生 QToolTip 的样式表/调色板体系，
 颜色由 DriFox 主题 YAML 直接控制，亮/暗主题下表现一致。
 
 系统集成：
@@ -537,8 +537,7 @@ class _HoverTooltipFilter(QObject):
             self._stop_timer()
             self._hide()
         elif t in (event.MouseButtonPress, event.MouseButtonDblClick):
-            # 🛡️ B3 修复：点击即收起 tooltip（与 Qt 原生 QToolTip / qfluentwidgets
-            # ToolTipFilter 在 MouseButtonPress 时 hideToolTip() 的行为对齐）。
+            # 点击立即收起提示，与原生 QToolTip 保持一致。
             # 此前漏捕：点击关闭团队按钮时 tooltip 仍显示，随后团队组
             # deleteLater 销毁（close_btn 的 destroyed→_cleanup 隐藏 tooltip）
             # 与用户点击之间存在延迟窗口，若窗口 close 阻塞/事件繁忙/清理

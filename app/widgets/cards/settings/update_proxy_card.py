@@ -28,7 +28,7 @@ import threading
 from loguru import logger
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QVBoxLayout, QWidget
-from qfluentwidgets import (
+from app.ui import (
     ExpandSettingCard,
     InfoBar,
     InfoBarPosition,

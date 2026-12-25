@@ -23,7 +23,7 @@ _PROVIDER_ICON_CACHE: dict = {}
 def _provider_icon_uri(provider_name: str) -> str:
     """服务商图标 → PNG data URI（取不到返回空，网页不渲染图标）"""
     try:
-        from qfluentwidgets import isDarkTheme
+        from app.ui import isDarkTheme
 
         key = (provider_name, bool(isDarkTheme()))
     except Exception:  # noqa: BLE001
@@ -630,7 +630,7 @@ class ProviderEditWebCard(QWidget):
     # ── 获取模型 ────────────────────────────────────
 
     def _on_fetch_models(self) -> None:
-        from qfluentwidgets import InfoBar, InfoBarPosition
+        from app.ui import InfoBar, InfoBarPosition
         from app.widgets.tab_manager_window import TabManagerWindow
 
         parent = TabManagerWindow.get_instance() or self.window()
@@ -715,7 +715,7 @@ class ProviderEditWebCard(QWidget):
                 self._models.insert(0, name)
                 added += 1
         self._refresh_models_js()
-        from qfluentwidgets import InfoBar, InfoBarPosition
+        from app.ui import InfoBar, InfoBarPosition
         from app.widgets.tab_manager_window import TabManagerWindow
 
         parent = TabManagerWindow.get_instance() or self.window()
@@ -733,7 +733,7 @@ class ProviderEditWebCard(QWidget):
         from app.core.modelmeta.model_refresh_service import STATUS_UNREACHABLE, now_ts_str
 
         self._fetch_meta = {"ts": now_ts_str(), "status": STATUS_UNREACHABLE}
-        from qfluentwidgets import InfoBar, InfoBarPosition
+        from app.ui import InfoBar, InfoBarPosition
         from app.widgets.tab_manager_window import TabManagerWindow
 
         parent = TabManagerWindow.get_instance() or self.window()
@@ -773,7 +773,7 @@ class ProviderEditWebCard(QWidget):
         cancel_event = threading.Event()
         self._login_cancel = cancel_event
         self._section.call_js("__setLoginState", True)
-        from qfluentwidgets import InfoBar, InfoBarPosition
+        from app.ui import InfoBar, InfoBarPosition
         from app.widgets.tab_manager_window import TabManagerWindow
 
         parent = TabManagerWindow.get_instance() or self.window()
@@ -795,7 +795,7 @@ class ProviderEditWebCard(QWidget):
             self._login_cancel.set()
             self._login_cancel = None
         self._reset_login_btn()
-        from qfluentwidgets import InfoBar, InfoBarPosition
+        from app.ui import InfoBar, InfoBarPosition
         from app.widgets.tab_manager_window import TabManagerWindow
 
         parent = TabManagerWindow.get_instance() or self.window()
@@ -851,7 +851,7 @@ class ProviderEditWebCard(QWidget):
         self._reset_login_btn()
         self._form["api_key"] = api_key
         self._section.push_value("pe:field:api_key", api_key)
-        from qfluentwidgets import InfoBar, InfoBarPosition
+        from app.ui import InfoBar, InfoBarPosition
         from app.widgets.tab_manager_window import TabManagerWindow
 
         parent = TabManagerWindow.get_instance() or self.window()
@@ -864,7 +864,7 @@ class ProviderEditWebCard(QWidget):
         if self._disposed:
             return
         self._reset_login_btn()
-        from qfluentwidgets import InfoBar, InfoBarPosition
+        from app.ui import InfoBar, InfoBarPosition
         from app.widgets.tab_manager_window import TabManagerWindow
 
         parent = TabManagerWindow.get_instance() or self.window()

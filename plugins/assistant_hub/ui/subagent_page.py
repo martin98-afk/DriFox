@@ -37,7 +37,7 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import BodyLabel, ComboBox, InfoBar, InfoBarPosition, LineEdit, MaskDialogBase
+from app.plugins.sdk import BodyLabel, ComboBox, InfoBar, InfoBarPosition, LineEdit, MaskDialogBase
 
 from app.plugins.contracts.subagent import MODEL_TIERS, normalize_model_profiles
 from app.plugins.registries.subagent_executor_registry import SubAgentExecutorRegistry

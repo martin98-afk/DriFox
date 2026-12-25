@@ -16,7 +16,6 @@ import sys
 import pytest
 
 pytest.importorskip("PyQt5.QtWidgets")
-pytest.importorskip("qfluentwidgets")
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 

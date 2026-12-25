@@ -93,7 +93,7 @@ def ui_app(request):
     assert app is not None
 
     from app.utils.config import Settings
-    from qfluentwidgets import setFontFamilies, setTheme, Theme
+    from app.ui import setFontFamilies, setTheme, Theme
 
     settings = Settings.get_instance()
     try:

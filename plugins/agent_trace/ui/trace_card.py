@@ -55,7 +55,7 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import SearchLineEdit
+from app.plugins.sdk import SearchLineEdit
 
 from .detail_panel import DetailPanel
 from .request_inspector import RequestInspector

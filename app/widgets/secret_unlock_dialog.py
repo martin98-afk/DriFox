@@ -9,7 +9,7 @@
 
 from PyQt5.QtCore import pyqtSignal
 from PyQt5.QtWidgets import QHBoxLayout, QVBoxLayout
-from qfluentwidgets import (
+from app.ui import (
     BodyLabel,
     CheckBox,
     LineEdit,

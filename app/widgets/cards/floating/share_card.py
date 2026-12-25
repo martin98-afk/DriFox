@@ -26,7 +26,7 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import InfoBar, InfoBarPosition, ScrollArea
+from app.ui import InfoBar, InfoBarPosition, ScrollArea
 
 from app.core.infra.ui_event_bus import EV_SESSION_EXPORTED, UIEventBus
 from app.utils.app_paths import get_app_data_dir

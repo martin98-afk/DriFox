@@ -50,7 +50,7 @@ def _get_light_icon_map():
 
 
 # get_app_data_dir 实现已拆至 app.utils.app_paths（纯路径模块）：
-# utils 顶层 import Settings → qfluentwidgets → AppKit，无 GUI 场景（core.store）
+# utils 顶层 import Settings → Qt → AppKit，无 GUI 场景（core.store）
 # 经此模块取路径会被动拉起 AppKit（实测 import 期 RSS +134MB）。此处保留符号
 # re-export 兼容既有 from app.utils.utils import get_app_data_dir 调用点。
 from app.utils.app_paths import get_app_data_dir  # noqa: E402

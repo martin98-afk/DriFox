@@ -367,7 +367,7 @@ def test_detail_shows_config_form_for_schema_plugin(env, qapp):
     assert detail._form is not None
     assert detail._form._rows["api_key"] is not None
     # 必填缺失在配置页顶部提示
-    from qfluentwidgets import CaptionLabel
+    from app.ui import CaptionLabel
 
     texts = [w.text() for w in detail._pages["config"].widget().findChildren(CaptionLabel)]
     assert any("在线 Key" in t for t in texts)
@@ -556,7 +556,7 @@ def test_row_and_detail_font_scaled(env, qapp):
 
 def test_about_page_sections(env, qapp):
     """关于页按分组组织：描述独立成段 + 四组标题 + 目录可复制按钮"""
-    from qfluentwidgets import PushButton
+    from app.ui import PushButton
 
     page = page_mod.PluginSettingsPage()
     page.reload(force=True)

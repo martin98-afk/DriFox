@@ -1,13 +1,13 @@
-"""供 Fluent 控件使用的 DriFox 主题图标，共享 get_icon 的 Qt 资源。"""
+""" DriFox 主题图标，共享 get_icon 的 Qt 资源。"""
 
 from enum import Enum
 
-from qfluentwidgets import FluentIconBase, Theme, getIconColor
+from app.ui.icon import ThemeIcon, Theme, getIconColor
 
 from app.utils import icons_light_rc, icons_rc  # noqa: F401
 
 
-class AppIcon(FluentIconBase, Enum):
+class AppIcon(ThemeIcon, Enum):
     ACCEPT = "check"
     ADD = "新建"
     APPLICATION = "新建窗口"
@@ -50,6 +50,9 @@ class AppIcon(FluentIconBase, Enum):
     LEFT_ARROW = "arrow-left"
     LIBRARY = "library-big"
     LINK = "link"
+    MESSAGE = "message-square"
+    MORE = "更多"
+    WARNING = "惊叹号"
     MOVIE = "film"
     MUSIC = "music-2"
     PALETTE = "主题风格"

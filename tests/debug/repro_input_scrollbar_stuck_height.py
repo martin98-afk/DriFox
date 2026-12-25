@@ -38,12 +38,11 @@ app.processEvents()
 print("height:", box.height(), "（被强制压在低位）")
 print("vsb max:", box.verticalScrollBar().maximum())
 print("vsb pageStep:", box.verticalScrollBar().pageStep())
-print("needs_scrollbar:", box._needs_input_scrollbar())
+print("needs_scrollbar:", box.verticalScrollBar().maximum() > box.verticalScrollBar().minimum())
 
-box._on_fluent_vbar_range_changed()
-vf = box.scrollDelegate.vScrollBar
-print("fluent visible:", vf.isVisible())
+vf = box.verticalScrollBar()
+print("native visible:", vf.isVisible())
 
-assert box._needs_input_scrollbar(), "内容超长时判据必须为真（不依赖高度是否到上限）"
+assert box.verticalScrollBar().maximum() > box.verticalScrollBar().minimum(), "内容超长时判据必须为真（不依赖高度是否到上限）"
 assert vf.isVisible(), "内容超长但高度未推上去时，滚动条仍应显示"
 print("通过：高度未推上去时滚动条依然显示")

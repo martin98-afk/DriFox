@@ -52,13 +52,11 @@ from PyQt5.QtWidgets import (
     QSizePolicy,
     QWidget,
 )
-from qfluentwidgets import (
+from app.ui import (
     ComboBox,
     IconWidget,
-    SmoothMode,
     TextEdit,
     TransparentToolButton,
-    setCustomStyleSheet,
 )
 from app.utils.app_icon import AppIcon
 
@@ -274,30 +272,8 @@ class SendableTextEdit(TextEdit):
 
         self._setup_glow_effect()
         self._apply_input_style()
-        # Fluent 条跟随原生可滚动范围，内容收回视口时同步隐藏。
-        try:
-            self.scrollDelegate.vScrollBar.rangeChanged.connect(self._on_fluent_vbar_range_changed)
-            self.scrollDelegate.hScrollBar.setForceHidden(True)  # 输入框永不横滚
-            # 连接前的构造期（__initWidget 里 setVisible(max>0)）可能已把竖条
-            # 误 show 出来且此后再无 rangeChanged 落在它身上 → 空输入框假滚条。
-            # 这里按真实判据立即校正一次，把滞留态收掉。
-            self._on_fluent_vbar_range_changed(None)
-        except AttributeError:
-            # qfluentwidgets 版本差异：无 delegate 时无需处理
-            pass
-        # [I3] 关 qfw SmoothScrollDelegate 的 400ms/24 帧平滑动画（滚动链路统一
-        # 口径，T5：内滚叠加透明层 667 paint/格）。delegate 本体保留——Fluent
-        # 滚动条按需显隐逻辑挂在它的 vScrollBar 上（上方 rangeChanged 链），
-        # 不可移除；只关两方向平滑引擎，滚轮改走 _FastWheelFilter 一次到位
-        # （step_ratio 1.0 = Qt 原生速度：20px×3 行×1.0 = 60px/格。曾用 0.4
-        # 压缩重绘，代价是每格仅 24px、翻一屏要 12 格，手感明显偏慢）。
-        # native_scrollbar=False：换原生条会摧毁 delegate 滚动条显隐链，
-        # 且小容器不需要 blit 优化。
-        try:
-            self.scrollDelegate.verticalSmoothScroll.setSmoothMode(SmoothMode.NO_SMOOTH)
-            self.scrollDelegate.horizonSmoothScroll.setSmoothMode(SmoothMode.NO_SMOOTH)
-        except (AttributeError, RuntimeError):
-            pass
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         install_fast_wheel(self, step_ratio=1.0, native_scrollbar=False)
         self._team_recipient = ""
         self.setPlaceholderText("输入消息，按 @ 引用项目文件")
@@ -323,10 +299,6 @@ class SendableTextEdit(TextEdit):
         # 草稿缓存复用 _on_text_changed 已取的 toPlainText 快照，避免每键多次全文拷贝
         self.textChanged.connect(self._on_slash_trigger_check)
         self.textChanged.connect(self._on_at_trigger_check)
-
-        # 关闭 qfluentwidgets TextEdit 焦点时的底部高亮
-        if hasattr(self, "layer"):
-            self.layer.hide()
 
         self._setup_keyboard_shortcuts()
 
@@ -418,20 +390,6 @@ class SendableTextEdit(TextEdit):
         """初始化完成后重置标志，允许高度调整"""
         self._initializing = False
         self._adjust_height_to_content(initial=True)
-
-    def _on_fluent_vbar_range_changed(self, rng=None):
-        """同步原生滚动范围与 Fluent 竖条的可见状态。"""
-        try:
-            self.scrollDelegate.vScrollBar.setVisible(self._needs_input_scrollbar())
-        except AttributeError:
-            pass  # 未安装 Fluent delegate
-
-    def _needs_input_scrollbar(self) -> bool:
-        bar = self.verticalScrollBar()
-        overflow = bar.maximum() - bar.minimum()
-        # 自动增高时 Qt 的 pageStep 可能仍是上一次的视口高度。
-        # 用范围加一页还原内容高度，可排除短文本的虚假溢出，也不用触发文档全量排版。
-        return overflow > 0 and overflow + bar.pageStep() > self.viewport().height()
 
     def set_team_recipient(self, name: str) -> None:
         """成员输入框固定显示收件人，离队时恢复随机提示。"""
@@ -2172,7 +2130,6 @@ class SendableTextEdit(TextEdit):
         # 高度未变也要刷：内容变长/变短但高度已在上限（或已在下限）时，
         # `height() != new_height` 分支不执行，而滚动余量已经跨过阈值
         # （粘贴长文本、删除整段都走这条）→ 放在分支外，每次都按真实余量校正。
-        self._on_fluent_vbar_range_changed()
 
     def toggle_send_button(self, enable: bool):
         """切换发送/停止模式（enable=True=发送模式, enable=False=停止模式）"""
@@ -2666,7 +2623,7 @@ class SendableTextEdit(TextEdit):
     def _warn_image_save_pending(self) -> None:
         """粘贴图片保存超时未就绪 → 阻止发送并提示（R1-C2：避免正常环境静默丢图）"""
         try:
-            from qfluentwidgets import InfoBar, InfoBarPosition
+            from app.ui import InfoBar, InfoBarPosition
             from app.widgets.tab_manager_window import TabManagerWindow
 
             InfoBar.warning(
@@ -2691,12 +2648,6 @@ class SendableTextEdit(TextEdit):
     def _apply_input_style(self):
         """应用输入框样式 - 融入卡片，无边框
 
-        必须走 qfw 官方 setCustomStyleSheet 通道注入：自定义 QSS 会并入
-        styleSheetManager 的组合源（qfw LINE_EDIT qss + 本样式），主题切换
-        updateStyleSheet 重设时自动携带，不会再被顶掉。
-        历史坑：裸 setStyleSheet 会被任何一次 setTheme 无条件重置为
-        Fluent 白底描边样式；一旦刷新链因幂等跳过/异常中断没盖回，
-        输入框就停留在错误样式（楷体 placeholder + 青色下划线）。
         """
         Colors.refresh()
         qss = f"""
@@ -2743,7 +2694,7 @@ class SendableTextEdit(TextEdit):
                 background: none;
             }}
         """
-        setCustomStyleSheet(self, qss, qss)
+        self.setStyleSheet(qss)
 
         # 同步文档默认字体：inline 文件胶囊（FileMentionObject）用
         # document().defaultFont() 计算尺寸并绘制文件名。QSS 的 font 只作用于
@@ -2754,10 +2705,8 @@ class SendableTextEdit(TextEdit):
             doc.setDefaultFont(self.font())
 
     def _apply_agent_combo_style(self):
-        """智能体下拉框样式注入 — 同 _apply_input_style，走 setCustomStyleSheet
-        通道并入 qfw 组合源，防止主题切换 setTheme 重设时被 Fluent QSS 顶掉"""
         qss = self._build_combo_style()
-        setCustomStyleSheet(self._agent_combo, qss, qss)
+        self._agent_combo.setStyleSheet(qss)
 
     def _build_combo_style(self) -> str:
         """构建智能体下拉框样式"""
@@ -3701,7 +3650,7 @@ class FileMentionObject(QObject, QTextObjectInterface):
         必须用 ``qicon()`` 而非 ``icon()``：后者在调用当刻就按当前主题解析成
         具体 SVG 资源（``IMAGE_EXPORT_black.svg`` / ``_white.svg``），缓存下来
         后主题切换永远返回旧色 —— 深底黑图标等于隐形（用户实测「输入框胶囊
-        里的图标不随主题切换」）。``qicon()`` 包一层 FluentIconEngine，每次
+        里的图标不随主题切换」）。``qicon()`` 包一层 QIconEngine，每次
         paint/pixmap 都按当时主题重新取路径，缓存恒有效。
         """
         try:

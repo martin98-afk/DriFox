@@ -286,7 +286,7 @@ plugins/<your-plugin>/
 
 - ❌ **不导入** `app.core` 或 `app.widgets` 内部的任何模块
 - ✅ 用 `pathlib` + `shutil` + `sqlite3` 等 stdlib 操作
-- ✅ 用 `qfluentwidgets.isDarkTheme()` 做主题检测（但**优先用上下文注入的 colors**，见 `widgets-theme.md §八`）
+- ✅ 用 `app.plugins.sdk.isDarkTheme()` 做主题检测（但**优先用上下文注入的 colors**，见 `widgets-theme.md §八`）
 - ✅ 用 `loguru` 做日志
 
 ### 3.3 不需要从零写的部分

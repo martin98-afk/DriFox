@@ -66,7 +66,7 @@ LOCAL_GROUPS = ("PersonalInfo",)
 
 def _clean_config(data, *, outbound=False):
     # 仅上传当前版本已声明的配置组；不因版本差异删除本机未知配置。
-    from qfluentwidgets.common.config import ConfigItem
+    from app.ui.config import ConfigItem
 
     allowed = {
         field.group for cls in Settings.__mro__ for field in vars(cls).values()
@@ -669,7 +669,7 @@ class ConfigSyncService(QObject):
         local, vault = snapshot
         if result is not None:
             from app.core.sync.repository import SyncError, encode, preferences, restore_providers
-            from qfluentwidgets.common.config import ConfigItem
+            from app.ui.config import ConfigItem
 
             try:
                 cfg = Settings.get_instance()
@@ -1317,7 +1317,7 @@ class ConfigSyncService(QObject):
 
             # 记录同步前主题值，用于写回后判断「主题是否真的变化」→ 决定是否显式全量刷新。
             # （修复 bug#6：UI 完整主题刷新链路依赖 LLMSettingsCard 实例存在，而它懒构建。
-            #  若同步发生在该卡片构建前，写回 ui_theme_style.value 无监听者，qfluentwidgets
+            #  若同步发生在该卡片构建前，写回 ui_theme_style.value 无监听者，界面控件
             #  图标/样式不会全量刷新，只更新配置值。通过 dispatch_refresh 兜底显式刷新。）
             _old_theme_id = cfg.ui_theme_style.value
             # 字体/字号旧值：写回可能发生在 LLMSettingsCard 构建前（懒构建），
@@ -1329,7 +1329,7 @@ class ConfigSyncService(QObject):
             _old_font_family = _old_font_family.value if _old_font_family is not None else None
             _old_font_size = getattr(cfg, "ui_font_size", None)
             _old_font_size = _old_font_size.value if _old_font_size is not None else None
-            # 云端 qfluentwidgets ThemeMode 与内存不一致（跨设备深/浅色同步场景）。
+            # 云端 ThemeMode 与内存不一致（跨设备深/浅色同步场景）。
             # 不直接写内存（见下方写回循环特判），由 _delayed_theme_refresh 的
             # setTheme 正规链完成切换。
             _cloud_theme_mode_differs = False
@@ -1355,7 +1355,7 @@ class ConfigSyncService(QObject):
             # 内存的是本地 token 值，不被云端覆盖。
             try:
                 import json as _json
-                from qfluentwidgets.common.config import ConfigItem as _CI
+                from app.ui.config import ConfigItem as _CI
 
                 with open(cfg.file, encoding="utf-8") as _f:
                     _file_data = _json.load(_f)
@@ -1441,13 +1441,13 @@ class ConfigSyncService(QObject):
                                 _matched = _name
                                 break
                         if _matched:
-                            # 🐛 特判：qfluentwidgets 全局主题模式不直接写内存。
+                            # 🐛 特判：全局主题模式不直接写内存。
                             # 直接 .value= 绕过 qconfig.set()，qconfig.theme 内部态
                             # （图标/QSS 生成依据）不会同步更新；且 150ms 后
                             # _delayed_theme_refresh → dispatch_refresh → setTheme
                             # 因 themeMode.value 已被提前改写而命中 qconfig.set
                             # 的幂等短路（值相同直接 return）→ themeChanged 不发射、
-                            # updateStyleSheet 用旧主题重刷 → 图标与 qfluentwidgets
+                            # updateStyleSheet 用旧主题重刷 → 图标与界面控件
                             # 组件字体颜色停留旧主题（同步后「半切换」）。此处跳过
                             # 写回、仅记录差异，把内存切换交给 setTheme 正规链
                             # （磁盘文件已是云端权威值，无需内存补写）。
@@ -1508,10 +1508,10 @@ class ConfigSyncService(QObject):
 
             # ── 主题显式全量刷新（修复 bug#6） ──
             # 完整主题刷新链路（ui_theme_style.valueChanged → LLMSettingsCard._on_config_changed
-            # → configChanged → 各窗口批量刷新，含 qfluentwidgets setTheme/Colors/图标资源）
+            # → configChanged → 各窗口批量刷新，含 setTheme/Colors/图标资源）
             # 依赖 LLMSettingsCard 实例已构建（懒构建：3500ms 延迟或打开设置面板才建）。
             # 若同步发生在构建前，写回 ui_theme_style.value 无监听者，界面只更新配置值、
-            # qfluentwidgets 图标/样式不全量刷新（"只刷一半"）。此处用 theme_manager 的
+            # 界面控件图标/样式不全量刷新（"只刷一半"）。此处用 theme_manager 的
             # dispatch_refresh 兜底：遍历所有已注册窗口刷新 target（含 setTheme/Colors/图标）。
             # 仅当主题值确实变化才触发，避免无谓开销；dispatch_refresh 幂等（窗口侧
             # _last_color_theme_id 保护），与 LLMSettingsCard 链路的 30ms debounce 批量
@@ -1590,7 +1590,7 @@ class ConfigSyncService(QObject):
         避免单次事件循环内写回 + dispatch_refresh（全窗口 refresh_theme）
         连续 1-2s 阻塞主线程。仅当外观值确实变化才刷新（diff 短路）。
 
-        cloud_theme_mode_differs：云端 qfluentwidgets ThemeMode 与本地不一致
+        cloud_theme_mode_differs：云端 ThemeMode 与本地不一致
         （themeMode 未直写内存，见 _reload_settings_on_main_thread 写回循环特判）。
         此时也触发 dispatch_refresh → setTheme 正规链：themeMode 内存值仍为旧值，
         set 不被幂等短路 → themeChanged 发射 + qconfig.theme 同步 + 图标/QSS 刷新。
@@ -2512,7 +2512,7 @@ class ConfigSyncService(QObject):
         """同步应用链的记账抑制上下文（无记账器时退化为空操作）。
 
         把云端值写回内存后触发的衍生写入（深浅模式对齐、setTheme 更新
-        qfluentwidgets ThemeMode、窗口按新配置刷新）不是用户操作，不能进
+        ThemeMode、窗口按新配置刷新）不是用户操作，不能进
         _session_touched；否则下一次合并会把这些条目抬到云端之上，让两端
         各自保留自己的值、每轮合并都制造一次冲突。
         """

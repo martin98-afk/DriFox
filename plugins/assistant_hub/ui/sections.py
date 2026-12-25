@@ -5,7 +5,7 @@
 MemorySection（全局/项目/日志）→ ExperienceSection（经验）。
 
 视觉基调（对齐原版纸张风）：细边框卡 + 12px 圆角 + 小字 hint + 大量留白；
-去 emoji，统一 FluentIcon / 文字标签。
+去 emoji，统一 AppIcon / 文字标签。
 """
 
 from __future__ import annotations
@@ -48,7 +48,7 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import BodyLabel, LineEdit, MaskDialogBase, SwitchButton
+from app.plugins.sdk import BodyLabel, LineEdit, MaskDialogBase, SwitchButton
 
 from app.plugins.sdk import Colors, font_size_css, get_font_family_css, global_font_family, readable_text_on, scale_font_size
 

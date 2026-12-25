@@ -83,14 +83,13 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import (
+from app.ui import (
     MaskDialogBase,
 )
-from qfluentwidgets.components.widgets.card_widget import (
+from app.ui import (
     CardSeparator,
     SimpleCardWidget,
 )
-from qfluentwidgets.components.widgets.scroll_bar import SmoothScrollDelegate
 
 from app.core import (
     append_text_block,
@@ -329,13 +328,7 @@ def _stream_boundary_tail(block: dict, limit: int = 128) -> str:
 
 
 class LiteIconButton(QToolButton):
-    """卡片内图标按钮（取代 qfluentwidgets TransparentToolButton）。
-
-    [PERF] 内存：FluentStyleSheet.BUTTON.apply 会给每个按钮 setStyleSheet(7829 字符)，
-    实测「创建→销毁」循环每按钮泄漏约 165KB（Qt 侧按 widget 缓存的 QSS 样式，
-    600 轮线性无平台，禁用该 apply 后泄漏归零）。本类 QSS 约 200 字符，
-    视觉逐项对齐 TransparentToolButton：透明底、5px 圆角、hover/pressed 极淡背景。
-    """
+    """聊天卡片高频创建的图标按钮，仅设置透明背景和悬停、按压反馈。"""
 
     _QSS = (
         "QToolButton{background:transparent;border:none;border-radius:5px;margin:0;padding:0;}"
@@ -1037,7 +1030,7 @@ class MessageCard(SimpleCardWidget):
             except RuntimeError:
                 self._inline_panels.pop(panel_id, None)
 
-    # ── 卡片背景色覆盖（替代 qfluentwidgets CardWidget 的固定白色覆盖层）──
+    # ── 卡片背景色覆盖──
     # 背景色完全由 _apply_card_style() 通过 CSS 控制，无需动态解析
 
     def _normalBackgroundColor(self):

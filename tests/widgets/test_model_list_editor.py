@@ -531,12 +531,12 @@ def card(qapp, monkeypatch):
 
 def _stub_infobar(monkeypatch):
     """InfoBar 弹到 TabManagerWindow 上，测试环境没有主窗口，替换为收集器"""
-    import qfluentwidgets
+    import app.ui as desktop_ui
 
     shown = []
     for name in ("success", "warning", "error", "info"):
         monkeypatch.setattr(
-            qfluentwidgets.InfoBar,
+            desktop_ui.InfoBar,
             name,
             staticmethod(lambda title, content, shown=shown, **kw: shown.append((name, title, content))),
         )

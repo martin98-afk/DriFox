@@ -30,7 +30,7 @@ from PyQt5.QtGui import QColor, QImage, QImageReader, QPainter, QPixmap
 from PyQt5.QtNetwork import QNetworkAccessManager, QNetworkRequest, QNetworkReply
 from PyQt5.QtSvg import QSvgRenderer, QSvgWidget
 from PyQt5.QtWidgets import QLabel, QVBoxLayout, QWidget
-from qfluentwidgets import isDarkTheme
+from app.plugins.sdk import isDarkTheme
 
 
 # ── 尺寸自适应常量 ──────────────────────────────────

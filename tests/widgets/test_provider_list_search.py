@@ -22,7 +22,7 @@ from app.plugins.registries.provider_registry import ProviderDef, ProviderRegist
 @pytest.fixture()
 def card(monkeypatch, qapp):
     """构造带 4 条服务商配置的列表卡（注册表 + qconfig 隔离）"""
-    from qfluentwidgets import ConfigItem
+    from app.ui import ConfigItem
 
     from app.widgets.cards.settings import provider_setting_card as mod
 

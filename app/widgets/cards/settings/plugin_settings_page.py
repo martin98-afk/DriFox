@@ -31,7 +31,7 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import (
+from app.ui import (
     BodyLabel,
     CaptionLabel,
     ComboBox,
@@ -268,7 +268,7 @@ def _apply_font(widget: QWidget) -> None:
 def _font_px(widget: QWidget, delta: int) -> None:
     """在全局字号基础上偏移（层级用：标题放大、辅助文字缩小）
 
-    qfluentwidgets 的 QSS 硬编码 font-size，setFont 会被覆盖，只能写 stylesheet。
+    若局部 QSS 指定了 font-size，setFont 会被覆盖，只能写 stylesheet。
     """
     try:
         from app.utils.design_tokens import get_ui_font_size, scale_font_size
@@ -322,9 +322,7 @@ def _detail_frame_css() -> str:
 def _paint_theme_colors(root: QWidget) -> None:
     """把页面内文字统一成当前主题色
 
-    qfluentwidgets 的标签在构造时把颜色烧成黑/白两套（setTextColor），不跟随
-    自定义主题的 text_primary/text_secondary；这里按 objectName 显式覆盖，
-    并保留各标签已有字号（分组标题固定 12px）。
+    按 objectName 显式设置主次文字色，并保留各标签已有字号（分组标题固定 12px）。
     """
     try:
         from app.utils.design_tokens import Colors
@@ -1180,7 +1178,7 @@ class PluginSettingsPage(QWidget):
     def refresh_style(self) -> None:
         """主题/字号切换后刷新行样式、文字色、图标与字号（设置面板统一调用）
 
-        字号链路：qfluentwidgets 标签/输入框 QSS 烧死字号，setFont 不生效；
+        字号链路：部分标签和输入框在 QSS 中指定字号，setFont 不生效；
         _font_px 级控件只在构建时写入，字号变更后必须逐个重写 stylesheet。
         """
         for row in self._rows:

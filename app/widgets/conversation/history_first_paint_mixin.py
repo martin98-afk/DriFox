@@ -143,6 +143,9 @@ class HistoryFirstPaintMixin:
         except (AttributeError, RuntimeError, TypeError):
             layout_height = 0
 
+        from app.widgets.history_span import HistorySpan
+
+        visible_placeholder = False
         visible_cards = 0
         pending_cards = 0
         offscreen_pending = False
@@ -153,6 +156,13 @@ class HistoryFirstPaintMixin:
             for index in range(layout.count()):
                 item = layout.itemAt(index)
                 widget = item.widget() if item is not None else None
+                if isinstance(widget, HistorySpan):
+                    # 只算与视口有实际交集的占位。屏外历史继续按需加载。
+                    if widget.y() < viewport_bottom and widget.y() + widget.height() > viewport_top:
+                        visible_placeholder = True
+                        pending_cards += 1
+                        unrendered_cards += 1
+                    continue
                 if not isinstance(widget, card_cls):
                     continue
                 top = int(widget.y())
@@ -224,6 +234,10 @@ class HistoryFirstPaintMixin:
             and self._is_widget_alive(pinned)
             and viewport_top == max(0, min(bar.maximum(), pinned.y() - self.__dict__.get("_jump_reading_offset", 0)))
         )
+        if visible_placeholder and (at_bottom or at_reading_position):
+            # 一屏放得下时滚动条不会发 valueChanged。复用滚动同步，在布局遍历结束后补建。
+            if not self._scroll_sync_timer.isActive():
+                self._scroll_sync_timer.start(0)
         return {
             "session_id": session_id,
             "at_reading_position": at_reading_position,

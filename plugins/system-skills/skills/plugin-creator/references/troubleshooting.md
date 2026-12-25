@@ -205,7 +205,7 @@ view.setHtml(html)                    # CSS/JS 内联单文档；loadFinished �
 #    [PluginHost] Plugin [<name>] reloaded via kernel: ... ui=True ...
 Get-Content "$env:USERPROFILE\.drifox\logs\all.log" | Select-String "<name>" | Select-String "reloaded|Loaded UI"
 ```
-UI 逻辑离线实测（不依赖 DriFox 运行时）：`D:\work\DriFox\.venv\Scripts\python.exe` 带完整 PyQt5 + qfluentwidgets，可写 QTimer 序列脚本验证 QSS/高度/动画等 widget 行为（base 环境的 PyQt5 缺 QtCore，不可用）。
+UI 逻辑离线实测（不依赖 DriFox 运行时）：`D:\work\DriFox\.venv\Scripts\python.exe` 带完整 PyQt5 + app.plugins.sdk，可写 QTimer 序列脚本验证 QSS/高度/动画等 widget 行为（base 环境的 PyQt5 缺 QtCore，不可用）。
 
 ### ❌ 插件内修改被升级覆盖
 
@@ -294,11 +294,11 @@ git commit -m "chore: update marketplace.json"
 
 **修法**：各组件文档自带「排障」小节——见 [components/](components/) 目录对应文件。
 
-### ❌ qfluentwidgets ComboBox 存了数据但 currentData() 恒为 None
+### ❌ app.plugins.sdk ComboBox 存了数据但 currentData() 恒为 None
 
 **症状**：`combo.addItem(text, key)` 显示正常，保存时 `currentData()` 取到 None（如 cron-tasks 选了 gateway 会话仍报"无可用会话"）。
 
-**原因**：qfluentwidgets `ComboBox.addItem` 签名是 `(text, icon=None, userData=None)`——第二位置参数是 icon，不是 userData。
+**原因**：app.plugins.sdk `ComboBox.addItem` 签名是 `(text, icon=None, userData=None)`——第二位置参数是 icon，不是 userData。
 
 **修法**：
 ```python
@@ -322,7 +322,7 @@ git commit -m "chore: update marketplace.json"
 
 **修法**：插件执行器自建硬看门狗——QThread 主体轮询时自查运行时长，超时+缓冲仍无结果则强制 `session.cancel()` 并按 timeout 收尾。参考 cron-tasks `executor.py` 的 `hard_deadline`。根因（流式无读超时）需主程序侧修。
 
-### ❌ 服务商/工具图标显示为占位图形（FluentIcon 兜底）
+### ❌ 服务商/工具图标显示为占位图形（AppIcon 兜底）
 
 **症状**：`providers/icons/<icon>.svg` 文件存在，编辑卡/列表里却显示默认占位图标（四个方块拼图）；字母回退也不出现。
 
@@ -371,7 +371,7 @@ card = ProviderEditCard(provider_name="", provider_info={}, is_new=True, preset_
 card.show(); app.processEvents()
 assert card.fetchBtn.isVisible()
 ```
-headless 下 registry 需先手动注册 ProviderDef（模拟 loader 的 icon_dir 注入），ast_guard/qfluentwidgets 在系统 python 环境均可用。
+headless 下 registry 需先手动注册 ProviderDef（模拟 loader 的 icon_dir 注入），ast_guard/app.plugins.sdk 在系统 python 环境均可用。
 
 ### ❌ WebUIPage 页面里 fetch 远端接口报 CORS / 动态 import 失败
 

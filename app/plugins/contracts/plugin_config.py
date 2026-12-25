@@ -74,7 +74,7 @@ TYPE_ALIASES = {
     "integer": "number",
 }
 
-# number 默认范围（SpinBox 默认 0~2^31-1，与 qfluentwidgets SpinBox 一致）
+# number 默认范围（SpinBox 默认 0~2^31-1，与设置表单配置一致）
 
 
 @dataclass(frozen=True)

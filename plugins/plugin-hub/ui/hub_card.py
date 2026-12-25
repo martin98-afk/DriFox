@@ -32,7 +32,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 from loguru import logger
-from qfluentwidgets import FluentIcon, TransparentToolButton
+from app.plugins.sdk import AppIcon, TransparentToolButton
 
 from app.plugins.sdk import (
     EV_PLUGIN_ENTRIES_CHANGED,
@@ -209,7 +209,7 @@ class PluginHubCard(QWidget):
         head.addWidget(self._count_label, 0)
 
         self._close_btn = TransparentToolButton(self)
-        self._close_btn.setIcon(FluentIcon.CLOSE)
+        self._close_btn.setIcon(AppIcon.CLOSE)
         self._close_btn.setIconSize(QSize(10, 10))
         self._close_btn.setFixedSize(24, 24)
         self._close_btn.setCursor(Qt.PointingHandCursor)

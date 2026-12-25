@@ -24,7 +24,7 @@ pytest tests/perf -m perf                       # perf 标记基准（≥30s 的
 
 ## 二、卡顿定位手法（按性价比排序）
 
-1. **确认能否在子进程复现**。不能复现 = 主程序环境固有成本（FramelessWindow + qfluentwidgets 全局钩子），别在 demo 里白测。
+1. **确认能否在子进程复现**。不能复现 = 主程序环境固有成本（FramelessWindow + 主窗口全局钩子），别在 demo 里白测。
 2. **二分屏蔽**：临时注释掉疑似子树 / 关闭插件，看耗时是否消失。
 3. **`QStackedWidget` / 覆盖层**：页切换会触发整棵子树的 show 传播（polish + 逐控件 Show 事件）。已验证方案：叠放化（覆盖层常驻 visible，切换只 raise/lower）——`setCurrentIndex` 270ms → 2ms。
 4. **延迟构造**：大面板文本页懒构造（首开 0.9s → 0.3s）。

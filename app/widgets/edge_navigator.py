@@ -539,7 +539,7 @@ class EdgeNavigator(QWidget):
 
     def _visible_popup_region(self) -> QRegion:
         """收集实际弹层的屏幕范围，供侧栏动画复用。"""
-        from qfluentwidgets import InfoBar
+        from app.ui import InfoBar
 
         owner = self.window()
         region = QRegion()

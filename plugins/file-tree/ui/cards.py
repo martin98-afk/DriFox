@@ -57,7 +57,7 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import (
+from app.plugins.sdk import (
     BodyLabel,
     MaskDialogBase,
     ScrollArea,
@@ -65,7 +65,7 @@ from qfluentwidgets import (
     TransparentToolButton,
     isDarkTheme,
 )
-from qfluentwidgets import FluentIcon, FluentIconBase
+from app.plugins.sdk import AppIcon, ThemeIcon
 from app.plugins.sdk import WorkspaceSelector, caps_for
 
 from .global_preview import GlobalPreviewDialog
@@ -95,7 +95,7 @@ from .tree_widget import (
 )
 from .watcher import _DirWatcher
 
-icons = caps_for("ui.icons", plugin="file-tree", surface="ui") or FluentIcon
+icons = caps_for("ui.icons", plugin="file-tree", surface="ui") or AppIcon
 
 # ── 常量 ──────────────────────────────────────────────────
 
@@ -252,7 +252,7 @@ class _MenuIconStyle(QProxyStyle):
         super().drawPrimitive(element, option, painter, widget)
 
 
-def _menu_icon(icon: FluentIconBase, color: QColor) -> QIcon:
+def _menu_icon(icon: ThemeIcon, color: QColor) -> QIcon:
     """按主题文字色给菜单图标着色（菜单项用 icon 代替 emoji）
 
     AppIcon 资源是 SVG，``icon(theme=..., color=...)`` 才会重新着色；
@@ -673,8 +673,7 @@ class FileTreeCard(QWidget):
         self._tree_view = FileTreeView(self._scroll_area)
         self._tree_view.setObjectName("file-tree-widget")
         self._tree_view.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        # 原生滚动条 + 系统滚轮：不装 qfw SmoothScrollDelegate（会换悬浮自绘条并
-        # 接管平滑滚动）。仍保留逐像素滚动，吸顶滚动的几何补偿按像素单位计算。
+        # 吸顶滚动的几何补偿以像素为单位。
         self._tree_view.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
 
         # 吸顶滚动：顶部可见行的祖先链显示在树**上方一行区域**（真实占位，
@@ -1386,7 +1385,7 @@ class FileTreeCard(QWidget):
                 color=self._colors["accent"] if self._quick_preview_on else secondary
             )
         )
-        # 主图标与刷新钮同口径显式带色：icon() 无 color 时按 qfluentwidgets
+        # 主图标与刷新钮同口径显式带色：icon() 无 color 时按界面控件
         # isDarkTheme() 翻转，深色模式下翻转未命中 → 图标仍是黑色
         self._folder_btn.set_icon(icons.FOLDER.icon(color=secondary))
         self._folder_btn.set_icon_color(secondary)
@@ -2188,7 +2187,7 @@ class FileTreeCard(QWidget):
         # 菜单图标按主题文字色着色（裸 icon() 是固定黑白版，暗底/亮底会看不清）
         icon_color = tc
 
-        def _act(icon: FluentIconBase, text: str):
+        def _act(icon: ThemeIcon, text: str):
             action = menu.addAction(_menu_icon(icon, icon_color), text)
             return action
 
@@ -2371,7 +2370,7 @@ class FileTreeCard(QWidget):
         self._style_menu(menu)
         icon_color = self._colors.get("text", QColor(255, 255, 255))
 
-        def _act(icon: FluentIconBase, text: str):
+        def _act(icon: ThemeIcon, text: str):
             return menu.addAction(_menu_icon(icon, icon_color), text)
 
         is_dir = os.path.isdir(path)
@@ -2475,7 +2474,7 @@ class FileTreeCard(QWidget):
         self._style_menu(menu)
         icon_color = self._colors.get("text", QColor(255, 255, 255))
 
-        def _act(icon: FluentIconBase, text: str):
+        def _act(icon: ThemeIcon, text: str):
             return menu.addAction(_menu_icon(icon, icon_color), text)
 
         if page.current_kind() in ("image", "gif"):

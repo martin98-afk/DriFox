@@ -1,19 +1,13 @@
 # -*- coding: utf-8 -*-
 """回归：install_fast_wheel 换原生条后 policy setter 必须恢复原生语义。
 
-根因（2026-11-18 侧边栏自定义插件区滚动条消失）：
-qfw ``SmoothScrollDelegate.__init__`` 把实例方法 ``setVerticalScrollBarPolicy``
-替换为自己的实现——内部用类方法强制原生条 AlwaysOff、只联动已隐藏的 qfw
-悬浮条。``_switch_to_native_bar`` 换上原生条后，调用点随后任何一次
-``setVerticalScrollBarPolicy(ScrollBarAsNeeded)``（各滚动区构造时都有）都会把
-原生条打回永久隐藏（内容超高也只见得滚不见得条）。修复：换条后删除实例
-劫持属性，policy setter 回到原生语义。
+安装滚轮处理器后，Qt 原生滚动条策略仍应生效。
 """
 
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QLabel, QScrollBar
 
-from qfluentwidgets import ScrollArea
+from app.ui import ScrollArea
 
 from app.utils.scroll_tuning import install_fast_wheel
 
@@ -43,7 +37,7 @@ def test_native_bar_visible_when_content_overflow(qtbot):
     """内容超高 + AsNeeded：换条后的原生滚动条必须实际可见（bug 症状本体）。"""
     area = _make_area(qtbot)
     vbar = area.verticalScrollBar()
-    assert isinstance(vbar, QScrollBar)  # 已是原生条（非 qfw SmoothScrollBar）
+    assert isinstance(vbar, QScrollBar)  # 已是原生条
     assert vbar.maximum() > 0  # 内容确实超高
     assert vbar.isVisible()
 

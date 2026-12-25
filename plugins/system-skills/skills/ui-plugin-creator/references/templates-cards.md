@@ -35,9 +35,9 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import (
-    FluentIcon,
-    FluentLabelBase,
+from app.plugins.sdk import (
+    AppIcon,
+    TextLabel,
     IconWidget,
     ScrollArea,
     StrongBodyLabel,
@@ -198,7 +198,7 @@ class MyCardWidget(QWidget):
         三层字体策略（重要！）：
         1. self.setFont(QFont(family, size)) — 级联到无显式 font 的子控件
         2. _retheme() 替换 QSS 中的 color + font-size — 覆盖已有 font-size: 11px 的标签
-        3. FluentLabelBase（如 StrongBodyLabel）直接 setFont — 覆盖其内部自带的字体
+        3. TextLabel（如 StrongBodyLabel）直接 setFont — 覆盖其内部自带的字体
 
         ⚠️ 常见陷阱：
         - QFont(family, 0) 的 size=0 会使字体极小，必须用真实 font_size
@@ -234,7 +234,7 @@ class MyCardWidget(QWidget):
         if font_family:
             self.setFont(QFont(font_family, font_size if font_size else 14))
 
-        # ── 第 2+3 层：替换 QSS 颜色/字号 + 覆盖 FluentLabelBase ──
+        # ── 第 2+3 层：替换 QSS 颜色/字号 + 覆盖 TextLabel ──
         self._retheme()
 
         # 更新按钮（如果有）
@@ -271,7 +271,7 @@ class MyCardWidget(QWidget):
 
         第 2 层：对 QLabel，用 re.sub 替换 QSS 中的 color 和 font-size。
                  保留 font-weight 等其他原有属性。
-        第 3 层：对 StrongBodyLabel 等 FluentLabelBase，直接 setFont 覆盖
+        第 3 层：对 StrongBodyLabel 等 TextLabel，直接 setFont 覆盖
                  其内部自带的 hardcoded 字体。
         """
         tc = getattr(self, "_cached_tc", "rgba(255,255,255,0.9)")
@@ -280,9 +280,9 @@ class MyCardWidget(QWidget):
 
         for child in self.findChildren(QLabel):
             try:
-                # 第 3 层：FluentLabelBase 内部有 self.setFont()，必须直接覆盖
-                from qfluentwidgets import FluentLabelBase
-                if isinstance(child, FluentLabelBase) and ff:
+                # 第 3 层：TextLabel 内部有 self.setFont()，必须直接覆盖
+                from app.plugins.sdk import TextLabel
+                if isinstance(child, TextLabel) and ff:
                     child.setFont(QFont(ff, fs))
 
                 # 第 2 层：替换 QSS 中的 color + font-size
@@ -320,7 +320,7 @@ class MyCardWidget(QWidget):
         hly.setContentsMargins(16, 12, 16, 4)
         hly.setSpacing(8)
 
-        ic = IconWidget(FluentIcon.<ICON>, header)  # 选择合适的图标
+        ic = IconWidget(AppIcon.<ICON>, header)  # 选择合适的图标
         ic.setFixedSize(22, 22)
         hly.addWidget(ic)
 
@@ -336,13 +336,13 @@ class MyCardWidget(QWidget):
         hly.addStretch(1)
 
         # 刷新按钮（如需要）
-        self._refresh_btn = ToolButton(FluentIcon.SYNC, header)
+        self._refresh_btn = ToolButton(AppIcon.SYNC, header)
         self._refresh_btn.setToolTip("刷新")
         self._refresh_btn.clicked.connect(self._async_refresh)
         hly.addWidget(self._refresh_btn)
 
         # 关闭按钮
-        close_btn = TransparentToolButton(FluentIcon.CLOSE, header)
+        close_btn = TransparentToolButton(AppIcon.CLOSE, header)
         close_btn.setFixedSize(24, 24)
         close_btn.setToolTip("关闭")
         close_btn.clicked.connect(self._on_close)
@@ -565,11 +565,11 @@ class MyStatsCard(QWidget):
         avg_daily = round(total_sessions / 14, 1)
 
         for ic, title, val, sub in [
-            (FluentIcon.CHAT, "总会话数", str(total_sessions),
+            (AppIcon.CHAT, "总会话数", str(total_sessions),
              f"平均 {avg_daily} 次/天"),
-            (FluentIcon.MESSAGE, "总消息数", _format_number(total_messages),
+            (AppIcon.MESSAGE, "总消息数", _format_number(total_messages),
              f"平均 {avg_msgs} 条/会话"),
-            (FluentIcon.FONT, "总 token 数",
+            (AppIcon.FONT, "总 token 数",
              _format_number(data.get("total_tokens", 0)), "累计消耗"),
         ]:
             card = _StatCard(ic, title, val, sub)
@@ -1061,7 +1061,7 @@ def _apply_latest_theme(self):
 
 ```python
 from PyQt5.QtGui import QColor
-from qfluentwidgets import BodyLabel, MaskDialogBase
+from app.plugins.sdk import BodyLabel, MaskDialogBase
 ```
 
 > `QPushButton`, `QVBoxLayout`, `QHBoxLayout` 在卡片模板中已默认导入。

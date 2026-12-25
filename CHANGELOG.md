@@ -1,3 +1,8 @@
+## 未发布
+
+- 桌面端继续使用 PyQt5，移除 PyQt-Fluent-Widgets 依赖。窗口内弹框保留遮罩、投影、拖动与淡入淡出，修复非原点窗口中的遮罩偏移。
+- 插件请从 `app.plugins.sdk` 导入 `MaskDialogBase`、`InfoBar`、`AppIcon` 等控件和图标。已有主题设置与云同步字段保持兼容。
+
 ## [v0.8.0] - 2026-12-25 (重新发布 #1)
 
 自 v0.8.0b3 以来的变更 | 提交数：154 · 文件变更：552 · +60862/-16154 | 贡献者：dingma, drifox-bot, mading, martin98-afk

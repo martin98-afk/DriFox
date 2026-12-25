@@ -61,7 +61,7 @@ def main() -> int:
     app = QApplication.instance() or QApplication([])
 
     from app.utils.config import Settings
-    from qfluentwidgets import Theme, setFontFamilies, setTheme
+    from app.ui import Theme, setFontFamilies, setTheme
 
     settings = Settings.get_instance()
     try:

@@ -46,6 +46,35 @@ from typing import Any
 
 # 符号 → (来源模块, 模块内符号名)
 _SYMBOLS: dict[str, tuple[str, str]] = {
+    # 原生 PyQt5 控件通过 SDK 按需加载，插件无需导入宿主内部模块。
+    "AppIcon": ("app.utils.app_icon", "AppIcon"),
+    "BodyLabel": ("app.ui.controls", "BodyLabel"),
+    "CaptionLabel": ("app.ui.controls", "CaptionLabel"),
+    "CheckBox": ("app.ui.controls", "CheckBox"),
+    "ComboBox": ("app.ui.controls", "ComboBox"),
+    "IconWidget": ("app.ui.icon", "IconWidget"),
+    "InfoBar": ("app.ui.info_bar", "InfoBar"),
+    "InfoBarPosition": ("app.ui.info_bar", "InfoBarPosition"),
+    "LineEdit": ("app.ui.controls", "LineEdit"),
+    "MaskDialogBase": ("app.ui.dialogs", "MaskDialogBase"),
+    "PrimaryPushButton": ("app.ui.controls", "PrimaryPushButton"),
+    "PushButton": ("app.ui.controls", "PushButton"),
+    "RadioButton": ("app.ui.controls", "RadioButton"),
+    "ScrollArea": ("app.ui.controls", "ScrollArea"),
+    "SearchLineEdit": ("app.ui.controls", "SearchLineEdit"),
+    "SegmentedWidget": ("app.ui.controls", "SegmentedWidget"),
+    "SimpleCardWidget": ("app.ui.cards", "SimpleCardWidget"),
+    "SingleDirectionScrollArea": ("app.ui.controls", "SingleDirectionScrollArea"),
+    "StrongBodyLabel": ("app.ui.controls", "StrongBodyLabel"),
+    "SwitchButton": ("app.ui.controls", "SwitchButton"),
+    "TextLabel": ("app.ui.controls", "TextLabel"),
+    "ThemeIcon": ("app.ui.icon", "ThemeIcon"),
+    "ToolButton": ("app.ui.controls", "ToolButton"),
+    "TransparentPushButton": ("app.ui.controls", "TransparentPushButton"),
+    "TransparentToolButton": ("app.ui.controls", "TransparentToolButton"),
+    "install_fast_wheel": ("app.utils.scroll_tuning", "install_fast_wheel"),
+    "isDarkTheme": ("app.ui.config", "isDarkTheme"),
+
     # ── 常量 / 纯函数（无 Qt） ──
     "WebView": ("app.widgets.plugin_webview", "WebView"),
     "PARAM_SCHEMA": ("app.constants", "PARAM_SCHEMA"),

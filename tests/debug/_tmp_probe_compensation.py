@@ -40,7 +40,7 @@ class Harness(OpenAIChatToolWindow):
 
 def build():
     """真 SingleDirectionScrollArea + 真实方法（_on_message_card_height_changed 走真实实现）。"""
-    from qfluentwidgets import SingleDirectionScrollArea
+    from app.ui import SingleDirectionScrollArea
 
     win = Harness.__new__(Harness)
     for key, value in {

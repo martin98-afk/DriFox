@@ -7,7 +7,7 @@ from PyQt5 import sip
 from PyQt5.QtCore import QPointF, QSize, Qt, QThreadPool, pyqtSignal
 from PyQt5.QtGui import QPainter, QPen, QPolygonF
 from PyQt5.QtWidgets import QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QToolButton, QVBoxLayout, QWidget
-from qfluentwidgets import InfoBar
+from app.plugins.sdk import InfoBar
 
 from app.plugins.sdk import (
     InlinePanelStyle as Style,

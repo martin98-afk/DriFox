@@ -75,7 +75,7 @@ class Tree:
 
         self.view = QTreeView()
         self.view.setModel(self.model)
-        # ★ 复刻真实接线：qfluentwidgets.SmoothScrollDelegate 会把树设成逐像素滚动，
+        # ★ 复刻真实接线：app.ui.install_fast_wheel 会把树设成逐像素滚动，
         #   抖动只在 per-pixel 下出现（per-item 一步一整行，天然不振荡）
         self.view.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
         self.host = QWidget()

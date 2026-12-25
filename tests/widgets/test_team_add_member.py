@@ -640,7 +640,7 @@ def test_spawn_team_members_none_not_counted(qapp):
 
 def test_handle_team_add_member_no_template_no_member_warns(qapp):
     """无模板且无成员 → InfoBar.warning 提示（F14：不再要求必须有模板）"""
-    from qfluentwidgets import InfoBar
+    from app.ui import InfoBar
 
     inst = _make_main_widget_instance()
     inst.__dict__["_team_run_id"] = "run-A"  # ref_win 团队归属（M1'）
@@ -659,7 +659,7 @@ def test_handle_team_add_member_no_template_no_member_warns(qapp):
 
 def test_handle_team_add_member_menu_lists_template_and_members(qapp):
     """菜单列出模板角色 ∪ 当前成员角色（F14：不再有"角色已齐"拦截）"""
-    from qfluentwidgets import InfoBar
+    from app.ui import InfoBar
 
     inst = _make_main_widget_instance()
     inst.__dict__["_team_run_id"] = "run-A"
@@ -686,7 +686,7 @@ def test_handle_team_add_member_menu_lists_template_and_members(qapp):
 
 def test_handle_team_add_member_no_template_uses_member_roles(qapp):
     """无模板（手动 join 团队）→ 菜单列出当前成员角色（F14 兜底）"""
-    from qfluentwidgets import InfoBar
+    from app.ui import InfoBar
 
     inst = _make_main_widget_instance()
     inst.__dict__["_team_run_id"] = "run-A"
@@ -731,7 +731,7 @@ def _setup_add_member_menu_patch(choice):
 
 def test_handle_team_add_member_single_create(qapp):
     """单角色创建：菜单选择角色 → _spawn_team_members([该角色])"""
-    from qfluentwidgets import InfoBar
+    from app.ui import InfoBar
 
     inst = _make_main_widget_instance()
     inst.__dict__["_team_run_id"] = "run-A"
@@ -755,7 +755,7 @@ def test_handle_team_add_member_single_create(qapp):
 
 def test_handle_team_add_member_no_batch_fill_action(qapp):
     """F14：菜单不再包含"批量补齐全部角色"入口（原补齐逻辑移除）"""
-    from qfluentwidgets import InfoBar
+    from app.ui import InfoBar
 
     inst = _make_main_widget_instance()
     inst.__dict__["_team_run_id"] = "run-A"
@@ -802,7 +802,7 @@ def _make_new_task_host(members):
 
 def test_handle_team_new_task_rotates_run_id(qapp):
     """新建任务（会话化）：advance_run → 旧成员会话离队 → 按原角色建全新成员会话。"""
-    from qfluentwidgets import InfoBar
+    from app.ui import InfoBar
 
     from app.widgets.tab_manager_window import TabManagerWindow
 
@@ -843,7 +843,7 @@ def test_handle_team_new_task_rotates_run_id(qapp):
 
 def test_handle_team_new_task_no_members_warns(qapp):
     """无成员 → InfoBar.warning，不 advance_run。"""
-    from qfluentwidgets import InfoBar
+    from app.ui import InfoBar
 
     inst, fake_tm = _make_new_task_host([])
     with patch.object(InfoBar, "warning") as m_warn:
@@ -855,7 +855,7 @@ def test_handle_team_new_task_no_members_warns(qapp):
 
 def test_handle_team_new_task_advance_failure_warns(qapp):
     """advance_run 失败（成员状态已变化）→ InfoBar.warning，不建新会话。"""
-    from qfluentwidgets import InfoBar
+    from app.ui import InfoBar
 
     inst, fake_tm = _make_new_task_host([{"window_id": "sess-old1", "agent_name": "leader"}])
     fake_tm.advance_run.return_value = ""

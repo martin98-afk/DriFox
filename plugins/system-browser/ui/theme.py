@@ -13,7 +13,7 @@ def _ctx(owner=None) -> dict:
 
 
 def theme_colors(owner):
-    from qfluentwidgets import isDarkTheme
+    from app.plugins.sdk import isDarkTheme
 
     ctx = _ctx(owner) or {}
     return {

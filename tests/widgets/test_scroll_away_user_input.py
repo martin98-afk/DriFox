@@ -49,10 +49,8 @@ def _make_win(**overrides):
     scroll_bar = MagicMock()
     scroll_bar.maximum.return_value = 1000
     scroll_bar.value.return_value = 400  # 离底 600px
-    vbar = MagicMock()
     area = MagicMock()
     area.verticalScrollBar.return_value = scroll_bar
-    area.vScrollBar = vbar
     # _landed_bottom_value = min(maximum, container.height - viewport.height)
     landed_container = MagicMock()
     landed_container.height.side_effect = lambda: scroll_bar.maximum()
@@ -118,11 +116,11 @@ def test_wheel_on_chat_scroll_bar_marks_input():
     assert win._has_recent_user_scroll_input() is True
 
 
-def test_wheel_on_visible_scroll_bar_marks_input():
-    """可见条（SmoothScrollBar，用户实际拖动的那个）同样算"""
+def test_wheel_on_unrelated_scroll_bar_is_ignored():
+    """其他控件的滚动条不能让对话脱离跟随。"""
     win = _make_win()
-    win._mark_user_scroll_input_if_scroll_bar(win.chat_scroll_area.vScrollBar)
-    assert win._has_recent_user_scroll_input() is True
+    win._mark_user_scroll_input_if_scroll_bar(MagicMock())
+    assert win._user_scroll_input_until == 0.0
 
 
 def test_wheel_on_viewport_marks_input():
@@ -164,21 +162,19 @@ def test_slider_press_holds_long_window():
     assert win._user_scroll_input_until < time.monotonic() + 5.0
 
 
-# ─── 4. 接线契约：两套滚动条都要挂上 ────────────────────────────
+# ─── 4. 接线契约：滚动条和视口都要挂上 ────────────────────────────
 
 
-def test_wire_user_scroll_input_connects_both_bars():
+def test_wire_user_scroll_input_connects_native_bar_and_viewport():
     win = _make_win()
     bar = win.chat_scroll_area.verticalScrollBar()
-    vbar = win.chat_scroll_area.vScrollBar
     viewport = win.chat_scroll_area.viewport()
     win._wire_user_scroll_input()
     assert bar.installEventFilter.called, "内置条要收 Wheel / MouseButtonPress"
     assert bar.actionTriggered.connect.called, "内置条要接 actionTriggered"
     assert viewport.installEventFilter.called, "viewport 要收高精度滚轮"
-    assert vbar.installEventFilter.called, "可见条要收拖动事件"
-    assert vbar.sliderPressed.connect.called
-    assert vbar.sliderReleased.connect.called
+    assert bar.sliderPressed.connect.called
+    assert bar.sliderReleased.connect.called
     assert win._user_scroll_input_wired is True
 
 

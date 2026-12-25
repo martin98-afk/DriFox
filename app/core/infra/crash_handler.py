@@ -454,7 +454,7 @@ def prompt_crash_report(dump_path: Path, parent=None) -> None:
         from PyQt5.QtCore import Qt, QUrl
         from PyQt5.QtGui import QDesktopServices
         from PyQt5.QtWidgets import QHBoxLayout, QWidget
-        from qfluentwidgets import InfoBar, InfoBarIcon, InfoBarPosition, PushButton
+        from app.ui import InfoBar, InfoBarIcon, InfoBarPosition, PushButton
 
         dump_path = Path(dump_path)
         try:

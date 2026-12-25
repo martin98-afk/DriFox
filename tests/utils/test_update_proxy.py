@@ -18,7 +18,7 @@ from app.utils import update_proxy
 
 
 class _FakeItem:
-    """模拟 qfluentwidgets.ConfigItem 的 .value 读写"""
+    """模拟 app.ui.ConfigItem 的 .value 读写"""
 
     def __init__(self, value):
         self.value = value

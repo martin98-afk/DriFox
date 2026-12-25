@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 from PyQt5.QtGui import QColor
 from PyQt5.QtWidgets import QLineEdit
-from qfluentwidgets import isDarkTheme
+from app.ui import isDarkTheme
 
 from app.plugins.registries.ui_plugin_registry import UIPluginRegistry, WindowInfo, WorkbenchTabInfo
 from app.utils import theme_mode

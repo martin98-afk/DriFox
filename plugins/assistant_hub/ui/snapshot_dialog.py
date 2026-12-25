@@ -11,7 +11,7 @@ from typing import Any, Dict, List
 from PyQt5.QtCore import pyqtSignal
 from PyQt5.QtWidgets import QHBoxLayout, QLabel, QListWidget, QPlainTextEdit
 
-from qfluentwidgets import ComboBox, SmoothScrollDelegate
+from app.plugins.sdk import ComboBox, install_fast_wheel
 
 from app.plugins.sdk import Colors, font_size_css
 from app.plugins.sdk import get_font_family_css
@@ -61,13 +61,13 @@ class SnapshotDialog(OverlayBase):
         self._list.setMinimumWidth(240)
         self._list.currentRowChanged.connect(self._on_row)
         self._list.setStyleSheet(_panel_qss())
-        SmoothScrollDelegate(self._list)
+        install_fast_wheel(self._list)
         body.addWidget(self._list, 2)
         self._preview = QPlainTextEdit(self._wrap)
         self._preview.setReadOnly(True)
         self._preview.setPlaceholderText("选中左侧快照预览内容")
         self._preview.setStyleSheet(_panel_qss())
-        SmoothScrollDelegate(self._preview)
+        install_fast_wheel(self._preview)
         body.addWidget(self._preview, 3)
         self._v.addLayout(body, 1)
 
