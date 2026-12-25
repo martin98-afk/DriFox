@@ -389,7 +389,7 @@ class TerminalTools:
         return self._owner.workdir
 
     def execute_bash(
-        self, command: str, timeout: int = 120, *, structured: bool = False, deadline=None, cancelled=None
+        self, command: str, timeout: int = 120, *, structured: bool = False, deadline=None, cancelled=None, verify_tests=False
     ) -> ToolResult:
         """执行 shell 命令，支持可靠的 timeout
 
@@ -503,6 +503,11 @@ class TerminalTools:
 
             combined = "\n".join(filter(None, [stdout, stderr]))
 
+            evidence: dict[str, int | str] = {"exit_code": process.returncode}
+            if verify_tests:
+                # 仅在本次执行内读取压缩前的摘要，避免管道或 || true 掩盖失败。
+                evidence["test_summary"] = _test_summary(combined[-8192:])
+
             # 检查进程退出码
             if process.returncode != 0:
                 detail = combined if combined else "(no output)"
@@ -512,7 +517,7 @@ class TerminalTools:
                     False,
                     content=combined if structured else None,
                     error=f"Command exited with code {process.returncode}:\n{detail}",
-                    data={"exit_code": process.returncode},
+                    data=evidence,
                 )
 
             # Shell 输出压缩（减少 token 消耗）— 压缩模块随工具插件走
@@ -527,7 +532,7 @@ class TerminalTools:
             else:
                 compressed = compress(command, combined) if combined else ""
             content = "Exit code: 0" + (f"\n{compressed}" if compressed else "")
-            return ToolResult(True, content=content, data={"exit_code": process.returncode})
+            return ToolResult(True, content=content, data=evidence)
 
         except Exception as e:
             return ToolResult(False, error=f"Execution error: {str(e)}")
@@ -553,6 +558,23 @@ def _get_terminal(workdir):
     return TerminalTools(_OwnerShim(workdir))
 
 
+def _test_summary(tail: str) -> str:
+    """只返回结果类别。没有识别到测试摘要时，退出码不能代替测试通过。"""
+    tail = re.sub(r"\x1b\[[0-9;]*m", "", tail)
+    if re.search(r"\b[1-9]\d* (?:failed|errors?)\b|^FAILED\b|^FAIL(?:\s|$)|^test result: FAILED", tail, re.M):
+        return "failed"
+    if re.search(r"\bno tests (?:ran|collected|found)|\bcollected 0 items|\bRan 0 tests\b", tail, re.I):
+        return "empty"
+    if re.search(
+        r"^[= ]*[1-9]\d* passed(?:, \d+ \w+)* in [\d.]+s(?: \([:\d]+\))?[ =]*$"
+        r"|^Ran [1-9]\d* tests? in [\d.]+s\s+OK\b",
+        tail,
+        re.M,
+    ):
+        return "passed"
+    return "unknown"
+
+
 def _bash_impl(tool_ctx, **kwargs):
     terminal = _get_terminal(tool_ctx.get("workdir") or Path.cwd())
     return terminal.execute_bash(
@@ -561,6 +583,7 @@ def _bash_impl(tool_ctx, **kwargs):
         structured=bool(tool_ctx.get("structured_result")),
         deadline=tool_ctx.get("deadline"),
         cancelled=tool_ctx.get("is_cancelled"),
+        verify_tests=bool(tool_ctx.get("verify_tests")),
     )
 
 

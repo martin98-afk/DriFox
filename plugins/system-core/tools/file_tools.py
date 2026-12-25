@@ -586,13 +586,8 @@ def _write_impl(tool_ctx, **kwargs):
                 _edit_engine._validate(full_path, old_content, content)
             payload = _edit_engine._decode_write(content, raw_before)
             _edit_engine._write(full_path, raw_before, payload)
-            proof = None
-            if tool_ctx.get("verify_write"):
-                try:
-                    with full_path.open("rb") as saved:
-                        proof = {"write_verified": saved.read(len(payload) + 1) == payload}
-                except OSError:
-                    pass
+            _edit_engine.verify_payload(tool_ctx, full_path, payload)
+            proof = _write_proof(tool_ctx)
         _record_mtime(tool_ctx, full_path)
         # unified diff（新建/覆盖均生成，与主程序行为一致）
         diff_str = ""
@@ -715,6 +710,12 @@ _SHORT_FIELDS = {
 }
 
 
+def _write_proof(ctx):
+    if "write_verified" in ctx:
+        return {"write_verified": ctx["write_verified"]}
+    return None
+
+
 def _reference_edit(ctx, path, ref, kwargs):
     short = {k: kwargs[k] for k in _SHORT_FIELDS if k in kwargs}
     resume = kwargs.get("resume", "")
@@ -735,7 +736,7 @@ def _reference_edit(ctx, path, ref, kwargs):
     _record_mtime(ctx, path)
     tag = f" [ref={new_ref}]" if new_ref else "（超出快照上限）"
     return ToolResult(True, content=f"已修改 {count} 处{tag}" + (f"（{note}）" if note else ""), diff=diff,
-                      data={"ref": new_ref, "path": str(path), "count": count})
+                      data={"ref": new_ref, "path": str(path), "count": count, **(_write_proof(ctx) or {})})
 
 
 _EDIT_SCHEMA = {
@@ -810,7 +811,9 @@ def _edit_impl(tool_ctx, **kwargs):
         _edit_engine._validate(full_path, old_content.lstrip("\ufeff"), new_content.lstrip("\ufeff"))
         # 原子写（mkstemp→write→fsync→比对 expected→os.replace）：其他进程不会读到
         # 中间态。BOM 由 U+FEFF 字符往返保留，行尾由 bytes 解码/编码原样保持。
-        _edit_engine._write(full_path, expected=raw_bytes, data=new_content.encode("utf-8"))
+        payload = new_content.encode("utf-8")
+        _edit_engine._write(full_path, expected=raw_bytes, data=payload)
+        _edit_engine.verify_payload(tool_ctx, full_path, payload)
         _record_mtime(tool_ctx, full_path)
         diff_lines = _unified_diff_fast(
             old_content.splitlines(), new_content.splitlines(),
@@ -818,7 +821,7 @@ def _edit_impl(tool_ctx, **kwargs):
         )
         diff_str = "\n".join(diff_lines) if diff_lines else ""
         display = _display_path(workdir, full_path, path)
-        return ToolResult(True, content=f"已编辑 {display}（{count} 处匹配，替换 {1 if not replace_all else count} 处）", diff=diff_str)
+        return ToolResult(True, content=f"已编辑 {display}（{count} 处匹配，替换 {1 if not replace_all else count} 处）", diff=diff_str, data=_write_proof(tool_ctx))
     except Exception as e:
         return ToolResult(False, error=f"Edit error: {str(e)}")
 
@@ -1005,6 +1008,9 @@ def _multi_edit_impl(tool_ctx, **kwargs):
                 newline="",
             )
             os.replace(tmp_path, full_path)
+            if tool_ctx.get("verify_write"):
+                payload = current.encode("utf-8-sig" if file_has_bom else "utf-8")
+                _edit_engine.verify_payload(tool_ctx, full_path, payload)
         finally:
             if tmp_path.exists():
                 try:
@@ -1026,7 +1032,7 @@ def _multi_edit_impl(tool_ctx, **kwargs):
             content += f"\n⚠️ {span_note}"
         if cleanup_note:
             content += f"\nℹ️ {cleanup_note}"
-        return ToolResult(True, content=content, diff=diff_str)
+        return ToolResult(True, content=content, diff=diff_str, data=_write_proof(tool_ctx))
     except UnicodeDecodeError as e:
         return ToolResult(
             False,

@@ -1,4 +1,4 @@
-"""只学习本轮真实调用过的候选。项目和角色隔离，不存对话、参数、工具输出。"""
+"""学习本轮实际调用的常驻和按需能力。项目和角色隔离，不存对话、参数、工具输出。"""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ from uuid import uuid4
 import orjson
 from loguru import logger
 
+from app.core.services import capability_acceptance as acceptance
 from app.core.tools.execution_context import get_active_tool_context
 from app.tools.capability_index import task_features
 from app.utils.app_paths import get_app_data_dir
@@ -44,15 +45,25 @@ def _db_path():
     return get_app_data_dir() / "capability-learning.sqlite3"
 
 
+def excluded_traces(db):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='excluded_traces'").fetchone():
+        return set()
+    return {
+        row[0] for row in db.execute("SELECT trace FROM excluded_traces WHERE stamp>=?", (time.time() - 30 * _DAY,))
+    }
+
+
 def _history(scope):
     path = _db_path()
     if not path.is_file():
         return []
     with closing(sqlite3.connect(path, timeout=0.1)) as db:
-        return db.execute(
+        excluded = excluded_traces(db)
+        rows = db.execute(
             "SELECT stamp, sample FROM observations WHERE scope=? AND stamp>=? ORDER BY id DESC LIMIT 256",
             (scope, time.time() - 30 * _DAY),
-        ).fetchall()
+        )
+        return [(stamp, event) for stamp, raw in rows if (event := orjson.loads(raw)).get("trace") not in excluded]
 
 
 def _store(scope, sample):
@@ -90,12 +101,12 @@ def _recommend(scope, vectors, revision):
     totals = [defaultdict(lambda: [0.0, 0.0]) for _ in vectors]
     latest = {}
     resolved = set()
+    observed = defaultdict(set)
     failures = defaultdict(list)
     now = time.time()
     best = 0.0
     advice = Advice()
-    for stamp, raw in _history(scope):
-        event = orjson.loads(raw)
+    for stamp, event in _history(scope):
         key = tuple(event["key"])
         age = 0.5 ** (max(0, now - stamp) / (7 * _DAY))
         matches = [_similarity(vector, event["features"]) for vector in vectors]
@@ -113,7 +124,8 @@ def _recommend(scope, vectors, revision):
                 continue
             weight = age * score**2
             success, failure = totals[i][key]
-            if reason or grade != "execution":
+            proofs = observed[i, key, event.get("trace"), event.get("step")]
+            if not quality.operation_recovered(event, proofs) and (reason or grade != "execution"):
                 latest.setdefault((i, key), (reason, age))
                 if i not in resolved:
                     if reason and not advice.reflection:
@@ -122,7 +134,7 @@ def _recommend(scope, vectors, revision):
             if not reason:
                 # 慢调用和大返回仅作弱修正，不能让一次快速失败胜过成功。
                 cost = min(0.12, event["ms"] / 500000 + event["size"] / 1000000)
-                strength = {"accepted": 3.0, "verified": 2.0, "execution": 0.5}[grade]
+                strength = {"verified": 2.0, "execution": 0.5}[grade]
                 success += strength * weight * (1 - cost)
             else:
                 failure += weight * (1 if reason == "error" else 3)
@@ -142,7 +154,7 @@ def _recommend(scope, vectors, revision):
         keys = tuple(tuple(item["key"]) for item in chain)
         if reason:
             continue
-        confidence = {"accepted": 1.0, "verified": 0.85, "execution": 0.4}[grade]
+        confidence = {"verified": 0.85, "execution": 0.4}[grade]
         if confidence * age * similarity <= best:
             continue
         # 记录按时间倒序扫描，只让更新的失败否决旧组合。
@@ -162,7 +174,7 @@ def _recommend(scope, vectors, revision):
             advice.recipe = ()
     for i, rows in enumerate(totals):
         factors = {key: 0.42 * (ok - fail) / (2 + ok + fail) for key, (ok, fail) in rows.items()}
-        # 一批旧的调用成功不能淹没最近明确的退回或验收失败。
+        # 一批旧的调用成功不能淹没最近的验收失败。
         for key in factors:
             reason, age = latest.get((i, key), ("", 0))
             if reason and reason != "error":
@@ -177,7 +189,7 @@ def _recommend(scope, vectors, revision):
 class Discovery:
     """一次查询的一页候选。只有按步骤依次完成的整条路径可复用。"""
 
-    def __init__(self, scope, steps, resolve, checks=None):
+    def __init__(self, scope, steps, resolve=None, checks=None):
         self.scope = scope
         self.checks = checks or [None] * len(steps)
         self.trace = uuid4().hex
@@ -189,6 +201,12 @@ class Discovery:
         self.retried = set()
         self.answers = []
         self.started = time.monotonic()
+        self.seen = set()
+        self.attempts = 0
+        self.goals = [acceptance.goal(step) for step in steps]
+        if resolve is None:
+            # 直调不构造候选页，不读取全量目录。
+            return
 
         @lru_cache(maxsize=256)
         def revision(key):
@@ -214,6 +232,8 @@ class Discovery:
         if key not in self.offered or time.monotonic() - self.started > 900:
             return None
         step, revision = self.offered.pop(key)
+        self.attempts += 1
+        self.seen.add(key)
         # 并行完成顺序不能作为依赖关系的证据。
         serial = not self.pending and len(self.completed) == step
         self.pending.add(key)
@@ -228,6 +248,8 @@ class Attempt:
     step: int
     serial: bool
     start: float
+    automatic: acceptance.Condition | None = None
+    auxiliary: bool = False
 
     def finish(self, result, events, call_id):
         from app.core.services import capability_quality as quality
@@ -235,14 +257,28 @@ class Attempt:
         run = self.discovery
         run.pending.discard(self.key)
         answers = []
-        check = quality.evaluate(run.checks[self.step], self.key, result, answers)
-        item = {"features": run.vectors[self.step], "key": self.key, "revision": self.revision, "check": check}
+        declared = run.checks[self.step]
+        check = quality.evaluate(declared, self.key, result, answers)
+        if self.automatic:
+            # 兼容原有显式验收。更宽松的字符串匹配不能掩盖实际未写入或测试失败。
+            proof = self.automatic.evaluate(result, answers)
+            if (
+                not declared
+                or proof in quality.FAILURES
+                or (declared[0] == "exit_zero" and self.automatic.kind == "test" and proof == "observed")
+            ):
+                check = proof
+        features = _vector(self.key[1], run.scope) if self.auxiliary else run.vectors[self.step]
+        item = {"features": features, "key": self.key, "revision": self.revision, "check": check}
         ok = bool(result and result.success)
         content = getattr(result, "content", None)
         event: dict = dict(
             item,
             ok=ok,
             trace=run.trace,
+            step=self.step,
+            origin="direct" if run is getattr(events, "_direct_run", None) else "discovery",
+            criterion=self.automatic.kind if self.automatic else (declared[0] if declared else ""),
             ms=int((time.monotonic() - self.start) * 1000),
             size=len(content) if isinstance(content, str) else 0,
         )
@@ -250,7 +286,11 @@ class Attempt:
         if reason := quality.negative(event):
             quality.request_correction(events, run.trace, self.step, reason)
             # 允许模型修正参数后复核一次。只恢复观察资格，宿主不重放调用。
-            if self.serial and run.checks[self.step] and self.key not in run.retried:
+            if (
+                self.serial
+                and (declared or self.automatic or run is getattr(events, "_direct_run", None))
+                and self.key not in run.retried
+            ):
                 run.retried.add(self.key)
                 run.offered[self.key] = (self.step, self.revision)
         elif self.serial and self.key[0] != "agent" and self.step == len(run.completed):
@@ -263,10 +303,9 @@ class Attempt:
                     events._quality_pending = (run.trace, self.step, "verified")
                 if len(run.completed) > 1:
                     event["chain"] = run.completed
-        run.last = None
         rowid = _store(run.scope, event)
-        if rowid and call_id:
-            run.last = (rowid, run.trace, _digest(call_id))
+        if not (self.auxiliary and run.last and len(run.completed) == len(run.vectors) and not quality.negative(event)):
+            run.last = (rowid, run.trace, _digest(call_id)) if rowid and call_id else None
         return rowid
 
 
@@ -322,22 +361,26 @@ def _preparer(context, denied):
     return prepare
 
 
+def _turn_context(events, executor):
+    sid = events.sid
+    backend = executor._backend
+    get_project = getattr(backend, "get_session_project", None)
+    return dict(
+        events=events,
+        session_id=sid,
+        tool_executor=executor,
+        project=str(get_project(sid) or "") if callable(get_project) else "",
+        workdir=executor._resolve_session_workdir(sid),
+        agent_name=executor._current_agent_name(None, sid),
+    )
+
+
 def offer_hint(events, executor, denied, entries, steps, serial=False):
     """首轮提示同样只学习模型随后真正使用的候选。显式搜索会替换提示。"""
     if getattr(events, "_capability_discovery", None):
         return None
     try:
-        sid = events.sid
-        backend = executor._backend
-        get_project = getattr(backend, "get_session_project", None)
-        context = dict(
-            events=events,
-            session_id=sid,
-            tool_executor=executor,
-            project=str(get_project(sid) or "") if callable(get_project) else "",
-            workdir=executor._resolve_session_workdir(sid),
-            agent_name=executor._current_agent_name(None, sid),
-        )
+        context = _turn_context(events, executor)
         prepare = _preparer(context, denied)
         if not prepare:
             return None
@@ -351,14 +394,136 @@ def offer_hint(events, executor, denied, entries, steps, serial=False):
     return None
 
 
-def begin(tool, args):
+def bind_task(events, worker):
+    """主对话只在用户轮次发生变化时绑定任务。候选发现与直调共用执行观察。"""
+    from app.core.conversation.message_content import content_to_text, user_turn_id
+    from app.tools.tool_name_mapper import ToolNameMapper
+
+    if events.child or not events.sid or events.closed or events.allowed_tools is not None:
+        return
+    active = getattr(worker, "_live_session_messages", None) or getattr(worker, "session_messages", None)
+    if not isinstance(active, list) or not active:
+        return
+    message = next(
+        (
+            msg
+            for msg in reversed(active)
+            if user_turn_id(msg) and not msg.get("_hook_injected") and not msg.get("_hook_event")
+        ),
+        None,
+    )
+    turn = user_turn_id(message)
+    if not message or not turn or turn == getattr(events, "_learning_turn", None):
+        return
+    if getattr(events, "_learning_turn", None):
+        events._capability_discovery = events._direct_run = events._quality_pending = events._quality_latest = None
+    events._learning_turn = turn
+    events._direct_task = None
+    if not _enabled({"session_id": events.sid}, events):
+        return
+    text = content_to_text(message["content"], include_image_placeholder=False).strip()
+    if not text:
+        return
+    steps = acceptance.task_steps(text)
+    if not steps:
+        return
+    visible = {ToolNameMapper.to_native(s["function"]["name"]) for s in worker.tools}
+    events._direct_task = (steps, visible, time.monotonic())
+    if not events.steering and _db_path().is_file():
+        return _prior_advice(events, worker.tool_executor, steps, visible)
+
+
+def _prior_advice(events, executor, steps, visible):
+    """无需检索也能复用最近的修正经验，仅读取当前可见且定义未变的工具。"""
+    from app.tools.registry import ToolRegistry
+
+    context = _turn_context(events, executor)
+    denied = executor._denied_tools_for_call(None, events.sid)
+    if not _preparer(context, denied):
+        return ""
+    registry = ToolRegistry.get_instance()
+
+    @lru_cache(maxsize=256)
+    def revision(key):
+        kind, name = key
+        if kind == "tool" and name in visible and name.lower() not in denied and (entry := registry.get(name)):
+            return _digest((entry.source, entry.description, entry.schema.get("function")))
+        return None
+
+    scope = _scope(context)
+    advice = _recommend(scope, [_vector(step, scope) for step in steps], revision)
+    if advice.reflection:
+        return "同类任务上次未通过核验。" + advice.reflection
+    if advice.recipe and advice.grade == "verified" and len(advice.recipe) <= 3:
+        names = [name for _, name in advice.recipe]
+        if all(name.isidentifier() and len(name) <= 40 for name in names):
+            return "同类任务曾按顺序通过验收，可参考 " + " → ".join(names) + "。请核对本次目标和权限。"
+    return ""
+
+
+def _direct_attempt(context, events, key, entry):
+    task = getattr(events, "_direct_task", None)
+    if not task or key[0] not in ("tool", "mcp"):
+        return None
+    steps, visible, started = task
+    name = key[1]
+    if name not in visible or name in ("tool_search", "tool_execute", "manage_capabilities", "question"):
+        return None
+    if time.monotonic() - started > 900 or getattr(events, "allowed_tools", None) is not None:
+        return None
+    executor = context["tool_executor"]
+    denied = executor._denied_tools_for_call(None, events.sid)
+    if name.lower() in denied or ("mcp" in denied and key[0] == "mcp") or not _preparer(context, denied):
+        return None
+    if entry:
+        revision = _digest((entry.source, entry.description, entry.schema.get("function")))
+        intent = (entry.metadata or {}).get("discovery_intent")
+    elif key[0] == "mcp":
+        manager = getattr(executor._builtin_tools, "mcp_manager", None)
+        target = manager.nested_target(name) if manager else None
+        if not target:
+            return None
+        revision, intent = _digest(target[0]), None
+    else:
+        return None
+    run = getattr(events, "_direct_run", None)
+    if run is None:
+        run = events._direct_run = Discovery(_scope(context), steps)
+    if run.scope != _scope(context) or key in run.pending or run.attempts >= 16:
+        return None
+    if key in run.offered:
+        if run.offered[key][1] != revision:
+            return None
+        return run.begin(key)
+    matches = [i for i, goal in enumerate(run.goals) if (intent and goal.intent == intent) or name in steps[i].split()]
+    index = next((i for i in matches if i >= len(run.completed)), None)
+    if index is None:
+        if key in run.retried:
+            return None
+        index = matches[-1] if matches else 0
+    if not run.vectors[index]:
+        return None
+    run.offered[key] = (index, revision)
+    attempt = run.begin(key)
+    if (
+        attempt
+        and not matches
+        and (len(steps) > 1 or (intent and (run.goals[index].intent or run.goals[index].answer)))
+    ):
+        # 辅助调用、乱序调用不能拼成依赖链。
+        attempt.serial = False
+        attempt.auxiliary = True
+    return attempt
+
+
+def begin(tool, args, *, entry=None):
     context = get_active_tool_context()
     events = context.get("events")
     run = getattr(events, "_capability_discovery", None)
-    if not run:
+    if context.get("nested") or (not run and not getattr(events, "_direct_task", None)):
         return None
     try:
-        if not _enabled(context, events) or run.scope != _scope(context):
+        if not _enabled(context, events) or (run and run.scope != _scope(context)):
             return None
         key = ("mcp" if tool.startswith("mcp__") else "tool", tool)
         if tool == "skill":
@@ -366,8 +531,38 @@ def begin(tool, args):
         elif tool == "subagent":
             key = ("agent", args.get("agent"))
         with _LOCK:
-            attempt = run.begin(key)
+            attempt = run.begin(key) if run else None
+            if not attempt and not (run and key in run.seen):
+                attempt = _direct_attempt(context, events, key, entry)
             if attempt:
+                plan = attempt.discovery
+                target = plan.goals[attempt.step]
+                direct = getattr(events, "_direct_task", None)
+                if direct and plan is not getattr(events, "_direct_run", None):
+                    # 目标约束来自当前用户请求，不能由检索词自行指定。
+                    target = (
+                        acceptance.goal(direct[0][attempt.step])
+                        if len(direct[0]) == len(plan.goals)
+                        else acceptance.Goal()
+                    )
+                elif not direct or attempt.auxiliary:
+                    target = acceptance.Goal()
+                attempt.automatic = acceptance.infer(
+                    target, key, args, getattr(entry, "source", ""), context["workdir"]
+                )
+                if attempt.automatic:
+                    if (
+                        target.tests
+                        and attempt.automatic.kind == "exit"
+                        and plan is getattr(events, "_direct_run", None)
+                    ):
+                        # 准备命令不能占掉同一步真正的测试调用。
+                        attempt.serial = False
+                        attempt.auxiliary = True
+                    if attempt.automatic.kind == "write":
+                        context["verification"] = "verify_write"
+                    elif attempt.automatic.kind == "test":
+                        context["verification"] = "verify_tests"
                 return events, attempt
     except Exception as exc:
         logger.debug(f"[能力检索] 无法关联执行 {type(exc).__name__}")
@@ -384,10 +579,12 @@ def finish(ticket, result):
         if not _enabled(context, events) or (cancelled and cancelled()) or not context["tool_executor"].is_valid():
             return
         with _LOCK:
-            if events._capability_discovery is attempt.discovery:
+            run: Discovery = attempt.discovery
+            if run is getattr(events, "_capability_discovery", None) or run is getattr(events, "_direct_run", None):
                 rowid = attempt.finish(result, events, context.get("call_id"))
+                events._quality_latest = attempt.discovery
                 if rowid and attempt.key[0] in ("tool", "skill"):
                     history = vars(context["tool_executor"]).setdefault("_quality_refs", deque(maxlen=128))
-                    history.append((events.sid, rowid, attempt.discovery.trace))
+                    history.append((events.sid, rowid, run.trace))
     except Exception as exc:
         logger.debug(f"[能力检索] 跳过执行记录 {type(exc).__name__}")

@@ -819,6 +819,7 @@ class ToolExecutor:
                 "project": project,
                 "agent_name": self._current_agent_name(supplied_context, session_id),
                 "events": events,
+                "nested": supplied_context.get("_expected_entry") is not None,
                 "call_id": call_id,
                 "cancelled": supplied_context.get("_cancelled"),
             }
@@ -1105,7 +1106,7 @@ class ToolExecutor:
         if executor:
             from app.core.services import capability_learning
 
-            attempt = capability_learning.begin(tool_name, args)
+            attempt = capability_learning.begin(tool_name, args, entry=_reg)
             try:
                 result = executor()
                 # 工具自身失败与「执行后被 UI 关闭降级为失败」要分开：后者文件可能已写入
@@ -1371,10 +1372,6 @@ class ToolExecutor:
             ctx["is_cancelled"] = (hook_context or {}).get("_cancelled")
 
         events = (hook_context or {}).get("_session_events")
-        if plugin_name == "system-core" and getattr(reg, "name", "") == "write":
-            discovery = getattr(events, "_capability_discovery", None)
-            if discovery and (candidate := discovery.offered.get(("tool", "write"))):
-                ctx["verify_write"] = discovery.checks[candidate[0]] == ("written", None, None)
         if events and events.sid == session_id and plugin_name in events.state:
             ctx["turn_local"] = events.state[plugin_name][1]
         # 排队中的工具在获得共享资源后仍须检查本轮是否已取消。
@@ -1400,6 +1397,12 @@ class ToolExecutor:
             _t0 = time.monotonic()
             try:
                 if has_ctx:
+                    if plugin_name == "system-core" and events:
+                        from app.core.tools.execution_context import get_active_tool_context
+
+                        proof = get_active_tool_context().get("verification")
+                        if proof in ("verify_write", "verify_tests"):
+                            ctx[proof] = True
                     result = impl(tool_ctx=ctx, **args)
                 else:
                     result = impl(**args)

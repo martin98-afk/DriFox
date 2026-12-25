@@ -8,6 +8,7 @@ from loguru import logger
 from PyQt5.QtCore import QTimer, pyqtSignal
 from PyQt5.QtWidgets import QSizePolicy
 
+from app.core.services.capability_experience import records
 from app.core.services.capability_management import manual_override
 from app.plugins.contracts.plugin_display import plugin_display_name
 from app.utils.config import Settings
@@ -53,7 +54,7 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
             writers={"*": self.write_value},
             actions={"*": self.dispatch},
             detail_providers={"page": self.payload, "skills": self._skill_detail, "import": self._import_payload,
-                          "hook_form": self._hook_form},
+                          "hook_form": self._hook_form, "learning": records},
             file_providers={"skills": self._skill_file},
         )
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)

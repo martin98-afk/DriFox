@@ -10,7 +10,6 @@ import pytest
 
 from app.core.conversation.chat_session import ChatSession
 from app.core.services import capability_hint as hints
-from app.core.services import capability_quality as quality
 from app.plugins import sdk
 from app.plugins.session_events import TurnEvents
 from app.tools.tool_loading import project_tools
@@ -185,5 +184,5 @@ def test_worker_discovers_then_forwards_saved_connection_without_shell(lab, tmp_
     assert len(requests) == 3 and all(len(r) == 1 for r in requests)
     assert [m["content"] for m in session.messages if m["role"] == "tool"] == ["110", "已连接 110"]
     assert "capability-discovery" not in str(session.messages) and not lab.calls
-    status = quality.feedback(session, "turn")
-    assert status and status["ok"] and not status["complete"] and not status["rating"]
+    status = lab.latest_sample()
+    assert status["delivered"] and status["ok"] and not status["complete"] and "rating" not in status

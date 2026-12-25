@@ -151,13 +151,64 @@ registerPage('capabilities', function (row) {
         line.append(copy,box);main.append(line);
         if(!info.managerAvailable&&!info.managed)return;
         const ai=el('div','ca-loading ca-ai'),summary=el('div','ca-grow');
-        const detail=el('div','ca-note','新对话可管理工具、技能和提示钩子。按项目和角色在本地学习调用、验收和评价结果。右键相关回复可评价任务结果。脚本和网络钩子需你确认。');
+        const detail=el('div','ca-note','新对话可管理工具、技能和提示钩子。根据工具执行和自动验收结果，在本地优化后续选择。脚本和网络钩子需你确认。');
         summary.append(el('strong','','AI 接管'),detail);
         if(info.managed&&info.last)summary.append(el('div','ca-note','最近 · '+info.last));
         const delegate=makeSwitch({key:'ai_capability_management'},info.managed,'');
         delegate.removeAttribute('aria-labelledby');delegate.setAttribute('aria-label','AI 接管');
         delegate.title='开启后新对话会主动管理能力。关闭后停止学习和使用检索经验，保留已有设置。';
-        ai.append(summary,delegate);main.append(ai);
+        const history=el('div','ca-history');
+        history.hidden=true;
+        const show=button('学习记录',()=>{
+            history.hidden=!history.hidden;
+            show.textContent=history.hidden?'学习记录':'收起记录';
+            show.setAttribute('aria-expanded',String(!history.hidden));
+            if(!history.hidden)readHistory(history,{page:1});
+        });
+        show.setAttribute('aria-expanded','false');
+        summary.append(show);
+        ai.append(summary,delegate);main.append(ai,history);
+    }
+    function readHistory(host,request){
+        host.textContent='正在读取…';
+        bridge.detail('learning',JSON.stringify(request),raw=>{
+            if(!root.contains(host))return;
+            const result=read(raw),page=result.page||1;
+            host.textContent='';
+            const heading=el('div','ca-line');
+            heading.append(el('strong','','本机近 30 天'+(result.error?'':' · '+result.total+' 次调用')),
+                button('刷新',()=>readHistory(host,{page})));
+            host.append(heading);
+            if(result.error){host.append(el('div','ca-warning',result.error));return}
+            if(!result.rows.length){
+                host.append(el('div','ca-note','暂无记录。开启 AI 接管后，普通对话中的实际调用会在本机积累经验。'));
+                return;
+            }
+            host.append(el('div','ca-note','相同范围编号表示同一项目、工作目录和角色。排除会让后续推荐忽略同组调用和组合，可随时恢复。'));
+            for(const item of result.rows){
+                const row=el('div','ca-line ca-record'),copy=el('div','ca-grow');
+                row.dataset.excluded=String(item.excluded);
+                const meta=[item.time,'范围 '+item.scope,item.trace?'组 '+item.trace.slice(0,8):'',item.origin,item.criterion].filter(Boolean).join(' · ');
+                copy.append(el('div','ca-note',meta),el('strong','',item.name),
+                    el('span','',item.ok?' · 调用成功':' · 调用失败'));
+                if(item.chain.length)copy.append(el('div','ca-note','组合  '+item.chain.join(' → ')));
+                copy.append(el('div','ca-note',(item.excluded?'已排除 · ':'')+item.status));
+                row.append(copy);
+                if(item.trace){
+                    const toggle=button(item.excluded?'恢复':'排除此组',()=>readHistory(host,{
+                        page,trace:item.trace,exclude:!item.excluded
+                    }));
+                    toggle.title='同组编号 '+item.trace.slice(0,8);
+                    row.append(toggle);
+                }
+                host.append(row);
+            }
+            const pager=el('div','ca-line');
+            const prev=button('上一页',()=>readHistory(host,{page:page-1}));
+            const next=button('下一页',()=>readHistory(host,{page:page+1}));
+            prev.disabled=page<=1;next.disabled=!result.more;
+            pager.append(prev,el('span','ca-note','第 '+page+' 页'),next);host.append(pager);
+        });
     }
     function tokenText(info){
         if(Number.isFinite(info.tokens))return '~'+info.tokens.toLocaleString('en-US')+' tokens';

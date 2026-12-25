@@ -20,7 +20,7 @@ assistant 气泡布局末尾（任务看板之后、页脚之前）。与 ``Inli
 kind   预览      交互
 =====  ========  ====================================
 image  真缩略图  单击内置预览；左键拖拽导出；右键菜单
-video  占位封面  双击系统播放器；左键拖拽导出；右键菜单
+video  视频封面  单击播放；左键拖拽导出；右键菜单
 html   徽标+名   双击浏览器；左键拖拽导出；右键菜单
 text   徽标+名   双击系统程序；左键拖拽导出；右键菜单
 file   徽标+名   双击系统程序；左键拖拽导出；右键菜单
@@ -33,7 +33,7 @@ file   徽标+名   双击系统程序；左键拖拽导出；右键菜单
 
 每个成果可带 ``description``（说明它是干什么的）：展开行在文件名下固定
 显示说明，最多两行、末行省略；折叠态只显示大图缩略图，说明留在 tooltip。
-共用面板保留画廊，普通文件在下方单行显示，图片不再重复列入文件清单。
+共用面板保留画廊，普通文件在下方单行显示，图片和视频不再重复列入文件清单。
 
 数据入口按 ``path`` 合并（同路径原位更新、新路径追加），同轮多次推送不会
 互相覆盖；历史会话加载时由 ``render_batch_to_assistant_card`` 从 tool 消息的
@@ -41,11 +41,17 @@ file   徽标+名   双击系统程序；左键拖拽导出；右键菜单
 """
 
 import os
+import weakref
 from typing import Any, Dict, List, Optional
 
-from PyQt5.QtCore import QAbstractAnimation, QEvent, QEasingCurve, QMargins, QPropertyAnimation, QSize, Qt, QTimer, pyqtSignal
-from PyQt5.QtGui import QColor, QDesktopServices, QFontMetrics, QImageReader, QMouseEvent, QPainter, QPainterPath, QPen, QPixmap, QTextLayout
-from PyQt5.QtCore import QUrl
+from PyQt5.QtCore import (
+    QAbstractAnimation, QEvent, QEasingCurve, QMargins, QPointF, QPropertyAnimation, QRectF,
+    QSize, Qt, QThreadPool, QTimer, QUrl, pyqtSignal,
+)
+from PyQt5.QtGui import (
+    QColor, QDesktopServices, QFontMetrics, QImageReader, QMouseEvent, QMovie, QPainter,
+    QPainterPath, QPen, QPixmap, QTextLayout,
+)
 from PyQt5.QtWidgets import QFrame, QGridLayout, QHBoxLayout, QLabel, QMenu, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 
 from app.plugins.sdk import (
@@ -54,6 +60,7 @@ from app.plugins.sdk import (
     opaque_surface_color, parse_color, scale_font_size,
 )
 
+from .video_poster import video_poster
 
 # 单卡最多渲染条数：插件一次性推几百个文件时把卡片撑爆（上限外折叠进「还有 N 个」）
 MAX_VISIBLE_ITEMS = 20
@@ -101,7 +108,8 @@ _KIND_LABEL = {
 }
 
 _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg"}
-_VIDEO_EXTS = {".mp4", ".mov", ".webm", ".mkv", ".avi"}
+_VIDEO_EXTS = {".mp4", ".m4v", ".mov", ".webm", ".mkv", ".avi", ".ogv"}
+_GALLERY_KINDS = {"image", "video"}
 _HTML_EXTS = {".html", ".htm"}
 _TEXT_EXTS = {".md", ".txt", ".json", ".csv", ".log", ".py", ".js", ".ts", ".yaml", ".yml"}
 
@@ -252,36 +260,6 @@ def _rounded_cover(pix: QPixmap, w: int, h: int, radius: int, dpr: float = 1.0) 
     return out
 
 
-class _ThumbLabel(QLabel):
-    """视频占位封面：主题派生底色 + 播放三角 + 可选时长徽标（不做真实解码）"""
-
-    def __init__(self, duration_text: str = "", parent=None):
-        super().__init__(parent)
-        self._duration = duration_text
-        self.setFixedSize(_THUMB_W, _THUMB_H)
-
-    def paintEvent(self, event) -> None:  # noqa: N802 - Qt 命名
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        p.setPen(Qt.NoPen)
-        # 不新增硬编码色：用 TEXT_MUTED 半透明叠在父级卡片底上（review D1）
-        p.setBrush(QColor(_with_alpha(Colors.TEXT_MUTED, 46)))
-        radius = int(BorderRadius.SM.rstrip("px"))
-        p.drawRoundedRect(self.rect(), radius, radius)
-        # 播放三角
-        p.setBrush(QColor(Colors.TEXT_PRIMARY))
-        cx, cy, r = self.width() / 2, self.height() / 2, 7
-        from PyQt5.QtCore import QPointF
-
-        p.drawPolygon(QPointF(cx - r * 0.6, cy - r), QPointF(cx - r * 0.6, cy + r), QPointF(cx + r, cy))
-        if self._duration:
-            p.setPen(QColor(Colors.TEXT_SECONDARY))
-            f = self.font()
-            f.setPixelSize(scale_font_size(9))
-            p.setFont(f)
-            p.drawText(self.rect().adjusted(0, 0, -4, -3), Qt.AlignBottom | Qt.AlignRight, self._duration)
-
-
 class _KindBadge(QLabel):
     """非图片条目的类型徽标：语义色圆角色块 + 短标签"""
 
@@ -345,9 +323,123 @@ class _BorderedThumbLabel(QLabel):
         painter.setRenderHint(QPainter.Antialiasing)
         painter.setPen(QPen(self._border_color, 1))
         painter.setBrush(Qt.NoBrush)
-        painter.drawRoundedRect(
-            self.rect().adjusted(0, 0, -1, -1), self._radius, self._radius
+        painter.drawRoundedRect(self.rect().adjusted(0, 0, -1, -1), self._radius, self._radius)
+
+    def _draw_badge(self, painter, text):
+        if not text or self.width() < 64:
+            return
+        font = self.font()
+        font.setPixelSize(10)
+        painter.setFont(font)
+        width = painter.fontMetrics().horizontalAdvance(text) + 8
+        if width <= self.width() - 8:
+            rect = QRectF(self.width() - width - 4, self.height() - 19, width, 15)
+            painter.setRenderHint(QPainter.Antialiasing)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(0, 0, 0, 155))
+            painter.drawRoundedRect(rect, 4, 4)
+            painter.setPen(Qt.white)
+            painter.drawText(rect, Qt.AlignCenter, text)
+
+
+class _VideoThumb(_BorderedThumbLabel):
+    """后台只读一帧，封面回到界面线程后再创建 QPixmap。"""
+
+    poster_ready = pyqtSignal(bytes)
+
+    def __init__(self, parent, duration=""):
+        super().__init__(parent)
+        self._duration = duration
+        self.poster_ready.connect(self._set_poster, Qt.QueuedConnection)
+
+    def load_poster(self, path, cache, key):
+        self._cache = cache
+        self._key = key
+        ref = weakref.ref(self)
+
+        def read():
+            if ref() is None:
+                return
+            try:
+                data = video_poster(path)
+            except Exception:
+                # 可选的系统解码器出错时保留播放按钮，不让异常退出 Qt 工作线程。
+                return
+            if data and (label := ref()) is not None:
+                try:
+                    label.poster_ready.emit(data)
+                except RuntimeError:
+                    pass  # 已切换会话或重排画廊
+
+        QThreadPool.globalInstance().start(read)
+
+    def _set_poster(self, data):
+        pix = QPixmap()
+        if pix.loadFromData(data):
+            cover = _rounded_cover(pix, self.width(), self.height(), self._radius, self.devicePixelRatioF())
+            self._cache[self._key] = cover
+            self.setPixmap(cover)
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(Qt.NoPen)
+        center = QPointF(self.width() / 2, self.height() / 2)
+        r = min(13.0, self.width() * 0.28)
+        p.setBrush(QColor(0, 0, 0, 148))
+        p.drawEllipse(center, r, r)
+        p.setBrush(Qt.white)
+        p.drawPolygon(
+            center + QPointF(-0.25 * r, -0.44 * r), center + QPointF(-0.25 * r, 0.44 * r), center + QPointF(0.48 * r, 0)
         )
+        self._draw_badge(p, self._duration)
+
+
+class _GifThumb(_BorderedThumbLabel):
+    """仅悬停的动图解码后续帧，离开或切页时释放解码器。"""
+
+    def __init__(self, parent, path):
+        super().__init__(parent)
+        self._path = path
+        self._movie = None
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self._movie is None:
+            painter = QPainter(self)
+            self._draw_badge(painter, "GIF")
+
+    def enterEvent(self, event):
+        super().enterEvent(event)
+        if self._movie is not None or not Animations.motion_enabled():
+            return
+        movie = self._movie = QMovie(self._path, parent=self)
+        size = QImageReader(self._path).size()
+        if size.isValid():
+            movie.setScaledSize(size.scaled(self.size() * self.devicePixelRatioF(), Qt.KeepAspectRatioByExpanding))
+        movie.frameChanged.connect(self._show_frame)
+        movie.start()
+
+    def _show_frame(self):
+        if self._movie is not None:
+            pix = self._movie.currentPixmap()
+            if not pix.isNull():
+                self.setPixmap(_rounded_cover(pix, self.width(), self.height(), self._radius, self.devicePixelRatioF()))
+
+    def _stop(self):
+        if self._movie is not None:
+            self._movie.stop()
+            self._movie.deleteLater()
+            self._movie = None
+
+    def leaveEvent(self, event):
+        self._stop()
+        super().leaveEvent(event)
+
+    def hideEvent(self, event):
+        self._stop()
+        super().hideEvent(event)
 
 
 class _ClampedTextLabel(QWidget):
@@ -586,8 +678,8 @@ class InlineArtifactPanel(QWidget):
     def inline_tab(self):
         if self._items:
             count = len(self._items)
-            has_images = any(item["kind"] == "image" for item in self._items)
-            return dict(title="成果", icon="upload-file", count=str(count), summary=f"{count} 项成果", open=has_images)
+            has_media = any(item["kind"] in _GALLERY_KINDS for item in self._items)
+            return dict(title="成果", icon="upload-file", count=str(count), summary=f"{count} 项成果", open=has_media)
 
     def set_tabbed(self, tabbed):
         """共用标题后直接展示清单，排序入口移到文件右键菜单。"""
@@ -798,11 +890,11 @@ class InlineArtifactPanel(QWidget):
     def _strip_needs_rebuild(self) -> bool:
         if not (self._collapsed or self._tabbed):
             return False
-        images = sum(1 for it in self._items if it["kind"] == "image")
-        if not images:
+        count = sum(1 for it in self._items if it["kind"] in _GALLERY_KINDS)
+        if not count:
             return False
         return (
-            self._collapsed_slot_count(images) != self._strip_slot_count
+            self._collapsed_slot_count(count) != self._strip_slot_count
             or self._strip_block_side() != self._strip_side
         )
 
@@ -953,7 +1045,7 @@ class InlineArtifactPanel(QWidget):
         self._clear_items()
         display_items = self._display_items()
         if self._tabbed:
-            display_items = [item for item in display_items if item["kind"] != "image"]
+            display_items = [item for item in display_items if item["kind"] not in _GALLERY_KINDS]
             self._list_wrap.setVisible(bool(display_items))
         visible = display_items if self._show_all else display_items[:MAX_VISIBLE_ITEMS]
         cols = self._effective_list_cols(len(visible))
@@ -1058,11 +1150,18 @@ class InlineArtifactPanel(QWidget):
             return 1.0
 
     def _build_strip_thumb(self, item: Dict[str, Any]) -> QLabel:
-        """单个画廊块：大缩略图方格、cover 圆角裁切；说明只放 tooltip"""
+        """图片、动图和视频共享画廊尺寸、拖拽和右键菜单。"""
         path = item["path"]
         side = self._strip_block_side()
         desc = str(item.get("description") or "").strip()
-        thumb = _BorderedThumbLabel(self._thumb_strip)
+        kind = item["kind"]
+        if kind == "video":
+            duration = (item.get("meta") or {}).get("duration")
+            thumb = _VideoThumb(self._thumb_strip, f"{duration}s" if duration else "")
+        elif path.lower().endswith(".gif"):
+            thumb = _GifThumb(self._thumb_strip, path)
+        else:
+            thumb = _BorderedThumbLabel(self._thumb_strip)
         thumb.setObjectName("artifactThumbnail")
         thumb.setFixedSize(side, side)
         thumb.setAlignment(Qt.AlignCenter)
@@ -1070,18 +1169,20 @@ class InlineArtifactPanel(QWidget):
         tip = item["name"]
         if desc:
             tip += f"\n{desc}"
-        tip += f"\n{_KIND_LABEL.get('image', '图像')} · 单击预览，左键拖拽可引用到其他应用"
+        action = "单击播放" if kind == "video" else "单击预览"
+        tip += f"\n{_KIND_LABEL[kind]} · {action}，左键拖拽可引用到其他应用"
         thumb.setToolTip(tip)
         strip_radius = int(BorderRadius.MD.rstrip("px"))
         pix = self._thumb_pixmaps.get(_thumb_key(path, side, side, self._dpr(), strip_radius))
         if pix is not None and not pix.isNull():
             thumb.setPixmap(pix)
         else:
-            thumb.setText("…")
+            if kind != "video":
+                thumb.setText("…")
             self._pending_strip_thumbs.append((thumb, path, side, side))
         thumb.setAccessibleName(item["name"])
-        thumb.mousePressEvent = lambda ev: self._on_row_press(ev, path, "image", thumb)
-        thumb.mouseReleaseEvent = lambda ev: self._on_row_release(ev, path, "image", thumb)
+        thumb.mousePressEvent = lambda ev: self._on_row_press(ev, path, kind, thumb)
+        thumb.mouseReleaseEvent = lambda ev: self._on_row_release(ev, path, kind, thumb)
         thumb.mouseMoveEvent = lambda ev: self._on_row_move(ev, path, thumb)
         return thumb
 
@@ -1099,29 +1200,30 @@ class InlineArtifactPanel(QWidget):
     def _rebuild_thumb_strip(self) -> None:
         """独立面板折叠时保留一排大图，共用面板可原地展开多排。"""
         self._clear_strip()
-        images = [it for it in self._display_items() if it["kind"] == "image"]
-        if not images:
+        media = [it for it in self._display_items() if it["kind"] in _GALLERY_KINDS]
+        if not media:
             self._gallery_expanded = False
             self._thumb_strip.hide()
             self._strip_slot_count = 0
             return
-        slots = self._collapsed_slot_count(len(images))
+        slots = self._collapsed_slot_count(len(media))
         self._strip_slot_count = slots
         self._strip_side = side = self._strip_block_side()
         columns = max(1, slots)
-        overflow = len(images) > slots
-        visible = max(0, slots - 1) if overflow and not self._gallery_expanded else len(images)
-        for index, item in enumerate(images[:visible]):
+        overflow = len(media) > slots
+        visible = max(0, slots - 1) if overflow and not self._gallery_expanded else len(media)
+        for index, item in enumerate(media[:visible]):
             thumb = self._build_strip_thumb(item)
             self._strip_layout.addWidget(thumb, index // columns, index % columns, Qt.AlignVCenter)
         if overflow:
-            rest = len(images) - visible
+            rest = len(media) - visible
             more = QLabel(f"+{rest}" if rest else "收起", self._thumb_strip)
             more.setObjectName("artifactOverflow")
             more.setFixedSize(side, side)
             more.setAlignment(Qt.AlignCenter)
             more.setCursor(Qt.PointingHandCursor)
-            more.setToolTip(f"还有 {rest} 张图片，点击展开全部" if rest else "收起图片")
+            unit = "项媒体" if any(it["kind"] == "video" for it in media) else "张图片"
+            more.setToolTip(f"还有 {rest} {unit}，点击展开全部" if rest else "收起")
             more.mousePressEvent = self._toggle_gallery
             self._strip_layout.addWidget(more, visible // columns, visible % columns, Qt.AlignVCenter)
         rows = (self._strip_layout.count() + columns - 1) // columns
@@ -1176,8 +1278,11 @@ class InlineArtifactPanel(QWidget):
             meta = item.get("meta") or {}
             if meta.get("duration"):
                 duration = f"{meta['duration']}s"
-            thumb = _ThumbLabel("" if self._tabbed else duration, row)
+            thumb = _VideoThumb(row, duration)
+            thumb.setObjectName("artifactRowThumb")
             thumb.setFixedSize(side, side)
+            thumb.setAlignment(Qt.AlignCenter)
+            self._pending_thumbs.append((thumb, path, side, side))
         elif self._tabbed:
             thumb = QLabel(row)
             thumb.setObjectName("artifactFileIcon")
@@ -1258,7 +1363,8 @@ class InlineArtifactPanel(QWidget):
         row.setToolTip(tip)
         row.setCursor(Qt.PointingHandCursor)
 
-        row.mouseDoubleClickEvent = lambda ev, p=path, k=kind: self._on_row_activate(p, k)
+        if kind not in _GALLERY_KINDS:
+            row.mouseDoubleClickEvent = lambda ev, p=path, k=kind: self._on_row_activate(p, k)
         row.mousePressEvent = lambda ev, p=path, k=kind, r=row: self._on_row_press(ev, p, k, r)
         row.mouseReleaseEvent = lambda ev, p=path, k=kind, r=row: self._on_row_release(ev, p, k, r)
         row.mouseMoveEvent = lambda ev, p=path, r=row: self._on_row_move(ev, p, r)
@@ -1322,8 +1428,8 @@ class InlineArtifactPanel(QWidget):
         started = self._drag_started
         self._drag_press_pos = None
         self._drag_started = False
-        if ev.button() == Qt.LeftButton and not started and kind == "image":
-            self.previewImageRequested.emit(path)
+        if ev.button() == Qt.LeftButton and not started and kind in _GALLERY_KINDS:
+            self._on_row_activate(path, kind)
 
     def _on_row_move(self, ev: QMouseEvent, path: str, row: QWidget) -> None:
         """左键按住移动超阈值 → 起拖（mime urls，可拖到资源管理器/聊天窗口）"""
@@ -1375,12 +1481,12 @@ class InlineArtifactPanel(QWidget):
         return drag
 
     def _on_row_activate(self, path: str, kind: str) -> None:
-        """双击：图片走内置预览，其余走能力池 file.open（接管优先，降级系统程序）
+        """静态图片走内置预览，动图与视频交给支持播放的 file.open。
 
         与消息卡片里点工具参数文件走同一条链路：装了 file-tree 这类接管方时，
         代码 / md / 图片直接开在应用内预览页，不跳出应用。
         """
-        if kind == "image":
+        if kind == "image" and not path.lower().endswith(".gif"):
             self.previewImageRequested.emit(path)
             return
         self._open_with_opener_chain(path)
@@ -1432,9 +1538,9 @@ class InlineArtifactPanel(QWidget):
                 margin: 4px 8px;
             }}
         """)
-        if kind == "image":
+        if kind == "image" and not path.lower().endswith(".gif"):
             act_preview = menu.addAction("预览")
-            act_preview.triggered.connect(lambda: self.previewImageRequested.emit(path))
+            act_preview.triggered.connect(lambda: self._on_row_activate(path, kind))
             menu.addSeparator()
         act_open = menu.addAction("打开文件")
         act_open.triggered.connect(lambda: self._open_with_opener_chain(path))
@@ -1526,11 +1632,15 @@ class InlineArtifactPanel(QWidget):
             (BorderRadius.MD if isinstance(label, _BorderedThumbLabel) else BorderRadius.SM).rstrip("px")
         )
         try:
-            pix = self._thumb_pixmaps.get(_thumb_key(path, w, h, dpr, radius))
+            key = _thumb_key(path, w, h, dpr, radius)
+            pix = self._thumb_pixmaps.get(key)
+            if pix is None and isinstance(label, _VideoThumb):
+                label.load_poster(path, self._thumb_pixmaps, key)
+                return
             if pix is None:
                 pix = self._load_thumb(path, w, h, radius)
                 if pix is not None and not pix.isNull():
-                    self._thumb_pixmaps[_thumb_key(path, w, h, dpr, radius)] = pix
+                    self._thumb_pixmaps[key] = pix
             if not label.isVisible():
                 return
             if pix is not None and not pix.isNull():
@@ -1551,13 +1661,17 @@ class InlineArtifactPanel(QWidget):
     ) -> Optional[QPixmap]:
         """按缩略尺寸解码并做 cover + 圆角（方向 C 固定方格）
 
-        不再调用 QImageReader.size() 读元数据：方向 C 块尺寸恒为方格，
-        直接解码后按目标物理尺寸（乘 DPR）KeepAspectRatioByExpanding 缩放，
-        再由 ``_rounded_cover`` 居中裁切。代价是单张大图全量解码的瞬时峰值，
-        由既有分帧队列（每拍一张）兜住，不阻塞 UI。
+        SVG 直接按物理像素渲染，避免小图标先变成低分辨率位图再被放大。
         """
         dpr = self._dpr()
-        source = QPixmap(path)
+        if path.lower().endswith(".svg"):
+            reader = QImageReader(path)
+            size = reader.size()
+            if size.isValid():
+                reader.setScaledSize(size.scaled(round(w * dpr), round(h * dpr), Qt.KeepAspectRatioByExpanding))
+            source = QPixmap.fromImage(reader.read())
+        else:
+            source = QPixmap(path)
         if source.isNull():
             return None
         if radius is None:

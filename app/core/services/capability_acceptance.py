@@ -1,0 +1,164 @@
+"""从用户明确要求和已执行工具的契约生成宿主验收条件，不调用模型、不执行命令。"""
+
+from __future__ import annotations
+
+import os
+import re
+from dataclasses import dataclass
+
+from app.tools.capability_index import CapabilityIndex
+from app.tools.capability_semantics import coding_intent
+
+_TEST_COMMAND = re.compile(
+    r"^\s*(?:(?:uv|poetry)\s+run\s+)?(?:[^\s;&|]*[/\\])?"
+    r"(?:(?:python[\d.]*|py)(?:\.exe)?\s+-m\s+)?(?:pytest|py\.test|unittest)(?:\.exe)?(?:\s|$)",
+    re.I,
+)
+_TEST_TASK = re.compile(r"测试|单测|回归|用例|\b(?:pytest|unittest|tests?|vitest|jest)\b", re.I)
+_PATH = re.compile(r"(?<![\w./-])([./\w-]+\.[a-zA-Z0-9]{1,10})(?![a-zA-Z0-9_-])", re.ASCII)
+_ANSWER = re.compile(
+    r"(?:返回|给出|输出|报告|告诉我|return|report)\s*(?:JSON\s*)?(?:字段\s*)?[\x60\"“]?"
+    r"(total|count|amount|price|version|status|score|size|duration|percent)\b",
+    re.I | re.ASCII,
+)
+_LITERAL = re.compile(r"(内容(?:必须)?(?:为|是|包含)|写入内容|must contain)\s*[“\"]([^\"”\n]{1,120})[”\"]", re.I)
+
+
+@dataclass(frozen=True)
+class Goal:
+    intent: str = ""
+    path: str = ""
+    literal: str = ""
+    answer: str = ""
+    tests: bool = False
+    exact: bool = False
+
+
+def task_steps(text):
+    """拆分操作，保留文件内容中的标点和紧跟目标的内容约束。"""
+    if len(text) > 512 or "\x60\x60\x60" in text:
+        return [text[:513]]
+    literals = []
+
+    def hold(match):
+        literals.append(match[0])
+        return f"\x00{len(literals) - 1}\x00"
+
+    if "\x00" in text:
+        return []
+    masked = _LITERAL.sub(hold, text)
+    masked = re.sub(r"[，,]\s*(?=\x00)", " ", masked)
+    parts = CapabilityIndex.intents([masked])
+    if len(parts) > 8:
+        return [text]
+    return [re.sub(r"\x00(\d+)\x00", lambda m: literals[int(m[1])], part) for part in parts]
+
+
+def goal(text):
+    """只从短用户请求提取封闭的条件，不能让工具输出或模型参数自行声明达标。"""
+    if len(text) > 512 or re.search(r"\x60{3}|不要|禁止|无需|不用|\b(?:avoid|without|don't|do not)\b", text, re.I):
+        return Goal()
+    intent = coding_intent(text)
+    paths = _PATH.findall(_LITERAL.sub("", text))
+    literal = _LITERAL.search(text)
+    field = _ANSWER.search(text)
+    return Goal(
+        intent,
+        os.path.normpath(paths[0]) if len(paths) == 1 else "",
+        literal[2] if literal and intent == "file_create" else "",
+        field[1] if field else "",
+        intent == "command" and bool(_TEST_TASK.search(text)),
+        bool(literal and literal[1].endswith(("为", "是"))),
+    )
+
+
+@dataclass(frozen=True)
+class Condition:
+    kind: str
+    expected: str = ""
+    targeted: bool = False
+
+    def evaluate(self, result, answers):
+        from app.core.services.capability_quality import evaluate
+
+        data = result.data if isinstance(getattr(result, "data", None), dict) else {}
+        if self.kind == "test":
+            summary = data.get("test_summary")
+            if summary == "failed":
+                return "tests_failed"
+            if summary == "empty":
+                return "tests_empty"
+        if not result or not result.success:
+            return "error"
+        if self.kind == "answer":
+            return evaluate(("answer", "/" + self.expected, None), ("tool", ""), result, answers)
+        if self.kind == "test":
+            if type(data.get("exit_code")) is not int or data["exit_code"] != 0:
+                return "mismatch"
+            if data.get("test_summary") != "passed":
+                return "no_evidence"
+        elif self.kind == "exit":
+            if type(data.get("exit_code")) is not int:
+                return "no_evidence"
+            if data["exit_code"] != 0:
+                return "mismatch"
+        elif self.kind == "write":
+            if data.get("write_verified") is False:
+                return "write_mismatch"
+            if data.get("write_verified") is not True:
+                return "no_evidence"
+            if self.expected:
+                return self.expected
+        elif self.kind == "image":
+            if not getattr(result, "image_data", None):
+                return "no_image"
+        elif self.kind == "read":
+            if not data.get("text") and not getattr(result, "image_data", None):
+                return "unchecked"
+        elif self.kind == "script":
+            if data.get("child_failures") or data.get("result_budget_exhausted"):
+                return "partial"
+            return "unchecked"
+        elif self.kind == "page":
+            return "partial" if data.get("truncated") else "unchecked"
+        # 达成操作契约比返回 success 更强，但未覆盖用户目标时不能宣称已完成。
+        return "verified" if self.targeted else "observed"
+
+
+def infer(target, key, args, source, workdir):
+    if key[0] not in ("tool", "mcp"):
+        return None
+    name = key[1]
+    if source == "plugin:system-core":
+        if name == "bash":
+            command = str(args.get("command") or "")
+            if _TEST_COMMAND.search(command):
+                simple = len(command) <= 2048 and not re.search(r"[;&|\x60$<>\r\n]", command)
+                scope_matches = not target.path or target.path in command.split()
+                return Condition("test", targeted=target.tests and simple and scope_matches)
+            return Condition("exit")
+        if name in ("write", "edit", "multi_edit", "read"):
+            path = os.path.normpath(str(args.get("path") or ""))
+            matched = bool(
+                target.path
+                and os.path.normcase(os.path.abspath(os.path.join(workdir, target.path)))
+                == os.path.normcase(os.path.abspath(os.path.join(workdir, path)))
+            )
+            if name == "read":
+                image = path.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"))
+                return Condition("image" if image else "read")
+            if name == "write" and target.literal:
+                if not matched:
+                    return Condition("write", "wrong_target" if target.path else "")
+                content = str(args.get("content") or "")
+                if (target.exact and target.literal != content) or target.literal not in content:
+                    return Condition("write", "mismatch")
+                return Condition("write", targeted=True)
+            return Condition("write")
+        if name in ("grep", "glob", "list"):
+            return Condition("page")
+    if name == "programmatic" and source == "plugin:system-ptc":
+        return Condition("script")
+    if target.answer:
+        return Condition("answer", target.answer)
+    return None

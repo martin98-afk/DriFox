@@ -450,6 +450,22 @@ def _write(path: Path, expected: bytes | None, data: bytes):
         tmp.unlink(missing_ok=True)
 
 
+def verify_payload(ctx, path, payload):
+    """核对最终编码的字节。按块回读，校验失败不触发重复写入。"""
+    if not ctx.get("verify_write"):
+        return
+    try:
+        view = memoryview(payload)
+        block = 64 * 1024
+        with path.open("rb") as saved:
+            matches = all(saved.read(block) == view[i:i + block] for i in range(0, len(view), block))
+            ctx["write_verified"] = matches and not saved.read(1)
+    except FileNotFoundError:
+        ctx["write_verified"] = False
+    except OSError:
+        ctx["write_verified"] = None
+
+
 def _decode_write(text: str, baseline: bytes | None):
     bom = codecs.BOM_UTF8 if baseline and baseline.startswith(codecs.BOM_UTF8) else b""
     if baseline:
@@ -513,6 +529,7 @@ def execute(ctx: dict, path: Path, operations: list[tuple[str | None, dict]], *,
             data = (codecs.BOM_UTF8 if expected and expected.startswith(codecs.BOM_UTF8) else b'') + result.encode('utf-8')
             visible, windows = _next_scope(spans, parts, result)
             _write(path, expected, data)
+            verify_payload(ctx, path, data)
         except (ValueError, OSError, UnicodeDecodeError) as exc:
             token = store.save(owner, path, operations)
             detail = [(0, str(exc))]

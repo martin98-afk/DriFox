@@ -78,7 +78,7 @@ def test_group_keeps_item_preferences(qapp, tmp_path, tab, folder):
         panel.deleteLater()
 
 
-def test_close_and_reload(qtbot, monkeypatch):
+def test_close_and_reload(qtbot, monkeypatch, tmp_path):
     from PyQt5.QtCore import QObject, pyqtSignal
 
     class Host(QObject):
@@ -90,6 +90,13 @@ def test_close_and_reload(qtbot, monkeypatch):
     with patch("app.core.services.plugin_host_service.PluginHostService.get_instance", return_value=host):
         panel = page.CapabilityPage()
     qtbot.addWidget(panel)
+    from app.core.services import capability_learning
+    from app.widgets.cards.settings.web_settings_page import SettingsPageBridge
+
+    monkeypatch.setattr(capability_learning, "get_app_data_dir", lambda: tmp_path)
+    bridge = SettingsPageBridge(panel)
+    assert '"total": 0' in bridge.detail("learning", "{}")
+    assert not capability_learning._db_path().exists()
     with qtbot.waitSignal(panel.closed, timeout=500):
         panel.run_action("capability:close")
     notify = MagicMock()

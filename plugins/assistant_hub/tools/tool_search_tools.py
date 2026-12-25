@@ -313,7 +313,7 @@ def _discover_result(matches, more, page, steps, advice=None):
     visible = {(step, kind, schema["function"]["name"]) for step, kind, schema in matches}
     reuse = recipe and all((1 if len(steps) == 1 else i, *key) in visible for i, key in enumerate(recipe, 1))
     if reuse and advice:
-        evidence = {"accepted": "曾获用户采纳", "verified": "曾通过各步验收", "execution": "仅调用成功，未确认交付质量"}
+        evidence = {"verified": "曾通过各步验收", "execution": "仅调用成功，未确认交付质量"}
         lines.append(f"★ 过往组合{evidence[advice.grade]}。本次仍须核验。")
     if advice and advice.reflection and page == 1:
         lines.append(advice.reflection)
@@ -746,7 +746,7 @@ _SCHEMA = {
                 "checks": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": '仅 discover 接管时可选。逐步填 contains:文本、json:/status="ready"、answer:/total（回复含原值）、bash 用 exit_zero 或 write 用 written，空串跳过。',
+                    "description": '自动核验，接管时 discover 可补充 contains:文本、json:/status="ready"、answer:/total（回复含原值）、bash 用 exit_zero 或 write 用 written，空串跳过。',
                 },
                 "tool_names": {
                     "type": "array",

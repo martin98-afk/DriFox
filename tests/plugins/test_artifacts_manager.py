@@ -1167,3 +1167,77 @@ def test_joined_gallery_overflow_does_not_toggle_file_list(panel, qtbot):
     panel.resize(800, 500)
     qtbot.waitUntil(lambda: len(_strip_parts(panel)[0]) == 7)
     assert not _strip_parts(panel)[1]
+
+
+def test_joined_media_gallery_routes_preview_and_plays_gif_on_hover(panel, qtbot, tmp_path, monkeypatch):
+    from PyQt5.QtCore import QEvent, Qt
+    from PyQt5.QtWidgets import QApplication
+
+    # 两帧 1×1 GIF。用本地数据验证动画，不依赖外部解码器。
+    gif = tmp_path / "demo.GIF"
+    gif.write_bytes(
+        bytes.fromhex(
+            "47494638396101000100800000000000ffffff"
+            "21f90400050000002c0000000001000100000202440100"
+            "21f90400050000002c00000000010001000002024c01003b"
+        )
+    )
+    svg = tmp_path / "icon.svg"
+    svg.write_bytes(b'<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12"><circle r="8"/></svg>')
+    opened = []
+    monkeypatch.setattr(panel, "_open_with_opener_chain", opened.append)
+    monkeypatch.setattr(_panel_mod.Animations, "motion_enabled", lambda: True)
+    panel.resize(620, 250)
+    panel.set_tabbed(True)
+    panel.restore_items([{"path": str(path)} for path in (gif, svg, tmp_path / "movie.mp4", tmp_path / "file.txt")])
+    thumbs, more = _strip_parts(panel)
+    assert len(thumbs) == 3 and not more and panel._list_layout.count() == 1
+    motion, vector, video = thumbs
+    qtbot.waitUntil(lambda: motion.pixmap() is not None and vector.pixmap() is not None)
+    QApplication.sendEvent(motion, QEvent(QEvent.Enter))
+    qtbot.waitUntil(lambda: motion._movie.currentFrameNumber() == 1)
+    QApplication.sendEvent(motion, QEvent(QEvent.Leave))
+    assert motion._movie is None
+    QApplication.sendEvent(motion, QEvent(QEvent.Enter))
+    panel.hide()
+    assert motion._movie is None
+    panel.show()
+    monkeypatch.setattr(_panel_mod.Animations, "motion_enabled", lambda: False)
+    QApplication.sendEvent(motion, QEvent(QEvent.Enter))
+    assert motion._movie is None
+    with qtbot.waitSignal(panel.previewImageRequested) as signal:
+        qtbot.mouseClick(vector, Qt.LeftButton)
+    assert signal.args == [str(svg)]
+    qtbot.mouseClick(motion, Qt.LeftButton)
+    qtbot.mouseClick(video, Qt.LeftButton)
+    assert opened == [str(gif), str(tmp_path / "movie.mp4")]
+
+
+def test_video_poster_is_loaded_off_gui_thread_and_cached(panel, qtbot, monkeypatch):
+    from threading import get_ident
+
+    from PyQt5.QtCore import QBuffer, QIODevice, Qt
+    from PyQt5.QtGui import QImage
+
+    buf = QBuffer()
+    buf.open(QIODevice.WriteOnly)
+    image = QImage(32, 24, QImage.Format_RGB32)
+    image.fill(Qt.blue)
+    assert image.save(buf, "PNG")
+    png = bytes(buf.data())
+    calls = []
+
+    def poster(path):
+        calls.append(get_ident())
+        return png
+
+    monkeypatch.setattr(_panel_mod, "video_poster", poster)
+    panel.resize(620, 250)
+    panel.update_items([{"path": "/tmp/test.webm"}])
+    thumb = _strip_parts(panel)[0][0]
+    qtbot.waitUntil(lambda: thumb.pixmap() is not None)
+    assert len(calls) == 1 and calls[0] != get_ident()
+    assert thumb.width() == thumb.height() == 84
+    panel.set_tabbed(True)
+    assert panel.inline_tab()["open"] and panel._list_wrap.isHidden()
+    assert _strip_parts(panel)[0][0].pixmap() is not None

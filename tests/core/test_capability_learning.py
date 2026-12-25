@@ -1,6 +1,8 @@
 """检索与执行串联，所有观测来自隔离数据目录和真实执行器。"""
 
+import json
 import sqlite3
+from contextlib import closing
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -61,6 +63,11 @@ def lab(tmp_path, monkeypatch):
         assert result.success, result.error
         return result.content
 
+    def latest_sample():
+        with closing(sqlite3.connect(state.path)) as db:
+            return json.loads(db.execute("SELECT sample FROM observations ORDER BY id DESC LIMIT 1").fetchone()[0])
+
+    state.latest_sample = latest_sample
     state.add = add
     state.turn = turn
     state.call = call

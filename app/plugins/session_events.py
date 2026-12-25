@@ -84,10 +84,14 @@ class TurnEvents:
             from app.core.services.capability_hint import discard
 
             discard(self)
-        if not self.state or self.closed:
+        if self.closed:
             return ""
         if event in ("finish", "abort"):
             self.closed = True
+            self._direct_task = self._direct_run = self._capability_discovery = None
+            self._quality_latest = self._quality_pending = None
+        if not self.state:
+            return ""
         if event == "usage":
             self.sequence += 1
             data.setdefault("sequence", self.sequence)
@@ -109,6 +113,14 @@ class TurnEvents:
     def before_request(self, worker, messages):
         if not self.steering and (reason := self.emit("before_request")):
             return reason
+        prior = ""
+        if getattr(worker, "tools", None):
+            try:
+                from app.core.services.capability_learning import bind_task
+
+                prior = bind_task(self, worker)
+            except Exception as exc:
+                log.debug("跳过当轮直调学习 %s", type(exc).__name__)
         if not self.steering and not getattr(self, "_hint_sent", False) and getattr(worker, "tools", None):
             try:
                 from app.core.services.capability_hint import suggest
@@ -119,6 +131,8 @@ class TurnEvents:
             except Exception as exc:
                 self._hint_sent = True
                 log.debug("跳过当轮工具提示 %s", type(exc).__name__)
+        if prior and not self.steering and not getattr(self, "_quality_pending", None):
+            self.steering.extend(context_messages("capability-quality", prior))
         if getattr(self, "_quality_pending", None):
             from app.core.services.capability_quality import take_correction
 

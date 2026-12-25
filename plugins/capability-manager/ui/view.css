@@ -38,6 +38,12 @@ html,body,#root,#root>.section,#root>.section>.section-body,.caps{height:100%;mi
 .ca-loading .switch{flex-shrink:0}
 .ca-loading:has(+.ca-ai){margin-bottom:0;border-radius:9px 9px 0 0}
 .ca-ai{border-top:1px solid var(--border);border-radius:0 0 9px 9px}
+.ca-ai .ca-btn{margin-top:7px}
+.ca-history{padding:9px 12px 14px}
+.ca-history>.ca-line{padding:8px 0}
+.ca-record{border-bottom:1px solid var(--border)}
+.ca-record[data-excluded=true] .ca-grow{color:var(--text-secondary)}
+.ca-record .ca-btn{flex-shrink:0}
 .ca-note{font-weight:400;font-size:.857em;color:var(--text-secondary);overflow-wrap:anywhere}
 .ca-narrow-only{display:none}
 .ca-filter,.ca-choices{display:flex;align-items:center;flex-wrap:wrap;gap:5px}

@@ -1,4 +1,4 @@
-"""只使用本次工具结果核验预先声明的条件。用户评价仅从消息卡片进入。"""
+"""根据实际执行结果、预设条件和最终回复自动核验交付。"""
 
 from __future__ import annotations
 
@@ -14,16 +14,20 @@ from app.core.conversation.message_content import user_turn_id
 from app.core.services import capability_learning as learning
 from app.utils.config import Settings
 
-RATINGS = {"accepted": "已达目标，采纳", "incorrect": "结果有误", "missing": "缺少交付", "unsuitable": "方案不合适"}
 REASONS = {
-    "incorrect": "用户指出结果有误，换用其他来源或方法，独立核对关键结果。",
-    "missing": "用户指出交付不全，先确认遗漏项，补齐后逐项核对。",
-    "unsuitable": "用户不采纳此前方案，尝试不同能力或组合，并核对当前要求。",
+    "tests_failed": "测试摘要仍有失败。定位失败用例，修正后重跑，检查是否掩盖了非零退出码。",
+    "tests_empty": "没有实际运行测试。检查用例路径、筛选条件和测试发现配置。",
+    "write_mismatch": "写入后回读与预期不一致。先重新读取目标，核对并发修改及差异。",
+    "wrong_target": "写入路径与目标不符。先核对目标路径和已产生的更改。",
+    "no_image": "未取到图像数据。核对路径、文件格式和真实内容。",
+    "partial": "存在失败子调用或结果被截断。检查缺项，只补查缺失部分。",
     "omitted": "上次已取得所需字段，但回复中未找到原值。交付前对照工具结果核实关键值，避免遗漏或抄错。",
     "mismatch": "上次调用成功但验收未通过，检查输入及缺项，换候选后重新核验。",
     "no_evidence": "上次缺少可核验的输出，优先使用能提供直接证据的候选。",
     "error": "上次调用失败，核对输入或换用其他候选。",
 }
+
+FAILURES = frozenset(REASONS) - {"error", "omitted"}
 
 
 def parse_checks(checks, size):
@@ -116,22 +120,26 @@ def evaluate(check, key, result, answers):
 
 
 def negative(event):
-    rating = event.get("rating")
-    if rating in REASONS:
-        return rating
     if event.get("answer") == "omitted":
         return "omitted"
-    if event.get("check") in ("mismatch", "no_evidence"):
+    if event.get("check") in FAILURES:
         return event["check"]
     return "" if event["ok"] else "error"
 
 
+def operation_recovered(event, observations):
+    """相同路径的新操作证据可消除旧操作错误，不能消除任务目标或交付不符。"""
+    if event.get("check") == "observed" and event.get("criterion"):
+        observations.add(event["criterion"])
+    return {"write_mismatch": "write", "tests_failed": "test", "tests_empty": "test", "no_image": "image"}.get(
+        negative(event)
+    ) in observations
+
+
 def evidence(event):
-    """调用、条件达标、用户评价是不同证据。用户采纳不抹去失败的检查。"""
+    """仅采信执行和验收证据，忽略旧版本保存的评分。"""
     if negative(event):
         return "negative"
-    if event.get("rating") == "accepted":
-        return "accepted"
     if event.get("delivered") and event.get("complete"):
         return "verified"
     return "execution"
@@ -139,10 +147,6 @@ def evidence(event):
 
 def _enabled():
     return Settings.get_instance().ai_capability_management.value is True
-
-
-def _target(sid, turn):
-    return learning._digest(("reply", sid, turn))
 
 
 def _link(messages, turn, call_hash):
@@ -164,13 +168,15 @@ def _link(messages, turn, call_hash):
 
 def deliver(events, messages, response):
     """仅在正常交付最终回复时调用。错误、取消、中间输出、工具要求提前停止均不走此路径。"""
-    run = getattr(events, "_capability_discovery", None)
+    run = getattr(events, "_quality_latest", None)
     if not run or not run.last or not isinstance(response, str) or not response.strip():
         return
     try:
         if not _enabled() or events.closed:
             return
         turn = next((user_turn_id(m) for m in reversed(messages) if user_turn_id(m)), None)
+        if turn != getattr(events, "_learning_turn", turn):
+            return
         rowid, trace, call_hash = run.last
         if not turn or not call_hash or not _link(messages, turn, call_hash):
             return
@@ -186,59 +192,14 @@ def deliver(events, messages, response):
                 included = all(_included(response, value) for value in run.answers)
                 sample["answer"] = "included" if included else "omitted"
                 sample["complete"] = sample["complete"] and included
-            sample.update(delivered=True, call=call_hash)
+            sample["delivered"] = True
             db.execute("UPDATE observations SET sample=? WHERE id=?", (orjson.dumps(sample), rowid))
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS deliveries (target TEXT PRIMARY KEY, "
-                "observation INTEGER UNIQUE REFERENCES observations(id) ON DELETE CASCADE)"
-            )
-            db.execute("INSERT OR REPLACE INTO deliveries VALUES(?,?)", (_target(events.sid, turn), rowid))
     except Exception as exc:
         logger.debug(f"[能力验收] 忽略未能关联的交付 {type(exc).__name__}")
 
 
-def feedback(session, turn, *, trace=None, rating=None):
-    """读取评价或在用户明确选择后替换原评价。空串撤销，重复选择不增加样本。"""
-    if (
-        not turn
-        or not session
-        or getattr(session, "is_temp", False)
-        or not getattr(session, "session_id", None)
-        or not _enabled()
-    ):
-        return None
-    if rating is not None and (not trace or rating not in (*RATINGS, "")):
-        return None
-    path = learning._db_path()
-    if not path.is_file():
-        return None
-    try:
-        with closing(sqlite3.connect(path, timeout=0.1)) as db, db:
-            if rating is not None:
-                db.execute("BEGIN IMMEDIATE")
-            row = db.execute(
-                "SELECT id, sample FROM observations JOIN deliveries ON observation=id WHERE target=? AND stamp>=?",
-                (_target(session.session_id, turn), time.time() - 30 * learning._DAY),
-            ).fetchone()
-            if not row:
-                return None
-            sample = orjson.loads(row[1])
-            if not _link(session.messages, turn, sample["call"]):
-                return None
-            if rating is not None:
-                if sample["trace"] != trace:
-                    return None
-                sample["rating"] = rating
-                db.execute("UPDATE observations SET sample=? WHERE id=?", (orjson.dumps(sample), row[0]))
-            return {k: sample.get(k) for k in ("trace", "ok", "check", "rating", "answer")} | {
-                "complete": bool(sample.get("complete"))
-            }
-    except sqlite3.Error, ValueError, KeyError:
-        return None
-
-
 def disputed_for_review(executor, sid):
-    """会话内推荐常用项时，排除仍有质量争议的能力。撤销评价立即生效。"""
+    """会话内推荐常用项时，排除最近执行或验收失败、尚未通过复核的能力。"""
     history = getattr(executor, "_quality_refs", None)
     if not sid or not history:
         return set()
@@ -246,8 +207,10 @@ def disputed_for_review(executor, sid):
     if not refs or not learning._db_path().is_file():
         return set()
     latest = {}
+    observed = {}
     try:
         with closing(sqlite3.connect(learning._db_path(), timeout=0.1)) as db:
+            excluded = learning.excluded_traces(db)
             slots = ",".join("?" for _ in refs)
             rows = db.execute(
                 f"SELECT id,sample FROM observations WHERE id IN ({slots}) AND stamp>=? ORDER BY id DESC",
@@ -255,11 +218,13 @@ def disputed_for_review(executor, sid):
             )
             for rowid, raw in rows:
                 sample = orjson.loads(raw)
-                if sample.get("trace") != refs[rowid]:
+                if sample.get("trace") != refs[rowid] or refs[rowid] in excluded:
                     continue
                 grade = evidence(sample)
-                if grade != "execution":
-                    latest.setdefault(":".join(sample["key"]), grade)
+                key = ":".join(sample["key"])
+                proofs = observed.setdefault((key, sample["trace"], sample.get("step")), set())
+                if not operation_recovered(sample, proofs) and grade != "execution":
+                    latest.setdefault(key, grade)
     except sqlite3.Error, ValueError, KeyError:
         return set()
     return {key for key, grade in latest.items() if grade == "negative"}
@@ -284,16 +249,17 @@ def take_correction(events):
     if not pending or events.closed or not _enabled():
         return ""
     trace, step, reason = pending
-    run = getattr(events, "_capability_discovery", None)
-    if not run or trace != run.trace:
+    runs = (getattr(events, "_direct_run", None), getattr(events, "_capability_discovery", None))
+    run = next((r for r in runs if r and r.trace == trace), None)
+    if not run:
         return ""
     if reason == "verified":
         if getattr(events, "_quality_confirmed", False):
             return ""
         events._quality_confirmed = True
         if run.answers:
-            return "交付前核对用户要求和工具结果，答复中按原样给出用户要求且允许披露的字段值。不要代替用户确认采纳。"
-        return "各步预设条件已通过。交付前对照用户原始要求检查遗漏，不要代替用户确认采纳。"
+            return "交付前核对用户要求和工具结果，答复中按原样给出用户要求且允许披露的字段值。"
+        return "各步预设条件已通过。交付前对照用户原始要求检查遗漏。"
     sent = vars(events).setdefault("_quality_sent", set())
     issue = (step, reason)
     if issue in sent or len(sent) >= 2:
