@@ -479,11 +479,11 @@ class WorktreeService:
         if branch:
             display = branch if len(branch) <= 20 else branch[:8] + "…" + branch[-8:]
             bw.setText(display)
-            bw.setToolTip(f"分支: {branch}\n点击切换工作树")
+            bw.setToolTip(f"分支: {branch}\n点击切换分支或工作树")
             bw.setVisible(True)
         elif getattr(bw, "_multiple_workspaces", False):
             bw.setText("工作区")
-            bw.setToolTip("选择工作区并管理工作树")
+            bw.setToolTip("选择工作区并切换分支或工作树")
             bw.setVisible(True)
         else:
             bw.setVisible(False)
@@ -569,23 +569,32 @@ def _find_window_by_id(window_id: str):
     return None
 
 
+def _open_windows() -> list:
+    """新建页在发出首条消息前只挂在 _draft_window，不占正式标签页。"""
+    tm = _resolve_tab_manager()
+    windows = list(getattr(tm, "_windows", None) or [])
+    draft = getattr(tm, "_draft_window", None)
+    if draft is not None and all(win is not draft for win in windows):
+        windows.append(draft)
+    if not windows:
+        try:
+            from app.core.infra import window_registry
+
+            windows = list(window_registry.alive_window_instances())
+        except Exception:
+            return []
+    return [win for win in windows if not getattr(win, "_is_destroyed", False)]
+
+
 def _find_window_by_session(session_id: str):
     """按会话 id 在打开的窗口中定位宿主窗口（window_id 缺失时的回退通道）。"""
     if not session_id:
         return None
-    tm = _resolve_tab_manager()
-    candidates = list(getattr(tm, "_windows", []) or []) if tm is not None else []
-    if not candidates:
-        try:
-            from app.core.infra import window_registry
-
-            candidates = list(window_registry.alive_window_instances())
-        except Exception:
-            candidates = []
-    for win in candidates:
-        if getattr(win, "_current_session_id", "") == session_id and not getattr(win, "_is_destroyed", False):
+    for win in _open_windows():
+        if getattr(win, "_current_session_id", "") == session_id:
             return win
     return None
+
 
 def _notify_switch_failed(path: str, reason: str) -> None:
     """工具侧切换失败时给用户可见反馈。
@@ -667,17 +676,10 @@ class _SwitchReceiver(QObject):
 
     @pyqtSlot(str)
     def on_worktree_changed(self, summary: str) -> None:
-        """工具侧写操作完成（create/remove/merge）→ 分支标签失效重检。
-
-        工具侧只把 changed 给工作树页刷新，chip 不在其触发范围内；而 chip 的
-        缓存键是路径，工作树删了重建 / 挂载了别的分支都不会自己失效，会永久
-        显示旧分支。UI 侧主仓库切分支走 branch.refresh，工具侧必须有对应补偿。
-        """
+        """菜单或工具修改仓库后，同一路径的分支也可能改变，所有窗口都要重检。"""
         try:
             WorktreeService.invalidate_branch_cache()
-            tm = _resolve_tab_manager()
-            windows = (getattr(tm, "_windows", []) or []) if tm is not None else []
-            for win in windows:
+            for win in _open_windows():
                 try:
                     self._service.update_branch(win)
                 except Exception as e:  # noqa: BLE001 - 单窗口失败不影响其他窗口

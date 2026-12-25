@@ -25,6 +25,7 @@ from app.core.conversation.message_content import (
     _is_hook_message,
     consolidate_messages,
     invalidate_consolidate_cache,
+    normalize_message,
     user_turn_id,
 )
 from app.core.infra.token_estimator import count_messages_tokens
@@ -63,7 +64,6 @@ class ChatSession:
         self._messages_loader: Optional[Callable[[str], Optional[List[Dict]]]] = None
         self._messages_released: bool = False
         # 赋值走 property setter（不加类型注解，避免与 property 声明冲突）
-        # [B1] owner=self：缓存条目挂本会话弱引用探针，会话释放后条目自动失效
         self.messages = self._normalize_session_history(messages or [])
         # topic_summary 初始化为 name 的副本，确保首次保存时 title 字段不为空
         self.topic_summary: str = self.name
@@ -144,7 +144,7 @@ class ChatSession:
         # __init__ 首次赋值（self._messages 尚不存在）。
         old = getattr(self, "_messages", None)
         if old:
-            invalidate_consolidate_cache(old)
+            invalidate_consolidate_cache(old, release=True)
         self._messages = value or []
         self._messages_released = False
         # [PERF T33] 赋值路径统一失效（覆盖 set_messages 之外的直写点，
@@ -195,7 +195,7 @@ class ChatSession:
         released = len(self._messages)
         self.message_count = released
         # [TLS] 释放前登记旧列表投影失效（同 messages.setter，见彼处注释）
-        invalidate_consolidate_cache(self._messages)
+        invalidate_consolidate_cache(self._messages, release=True)
         self._messages = []
         self._messages_released = True
         # [PERF T33] 释放后内容不再可用（下次读会从 SQLite 重载），
@@ -207,7 +207,12 @@ class ChatSession:
         """会话可追加消息，不能直接持有规范化缓存的列表。读入时修复旧版重复的输入段。"""
         owned = []
         previous_user = None
-        for msg in consolidate_messages(messages, owner=self):
+        # 输入来自读库或 worker 快照，只使用一次。直接写入会话自己的列表，
+        # 避免缓存一个在释放会话时无法通过 self._messages 找到的临时投影。
+        for raw in messages:
+            msg = normalize_message(raw)
+            if not msg:
+                continue
             if user_turn_id(msg):
                 if previous_user is not None and msg == owned[previous_user]:
                     # 旧快照会重放一段完全相同的「提问前 hook + 带 ID 的提问」。

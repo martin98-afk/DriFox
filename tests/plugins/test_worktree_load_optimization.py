@@ -26,7 +26,7 @@ def _repo_info(tmp_path):
 
 
 def test_list_local_branches_single_git_spawn(section_mod, monkeypatch):
-    """一次 git branch --format='%(HEAD) %(refname:short)' 拿到当前分支与列表"""
+    """一次 git for-each-ref 拿到当前分支与本地分支列表"""
     calls = []
 
     class _R:
@@ -40,7 +40,7 @@ def test_list_local_branches_single_git_spawn(section_mod, monkeypatch):
     monkeypatch.setattr(section_mod, "_git", fake_git)
     assert section_mod.list_local_branches("/repo") == ["main", "dev", "feature"]
     assert len(calls) == 1, f"应只起一次 git 子进程: {calls}"
-    assert calls[0] == ["branch", "--format=%(HEAD) %(refname:short)"]
+    assert calls[0] == ["for-each-ref", "--format=%(HEAD) %(refname:lstrip=2)", "refs/heads/"]
 
 
 def test_list_local_branches_detached_head(section_mod, monkeypatch):

@@ -66,6 +66,7 @@ from app.utils.design_tokens import (
 # 正文 HTML 的圆角变量串：与 design_tokens.BorderRadius 同源，
 # 保证 Web 侧（消息正文）与 Qt 侧（控件）使用同一套圆角节奏。
 _BORDER_RADIUS_CSS_VARS = BorderRadius.CSS_VARS
+from app.utils.render_cache import render_cache
 from app.utils.utils import get_font_family_css, get_icon
 from app.widgets.custom_title_bar import CustomTabButton, TabHoverSyncHost, TabIndicatorController
 from app.widgets.flow_layout import FlowLayout
@@ -223,7 +224,7 @@ _PRE_CONTENT_PATTERN = re.compile(r"<pre[^>]*>(.*?)</pre>", re.DOTALL)
 _TOOL_NAME_PATTERN = re.compile(r"^name:\s*(.+?)\s*$", re.MULTILINE)
 # 未闭合 `<tool>` 是否真的是协议块：真实块由 content_to_markdown 生成，恒以
 # `name:` 行起首；模型正文里的字面 `<tool>` 后面接普通句子。判据只认首个非空行。
-_TOOL_PROTOCOL_HEAD_RE = re.compile(r"^name:\s*\S", re.MULTILINE)
+_TOOL_PROTOCOL_HEAD_RE = re.compile(r"\n*name:\s*\S")
 _TOOL_SUCCESS_PATTERN = re.compile(r"^success:\s*(.+?)\s*$", re.MULTILINE)
 _TOOL_ID_PATTERN = re.compile(r"^tool_call_id:\s*(.+?)\s*$", re.MULTILINE)
 # 只匹配实际字段名，避免日志内容中的“状态: running”等屏蔽结果
@@ -359,9 +360,8 @@ def _get_formatter_cached():
 # 局部 formatter（B3）各自实例稳定，实例变即 key 变，不会旧产物假命中。
 # 流式活动块内容每批增长 → key 每批变属预期 miss（活动块走尾部 4000 降级路径）；
 # 收益集中在已闭合块 = formalize / v1 重渲场景，二次起直接命中。
-# 128 条上限：高亮产物约为源码 10~15 倍（B3 注释实测 12KB→154KB），超限 LRU
-# 淘汰；异常不入缓存（lru_cache 默认行为），失败由调用侧兜底为 escape 纯文本。
-@lru_cache(maxsize=128)
+# 高亮产物可达源码的 10~15 倍，按输入和产物的实际大小共同淘汰。
+@render_cache(maxsize=128, max_bytes=4 * 1024 * 1024)
 def _highlight_block_cached(code_text: str, lang: str, formatter) -> str:
     """单代码块高亮并提取 <pre> 内部 HTML（产物完整非截断）。
 
@@ -2587,9 +2587,8 @@ def find_tool_segment_by_call_id(md_text: str, tool_call_id: str) -> str | None:
         i = end + len("</tool>")
 
 
-# perf: maxsize 128→64（#21 裁决）：条目 40KB 级大 HTML 常驻内存减半；64 槽覆盖
-# 历史重绘/主题切换的 50 条 replay 全命中（16 槽会全 miss），现实占用 ~0.2MB
-@lru_cache(maxsize=64)
+# 保留小工具块的重绘命中率，长结果和展开后的 HTML 共享 4 MiB。
+@render_cache(maxsize=64, max_bytes=4 * 1024 * 1024)
 def _render_tool_block_content(
     content: str, compact: bool = False, heavy_caps=None, lazy_body: bool = False, body_only: bool = False
 ) -> str:
@@ -2639,10 +2638,23 @@ def _render_tool_block_content(
     result_search_start = 0  # 默认值
     tool_args_str = ""
 
+    parsed_args = None
     if args_start != -1:
         brace_start = content.find("{", args_start)
         if brace_start != -1:
-            # 找到最外层的 } 或 ]（结束 JSON/数组）
+            # 内置工具的参数是单行 JSON。直接解码，跳过逐字符括号匹配和二次解析。
+            line_end = content.find("\n", brace_start)
+            if line_end == -1:
+                line_end = len(content)
+            line = content[brace_start:line_end].rstrip()
+            if line.endswith("}"):
+                try:
+                    parsed_args = json.loads(line)
+                    result_search_start = line_end
+                except json.JSONDecodeError:
+                    pass
+        if brace_start != -1 and parsed_args is None:
+            # 多行、同一行混有其它字段或尚未闭合时保留原有容错路径。
             depth = 0
             i = brace_start
             in_string = False
@@ -2679,8 +2691,8 @@ def _render_tool_block_content(
             if not tool_args_str and brace_start >= 0:
                 tool_args_str = content[brace_start:]
                 result_search_start = i
-        else:
-            line = content[args_start:].split("\n")[0]
+        elif brace_start == -1:
+            line = content[args_start:].split("\n", 1)[0]
             tool_args_str = line[args_start + 5 :].strip()
             result_search_start = args_start + len(line)
     else:
@@ -2718,8 +2730,9 @@ def _render_tool_block_content(
     if _render_mode_fast == "none":
         return ""
     if _render_mode_fast == "inline":
-        _quick_args = {}
-        if tool_args_str:
+        if parsed_args is not None:
+            _quick_args = parsed_args
+        elif tool_args_str:
             try:
                 _quick_args = json.loads(tool_args_str)
                 if not isinstance(_quick_args, dict):
@@ -2777,8 +2790,9 @@ def _render_tool_block_content(
             echarts_content = echarts_after.strip()
 
     # ========== 解析 args JSON 为字典 ==========
-    args_dict = {}
-    if tool_args_str:
+    if parsed_args is not None:
+        args_dict = parsed_args
+    elif tool_args_str:
         # 1. 尝试完整 JSON 解析
         try:
             args_dict = json.loads(tool_args_str)
@@ -3124,15 +3138,18 @@ def _inject_tool_blocks(
             parts.append(md_text[i:].replace("</tool>", ""))
             break
         parts.append(md_text[i:start_idx])
-        end_idx = md_text.find("</tool>", start_idx + len("<tool>"))
-        content_head = md_text[start_idx + len("<tool>") :].lstrip("\n")
+        # 只切当前块。在每个开标签处复制整段余文会让多工具回复的重绘成本呈平方增长。
+        content_start = start_idx + len("<tool>")
+        end_idx = md_text.find("</tool>", content_start)
         if end_idx != -1:
-            content = md_text[start_idx + len("<tool>") : end_idx]
+            content = md_text[content_start:end_idx]
             # 🐛 协议段防重复（2026-10-25）：无 tool_call_id 字段的闭合块 = 模型
             # 正文照抄的协议文本（真实工具结果由 worker 写入 markdown，必带 id）。
             # 渲染成卡会与真实完成块内容重复，且空 id 使去重/清理判据失效、
             # 每次全量渲染累积一张（probe4 实证终态 3 块）。一律丢弃。
-            if _TOOL_ID_PATTERN.search(content):
+            # 先用字符串搜索定位候选，避免多行锚点正则逐字符扫描整段 diff。
+            id_pos = content.find("tool_call_id:")
+            if id_pos != -1 and _TOOL_ID_PATTERN.search(content, id_pos):
                 # perf: 流式（completed=False）bypass lru：递增 content key 永不命中，
                 # 直算省 40KB 级 hash 与缓存槽污染（#6 实测启用 0.692s vs 禁用 0.029s）
                 _tool_fn = _render_tool_block_content if completed else _render_tool_block_content.__wrapped__
@@ -3142,7 +3159,7 @@ def _inject_tool_blocks(
                     )
                 )
             i = end_idx + len("</tool>")
-        elif not _TOOL_PROTOCOL_HEAD_RE.match(content_head):
+        elif not _TOOL_PROTOCOL_HEAD_RE.match(md_text, content_start):
             # 🐛 修复（字面 `<tool>` 吞掉正文，2026-10-29）：正文里提到协议标签
             # （讨论格式 / 贴日志 / 写 XML 片段）时，`<tool>` 之后既无 `</tool>`
             # 也无 `name:` 字段行——旧实现把 content 取到 md 末尾并整段丢弃
@@ -3488,9 +3505,7 @@ def _restore_fenced_code(md_text: str, fences: list[str]) -> str:
 _LRU_CACHE_SIZE_THRESHOLD = 200 * 1024  # 200KB
 
 
-@lru_cache(
-    maxsize=32
-)  # 16→32（T16）：key 加 theme_ver 尾参后深浅两版各占一份；>200KB 大文本已走 __wrapped__ 绕过缓存
+@render_cache(maxsize=32, max_bytes=8 * 1024 * 1024)
 def _render_markdown_to_html_cached_impl(
     raw_md: str, compact: bool = False, heavy_caps=None, theme_ver: int = 0, lazy_body: bool = False
 ) -> str:
@@ -3541,8 +3556,13 @@ def _render_markdown_to_html_cached(
     "思考恒顶部" 正是由前置拼接 + append 恒末尾共同造成（Bug B 修复）。
     """
     # 大文本跳过缓存，防止内存膨胀 — 用 __wrapped__ 绕过 LRU，不清空缓存
-    text_size = len(raw_md.encode("utf-8"))
-    if text_size > _LRU_CACHE_SIZE_THRESHOLD:
+    # UTF-8 每个码点占 1 到 4 字节。仅对临界区间内的非 ASCII 文本实际编码。
+    length = len(raw_md)
+    if length > _LRU_CACHE_SIZE_THRESHOLD or (
+        length > _LRU_CACHE_SIZE_THRESHOLD // 4
+        and not raw_md.isascii()
+        and len(raw_md.encode("utf-8")) > _LRU_CACHE_SIZE_THRESHOLD
+    ):
         return _render_markdown_to_html_cached_impl.__wrapped__(
             raw_md, compact=compact, heavy_caps=heavy_caps, lazy_body=lazy_body
         )
@@ -5772,6 +5792,9 @@ def clear_global_render_cache():
     应在会话切换、清空聊天区域时调用，释放缓存的 HTML 字符串。
     """
     _render_markdown_to_html_cached_impl.cache_clear()
+    _render_tool_block_content.cache_clear()
+    _highlight_block_cached.cache_clear()
+    _INLINE_TAIL_MEMO.update(key=None, out="")
     _skeleton_cache.clear()
 
 

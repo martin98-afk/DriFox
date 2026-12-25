@@ -1,15 +1,15 @@
 # -*- coding: utf-8 -*-
-"""WorktreeMenu — 点击分支标签弹出的工作树切换浮层。
+"""WorktreeMenu — 点击分支标签弹出的分支与工作树菜单。
 
 外观对齐输入框上沿的项目选择器（``app/widgets/project_tray.py`` 的
 ``_ProjectMenu``）：独立 Qt.Tool 浮层（Qt.Popup 在 macOS 拿不到 IME 的
 key window，搜索框组词会失效）、搜索框 + 「分支」分组 + 列表，底部依次是
 「新建子工作树」「管理工作树」两个入口。
 
-列表是当前仓库已有的工作树（主仓库在前，显示其检出分支），点击一项即
-切换到该工作树；点击「新建子工作树」输入分支名在后台建树并切过去；
-只有点击「管理工作树」才打开左侧工作树插件页。
+先显示已有工作树（主仓库在前），再异步补齐未检出的本地分支。
+选择已检出分支会进入对应工作树，其他分支只能在主仓库原地切换。
 """
+
 from __future__ import annotations
 
 import os
@@ -47,9 +47,11 @@ from app.plugins.sdk import (
 
 _MENU_WIDTH = 284
 _MAX_ROWS = 7
-_CHECK_ROLE = Qt.UserRole + 1
+_CHECK_ROLE = Qt.ItemDataRole.UserRole + 1
+_LOCAL_BRANCH_ROLE = Qt.ItemDataRole.UserRole + 2
 _DETACHED = "(detached)"
 _PENDING_CREATES: list = []
+_PENDING_SWITCHES: set = set()
 
 
 def _norm(path: str) -> str:
@@ -60,7 +62,7 @@ def _collect_worktrees(workdir: str) -> tuple:
     """收集当前项目的工作树条目（主仓库在前）。
 
     返回 ``(entries, workdir, repo_root)``；entries 每项
-    ``{"path", "label", "current", "main"}``。数据取自
+    ``{"path", "branch", "label", "current", "main"}``。数据取自
     ``GitWorktreeDetector.get_repo_info(..., with_counts=False)``
     （纯文件快路径，不算 ahead/behind），不可用/非 git 目录返回空列表。
     """
@@ -83,15 +85,16 @@ def _collect_worktrees(workdir: str) -> tuple:
             continue
         p = _norm(path)
         branch = str(getattr(wt, "branch", "") or "")
-        label = branch if branch and branch != _DETACHED else ""
-        if not label:
-            label = os.path.basename(path.rstrip("/\\")) or path
+        if branch == _DETACHED:
+            branch = ""
+        label = branch or os.path.basename(path.rstrip("/\\")) or path
         is_main = bool(getattr(wt, "is_main", False))
         if is_main and not repo_root:
             repo_root = path
         entries.append(
             {
                 "path": path,
+                "branch": branch,
                 "label": label,
                 "current": cur == p or cur.startswith(p + os.sep),
                 "main": is_main,
@@ -130,9 +133,8 @@ def _invalidate_branch_cache() -> None:
     WorktreeService.invalidate_branch_cache()
 
 
-
 def _notify_worktree_changed(summary: str) -> None:
-    """通知已打开的工作树页：拓扑变了，下次刷新重读列表。"""
+    """通知工作树页和各窗口的分支标签刷新。"""
     try:
         try:
             from .change_bridge import get_bridge
@@ -140,8 +142,30 @@ def _notify_worktree_changed(summary: str) -> None:
             from change_bridge import get_bridge
 
         get_bridge().changed.emit(summary)
-    except Exception:  # noqa: BLE001 - 通知失败不影响已完成的创建
+    except Exception:  # noqa: BLE001 - 通知失败不影响已完成的 Git 操作
         pass
+
+
+def _switch_local_branch(host, repo_root: str, branch: str) -> None:
+    """菜单关闭后在后台切换主仓库分支，保留原工作目录和工作区绑定。"""
+    section = _load_worktree_section()
+    worker = section._WorktreeTaskWorker(section._switch_branch_job, repo_root, branch)
+
+    def _on_ok(_result):
+        _PENDING_SWITCHES.discard(worker)
+        section._invalidate_repo_cache(repo_root)
+        _notify_worktree_changed(f"switched {repo_root} to {branch}")
+        section._show_infobar(host, f"已切换到分支 {branch}", success=True)
+
+    def _on_fail(msg: str):
+        _PENDING_SWITCHES.discard(worker)
+        section._show_infobar(host, f"切换到「{branch}」失败：{section._brief(msg)}", success=False)
+
+    worker.signals.finished.connect(_on_ok)
+    worker.signals.failed.connect(_on_fail)
+    _PENDING_SWITCHES.add(worker)
+    section._WORKTREE_POOL.start(worker)
+
 
 def _prompt_new_worktree(host, repo_root: str, main_branch: str = "", *, additional: str = "") -> None:
     """输入分支名 → 后台新建子工作树 → 成功后切到新工作树。"""
@@ -197,7 +221,9 @@ def _prompt_new_worktree(host, repo_root: str, main_branch: str = "", *, additio
             try:
                 if additional:
                     host._replace_additional_workspace(project, additional, worktree_dir)
-                elif project == getattr(host, "_current_project", "") and (not initial_root or resolver() == initial_root):
+                elif project == getattr(host, "_current_project", "") and (
+                    not initial_root or (callable(resolver) and resolver() == initial_root)
+                ):
                     switcher(worktree_dir)
             except Exception:  # noqa: BLE001 - 切换失败只记日志
                 logger.exception("[WorktreeMenu] 切换到新建工作树失败")
@@ -288,7 +314,7 @@ class WorktreeMenu(QWidget):
         layout.addWidget(self._group)
 
         self.list = QListWidget(panel)
-        self.list.setAccessibleName("已有工作树")
+        self.list.setAccessibleName("工作树和本地分支")
         self.list.setFrameShape(QFrame.NoFrame)
         self.list.setItemDelegate(_WorktreeRowDelegate(self.list))
         self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
@@ -359,17 +385,50 @@ class WorktreeMenu(QWidget):
             except Exception:  # noqa: BLE001 - 锚点不可写属性时放弃记忆
                 pass
         self._entries, self._workdir, self._repo_root = _collect_worktrees(current)
-        self._main_branch = next((entry["label"] for entry in self._entries if entry["main"]), "")
+        self._branch_loader = None
+        main = next((entry for entry in self._entries if entry["main"]), None)
+        self._main_branch = main["branch"] if main else ""
+        self._can_switch_branch = bool(main and main["current"])
         self.new_worktree.setEnabled(bool(self._repo_root))
+        self._group.setText("分支")
         self.list.clear()
         for entry in self._entries:
-            item = QListWidgetItem(get_icon("分支"), entry["label"], self.list)
-            item.setData(Qt.UserRole, entry["path"])
+            item = QListWidgetItem(get_icon("folder"), entry["label"], self.list)
+            item.setData(Qt.ItemDataRole.UserRole, entry["path"])
             item.setData(_CHECK_ROLE, entry["current"])
-            item.setToolTip(entry["path"])
+            kind = "主仓库" if entry["main"] else "工作树"
+            item.setToolTip(f"{kind} · {entry['label']}\n{entry['path']}")
             item.setSizeHint(QSize(0, self._row_height))
-            self.list.addItem(item)
 
+        if self._entries:
+            # 首屏仍走文件快路径，枚举分支的 Git 子进程不阻塞菜单打开。
+            section = _load_worktree_section()
+            worker = section._WorktreeTaskWorker(section.list_local_branches, current)
+            self._branch_loader = worker
+            worker.signals.finished.connect(self._append_local_branches)
+            section._WORKTREE_POOL.start(worker)
+        self._filter(self.search.text())
+
+    def _append_local_branches(self, branches: list[str]) -> None:
+        # 切换工作区后忽略旧任务。直接连接菜单的槽，菜单销毁时 Qt 自动断连。
+        if self._branch_loader is None or self.sender() is not self._branch_loader.signals:
+            return
+        self._branch_loader = None
+        checked_out = {entry["branch"] for entry in self._entries}
+        icon = get_icon("分支")
+        for branch in branches:
+            if branch in checked_out:
+                continue
+            item = QListWidgetItem(icon, branch, self.list)
+            item.setData(_LOCAL_BRANCH_ROLE, branch)
+            item.setSizeHint(QSize(0, self._row_height))
+            if self._can_switch_branch:
+                item.setToolTip(f"切换到本地分支 {branch}\n{self._repo_root}")
+            else:
+                item.setFlags(Qt.ItemFlag.NoItemFlags)
+                item.setToolTip(f"请先回到主仓库，再切换到 {branch}")
+        if self.list.count() > len(self._entries) and not self._can_switch_branch:
+            self._group.setText("分支 · 仅主仓库可切换分支")
         self._filter(self.search.text())
 
     # ── 生命周期 ──
@@ -440,8 +499,10 @@ class WorktreeMenu(QWidget):
         if not current_ok:
             # 初始/过滤后优先选中当前工作树（带勾项），否则列表选中的蓝底停在首项、与勾不一致。
             self.list.setCurrentItem(preferred or first)
-        if self.list.count() == 0:
-            self._empty.setText("当前目录没有可切换的工作树")
+        if self._branch_loader is not None:
+            self._empty.setText("正在加载本地分支…")
+        elif self.list.count() == 0:
+            self._empty.setText("当前目录没有可用的分支或工作树")
         else:
             self._empty.setText("没有匹配的分支")
         self.list.setVisible(matches > 0)
@@ -468,8 +529,14 @@ class WorktreeMenu(QWidget):
     def _choose(self, item) -> None:
         if item is None or item.isHidden() or not self.isVisible():
             return
+        if not (item.flags() & Qt.ItemFlag.ItemIsEnabled):
+            return
         self.close()
-        path = str(item.data(Qt.UserRole) or "")
+        branch = item.data(_LOCAL_BRANCH_ROLE)
+        if branch:
+            _switch_local_branch(self._host, self._repo_root, branch)
+            return
+        path = str(item.data(Qt.ItemDataRole.UserRole) or "")
         if not path or self._host is None:
             return
         switcher = getattr(self._host, "_switch_to_worktree", None)

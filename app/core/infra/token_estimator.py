@@ -412,6 +412,18 @@ def _get_prefix_cursors() -> dict:
     return c
 
 
+def discard_message_tokens(message_ids: set[int]) -> None:
+    """会话释放时同步丢弃当前线程中对应列表的强引用和前缀游标。"""
+    cache = getattr(_token_count_cache_local, "cache", None)
+    if cache:
+        cache[:] = [entry for entry in cache if id(entry[0]) not in message_ids]
+    cursors = getattr(_prefix_cursor_cache_local, "cursors", None)
+    if cursors:
+        for key in list(cursors):
+            if key[0] in message_ids:
+                del cursors[key]
+
+
 def clear_session_token_caches(*, keep_text_estimates: bool = False) -> None:
     """释放会话消息引用和游标，可保留跨会话复用的文本估算。"""
     _get_token_cache().clear()

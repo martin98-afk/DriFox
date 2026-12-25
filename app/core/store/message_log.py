@@ -83,8 +83,13 @@ def revision(value) -> int:
     return 0
 
 
+def canonical_bytes(message: dict) -> bytes:
+    """与持久化摘要共用同一份规范化 JSON，区分布尔、整数和浮点数。"""
+    return orjson.dumps(message, option=orjson.OPT_SORT_KEYS)
+
+
 def digest(message: dict) -> bytes:
-    return hashlib.sha256(orjson.dumps(message, option=orjson.OPT_SORT_KEYS)).digest()
+    return hashlib.sha256(canonical_bytes(message)).digest()
 
 
 def stable_message_id(index: int, message_digest: bytes) -> str:

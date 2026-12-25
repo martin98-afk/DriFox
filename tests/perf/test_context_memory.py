@@ -58,20 +58,22 @@ def test_estimator_after_session_cleanup(qapp):
 
 
 def test_saved_extras_cache_retained_heap(tmp_path, monkeypatch):
-    from app.core.store.serde import serialize
     from app.core.store.session_store import SessionStore
     from app.utils.db_manager import DatabaseManager
 
     monkeypatch.setattr(SessionStore, "_instance", None)
     monkeypatch.setattr(DatabaseManager, "_instance", None)
+    monkeypatch.setattr(SessionStore, "_start_background_maintenance", lambda *args: None)
     store = SessionStore(str(tmp_path))
     repo = store._session_repo
     rng = random.Random(9)
+    # 末三条保留完整字段，索引 0 走真实的不可变扩展字段存储。
+    tail = [{"role": "user", "content": str(i)} for i in range(3)]
     tracemalloc.start()
     try:
         for i in range(32):
-            value = serialize(rng.randbytes(256 * 1024).hex())
-            repo._write_extras(str(i), {0: {"diff": value}})
+            value = {"role": "assistant", "content": "done", "diff": rng.randbytes(256 * 1024).hex()}
+            assert repo.save({"session_id": str(i), "messages": [value, *tail]})
         del value
         gc.collect()
         retained = tracemalloc.get_traced_memory()[0]
@@ -91,8 +93,9 @@ def test_tool_history_process_rss(tmp_path, monkeypatch):
     from app.plugins.registries.context_policy_registry import ContextPolicyRegistry
 
     monkeypatch.setattr(PluginConfigStore, "_path", lambda self, name: tmp_path / name / "config.json")
+    monkeypatch.setattr("app.core.tools.tool_result_persister.get_app_data_dir", lambda: tmp_path)
     registry = ContextPolicyRegistry()
-    for name in ("tool_normalize", "tool_offload", "tool_shape", "tool_prune"):
+    for name in ("tool_normalize", "tool_offload", "tool_shape"):
         import_module(f"plugins.system-context.context_tiers.{name}").register(registry)
     pipeline = ContextPipeline(registry)
 

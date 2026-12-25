@@ -126,11 +126,11 @@ def write_worktree_description(wt_path: str, text: str) -> bool:
 def list_local_branches(repo_root: str) -> list:
     """列出本地分支（当前分支排最前）。
 
-    用 ``%(HEAD)`` 标记一次拿到当前分支与列表，省掉独立的
-    ``git branch --show-current`` 子进程（Windows 下单次 100~300ms）。
+    只枚举 refs/heads，去掉固定的两级前缀，避免同名标签令简称变成
+    heads/xxx，或把 detached HEAD 的描述当成分支。%(HEAD) 同时标出当前分支。
     """
     try:
-        r = _git(["branch", "--format=%(HEAD) %(refname:short)"], repo_root, timeout=8)
+        r = _git(["for-each-ref", "--format=%(HEAD) %(refname:lstrip=2)", "refs/heads/"], repo_root, timeout=8)
         if r.returncode != 0:
             return []
         branches = []
@@ -356,10 +356,12 @@ def _create_worktree_job(repo_root: str, branch: str, worktree_dir: str, base: s
 
 def _switch_branch_job(repo_root: str, branch: str) -> tuple:
     """后台线程：主仓库切分支（git switch）"""
-    r = _git(["switch", branch], repo_root, timeout=30)
-    if r.returncode != 0:
-        # switch 不被老 git 支持时回退 checkout
-        r = _git(["checkout", branch], repo_root, timeout=30)
+    if not branch or branch.startswith("-"):
+        raise ValueError("无效的本地分支名")
+    r = _git(["switch", "--no-guess", "--", branch], repo_root, timeout=30)
+    if r.returncode != 0 and "git --help" in (r.stderr or ""):
+        # 仅旧 Git 不识别 switch 时回退。末尾 -- 避免分支已删除时覆盖同名文件。
+        r = _git(["checkout", branch, "--"], repo_root, timeout=30)
     if r.returncode != 0:
         raise RuntimeError((r.stderr or r.stdout or "git switch 失败").strip())
     return repo_root, branch
