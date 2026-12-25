@@ -13,6 +13,8 @@ from plugins.assistant_hub.tools import tool_search_tools as search
 @pytest.mark.perf
 @pytest.mark.parametrize("size", [100, 10_000, 100_000])
 def test_discovery_scale(monkeypatch, size):
+    # 测默认离线实现，独立于运行测试的机器是否配置可选模型。
+    monkeypatch.delenv("DRIFOX_CAPABILITY_ENCODER", raising=False)
     registry = ToolRegistry()
     api = {"get": registry.get, "version": registry.version, "list": registry.list}
     monkeypatch.setattr(search, "_tool_api", lambda kind: api)
@@ -77,3 +79,22 @@ def test_multilingual_dense_retrieval():
     ]:
         assert corpus.rank(query, empty)[0] == ("tool", target)
     assert not corpus.rank("查询发票", empty)
+
+
+@pytest.mark.perf
+@pytest.mark.skipif(not os.environ.get("DRIFOX_CAPABILITY_ENCODER"), reason="需要本地多语言句向量模型")
+def test_dense_build_in_background():
+    from time import sleep
+
+    from app.tools.capability_index import CapabilityIndex
+
+    corpus = CapabilityIndex(
+        ("tool", f"test{i}", (), "", "Look up exchange rates and currency conversion." if i == 158 else "天气记录")
+        for i in range(160)
+    )
+    empty = CapabilityIndex([])
+    assert ("tool", "test159") in corpus.rank("test159", empty)
+    deadline = perf_counter() + 30
+    while corpus.dense.matrix is None and perf_counter() < deadline:
+        sleep(0.02)
+    assert corpus.rank("人民币换欧元现在划算吗", empty)[0] == ("tool", "test158")

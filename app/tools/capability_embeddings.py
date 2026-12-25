@@ -35,8 +35,11 @@ class _Encoder:
         np = self.np
         tokens = self.tokenizer.encode_batch(texts)
         fields = {"input_ids": "ids", "attention_mask": "attention_mask", "token_type_ids": "type_ids"}
-        arrays = {key: np.asarray([getattr(t, attr) for t in tokens], dtype=np.int64)
-                  for key, attr in fields.items() if key in self.inputs}
+        arrays = {
+            key: np.asarray([getattr(t, attr) for t in tokens], dtype=np.int64)
+            for key, attr in fields.items()
+            if key in self.inputs
+        }
         vectors = self.model.run(None, arrays)[0]
         if vectors.ndim == 3:
             mask = arrays["attention_mask"][:, :, None].astype(np.float32)

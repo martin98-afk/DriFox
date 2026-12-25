@@ -36,7 +36,8 @@ class WelcomeFooter(QWidget):
     """只借用当前卡片的页签。卡片离开消息列表时立即归还，缓存与卸载仍归卡片管理。"""
 
     _HOME_WIDTH = 702
-    _HOME_HEADER = 210  # 狐狸、问候语及上下间距
+    _TAB_SPACE = 52  # 预留一行页签，插件加载不改变首页输入框位置
+    _HOME_HEADER = 226  # 狐狸、问候语及上下间距
 
     def __init__(self, window, composer):
         super().__init__(window)
@@ -44,6 +45,7 @@ class WelcomeFooter(QWidget):
         self._composer = composer
         self._normal_width = composer.maximumWidth()
         self._card = None
+        self._home: bool | None = None  # None 为会话，True 为原生首页，False 为插件页
         self._suspended = False
         self._box = QVBoxLayout(self)
         self._box.setSpacing(0)
@@ -58,11 +60,19 @@ class WelcomeFooter(QWidget):
         window.installEventFilter(self)
         composer.installEventFilter(self)
 
+    def prepare(self, home: bool):
+        """首帧先确定输入框位置，不等待欢迎卡片延迟创建或插件装载。"""
+        if self._card is None:
+            self._home = home
+            self._settle()
+
     def attach(self, card):
         if self._card is card:
             return
-        self.detach()
+        if self._card is not None:
+            self.detach(keep_space=True)
         self._card = card
+        self._home = card._welcome_home
         tabs = card._welcome_tab_host
         self._box.insertWidget(0, tabs)
         tabs.setVisible(len(card._welcome_tab_ids) > 1)
@@ -72,9 +82,14 @@ class WelcomeFooter(QWidget):
         card.welcomeLayoutChanged.connect(self._switch_page)
         self._settle()
 
-    def detach(self, *, animate=False):
+    def detach(self, *, animate=False, keep_space=False):
         card = self._card
+        if not keep_space:
+            if card is None and self._home is None:
+                return
+            self._home = None
         if card is None:
+            self._settle()
             return
         # 先抓取仍在原位置的正文，再把页签归还卡片，防止它在正文底部闪一帧。
         animate = animate and self.isVisible() and Animations.motion_enabled()
@@ -101,6 +116,7 @@ class WelcomeFooter(QWidget):
         # 插件后台刷新同一页时保留滚动位置，不重复播放过渡。
         if self._card is not None and self._mode != self._card._welcome_mode:
             self._mode = self._card._welcome_mode
+            self._home = self._card._welcome_home
             if self.isVisible() and Animations.motion_enabled():
                 self._transition(_OutgoingPage(self._window.chat_scroll_area))
             else:
@@ -176,11 +192,12 @@ class WelcomeFooter(QWidget):
         self._motion.stop()
         self._clear_frame()
         self._composer.setMaximumWidth(self._width_limit())
-        self.setVisible(self._card is not None and not self._suspended)
         self._set_height(self._target_height())
+        self._box.activate()
+        self.setVisible(self._home is not None and not self._suspended)
 
     def _width_limit(self):
-        if self._card is not None and self._card._welcome_home and not self._suspended:
+        if self._home and not self._suspended:
             return min(self._normal_width, self._HOME_WIDTH)
         return self._normal_width
 
@@ -191,7 +208,10 @@ class WelcomeFooter(QWidget):
 
     def _target_height(self):
         row = self._row_height()
-        if self._card is None or not self._card._welcome_home:
+        if self._home is None:
+            return 0
+        row = max(self._TAB_SPACE, row)
+        if not self._home:
             return row
         available = self._window.height() - self._composer.height() - self._HOME_HEADER - row
         return row + max(0, available // 2)
@@ -208,12 +228,13 @@ class WelcomeFooter(QWidget):
 
     def eventFilter(self, a0, a1):
         obj, event = a0, a1
-        if self._card is not None and event is not None:
+        if self._home is not None and event is not None:
             if obj is self._card and event.type() in (QEvent.Type.HideToParent, QEvent.Type.DeferredDelete):
-                self.detach()
+                self.detach(keep_space=True)
             elif event.type() == QEvent.Type.Resize:
-                if obj is self._card._welcome_tab_host:
+                if self._card is not None and obj is self._card._welcome_tab_host:
                     self._card._sync_welcome_tab_host_height()
                 if self._outgoing is None:
                     self._set_height(self._target_height())
+                    self._box.activate()
         return False

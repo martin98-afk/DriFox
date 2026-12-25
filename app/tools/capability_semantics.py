@@ -51,10 +51,7 @@ def encode(tokens, text: str) -> frozenset[str]:
         return frozenset()
     normalized = text.casefold().replace("_", " ").replace("-", " ")
     return frozenset({"test"} if execution else ()) | frozenset(
-        axis
-        for hint in hints
-        for axis, phrase in _ANCHORS[hint]
-        if phrase == hint or phrase in normalized
+        axis for hint in hints for axis, phrase in _ANCHORS[hint] if phrase == hint or phrase in normalized
     )
 
 

@@ -259,6 +259,7 @@ def _search_sources(ctx, schemas, denied, in_team, discover):
 
 def _ranked_page(ctx, schemas, steps, denied, in_team, discover, skip, page, size):
     local, dynamic, get, items = _search_sources(ctx, schemas, denied, in_team, discover)
+
     def resolve(key):
         kind, name = key
         if kind == "tool":
@@ -279,6 +280,7 @@ def _ranked_page(ctx, schemas, steps, denied, in_team, discover, skip, page, siz
     start = (page - 1) * size
     results = []
     seen = set()
+
     def finish(more):
         if not learning:
             return results, more, ()
@@ -341,7 +343,7 @@ def _discover_result(matches, more, page, steps, recipe=()):
             desc = _brief_desc(fn.get("description"))[: max(0, 220 - len(target))]
             mark = ""
             if reuse and (kind, name) in recipe:
-                mark = f"★{recipe.index((kind,name)) + 1} " if len(steps) == 1 else "★ "
+                mark = f"★{recipe.index((kind, name)) + 1} " if len(steps) == 1 else "★ "
             lines.append(f"{mark}[{labels[kind]}] {target} {desc}".rstrip())
     if more:
         lines.append(f"下一页 page={page + 1}")

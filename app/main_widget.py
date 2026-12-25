@@ -13084,6 +13084,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             _wt_svc.on_session_loaded(self, {})
         self._history_preview_messages = None
         self._clear_chat_area()
+        self._set_welcome_layout(True)
         self.title_edit.setText("新对话")
         self.node_preview.clear_nodes()
         # 新会话无用户消息，徽章应隐藏（clear_nodes 绕过了 _update_node_preview）
@@ -13351,6 +13352,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         from app.widgets.first_run_guide import FirstRunGuide
 
         self._set_welcome_layout(True)
+        self._welcome_footer.detach()
         guide = self._first_run_guide
         if guide is None:
             guide = FirstRunGuide(self)
@@ -13677,7 +13679,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if self._welcome_layout_active == active:
             return
         self._welcome_layout_active = active
-        if not active:
+        if active:
+            self._welcome_footer.prepare(home=not _state_get("welcome_plugin_tab", ""))
+        else:
             self._welcome_footer.detach()
         self._place_branch_widget()
         bar = self.chat_scroll_area.verticalScrollBar()

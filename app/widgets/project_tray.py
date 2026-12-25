@@ -150,21 +150,28 @@ class TrayMenu(QWidget):
         self.projects.setFixedHeight(self._row_height * max(1, min(count, 7)))
         self._position()
 
+    def _menu_bounds(self, screen_rect):
+        return screen_rect
+
+    def _menu_left(self, anchor):
+        return anchor.x()
+
     def _position(self):
         anchor = self.tray.handle.mapToGlobal(QPoint())
         screen = QApplication.screenAt(anchor) or self.tray.screen()
-        bounds = screen.availableGeometry()
+        bounds = self._menu_bounds(screen.availableGeometry())
         self.setFixedWidth(min(self._menu_width, bounds.width()))
         self.panel_layout.invalidate()
         height = self.panel_layout.totalSizeHint().height()
         # 首页输入框居中，菜单上方空间可能不足。收短可滚动的列表，过滤时保持底边贴住入口。
         overflow = height - (anchor.y() - bounds.top() - 4)
         if overflow > 0 and not self.projects.isHidden():
-            self.projects.setFixedHeight(max(self._row_height, self.projects.height() - overflow))
+            rows = (self.projects.height() - overflow) // self._row_height
+            self.projects.setFixedHeight(max(1, rows) * self._row_height)
             self.panel_layout.invalidate()
             height = self.panel_layout.totalSizeHint().height()
         self.setFixedHeight(height)
-        x = min(max(anchor.x(), bounds.left()), bounds.right() - self.width() + 1)
+        x = min(max(self._menu_left(anchor), bounds.left()), bounds.right() - self.width() + 1)
         y = max(bounds.top(), anchor.y() - self.height() - 4)
         self.move(x, min(y, bounds.bottom() - self.height() + 1))
 
@@ -213,6 +220,24 @@ class TrayMenu(QWidget):
 
 
 class _ProjectMenu(TrayMenu):
+    def _menu_bounds(self, screen_rect):
+        # 居中首页上方只有半个窗口，给标题栏留出空间。
+        window = self.tray.window()
+        rect = QRect(window.mapToGlobal(QPoint()), window.size()).adjusted(8, 40, -8, -8)
+        visible = rect.intersected(screen_rect)
+        return visible if visible.contains(self.tray.handle.mapToGlobal(QPoint())) else rect
+
+    def _menu_left(self, anchor):
+        # 首页尽量让出问候语，弹层仍覆盖入口的横向位置。
+        host = self.tray._host
+        if host is not None:
+            title = host.findChild(QLabel, "welcomeEmptyTitle")
+            if title is not None and title.isVisible():
+                text_width = title.fontMetrics().horizontalAdvance(title.text())
+                left = title.mapToGlobal(title.rect().center()).x() - text_width // 2
+                return min(anchor.x(), max(anchor.x() + self.tray.handle.width(), left - 12) - self.width())
+        return anchor.x()
+
     def _populate(self, panel, layout):
         tray = self.tray
         for name in dict.fromkeys([tray.project, *tray.list_projects()]):

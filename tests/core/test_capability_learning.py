@@ -37,12 +37,21 @@ def lab(tmp_path, monkeypatch):
             return sdk.ToolResult(name not in state.failed, content="sensitive-result")
 
         fn = {"name": name, "description": desc, "parameters": {"type": "object"}}
-        assert reg.register(name, {"type": "function", "function": fn}, impl=impl or run,
-                            description=desc, danger="safe", source="plugin:test")
+        assert reg.register(
+            name,
+            {"type": "function", "function": fn},
+            impl=impl or run,
+            description=desc,
+            danger="safe",
+            source="plugin:test",
+        )
 
     def turn(sid="session-A", agent="assistant"):
-        state.ctx = {"session_id": sid, "agent_name": agent,
-                     "_session_events": SimpleNamespace(sid=sid, state={}, closed=False)}
+        state.ctx = {
+            "session_id": sid,
+            "agent_name": agent,
+            "_session_events": SimpleNamespace(sid=sid, state={}, closed=False),
+        }
 
     def call(tool, **args):
         return state.ex.execute(tool, args, hook_context=state.ctx)
@@ -195,9 +204,11 @@ def test_mcp_and_skill_reuse_requires_live_routes(lab, monkeypatch):
     from app.tools.mcp_tools import MCPClientManager
 
     lab.add("skill", "加载技能")
-    monkeypatch.setattr(sdk, "get_local_skills", lambda project_dir: [
-        {"name": "weekly", "qualified_name": "office:weekly", "description": "汇总团队周报"}
-    ])
+    monkeypatch.setattr(
+        sdk,
+        "get_local_skills",
+        lambda project_dir: [{"name": "weekly", "qualified_name": "office:weekly", "description": "汇总团队周报"}],
+    )
     mcp = Mock(is_connected=True)
     name = "mcp__office__sales"
     mcp.get_tool_schemas.return_value = [{"function": {"name": name, "description": "查询销售额"}}]
@@ -232,6 +243,7 @@ def test_learned_vocabulary_can_recall_missing_metadata(lab):
 
 def test_failure_recovery_and_bounded_history(lab, monkeypatch):
     from time import time
+
     now = time()
     monkeypatch.setattr(learning, "_LIMIT", 4)
     lab.add("fetch", "查询发票")
@@ -247,7 +259,9 @@ def test_failure_recovery_and_bounded_history(lab, monkeypatch):
         assert db.execute("SELECT COUNT(*) FROM observations").fetchone()[0] == 4
     finally:
         db.close()
-    monkeypatch.setattr(learning, "time", SimpleNamespace(time=lambda: now + 31 * 86400, monotonic=learning.time.monotonic))
+    monkeypatch.setattr(
+        learning, "time", SimpleNamespace(time=lambda: now + 31 * 86400, monotonic=learning.time.monotonic)
+    )
     assert "★" not in lab.search("查询发票", "发送邮件")
 
 

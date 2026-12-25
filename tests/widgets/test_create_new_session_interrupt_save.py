@@ -213,6 +213,7 @@ def _make_stub(streaming: bool, interrupted_messages=None):
     inst._virtual_scroll_timer = MagicMock()
     inst._history_preview_messages = None
     inst._clear_chat_area = MagicMock()
+    inst._set_welcome_layout = MagicMock()
     inst.title_edit = MagicMock()
     inst.node_preview = MagicMock()
     inst._update_history_questions_badge = MagicMock()

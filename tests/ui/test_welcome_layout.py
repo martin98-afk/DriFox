@@ -29,7 +29,7 @@ def test_welcome_viewport_and_session_header(ui_app, qtbot, monkeypatch):
     monkeypatch.setattr(
         window.history_manager,
         "get_projects",
-        lambda: ["DriFox", "AI弹幕软件", "DriFoxPlugins", "canvas_mind", "codegraph", "drifox-plugins"],
+        lambda: ["DriFox", "canvas_mind", *[f"项目 {i}" for i in range(20)]],
     )
     fallback_branch = False
     try:
@@ -69,6 +69,9 @@ def test_welcome_viewport_and_session_header(ui_app, qtbot, monkeypatch):
             popup_pixels.pixelColor(point).alpha() == 0
             for point in (rect.topLeft(), rect.topRight(), rect.bottomLeft(), rect.bottomRight())
         )
+        assert menu.geometry().top() >= ui_app["tm"].mapToGlobal(QPoint()).y() + 40
+        assert menu.projects.height() % menu._row_height == 0
+        assert menu.projects.verticalScrollBar().maximum() > 0
         full_height = menu.height()
         popup_bottom = menu.geometry().bottom()
         menu.search.setText("no-such-project")
@@ -394,7 +397,8 @@ def test_guide_precedes_home_and_plugin_round_trip(ui_app, qtbot, monkeypatch, u
         ui_capture(ui_app["tm"], "plugin")
         click_tab("sessions")
         qtbot.waitUntil(lambda: isinstance(card.viewer, _EmptyWelcomeViewer) and card.viewer.isVisible())
-        qtbot.waitUntil(lambda: composer.geometry() == home)
+        qtbot.waitUntil(lambda: composer.size() == home.size() and composer.y() == home.y())
+        assert abs(composer.geometry().center().x() - window.rect().center().x()) <= 1
         check_position()
         assert window.input_area.toPlainText() == "已有草稿"
         assert window._attachments == [attachment]
@@ -431,9 +435,10 @@ def test_welcome_motion_interruption_and_first_send(ui_app, qtbot, monkeypatch):
         assert footer._outgoing is not None
         footer._motion.pause()
         footer._motion.setCurrentTime(footer._motion.duration() // 2)
-        qtbot.waitUntil(lambda: composer.y() > home.y())
+        # 不等下一次事件循环，单帧内应同步完成横向展开和纵向位移。
         midway = composer.geometry()
-        assert home.width() <= midway.width() <= window.width()
+        assert midway.y() > home.y()
+        assert abs(midway.width() - (home.width() + footer.width()) / 2) <= 1
         card.set_welcome_mode("sessions")
         assert composer.geometry() == midway
         qtbot.waitUntil(lambda: footer._outgoing is None and composer.geometry() == home)
@@ -458,3 +463,26 @@ def test_welcome_motion_interruption_and_first_send(ui_app, qtbot, monkeypatch):
             window._is_streaming = False
             window._toggle_send_stop(False)
         window._create_new_session()
+
+
+@pytest.mark.ui
+def test_home_position_before_plugins_load(ui_app, qtbot, monkeypatch):
+    """欢迎卡延迟加载时，输入区在卡片出现前后保持相同位置。"""
+    window = ui_app["chat_window"]
+    qtbot.waitUntil(lambda: not window._initialization_in_progress, timeout=30000)
+    monkeypatch.setattr(window, "_first_run_enabled", False)
+    monkeypatch.setattr(window, "_welcome_build_hold", True)
+    window._hide_welcome_cards()
+    window._create_new_session()
+    window._show_initial_welcome()
+    footer = window._welcome_footer
+    composer = window._bottom_input_container
+    qtbot.waitUntil(lambda: footer.isVisible() and footer.height() == footer.sizeHint().height())
+    assert footer._card is None and window._welcome_hold_pending
+    before = composer.geometry()
+    assert before.width() <= 702 and before.bottom() < window.height() - 70
+    assert window.new_session_btn is None
+    window._release_welcome_build_hold()
+    qtbot.waitUntil(lambda: footer._card is not None and footer._card.isVisible())
+    qtbot.waitUntil(lambda: footer.height() == footer.sizeHint().height())
+    assert composer.geometry() == before

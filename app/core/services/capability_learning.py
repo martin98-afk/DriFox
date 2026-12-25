@@ -123,9 +123,10 @@ def _recommend(scope, vectors, revision):
             continue
         keys = tuple(tuple(item["key"]) for item in chain)
         # 记录按时间倒序扫描，只让更新的失败否决旧组合。
-        if any(revision(k) != item["revision"] or
-               any(_similarity(old, item["features"]) >= 0.62 for old in failures[k])
-               for k, item in zip(keys, chain)):
+        if any(
+            revision(k) != item["revision"] or any(_similarity(old, item["features"]) >= 0.62 for old in failures[k])
+            for k, item in zip(keys, chain)
+        ):
             continue
         best, advice.recipe = age * similarity, keys
     for i, rows in enumerate(totals):
@@ -157,15 +158,16 @@ class Discovery:
         self.advice = _recommend(scope, self.vectors, revision)
 
     def offer(self, matches):
+        # 不能让整个插件目录、工具定义和会话被候选页长期引用。
+        revision_for = self.revision
+        del self.revision
         for step, kind, schema in matches:
             name = schema["function"]["name"]
             if kind == "service" or len(name) > 160 or not self.vectors[step - 1]:
                 continue
             key = (kind, name)
-            if revision := self.revision(key):
+            if revision := revision_for(key):
                 self.offered[key] = (step - 1, revision)
-        # 不能让整个插件目录、工具定义和会话被候选页长期引用。
-        del self.revision
 
     def begin(self, key):
         if key not in self.offered or time.monotonic() - self.started > 900:
@@ -192,8 +194,12 @@ class Attempt:
         item = {"features": run.vectors[self.step], "key": self.key, "revision": self.revision}
         ok = bool(result and result.success)
         content = getattr(result, "content", None)
-        event: dict = dict(item, ok=ok, ms=int((time.monotonic() - self.start) * 1000),
-                     size=len(content) if isinstance(content, str) else 0)
+        event: dict = dict(
+            item,
+            ok=ok,
+            ms=int((time.monotonic() - self.start) * 1000),
+            size=len(content) if isinstance(content, str) else 0,
+        )
         # 派发成功只能说明代理接受了任务，不能当作后台任务已完成。
         if ok and self.serial and self.key[0] != "agent" and self.step == len(run.completed):
             run.completed.append(item)
@@ -208,7 +214,8 @@ def _enabled(context, events):
     return (
         events is not None
         and not getattr(events, "closed", False)
-        and events.sid and events.sid == context.get("session_id")
+        and events.sid
+        and events.sid == context.get("session_id")
         and Settings.get_instance().ai_capability_management.value is True
     )
 
