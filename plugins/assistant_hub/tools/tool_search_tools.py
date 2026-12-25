@@ -126,24 +126,7 @@ def _exact_local(api, names, denied, in_team):
     return found
 
 
-def _registry_rows(entries):
-    for entry in entries:
-        if entry.name in (_SELF_NAME, "tool_execute"):
-            continue
-        summary = entry.description or ""
-        detail = entry.schema.get("function", {}).get("description") or ""
-        # 注册表短描述常只写类别。补入用法首句，避免后面的其他工具引用干扰排序。
-        description = summary
-        if detail and detail != summary:
-            description += " " + detail[:256].split("。", 1)[0].split("\n", 1)[0]
-        aliases = (entry.cn_name, *(entry.aliases or ()))
-        yield "tool", entry.name, aliases, entry.group or "", description[:512]
-
-
-@lru_cache(maxsize=1)
-def _local_index(read, version):
-    """版本由注册表提供。只保留最新一代索引，不缓存角色、调用参数或查询结果。"""
-    return CapabilityIndex(_registry_rows(read()))
+_local_index = CapabilityIndex.local
 
 
 @lru_cache(maxsize=1)
@@ -161,7 +144,7 @@ def _search_sources(ctx, schemas, denied, in_team, discover):
     else:
         entries = {entry.name: entry for entry in read()}
         get = entries.get
-        local = CapabilityIndex(_registry_rows(entries.values()))
+        local = CapabilityIndex(CapabilityIndex.registry_rows(entries.values()))
 
     def allowed(name):
         entry = get(name)

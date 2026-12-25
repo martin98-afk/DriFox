@@ -12,11 +12,11 @@ def test_fold_keeps_last_line_at_footer(ui_app, qtbot):
     area = mw.chat_scroll_area
     bar = area.verticalScrollBar()
     _reset_to_empty_session(mw)
-    qtbot.wait(500)
     previous = mw._append_assistant_message()
     previous.start_streaming_anim()
     previous.append_text("上一条回复。\n\n" * 50)
     previous.finish_streaming()
+    qtbot.waitUntil(lambda: previous.is_layout_height_settled() and bar.maximum() > 0)
     card = mw._append_assistant_message()
     card.start_streaming_anim()
     card.append_text("本轮回复。")
@@ -46,9 +46,12 @@ def test_fold_keeps_last_line_at_footer(ui_app, qtbot):
 
     qtbot.waitUntil(lambda: viewer.height() > 360 and tail_gap() is not None)
     bar.setValue(bar.maximum())
-    qtbot.waitUntil(lambda: card.height() == card.sizeHint().height() and viewer.height() == js("document.body.offsetHeight") + 2)
+    qtbot.waitUntil(
+        lambda: card.height() == card.sizeHint().height() and viewer.height() == js("document.body.offsetHeight") + 2
+    )
     opened = viewer.height()
     gap = tail_gap()
+    assert gap is not None
     frames = []
 
     class Watch(QObject):
@@ -64,8 +67,10 @@ def test_fold_keeps_last_line_at_footer(ui_app, qtbot):
             frames.clear()
             js("document.querySelector('.cm-collapsible__summary').click()")
             qtbot.waitUntil(lambda: bool(js("!foldFrames.size && !groupReportFrame")))
-            qtbot.waitUntil(lambda: (abs(viewer.height() - opened) <= 2 if expand else viewer.height() < opened - 300))
+            qtbot.waitUntil(lambda: abs(viewer.height() - opened) <= 2 if expand else viewer.height() < opened - 300)
             qtbot.waitUntil(lambda: viewer._image_y == 0 and tail_gap() is not None)
-            assert frames and all(g is not None and abs(g - gap) <= 2 and bottom <= 2 for g, bottom in frames), frames
+            assert frames
+            errors = [(g, bottom) for g, bottom in frames if g is None or abs(g - gap) > 2 or bottom > 2]
+            assert not errors, (gap, expand, errors)
     finally:
         viewer.removeEventFilter(watch)

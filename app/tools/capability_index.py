@@ -9,6 +9,7 @@ from array import array
 from bisect import bisect_left
 from collections import Counter
 from collections.abc import Iterable
+from functools import lru_cache
 
 from app.tools.capability_embeddings import DenseIndex, neighbors
 from app.tools.capability_semantics import IntentIndex, encode
@@ -49,6 +50,7 @@ _CONCEPTS = (
     "代码 code",
     "测试 test tests testing",
     "执行 运行 run execute",
+    "连接 连接到 登录 登陆 connect login",
     "定义 definition definitions",
     "跳转 goto",
     "符号 symbol symbols",
@@ -63,7 +65,7 @@ _CONCEPTS = (
     "代理 subagent agent",
 )
 _SYNONYMS = {word: group.split() for group in _CONCEPTS for word in group.split()}
-_ACTIONS = frozenset("查询 读取 写入 下载 汇总 分析 生成 发送 审查 执行 跳转 转换 翻译".split())
+_ACTIONS = frozenset("查询 读取 写入 下载 汇总 分析 生成 发送 审查 执行 跳转 转换 翻译 连接".split())
 
 
 def _normalize(text: str) -> str:
@@ -82,11 +84,35 @@ def _tokens(text: str):
             yield word
 
 
+def remote_action(query: str) -> str:
+    """区分远程登录、管理连接和在主机上执行。语言服务器、MCP 等不借用 SSH 意图。"""
+    text = _normalize(query)
+    explicit = re.search(r"(?<![a-z0-9])ssh(?![a-z0-9])",text)
+    if not explicit:
+        if re.search(r"语言服务器|数据库|网页|mcp|lsp|redis|mysql|代理服务器|ftp|https?",text):
+            return ""
+        if not (re.search(r"服务器|远程主机|远程机器|云主机|\bserver\b|\bremote host\b",text) and
+                re.search(r"连接|连上|连下|连一下|登录|登陆|登上|远程连|\bconnect\b|\blog in\b",text)):
+            return ""
+    if re.search(r"删除|移除|\b(?:remove|delete)\b",text):
+        return "remove"
+    if re.search(r"断开|关闭连接|\bdisconnect\b",text):
+        return "disconnect"
+    if re.search(r"列出|有哪些|连接列表|已保存|查看连接|\blist\b",text):
+        return "list"
+    if re.search(r"执行|命令|转发|传输|上传|下载|密钥|配置文件|公钥|隧道|\b(?:exec|forward|upload|download|keys?)\b",text):
+        return ""
+    return "connect"
+
+
 def _terms(query: str) -> dict[str, float]:
     tokens = list(dict.fromkeys(_tokens(_FILLER.sub(" ", query))))[:32]
     if "读写" in tokens:
         tokens.extend(("读取", "写入"))
     weighted = dict.fromkeys(tokens, 1.0)
+    if action := remote_action(query):
+        weighted.update(ssh=1.0)
+        weighted.setdefault(action, 0.9)
     for token in tokens:
         for synonym in _SYNONYMS.get(token, ()):
             weighted.setdefault(synonym, 0.58)
@@ -107,6 +133,8 @@ def task_features(query: str) -> dict[str, int]:
     """反馈用稀疏向量。用途权重大于通用动作，未登录词保留，允许学习项目术语。"""
     tokens = list(dict.fromkeys(_tokens(_FILLER.sub(" ", query))))[:32]
     features = {"@" + axis: 5 for axis in encode(set(tokens), query)}
+    if action := remote_action(query):
+        features["@ssh-"+action] = 5
     for term in tokens:
         root = _SYNONYMS.get(term, (term,))[0]
         if root in _SYNONYMS:
@@ -154,6 +182,31 @@ class CapabilityIndex:
                 self.postings[term].append((number << 8) | min(freq, 255))
 
         self.words = sorted(t for t in self.postings if t.isascii() and t.isalpha())
+
+    @staticmethod
+    def registry_rows(entries):
+        for entry in entries:
+            if entry.name in ("tool_search", "tool_execute"):
+                continue
+            summary = entry.description or ""
+            detail = entry.schema.get("function", {}).get("description") or ""
+            # 注册表短描述常只写类别。补入用法首句，避免后面的其他工具引用干扰排序。
+            description = summary
+            if detail and detail != summary:
+                description += " " + detail[:256].split("。", 1)[0].split("\n", 1)[0]
+            aliases = (entry.cn_name, *(entry.aliases or ()))
+            yield "tool", entry.name, aliases, entry.group or "", description[:512]
+
+
+    @staticmethod
+    @lru_cache(maxsize=1)
+    def local(read, version):
+        """版本由注册表提供。只保留最新一代索引，不缓存角色、调用参数或查询结果。"""
+        return CapabilityIndex(CapabilityIndex.registry_rows(read()))
+
+    @staticmethod
+    def purposes(query):
+        return encode(set(_tokens(query)),query)
 
     @staticmethod
     def intents(queries: list[str]) -> list[str]:
@@ -237,7 +290,7 @@ class CapabilityIndex:
             scores = {key: value for key, value in scores.items() if coverage.get(key) == required}
         # 精确名称和别名最后处理，经验和语义均不能替换模型显式指定的目标。
         if not strict:
-            vector = encode(set(_tokens(query)), query)
+            vector = self.purposes(query)
             dense = neighbors(query, segments)
             scale = max(scores.values(), default=1.0) if vector or dense else 1.0
             strong = max(dense.values(), default=0.0) * 0.78
@@ -252,6 +305,19 @@ class CapabilityIndex:
                         if cosine >= 0.35:
                             key = segment.keys[index]
                             scores[key] = scores.get(key, 0.0) + scale * 1.15 * cosine
+        # 同一系列的建立、列出、断开和删除描述高度相似，优先使用名称中的实际动作。
+        if action := remote_action(query):
+            scale = max(scores.values(),default=1.0)
+            for key in list(scores):
+                parts = set(_tokens(key[1]))
+                if "ssh" not in parts:
+                    continue
+                if action == "connect" and parts & {"remove","delete","disconnect","close"}:
+                    del scores[key]
+                elif action in parts:
+                    scores[key] += scale * 3
+                elif action == "connect" and "list" in parts and parts & {"connections","hosts","profiles"}:
+                    scores[key] += scale * 2
         if feedback:
             scale = max(scores.values(), default=1.0)
             for key, adjustment in feedback.items():

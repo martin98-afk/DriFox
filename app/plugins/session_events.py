@@ -105,6 +105,16 @@ class TurnEvents:
     def before_request(self, worker, messages):
         if not self.steering and (reason := self.emit("before_request")):
             return reason
+        if not getattr(self, "_discovery_checked", False):
+            self._discovery_checked = True
+            if not self.steering and getattr(worker,"tools",None):
+                try:
+                    from app.core.services.capability_hint import suggest
+
+                    if hint := suggest(worker,self):
+                        self.steering.extend(context_messages("capability-discovery",hint))
+                except Exception as exc:
+                    log.debug("跳过当轮工具提示 %s",type(exc).__name__)
         if getattr(self, "_quality_pending", None):
             from app.core.services.capability_quality import take_correction
 

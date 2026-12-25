@@ -1637,6 +1637,20 @@ class CodeWebViewer(ServoView):
     ):
         marker = self._band_pending
         if marker is None:
+            # 合成线程偶尔会把新 DOM 画进上一拍的短画布，末行已被裁掉。
+            # 已收到开合高度时保留完整旧帧，等新尺寸到达再替换。
+            target = self.__dict__.get("_confirmed_toggle_height")
+            if (
+                target is not None
+                and self._full_card_height
+                and not self._paint_y
+                and not self._resize_locked
+                and height != round(target * self.devicePixelRatioF())
+                and self._surface_height() == self.height()
+                and (self._surface_widget is not None or not self._image.isNull())
+            ):
+                self._send("presented")
+                return
             return super()._present_frame(
                 pixels, width, height, first, end, generation, first_col=first_col, end_col=end_col, surface=surface
             )
@@ -4972,8 +4986,7 @@ class CodeWebViewer(ServoView):
                     // 流式期间外层 Qt 卡片也在跟随网页高度增长。逐帧播放工具
                     // body 的开合动画会把中间高度交给 Qt，下一帧新内容又会改写
                     // 这个高度，导致页面内容跑到视口上方，卡片底部留下空白。
-                    // 直接提交终态，再等两帧布局稳定后统一上报，避免两套布局
-                    // 同时追踪动画中间值。非流式卡片继续使用原有过渡。
+                    // 整卡立即上报终态，两帧后再复测，避免外层追踪动画中间值。
                     if (window._streamingActive === true || document.body.classList.contains('streaming-dock')) {{
                         if (document.documentElement.classList.contains('dfx-full-card')) reportHeight(true);
                         reportGroupHeightAfterLayout();

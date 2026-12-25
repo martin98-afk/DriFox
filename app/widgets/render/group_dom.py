@@ -109,6 +109,13 @@ function cancelFold(node) {
 }
 function stepFolds(now) {
     foldFrame = 0;
+    const fullCard = document.documentElement.classList.contains('dfx-full-card');
+    // Servo 的动画回调可能快于宿主合成。整卡最多每 16ms 改一次样式，
+    // 跳帧时保留上次的 DOM 和 Qt 高度，由时间进度决定下一帧的位置。
+    if (fullCard && now - lastFoldReportAt < 16) {
+        foldFrame = requestAnimationFrame(stepFolds);
+        return;
+    }
     let finished = false;
     for (const [node, motion] of foldFrames) {
         const t = Math.min(1, Math.max(0, (now - motion.start) / 120));
@@ -123,7 +130,6 @@ function stepFolds(now) {
     }
     // 整卡的滚动由 Qt 负责。正文逐帧移动时，外层若每 50ms 才跟一次，
     // 折叠框下方的内容就会先移走再弹回。独立查看页仍按原频率复测。
-    const fullCard = document.documentElement.classList.contains('dfx-full-card');
     if (fullCard || now - lastFoldReportAt >= 50) {
         lastFoldReportAt = now;
         const height = fullCard ? document.body.offsetHeight : document.body.scrollHeight;

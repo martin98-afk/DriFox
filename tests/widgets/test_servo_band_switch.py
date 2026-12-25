@@ -175,3 +175,27 @@ def test_texture_waits_for_probed_marker_and_clean_frame(qapp, monkeypatch):
     view._present_frame(bytes(4), 8, 8, surface=3)
     assert view._paint_y == 400
     assert calls == [("presented", {}), ("presented", {}), ("surface_probe", {"enabled": False}), ("show", 3)]
+
+
+def test_fold_holds_previous_surface_until_matching_frame(qapp):
+    moves = []
+    sent = []
+    view = _viewer_stub(
+        _full_card_height=True,
+        _band_pending=None,
+        _surface_widget=SimpleNamespace(height=lambda: 120, move=lambda x, y: moves.append((x, y))),
+        _surface_height=lambda: 180,
+        height=lambda: 180,
+        devicePixelRatioF=lambda: 2,
+        _confirmed_toggle_height=180,
+        _resize_locked=False,
+        _send=sent.append,
+    )
+    view.align_fold_frame_to_bottom()
+    assert moves == [(0, 60)]
+    view._present_frame(b"", 800, 240, surface=object())
+    assert sent == ["presented"]
+    # 绘制带有独立坐标，不能按短卡的底边移动。
+    view._paint_y = 500
+    view.align_fold_frame_to_bottom()
+    assert moves == [(0, 60)]
