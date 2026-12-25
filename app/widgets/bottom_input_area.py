@@ -2674,7 +2674,7 @@ class SendableTextEdit(TextEdit):
             }}
             QTextEdit QScrollBar:vertical {{
                 background: transparent;
-                width: 0px;
+                width: 6px;
                 margin: 0;
             }}
             QTextEdit QScrollBar::handle:vertical {{

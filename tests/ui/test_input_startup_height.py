@@ -59,3 +59,47 @@ def test_first_show_during_window_restore(qtbot, monkeypatch, size):
     assert editor.height() == initial
     editor.clear()
     assert editor.height() == initial
+
+
+@pytest.mark.ui
+def test_input_scrollbar_and_wheel_after_style_refresh(ui_app, qtbot):
+    """真实输入卡片刷新样式后，溢出时滚动条应有可见宽度，滚轮与触控板都能移动正文。"""
+    from PyQt5.QtCore import QPoint, QPointF, Qt
+    from PyQt5.QtGui import QWheelEvent
+    from PyQt5.QtWidgets import QApplication
+
+    window = ui_app["chat_window"]
+    editor = window.input_area
+    qtbot.waitUntil(lambda: not window._initialization_in_progress and editor.isVisible(), timeout=30000)
+    bar = editor.verticalScrollBar()
+    viewport = editor.viewport()
+
+    def scroll(pixels, angle):
+        pos = viewport.rect().center()
+        event = QWheelEvent(
+            QPointF(pos),
+            QPointF(viewport.mapToGlobal(pos)),
+            QPoint(0, pixels),
+            QPoint(0, angle),
+            Qt.NoButton,
+            Qt.NoModifier,
+            Qt.NoScrollPhase,
+            False,
+        )
+        QApplication.sendEvent(viewport, event)
+        assert event.isAccepted()
+
+    try:
+        editor.setPlainText("\n".join(f"第 {i} 行" for i in range(60)))
+        editor.refresh_style()
+        qtbot.waitUntil(lambda: bar.isVisible() and bar.maximum() > 0)
+        assert not bar.visibleRegion().isEmpty()
+        bar.setValue(0)
+        scroll(0, -120)
+        assert bar.value() > 0
+        start = bar.value()
+        scroll(12, 0)
+        assert bar.value() == max(0, start - 12)
+    finally:
+        editor.clear()
+    qtbot.waitUntil(lambda: not bar.isVisible() and bar.maximum() == 0)

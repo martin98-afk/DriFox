@@ -256,6 +256,7 @@ def test_input_scrollbar_visible_from_first_overflow(qtbot, monkeypatch, constra
             if constrained:
                 assert box.height() == 100
             assert bar.isVisible()
+            assert bar.sizeHint().width() > 0, "滚动条样式不能把原生滑块宽度设为零"
             break
     else:
         pytest.fail("没有覆盖不足一屏的溢出")
