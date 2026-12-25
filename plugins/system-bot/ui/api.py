@@ -4,7 +4,7 @@ import json
 import re
 from copy import deepcopy
 
-from . import hosttools, model
+from . import hosttools, model, skills
 from .services import Services
 from .store import line, lines, normalize, now, uid, write_json
 from .turn import Turn
@@ -343,7 +343,7 @@ class Api(Services):
                 if obj != {}:
                     name = obj["name"].strip()[:80]
                     content = obj["content"].strip()
-                    if not name or not content or len(content) > 32000:
+                    if not name or name.startswith(skills.PREFIX) or not content or len(content) > 32000:
                         raise ValueError
                     if any(x["name"] == name for x in self.data["capabilities"]):
                         name = name + "-" + job["id"][:6]

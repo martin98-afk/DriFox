@@ -3497,12 +3497,12 @@
       const check = el("input"), row3 = el("label", "", "pi-assignment-option"), copy2 = el("span", "", "pi-assignment-copy"), count = el("small", "", "pi-assignment-count");
       check.type = "checkbox";
       check.value = item.name;
-      check.setAttribute("aria-label", "分配能力 " + item.name);
+      check.setAttribute("aria-label", "分配能力 " + (item.label || item.name));
       check.onchange = () => {
         check.checked ? selectedSkills.add(item.name) : selectedSkills.delete(item.name);
         changed();
       };
-      copy2.append(el("span", item.name), count);
+      copy2.append(el("span", item.label ? item.label + " · " + item.source : item.name), count);
       row3.append(check, copy2);
       skillBox.append(row3);
       skillInputs.push(check);
@@ -3574,7 +3574,7 @@
       lock();
     }
     changed();
-    return { section: section2, dispose() {
+    return { section: section2, refreshCounts, dispose() {
       disposed = true;
     } };
   }
@@ -5479,9 +5479,96 @@
         onNative();
       }));
     }
-    async function capabilities(editing, botId) {
-      const token = show2("能力", { page: "capabilities" }), view = await call("team.capabilities");
+    async function capabilities(editing, botId, refresh = false, query = "") {
+      const state = getState(), bots = state.bots;
+      const owner = bots.find(b => b.id === (botId || state.selection?.id)) || bots[0];
+      botId = owner?.id;
+      const token = show2("能力", { page: "capabilities" });
+      const view = await call("team.capabilities", { botId: owner?.id, refresh });
       if (token !== generation) return;
+      const registered = view.skills || [], labels = new Map(registered.map(s => [s.name, s.label]));
+      const available = registered.filter(s => !s.missing);
+      const all = [...view.items, ...available];
+      function labelOf(item) {
+        return item.label ? item.label + " · " + item.source : item.name;
+      }
+      const current = () => getState().bots.find(b => b.id === owner?.id)?.capabilities || [];
+      let syncSkills = () => {};
+      if (!editing) {
+        const section = el("section", "", "bt-set-section dri-skills");
+        const heading = el("h3"), tools = el("div", "", "dri-skill-tools"), rows = el("div", "", "bt-set-card dri-skill-list");
+        const target = select(bots.map(b => [b.id, b.name]), owner?.id);
+        target.className = "bt-select";
+        target.setAttribute("aria-label", "分配技能给 Bot");
+        target.onchange = () => capabilities(void 0, target.value, false, search.value);
+        const search = input("搜索技能、说明或来源", query);
+        search.className = "bt-input";
+        search.setAttribute("aria-label", "搜索 DriFox 技能");
+        const reload = button3("刷新", () => capabilities(void 0, owner?.id, true, search.value));
+        reload.className = "bt-soft bt-soft-sm";
+        tools.append(target, search, reload);
+        const hint = el("p", view.skillError || "分配后，下次对话将读取技能原文。工具权限仍由 Bot 设置控制。", "feature-note");
+        let assignedOnly = false;
+        const filterButton = button3("只看已分配", () => {
+          assignedOnly = !assignedOnly;
+          filterButton.setAttribute("aria-pressed", String(assignedOnly));
+          filterButton.textContent = assignedOnly ? "显示全部" : "只看已分配";
+          syncSkills();
+        });
+        filterButton.className = "dri-skill-filter";
+        const title = el("div", "", "dri-skill-title");
+        title.append(heading, filterButton);
+        section.append(title, tools, hint, rows);
+        body.append(section);
+        const entries = registered.map(skill => {
+          const row = el("div", "", "bt-set-row"), copy = el("div", "", "bt-set-copy");
+          const name = el("span", skill.label, "dri-skill-name"), detail = el("span", skill.description || "", "dri-skill-description");
+          name.append(el("small", skill.source + (skill.preferred ? " · 偏好" : "")));
+          detail.title = skill.description || "";
+          detail.onclick = () => detail.classList.toggle("expanded");
+          copy.append(name, detail);
+          const toggle = button3("", async () => {
+            toggle.disabled = true;
+            try {
+              await save({botIds: [owner.id], names: [skill.name], mode: current().includes(skill.name) ? "remove" : "add"});
+              assignment.refreshCounts();
+            } finally {
+              toggle.disabled = false;
+            }
+          });
+          toggle.className = "bt-soft bt-soft-sm";
+          row.append(copy, toggle);
+          rows.append(row);
+          return {row, skill, toggle, text: [skill.label,skill.source,skill.description].join(" ").toLowerCase()};
+        });
+        const empty = el("div", "", "pi-settings-empty");
+        rows.append(empty);
+        syncSkills = () => {
+          const assigned = current(), filter = search.value.trim().toLowerCase();
+          const viaPack = new Set(view.items.filter(i => i.kind === "pack" && assigned.includes(i.name)).flatMap(i => i.items || []));
+          let visible = 0, count = 0;
+          for (const {row, skill, toggle, text} of entries) {
+            const direct = assigned.includes(skill.name), inherited = viaPack.has(skill.name);
+            if ((direct || inherited) && !skill.missing) count++;
+            row.hidden = !text.includes(filter) || ((assignedOnly || skill.missing) && !direct && !inherited);
+            if (!row.hidden) visible++;
+            toggle.disabled = !owner || (!direct && (inherited || !!skill.missing));
+            toggle.textContent = direct ? (skill.missing ? "移除" : "已分配") : inherited ? "能力包" : "分配";
+            toggle.setAttribute("aria-pressed", String(direct || inherited));
+            toggle.title = direct ? "点击移除直接分配" : inherited ? "由能力包提供" : "分配给 " + (owner?.name || "Bot");
+            toggle.setAttribute("aria-label", toggle.title + " · " + skill.label);
+          }
+          heading.textContent = "DriFox 技能 · " + available.length + " 项，已分配 " + count + " 项";
+          empty.hidden = !!visible;
+          empty.textContent = filter ? "没有匹配的技能" : assignedOnly ? "还没有分配技能" : "当前没有可用技能";
+        };
+        search.oninput = syncSkills;
+        syncSkills();
+      }
+      async function save(change) {
+        await assignCapabilities(change);
+        if (token === generation) syncSkills();
+      }
       const shared = el("section", "", "bt-set-section"), toolbar = el("div", "", "pi-capability-toolbar"), list = el("div", "", "bt-set-card"), importArea = el("div");
       shared.append(el("h3", "共享能力"), toolbar, list);
       body.append(shared);
@@ -5489,10 +5576,10 @@
         importArea.hidden = !importArea.hidden;
       }));
       for (const b of toolbar.children) b.className = "bt-soft bt-soft-sm";
-      if (!view.items.length) list.append(el("div", "还没有保存能力", "pi-settings-empty"));
+      if (!view.items.length) list.hidden = true;
       for (const item of view.items) {
         const card2 = el("div", "", "bt-connector"), head = el("div", "", "bt-connector-head"), copy2 = el("span", "", "bt-connector-text"), actions = el("div", "", "bt-connector-actions");
-        copy2.append(el("span", item.name, "bt-connector-name"), el("span", item.description || (item.kind === "pack" ? "能力包 · " + item.items.join("、") : item.kind === "skill" ? "Skill" : "MCP"), "bt-connector-status"));
+        copy2.append(el("span", item.name, "bt-connector-name"), el("span", item.description || (item.kind === "pack" ? "能力包 · " + item.items.map(key => labels.get(key) || key).join("、") : item.kind === "skill" ? "Skill" : "MCP"), "bt-connector-status"));
         const edit = button3("编辑", () => capabilities(item, botId)), remove = button3("删除", async () => {
           if (remove.dataset.confirm !== "yes") {
             remove.dataset.confirm = "yes";
@@ -5525,12 +5612,12 @@
         if (token !== generation) return;
         const server = select(mcp.servers.map((s) => [s.id, s.name]), editing.serverId), children = el("fieldset");
         children.append(el("legend", "选择能力包成员"));
-        for (const item of view.items.filter((i) => i.kind !== "pack")) {
+        for (const item of [...view.items, ...registered].filter(i => i.kind !== "pack" && (!i.missing || editing.items?.includes(i.name)))) {
           const cb = el("input");
           cb.type = "checkbox";
           cb.value = item.name;
           cb.checked = (editing.items || []).includes(item.name);
-          children.append(label4(item.name, cb));
+          children.append(label4(labelOf(item), cb));
         }
         const draw = () => {
           fields.replaceChildren();
@@ -5557,8 +5644,8 @@
           }
         };
       }
-      const assignment = mountCapabilityAssignment({ body, items: view.items, getState, botId, isCurrent: () => token === generation && dialog.open, save: assignCapabilities });
-      assignment.section.hidden = !botId;
+      const assignment = mountCapabilityAssignment({ body, items: all, getState, botId: owner?.id, isCurrent: () => token === generation && dialog.open, save });
+      assignment.section.hidden = true;
       const showAssignment = button3("批量分配", () => {
         assignment.section.hidden = !assignment.section.hidden;
         if (!assignment.section.hidden) assignment.section.scrollIntoView({ block: "start", behavior: "smooth" });

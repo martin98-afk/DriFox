@@ -1194,3 +1194,173 @@ def test_fetch_local_preview(bot, qtbot, monkeypatch, fmt):
             assert outputs == ["Delivery XF293017"]
         finally:
             server.shutdown()
+
+
+@pytest.fixture
+def skill_library(bot, monkeypatch, tmp_path):
+    from app.plugins.managers.plugin_manager import PluginManager
+    from app.utils.utils import invalidate_skills_cache
+
+    # 先初始化工具，以免替换技能目录影响宿主启动。
+    bot.api.hosttools.available("preview")
+    pm = PluginManager.get_instance()
+    sources = [dict(path=ROOT.parent / "system-skills" / "skills", plugin_name="system-skills", is_system=True)]
+    monkeypatch.setattr(pm, "is_initialized", lambda: True)
+    monkeypatch.setattr(pm, "get_skills_with_plugin", lambda: sources)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    invalidate_skills_cache()
+    yield sources
+    invalidate_skills_cache()
+
+
+def test_registered_skill_tool_and_batch(bot, qtbot, monkeypatch, tmp_path, skill_library):
+    c = bot.controller()
+    b = c.current
+    b.update(workDir=str(tmp_path), agentMode="agent", hostTools=["skill"], capabilities=["drifox-help"])
+    other = bot.store.new_bot("B")
+    c.data["bots"].append(other)
+    call = c.api.invoke
+    call("team.capability.save", dict(name="drifox-help", kind="skill", content="本地内容"))
+    view = call("team.capabilities", dict(botId=b["id"]))
+    entry = next(s for s in view["skills"] if s["label"] == "drifox-help")
+    key = entry["name"]
+    assert entry["source"] == "system-skills" and "path" not in entry and "content" not in entry
+    assert key != "drifox-help"
+    change = dict(botIds=[b["id"], other["id"]], names=[key], mode="add", compact=True)
+    with pytest.raises(ValueError):
+        call("team.capability.attach", dict(change, botIds=[b["id"], "unknown"]))
+    assert b["capabilities"] == ["drifox-help"]
+    call("team.capability.attach", change)
+    call("team.capability.attach", change)
+    assert b["capabilities"] == ["drifox-help", key] and other["capabilities"] == [key]
+    assert "DriFox 使用指南" not in c.store.path.read_text()
+    results = []
+
+    def stream(cfg, messages, tools, *args):
+        results.append((messages[0]["content"], messages[-1]["content"], [t["function"]["name"] for t in tools]))
+        if len(results) == 1:
+            yield StreamEvent("tool_call_begin", tool_call_id="doc", index=0, name="skill")
+            yield StreamEvent("tool_args_delta", index=0, text='{"name":"drifox-help","reference":"models.md"}')
+        else:
+            yield StreamEvent("content_delta", text="完成")
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    assert c.start(b, "如何接入模型？")
+    qtbot.waitUntil(lambda: bool(c.pending.get(b["id"])) or not c.active)
+    assert "本地内容" in results[0][0] and "DriFox 使用指南" in results[0][0]
+    assert "skill" in results[0][2]
+    request = c.pending[b["id"]][0]
+    assert "models.md" in request["detail"]
+    c.answer(b["id"], request, True)
+    qtbot.waitUntil(lambda: not c.active)
+    assert "接入模型并开始聊天" in results[-1][1]
+    check = bot.api.hosttools.skills.check_request
+    with pytest.raises(ValueError, match="未分配"):
+        check({"name": "diagnose"}, str(tmp_path), {})
+    with pytest.raises(ValueError, match="目录"):
+        check(
+            dict(name="drifox-help", reference="../other.md"),
+            str(tmp_path),
+            {"drifox-help": str(skill_library[0]["path"] / "drifox-help")},
+        )
+    call("team.capability.attach", dict(change, mode="remove"))
+    assert b["capabilities"] == ["drifox-help"] and other["capabilities"] == []
+    assert c.start(b, "继续")
+    qtbot.waitUntil(lambda: not c.active)
+    assert "DriFox 使用指南" not in results[-1][0] and "skill" not in results[-1][2]
+
+
+def test_registered_skill_pack_and_project(bot, qtbot, monkeypatch, tmp_path, skill_library):
+    from app.plugins.registries.contribution_registry import ContributionRegistry
+    from tools.eol_guard import write_text_keep_eol
+
+    c = bot.controller()
+    b = c.current
+    b.update(workDir=str(tmp_path), hostTools=[], agentMode="agent")
+    path = tmp_path / "guide"
+    path.mkdir()
+    write_text_keep_eol(path / "skill.md", "---\nname: guide\n---\n项目约定 A")
+    registry = ContributionRegistry.get_instance()
+    monkeypatch.setattr(registry, "_data", {})
+    registry.register_skill_source(
+        "demo", "project", lambda wd: [dict(name="guide", path=str(wd / "guide"), source="project", auto_enable=True)]
+    )
+    call = c.api.invoke
+    request = dict(botId=b["id"], refresh=True)
+    view = call("team.capabilities", request)
+    entry = next(s for s in view["skills"] if s["label"] == "guide")
+    assert entry["preferred"] and entry["source"] == "当前项目"
+    key = entry["name"]
+    call("team.capability.save", dict(name="入门", kind="pack", items=[key]))
+    call("team.capability.attach", dict(botId=b["id"], names=["入门", key]))
+    prompts = []
+
+    def stream(cfg, messages, *args):
+        prompts.append(messages[0]["content"])
+        yield StreamEvent("content_delta", text="已完成")
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+
+    def run():
+        assert c.start(b, "查看项目约定")
+        qtbot.waitUntil(lambda: not c.active)
+        return prompts[-1]
+
+    assert run().count("项目约定 A") == 1
+    write_text_keep_eol(path / "skill.md", "项目约定 B")
+    b["capabilities"] = ["入门"]
+    assert "项目约定 B" in run()
+    next_dir = tmp_path / "next"
+    (next_dir / "guide").mkdir(parents=True)
+    write_text_keep_eol(next_dir / "guide" / "skill.md", "项目约定 C")
+    b["workDir"] = str(next_dir)
+    assert "项目约定" not in run()
+    view = call("team.capabilities", request)
+    assert any(s["name"] == key and s["missing"] for s in view["skills"])
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_registered_skills_web(bot, qtbot, skill_library):
+    c = bot.controller()
+    b = c.current
+    other = bot.store.new_bot("B")
+    c.data["bots"].append(other)
+    chat = bot.webview.Chat()
+    qtbot.addWidget(chat)
+    chat.resize(880, 700)
+    chat.show()
+    wait_web(qtbot, chat)
+
+    def js(code):
+        return evaluate(qtbot, chat, code)
+
+    js("root.getElementById('bot-settings-item').click();return true")
+    qtbot.waitUntil(lambda: bool(js("return !!root.querySelector('dialog[open] [data-page=capabilities]')")))
+    js("root.querySelector('.bt-settings-item[data-page=capabilities]').click();return true")
+    qtbot.waitUntil(lambda: bool(js("return !!root.querySelector('.dri-skill-list button')")))
+    assert js("return root.querySelector('.dri-skill-list').textContent.includes('drifox-help')")
+    js("""const search=root.querySelector('.dri-skills input');
+        search.value='drifox-help';search.dispatchEvent(new Event('input'));return true""")
+    visible = ".dri-skill-list .bt-set-row:not([hidden]) button"
+    assert js(f"return root.querySelectorAll('{visible}').length") == 1
+    js(f"root.querySelector('{visible}').click();return true")
+    qtbot.waitUntil(lambda: bool(b["capabilities"]))
+    assert b["capabilities"][0].endswith(":drifox-help")
+    qtbot.waitUntil(lambda: js(f"return root.querySelector('{visible}').textContent") == "已分配")
+    js("""const target=root.querySelector('.dri-skills select');
+        target.selectedIndex=1;target.dispatchEvent(new Event('change'));return true""")
+    qtbot.waitUntil(lambda: js(f"return root.querySelector('{visible}')?.textContent") == "分配")
+    js("root.querySelector('.dri-skill-filter').click();return true")
+    qtbot.waitUntil(lambda: js(f"return root.querySelectorAll('{visible}').length") == 0)
+    js("root.querySelector('.pi-capability-toolbar button:last-child').click();return true")
+    qtbot.waitUntil(lambda: bool(js("return !!root.querySelector('.pi-capability-assignment:not([hidden])')")))
+    js("""root.querySelector('input[aria-label="分配能力 drifox-help"]').click();
+        root.querySelector('.pi-capability-assignment .pi-action-primary').click();return true""")
+    qtbot.waitUntil(lambda: other["capabilities"] == b["capabilities"])
+    qtbot.waitUntil(lambda: js(f"return root.querySelector('{visible}')?.textContent") == "已分配")
+    skill_library.clear()
+    js("root.querySelector('.dri-skill-tools button').click();return true")
+    qtbot.waitUntil(lambda: js(f"return root.querySelector('{visible}')?.textContent") == "移除")
+    js(f"root.querySelector('{visible}').click();return true")
+    qtbot.waitUntil(lambda: not other["capabilities"])
+    assert b["capabilities"]

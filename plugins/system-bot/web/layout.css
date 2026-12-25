@@ -128,3 +128,23 @@
 
 [data-dri=chat] .pi-settings.feature-dialog{transition:none}
 [data-dri=chat] .pi-settings .bt-settings-page>:not(.bt-us){animation:bt-veil-in .12s ease-out}
+
+/* 技能目录与共享能力沿用设置卡片，列表内部滚动。 */
+.pi-settings .dri-skill-tools{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.pi-settings .dri-skill-tools .bt-input{flex:1 1 124px;width:auto;box-sizing:border-box}
+.pi-settings .dri-skill-tools .bt-select{max-width:35%;min-width:76px}
+.pi-settings .dri-skills .feature-note{margin:8px 0;font-size:12px}
+.pi-settings .dri-skill-list{max-height:clamp(170px,38vh,420px);overflow:auto;overscroll-behavior:contain}
+.pi-settings .dri-skill-list>[hidden]{display:none}
+.pi-settings .dri-skill-list>.bt-set-row{flex:none;padding:9px 12px}
+.dri-skill-name{display:flex;gap:4px 8px;align-items:baseline;flex-wrap:wrap;font-weight:550;overflow-wrap:anywhere}
+.dri-skill-name small{font-weight:400;font-size:11px;color:var(--bt-ink-2)}
+.dri-skill-description{font-size:12px;line-height:17px;color:var(--bt-ink-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dri-skill-list .bt-soft{min-width:64px;flex:none}
+.dri-skill-list .bt-soft[aria-pressed=true]{color:var(--bt-accent);background:color-mix(in srgb,var(--bt-accent) 10%,transparent)}
+.pi-settings .pi-capability-form fieldset{max-height:260px;overflow:auto;min-width:0;overflow-wrap:anywhere}
+.pi-settings .dri-skill-title{display:flex;align-items:baseline;justify-content:space-between;gap:6px;flex-wrap:wrap}
+.pi-settings .dri-skill-filter{background:none;border:none;color:var(--bt-accent);padding:0 4px 8px;cursor:pointer;font-size:12px}
+.pi-settings .dri-skill-description{cursor:pointer}
+.pi-settings .dri-skill-description.expanded{white-space:normal;overflow-wrap:anywhere}
+.pi-settings .bt-set-card[hidden]{display:none}

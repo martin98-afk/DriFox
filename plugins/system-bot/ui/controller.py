@@ -9,6 +9,7 @@ from PyQt5.QtCore import QObject, QTimer, pyqtSignal
 from PyQt5.QtWidgets import QApplication
 
 from . import model
+from . import skills as host_skills
 from .api import Api
 from .store import Store, line, lines, next_due, now, uid
 from .turn import Turn, memory_for
@@ -97,20 +98,25 @@ class Controller(QObject):
             members = [next((b for b in members if b["id"] == target.get("adminId")), members[0])]
         configs = {}
         participants = []
-        workspace = "" if aside else self.api._workspaces_locked().get("current") or ""
+        workspace = self.api._workspaces_locked().get("current") or ""
+        room_folder = target.get("workDir") if "members" in target else ""
+        skill_cache = {}
         for bot in members:
             profile = {k: v for k, v in bot.items() if k not in ("sessions", "chat")}
             profile["defaultWorkspace"] = workspace or str(self.store.workspace)
             memory = memory_for(self.data, bot, target if "members" in target else None)
-            assigned = set(bot.get("capabilities") or [])
+            assigned = dict.fromkeys(bot.get("capabilities") or [])
             for item in self.data["capabilities"]:
                 if item.get("kind") == "pack" and item.get("name") in assigned:
-                    assigned.update(item.get("items") or [])
+                    assigned.update(dict.fromkeys(item.get("items") or []))
             skills = [
                 s.get("content") or s.get("instructions") or s.get("description", "")
                 for s in self.data["capabilities"]
                 if s.get("name") in assigned and s.get("kind") != "pack"
             ]
+            folder = room_folder or bot.get("workDir") or profile["defaultWorkspace"]
+            profile["skillFolders"] = {}
+            skills.extend(host_skills.instructions(assigned, folder, skill_cache, profile["skillFolders"]))
             profile["context"] = "\n".join(filter(None, [("长期记忆\n" + memory) if memory else "", *skills]))
             participants.append(deepcopy(profile))
             try:

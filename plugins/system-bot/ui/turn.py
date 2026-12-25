@@ -194,6 +194,8 @@ class Turn:
             host = {
                 name: pair for name, pair in hosttools.available(session).items() if enabled is None or name in enabled
             }
+            if not bot.get("skillFolders"):
+                host.pop("skill", None)
             tools.extend(schema for schema, _ in host.values())
             if tools:
                 system += (
@@ -283,7 +285,15 @@ class Turn:
                     name = func["name"]
                     if name in host:
                         output = runtime.execute(
-                            name, args, workspace, session, call["id"], host[name][1], ask, self.token
+                            name,
+                            args,
+                            workspace,
+                            session,
+                            call["id"],
+                            host[name][1],
+                            ask,
+                            self.token,
+                            bot.get("skillFolders"),
                         )
                     else:
                         output = model.execute(name, args, tools, folder, ask, self.token)

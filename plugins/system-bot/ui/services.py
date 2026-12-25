@@ -18,6 +18,7 @@ from typing import Any
 
 from loguru import logger
 
+from . import skills as host_skills
 from .store import next_due
 from .store import now as _now
 from .store import uid as _id
@@ -395,8 +396,22 @@ class Services:
                 return {"reply": "\n".join(hits or [row["text"] for row in rows[-10:]]) or "暂无记忆。"}
             if channel == "team.capabilities":
                 items = self.data["capabilities"]
-                return {"items": items, "available": True}
+                bot = self._bot(payload["botId"]) if payload.get("botId") else {}
+                workspace = (
+                    bot.get("workDir") or self._workspaces_locked().get("current") or str(self.c.store.workspace)
+                )
+                refs = set(bot.get("capabilities") or [])
+                for pack in items:
+                    if pack.get("kind") == "pack":
+                        refs.update(pack.get("items") or [])
+                return {
+                    "items": items,
+                    "available": True,
+                    **host_skills.catalog(workspace, refs, payload.get("refresh", False)),
+                }
             if channel == "team.capability.save":
+                if str(payload.get("name") or "").startswith(host_skills.PREFIX):
+                    raise ValueError("此名称前缀由 DriFox 技能保留。")
                 item = {
                     key: payload.get(key)
                     for key in ("name", "kind", "description", "content", "items", "serverId")
@@ -419,12 +434,25 @@ class Services:
                 assignments = payload.get("assignments") or []
                 if not assignments and payload.get("botId"):
                     assignments = [{"botId": payload["botId"], "names": payload.get("names") or []}]
-                bot_ids = []
-                for assignment in assignments:
-                    bot_id = str(assignment.get("botId") or "")
-                    bot = self._bot(bot_id)
-                    bot["capabilities"] = list(dict.fromkeys(str(name) for name in assignment.get("names", [])))
-                    bot_ids.append(bot_id)
+                mode = "replace"
+                if payload.get("botIds"):
+                    mode = payload.get("mode")
+                    if mode not in ("add", "remove") or not payload.get("names"):
+                        raise ValueError("请选择能力和分配方式。")
+                    assignments = [{"botId": key, "names": payload["names"]} for key in payload["botIds"]]
+                if not assignments:
+                    raise ValueError("请选择要分配的 Bot。")
+                # 先校验所有对象，避免后面的 Bot 不存在时只改动部分成员。
+                bot_ids = [str(row.get("botId") or "") for row in assignments]
+                bots = [self._bot(key) for key in bot_ids]
+                for bot, assignment in zip(bots, assignments, strict=True):
+                    names = list(dict.fromkeys(str(name) for name in assignment.get("names", [])))
+                    current = bot.get("capabilities") or []
+                    if mode == "add":
+                        names = list(dict.fromkeys([*current, *names]))
+                    elif mode == "remove":
+                        names = [name for name in current if name not in names]
+                    bot["capabilities"] = names
                 self._save_locked()
                 return {
                     "assignments": [
@@ -1524,6 +1552,8 @@ class Services:
                 ).strip()[:64]
                 or "skill"
             )
+            if name.startswith(host_skills.PREFIX):
+                raise ValueError("导入的技能使用了 DriFox 保留的名称前缀。")
             files = [p for p, _ in entries if not directory or p == directory or p.startswith(directory + "/")]
             skills.append(
                 {
@@ -1585,6 +1615,9 @@ class Services:
             parsed = upload.get("parsed")
             if not isinstance(parsed, list) or not parsed:
                 raise ValueError("请先预览 Skill 再确认导入。")
+            pack_name = str(payload.get("packName") or upload.get("name") or "导入的能力包").strip()[:64]
+            if payload.get("createPack") and pack_name.startswith(host_skills.PREFIX):
+                raise ValueError("能力包使用了 DriFox 保留的名称前缀。")
             imported = []
             existing = {
                 str(item.get("name")): item
@@ -1615,7 +1648,6 @@ class Services:
                     existing[name] = entry
                 imported.append({"name": name})
             if payload.get("createPack") and len(imported) > 1:
-                pack_name = str(payload.get("packName") or upload.get("name") or "导入的能力包").strip()[:64]
                 items = [item["name"] for item in imported]
                 existing_pack = existing.get(pack_name)
                 if existing_pack is not None:

@@ -10,7 +10,10 @@ from app.tools import get_builtin_tools_schema
 from app.tools.registry import ToolRegistry
 from app.utils.config import Settings
 
+from . import skills
+
 SOURCES = {
+    "plugin:system-interact": {"skill"},
     "plugin:system-core": {"list", "read", "glob", "grep", "scan_repo", "write", "edit", "multi_edit", "bash"},
     "plugin:system-web": {"websearch", "webfetch"},
 }
@@ -75,7 +78,7 @@ class Session:
         if self.executor:
             self.executor.cleanup()
 
-    def execute(self, name, args, folder, session, call_id, entry, ask, token):
+    def execute(self, name, args, folder, session, call_id, entry, ask, token, skill_folders=None):
         from app.core.tools.tool_executor import ToolExecutor
 
         cwd = Path(folder).expanduser().resolve(strict=True)
@@ -92,6 +95,8 @@ class Session:
             return "工具未授权或已变更，请重新申请"
         if cwd != Path(folder).expanduser().resolve(strict=True) or self.cwd not in (None, cwd):
             raise ValueError("工作目录已变更，请重新发起任务")
+        if name == "skill":
+            skills.check_request(args, str(cwd), skill_folders or {})
         if self.executor is None:
             self.cwd = cwd
             self.executor = ToolExecutor(workdir=str(cwd))
