@@ -179,6 +179,28 @@
             }
         },
         {
+            "name": "fox-startup",
+            "description": "小狐狸从 DriFox 图标跃出，以原图标的侧脸追随星光、眨眼、动耳，再卷尾跳回图标。可在外观设置中切换，下次启动生效。",
+            "version": "1.5.0",
+            "author": "DriFox Contributors",
+            "license": "GPL-3.0-or-later",
+            "categories": [],
+            "source": {
+                "type": "git-subdir",
+                "url": "https://github.com/martin98-afk/DriFox",
+                "path": "plugins/fox-startup",
+                "ref": "master"
+            },
+            "components": {
+                "startup_animation": true
+            },
+            "display_name": {
+                "zh": "小狐狸 · 探望",
+                "en": "Fox · A Little Visit"
+            },
+            "icon": "logo.png"
+        },
+        {
             "name": "history-manager",
             "description": "DriFox 内置 UI 组件：工作台历史会话页（历史 / 归档列表、项目切换、置顶、归档 · 恢复 · 导入）",
             "version": "1.1.0",
