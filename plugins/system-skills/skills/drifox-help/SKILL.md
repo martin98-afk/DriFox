@@ -7,6 +7,8 @@ compatibility: 随 DriFox 系统技能分发，任意项目可读
 
 # DriFox 使用指南
 
+用户要求设置 DriFox 提醒或钩子时，已开启 AI 接管就直接用 `manage_capabilities` 的 `save`。每轮正常结束用 `event="Stop"`，无需检查项目、配置目录或源码。未授权时引导用户从「能力管理 → 钩子」设置。
+
 按用户要完成的事选专题。用 `skill(name="drifox-help", reference="models.md")` 这样的调用读取正文，`reference` 取下表中的文件名。
 
 | 用户的问题 | 专题 |

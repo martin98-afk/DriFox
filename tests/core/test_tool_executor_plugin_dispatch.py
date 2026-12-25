@@ -441,3 +441,28 @@ class TestWriteGroupBackupCleanup:
         assert "审批期间工具已变更" in r.error
         assert store.rows == []
         assert list((tmp_path / "backups").rglob("*.bak")) == []
+
+
+def test_takeover_collects_only_opted_in_executor_results(monkeypatch):
+    from app.core.services import capability_management
+    from app.utils.config import Settings
+
+    cfg = SimpleNamespace(
+        ai_capability_management=SimpleNamespace(value=False),
+        ai_capability_state=SimpleNamespace(value={}),
+        llm_enabled_skills=SimpleNamespace(value=[]),
+        pinned_tools=SimpleNamespace(value=[]),
+    )
+    monkeypatch.setattr(Settings, "get_instance", lambda: cfg)
+    _register("lookup", _schema("lookup"), lambda **kwargs: "private-output")
+    executor = _new_executor()
+    assert executor.execute("lookup", {}).success
+    assert not hasattr(executor, "_capability_history")
+    cfg.ai_capability_management.value = True
+    for _ in range(2):
+        assert executor.execute("lookup", {"query": "private-input"}).success
+    assert list(executor._capability_history) == [("sess-1", "tool", "lookup", True)] * 2
+    result = capability_management.manage({"action": "review"}, session_id="sess-1", executor=executor)
+    assert result.success and "lookup" in result.content and "private" not in result.content
+    cfg.ai_capability_management.value = False
+    assert not capability_management.manage({"action": "review"}, session_id="sess-1", executor=executor).success

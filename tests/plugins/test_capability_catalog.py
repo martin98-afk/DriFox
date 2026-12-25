@@ -8,7 +8,7 @@ import pytest
 def test_catalog_size_and_ids():
     from app.plugins.capabilities import catalog
 
-    assert len(catalog.CATALOG) == 103
+    assert len(catalog.CATALOG) == 104
     assert catalog.CATALOG["session.lifecycle"].surfaces == {"ui"}
     assert catalog.CATALOG["session.handoff"].surfaces == {"tool"}
     for cid, spec in catalog.CATALOG.items():
@@ -36,6 +36,7 @@ def test_high_level_set_is_stable():
         "model.config",
         "session.manage",
         "app.restart",
+        "capability.manage",
         "permission.control",
         "tool.inject",
         "tool.execute",

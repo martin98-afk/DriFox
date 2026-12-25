@@ -28,7 +28,7 @@ _SELF_NAME = "tool_search"
 
 # mode=list 名录：单条描述截断长度 / 总数超阈值降级为分组概览
 _LIST_DESC_MAX = 80
-_LIST_GROUP_THRESHOLD = 100
+_LIST_GROUP_THRESHOLD = 20
 
 
 def _tool_api(kind: str = "read"):
@@ -177,7 +177,7 @@ def _offline_hint(services: dict, terms: list, denied: frozenset) -> str:
     except Exception:
         return ""
     tokens = [token.casefold() for term in terms for token in term.split()]
-    lazy, offline, failed = [], [], []
+    lazy, offline, failed, recovery = [], [], [], []
     for row in rows:
         name = row.get("name")
         if not name or row.get("connected") or not (row.get("enabled", True) or row.get("onDemand")):
@@ -190,7 +190,9 @@ def _offline_hint(services: dict, terms: list, denied: frozenset) -> str:
                 for tool, desc in row.get("search_terms", ())
             ):
                 continue
-        if row.get("state") in ("failed", "auth_expired"):
+        if row.get("can_recover"):
+            recovery.append(name)
+        elif row.get("state") in ("failed", "auth_expired"):
             failed.append(name)
         elif row.get("onDemand") and not row.get("busy"):
             lazy.append(name)
@@ -198,7 +200,11 @@ def _offline_hint(services: dict, terms: list, denied: frozenset) -> str:
             offline.append(name)
     hints = []
     if lazy:
-        hints.append("按需 MCP 服务：" + "、".join(sorted(lazy)[:40]) + "。先用 mcp_manage 的 enable 临时连接，再搜索工具，用完 disable。")
+        names = "、".join(sorted(lazy)[:8])
+        more = f"等 {len(lazy)} 个，可用 mcp_manage list 分页" if len(lazy) > 8 else ""
+        hints.append(f"按需 MCP 服务：{names}{more}。先用 mcp_manage 的 enable 临时连接，再搜索工具，用完 disable。")
+    if recovery:
+        hints.append("可恢复的 MCP：" + "、".join(sorted(recovery)[:8]) + "。需要时用 mcp_manage 的 enable 请求恢复一次，等待授权或结果。")
     if failed:
         hints.append("连接异常：" + "、".join(sorted(failed)[:8]) + "。请用户检查设置并确认后再重试。")
     if offline:
@@ -231,7 +237,7 @@ def _mcp_server_of(name: str) -> str:
     return name.split("__", 2)[1] if name.startswith("mcp__") else "mcp"
 
 
-def _list_impl(services: dict, denied: frozenset = frozenset()) -> str:
+def _list_impl(services: dict, denied: frozenset = frozenset(), group="", page=1) -> str:
     """mode=list：列出全部可用工具名录（分组 + 名称 + 一句话描述，不含参数）。"""
     _api = _tool_api("read")
     entries = [
@@ -239,20 +245,27 @@ def _list_impl(services: dict, denied: frozenset = frozenset()) -> str:
         for r in (_api["list"]() if _api else [])
         if r.name not in (_SELF_NAME, "tool_execute") and not _denied_hit(r.name, denied)
     ]
-    mcp_schemas = [] if "mcp" in denied else [s for s in _mcp_schemas(services) if _fname(s)]
+    mcp_schemas = [] if "mcp" in denied else [s for s in _mcp_schemas(services) if _fname(s) and not _denied_hit(_fname(s), denied)]
+    if group:
+        entries = [r for r in entries if (r.group or "未分组") == group]
+        mcp_schemas = [s for s in mcp_schemas if f"MCP·{_mcp_server_of(_fname(s))}" == group]
     total = len(entries) + len(mcp_schemas)
+    start = (page - 1) * _LIST_GROUP_THRESHOLD
+    end = start + _LIST_GROUP_THRESHOLD
     header = f"共 {total} 个可用工具（名录；完整定义用 tool_search 的 tool_names 获取）："
 
     # 超量降级：只列分组名 + 计数，成员靠按分组名搜索找回
-    if total > _LIST_GROUP_THRESHOLD:
+    if total > _LIST_GROUP_THRESHOLD and not group:
         counts: dict = {}
         for r in entries:
             counts[r.group or "未分组"] = counts.get(r.group or "未分组", 0) + 1
         for s in mcp_schemas:
             key = f"MCP·{_mcp_server_of(_fname(s))}"
             counts[key] = counts.get(key, 0) + 1
-        lines = [header, "工具较多，仅列分组概览（把分组名作为 queries 关键词搜索可查看成员）："]
-        lines += [f"- {g}（{n} 个）" for g, n in sorted(counts.items())]
+        lines = [header, "分组概览。用 mode=list、group=分组名 查看成员。"]
+        lines += [f"- {g}（{n} 个）" for g, n in sorted(counts.items())[start:end]]
+        if end < len(counts):
+            lines.append(f"下一页 page={page + 1}")
         return "\n".join(lines)
 
     by_group: dict = {}
@@ -267,7 +280,11 @@ def _list_impl(services: dict, denied: frozenset = frozenset()) -> str:
         )
     lines = [header]
     for g, items in sorted(by_group.items()):
+        if group:
+            items = sorted(items)[start:end]
         lines += ["", f"## {g}", *items]
+    if group and end < total:
+        lines.append(f"下一页 page={page + 1}")
     return "\n".join(lines)
 
 
@@ -276,10 +293,15 @@ def _search_impl(tool_ctx=None, **kw):
     # 避免「搜到但调不动」的误导（MCP 以 "mcp" 代表全体）。
     denied = frozenset((tool_ctx or {}).get("denied_tools") or ())
     mode = str(kw.get("mode") or "search").strip().lower()
+    try:
+        page = max(1, int(kw.get("page") or 1))
+    except (TypeError, ValueError, OverflowError):
+        return ToolResult(False, error="page 必须是正整数")
     if mode == "list":
+        group = str(kw.get("group") or "")
         services = (tool_ctx or {}).get("services") or {}
-        listing = _list_impl(services, denied)
-        hint = _offline_hint(services, [], denied)
+        listing = _list_impl(services, denied, group, page)
+        hint = "" if group or page > 1 else _offline_hint(services, [], denied)
         return ToolResult(True, content=listing + ("\n\n" + hint if hint else ""))
     queries = _as_str_list(kw.get("queries"))
     tool_names = _as_str_list(kw.get("tool_names"))
@@ -293,7 +315,7 @@ def _search_impl(tool_ctx=None, **kw):
             ),
         )
     services = (tool_ctx or {}).get("services") or {}
-    mcp_schemas = [] if "mcp" in denied else _mcp_schemas(services)
+    mcp_schemas = [] if "mcp" in denied else [s for s in _mcp_schemas(services) if not _denied_hit(_fname(s), denied)]
     results: list = []
     candidates: list = []
 
@@ -332,6 +354,7 @@ def _search_impl(tool_ctx=None, **kw):
                 candidates.append(name)
 
     detail_count = len(results)
+    more = False
     # 关键词搜索
     if queries:
         scored = sorted(
@@ -346,7 +369,9 @@ def _search_impl(tool_ctx=None, **kw):
                 continue
             have.add(fname)
             matched.append(schema)
-        results.extend(matched[:top_k])
+        start = (page - 1) * top_k
+        results.extend(matched[start:start + top_k])
+        more = len(matched) > start + top_k
         if matched:
             detail_count += 1
 
@@ -367,6 +392,8 @@ def _search_impl(tool_ctx=None, **kw):
         name = fn["name"]
         brief = f"## {name}\n{_brief_desc(fn.get('description', ''))}"
         entry = "\n".join(_format_entry(schema)) if index < detail_count else brief
+        if not tool_names and len(entry) > 3500:
+            entry = brief
         # 精确单查必须能取回超大定义；多项按完整条目装入，不切断参数 JSON。
         exact_single = len(tool_names) == 1 and not queries and len(results) == 1
         if not exact_single and used + len(entry) + 2 > _MAX_OUTPUT_CHARS:
@@ -374,6 +401,8 @@ def _search_impl(tool_ctx=None, **kw):
             continue
         sections.append(entry)
         used += len(entry) + 2
+    if more:
+        sections.append(f"下一页 page={page + 1}")
     if deferred:
         sections.append("用 tool_names 单独获取：" + "、".join(deferred[:10]))
     if candidates:
@@ -426,7 +455,7 @@ _SCHEMA = {
         "name": _SELF_NAME,
         "description": (
             "查未列出的工具参数，随后用 tool_execute。关键词返回最佳匹配详情及候选。外部服务先搜服务名和动作，未命中查 "
-            "mcp_manage。DriFox 用法或设置先加载 drifox-help。"
+            "mcp_manage。DriFox 用法问题查 drifox-help。"
         ),
         "parameters": {
             "type": "object",
@@ -446,6 +475,8 @@ _SCHEMA = {
                     "items": {"type": "string"},
                     "description": "精确名，含别名或 MCP 全名",
                 },
+                "group": {"type": "string", "description": "list 只看指定分组"},
+                "page": {"type": "integer", "minimum": 1, "description": "关键词或目录页码"},
                 "top_k": {"type": "integer", "description": "候选数，默认 5"},
             },
         },

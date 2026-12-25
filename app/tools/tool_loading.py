@@ -16,6 +16,7 @@ _DIRECT = _DISCOVERY | {
     "question",
     "skill",
     "mcp_manage",
+    "manage_capabilities",
     "subagent",
     "subagent_thread",
     "todowrite",
@@ -39,6 +40,8 @@ def can_defer(names: Iterable[str]) -> bool:
 
 def project_tools(schemas: list[dict], settings, *, servers: Iterable[str] = ()) -> list[dict]:
     """保留常用和固定工具，在搜索说明里提供短目录。缺少任一中转工具时保留原列表。"""
+    if not getattr(getattr(settings, "ai_capability_management", None), "value", False):
+        schemas = [s for s in schemas if s["function"]["name"] != "manage_capabilities"]
     names = [s["function"]["name"] for s in schemas]
     discoverable = can_defer(names)
     direct = _DIRECT | pinned_names(settings) if discoverable and settings.tool_loading.value == "auto" else set(names)
@@ -52,7 +55,7 @@ def project_tools(schemas: list[dict], settings, *, servers: Iterable[str] = ())
             brief = (schema["function"].get("description") or "").strip().partition("\n")[0][:24].strip()
             catalog.append(f"{name}（{brief}）" if brief else name)
 
-    def describe(label, items, budget=480):
+    def describe(label, items, budget=240):
         entries = sorted(items)
         shown = []
         for entry in entries[:40]:
@@ -65,7 +68,7 @@ def project_tools(schemas: list[dict], settings, *, servers: Iterable[str] = ())
 
     hints = []
     if catalog:
-        hints.append(describe("按需工具（先搜索再用 tool_execute 调用）：", catalog, 1200))
+        hints.append(describe("按需工具（先搜索再用 tool_execute 调用）：", catalog, 480))
     if connected:
         hints.append(describe("已连接的 MCP（按服务名和动作搜索）：", connected))
     if servers and discoverable and "mcp_manage" in names:

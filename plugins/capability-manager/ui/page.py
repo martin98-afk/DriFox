@@ -8,6 +8,7 @@ from loguru import logger
 from PyQt5.QtCore import QTimer, pyqtSignal
 from PyQt5.QtWidgets import QSizePolicy
 
+from app.core.services.capability_management import manual_override
 from app.plugins.contracts.plugin_display import plugin_display_name
 from app.utils.config import Settings
 from app.utils.utils import get_app_data_dir
@@ -62,6 +63,8 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
         self._reload.setSingleShot(True)
         self._reload.setInterval(250)
         self._reload.timeout.connect(self.refresh)
+        self.cfg.ai_capability_state.valueChanged.connect(self.changed)
+        self.cfg.ai_capability_management.valueChanged.connect(self.changed)
         from app.core.services.plugin_host_service import PluginHostService
 
         PluginHostService.get_instance().plugin_changed.connect(self.changed)
@@ -139,7 +142,13 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
         self._reload.start()
 
     def write_value(self, key, raw):
-        if key == "tool_loading":
+        if key == "ai_capability_management":
+            if raw in ("true", "false"):
+                from app.core.services.capability_management import set_management_enabled
+
+                set_management_enabled(self.cfg, raw == "true")
+                self._reload.start()
+        elif key == "tool_loading":
             if raw in ("true", "false"):
                 self.cfg.set(self.cfg.tool_loading, "auto" if raw == "true" else "full", save=True)
                 self._reload.start()
@@ -156,6 +165,7 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
             else:
                 return
             self.cfg.set(self.cfg.pinned_tools, sorted(pins), save=True)
+            manual_override(self.cfg, "tool", name)
             self._reload.start()
         elif key.startswith(("comp:", "item:")):
             parts = key.split(":", 3)
@@ -166,11 +176,15 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
                 self._reload.start()
                 return
             self._write_component_value(parts[2], (parts[2],), key, raw)
+            if parts[0] == "item" and parts[2] == "tools":
+                manual_override(self.cfg, "tool", parts[3])
             self._reload.start()
         elif key.startswith("skill:"):
             self._write_skill_value(key, raw)
+            manual_override(self.cfg, "skill", key.split(":", 1)[1])
         elif key.startswith("hook:"):
             self._write_hook_value(key, raw)
+            manual_override(self.cfg, "hook", key.split(":", 1)[1])
         elif key.startswith("mcp_"):
             self._write_mcp_value(key, raw)
         elif key == "lsp_auto_diag":
@@ -275,8 +289,15 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
         """拉起能力管理并进入 Hooks 页的内嵌编辑表单（供全局控制器/菜单统一调用）"""
         self.payload("hooks")
         self._pending_edit_id = str(hook_id or "")
+        self._pending_draft = None
         self.reveal()
         QTimer.singleShot(50, self._send_pending_hook_editor)
+
+    def open_hook_draft(self, hook_id, draft):
+        if getattr(self, "_pending_edit_id", None) is not None:
+            raise ValueError("钩子编辑器正在打开，请稍后再提交草稿。")
+        self.open_hook_editor(hook_id)
+        self._pending_draft = draft
 
     def _send_pending_hook_editor(self):
         hook_id = getattr(self, "_pending_edit_id", None)
@@ -285,11 +306,18 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
         if self._view is None or self._loading:
             return
         self._pending_edit_id = None
-        self.call_js("openCapabilityAndEditHooks", hook_id)
+        draft = getattr(self, "_pending_draft", None)
+        self._pending_draft = None
+        self.call_js("openCapabilityAndEditHooks", hook_id, draft)
 
     def open_mcp_server(self, name: str) -> None:
         self._pending_mcp_server = name
         self._send_pending_mcp_server()
+
+    def start_mcp_recovery(self, name, recovery):
+        if not self.mcpListCard:
+            self._data("mcp")
+        self.mcpListCard.start_recovery(name, recovery)
 
     def _send_pending_mcp_server(self):
         name = getattr(self, "_pending_mcp_server", None)
@@ -341,6 +369,8 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
             ok, err, new_id = self._apply_hook_form_save(req)
             if not ok:
                 return {"ok": False, "error": err}
+            if new_id.startswith("ai-"):
+                manual_override(self.cfg, "hook", new_id)
             controller = get_global_card_controller()
             if controller is not None:
                 controller.bind_ability_owner(self)
@@ -522,6 +552,9 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
             loading = {
                 "mode": self.cfg.tool_loading.value,
                 "ready": can_defer(names),
+                "managed": bool(self.cfg.ai_capability_management.value),
+                "managerAvailable": pm.is_item_enabled("capability-manager", "tools", "manage_capabilities"),
+                "last": (self.cfg.ai_capability_state.value or {}).get("last", ""),
             }
         groups = []
         for plugin in sorted(pm.list_plugins(), key=lambda p: (not p.is_system, p.name)):
@@ -534,6 +567,10 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
             if tab == "tools":
                 registered = live["plugin:" + name]
                 items = self.catalog.items(plugin, registered, available and enabled, disabled)
+                # 接管入口由总览控制。运行时和依赖插件即使声明 tools，也可能没有工具。
+                items = [item for item in items if item["id"] != "manage_capabilities"]
+                if not items:
+                    continue
                 for tool in items:
                     key = tool["id"]
                     if key in names:

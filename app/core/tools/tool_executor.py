@@ -1239,11 +1239,13 @@ class ToolExecutor:
                 ungated=set(),
             )
 
+        management = None
         env = {"desktop_automation_enabled": True}
         try:
             from app.utils.config import Settings
 
             settings = Settings.get_instance()
+            management = getattr(settings, "ai_capability_management", None)
             env["desktop_automation_enabled"] = bool(
                 getattr(settings, "llm_desktop_automation_enabled", None)
                 and settings.llm_desktop_automation_enabled.value
@@ -1380,9 +1382,13 @@ class ToolExecutor:
                             f"[ToolOnMainThread] tool={reg.name} 在主线程执行 {_ms:.0f}ms"
                             "（应走 worker/工具线程池，长时间持有会冻结界面）"
                         )
-            if isinstance(result, ToolResult):
-                return result
-            return ToolResult(True, content=str(result))
+            if not isinstance(result, ToolResult):
+                result = ToolResult(True, content=str(result))
+            if getattr(management, "value", False) is True:
+                from app.core.services.capability_management import record_use
+
+                record_use(self, session_id, reg.name, args, result.success)
+            return result
 
         return _run
 

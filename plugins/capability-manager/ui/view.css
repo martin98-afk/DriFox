@@ -35,6 +35,8 @@ html,body,#root,#root>.section,#root>.section>.section-body,.caps{height:100%;mi
 .ca-arrow{width:7px;height:7px;flex:none;border:solid var(--text-secondary);border-width:1.5px 1.5px 0 0;transform:rotate(45deg);margin-right:4px}
 .ca-loading{border-radius:9px;background:var(--sunken);padding:14px;margin-bottom:8px}
 .ca-loading .switch{flex-shrink:0}
+.ca-loading:has(+.ca-ai){margin-bottom:0;border-radius:9px 9px 0 0}
+.ca-ai{border-top:1px solid var(--border);border-radius:0 0 9px 9px}
 .ca-note{font-weight:400;font-size:.857em;color:var(--text-secondary);overflow-wrap:anywhere}
 .ca-narrow-only{display:none}
 .ca-filter,.ca-choices{display:flex;align-items:center;flex-wrap:wrap;gap:5px}

@@ -106,3 +106,11 @@ def test_brief_catalog_is_bounded_and_points_to_live_search():
     desc = project_tools(schemas, _config())[0]["function"]["description"]
     assert "crm（查工单）" in desc and "第二行" not in desc
     assert 'mode="list"' in desc and len(desc) < 1300
+
+
+def test_large_catalog_keeps_the_same_initial_snapshot():
+    def snapshot(count):
+        schemas = _schemas("tool_search", "tool_execute", "mcp_manage", *(f"extra{i:06d}" for i in range(count)))
+        return project_tools(schemas, _config(), servers=[f"server{i:06d}" for i in range(count)])
+
+    assert snapshot(100) == snapshot(10000)

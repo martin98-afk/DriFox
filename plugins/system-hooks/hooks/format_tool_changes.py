@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-PluginChanged Hook 函数 — 工具增删改后向对话注入变更 + 完整 tool calling schema
+PluginChanged Hook 函数 — 工具增删改后注入变更，小批量附完整 schema，大批量按需查询
 
 context 由 PluginChanged 触发链注入（backend.emit_plugin_changed /
 plugin_manager / mcp_tools），含：
@@ -83,6 +83,18 @@ def hook(event: str, context: dict) -> str:
     target = context.get("plugin_name") or context.get("server_name") or ""
     lines = [f"{action_name}{'：' + target if target else ''}"]
 
+    def digest():
+        summary = [lines[0][:180]]
+        for label, names in (("新增", tools_added), ("变更", tools_updated), ("移除", tools_removed),
+                             ("新增 MCP", mcp_added), ("移除 MCP", mcp_removed)):
+            if names:
+                summary.append(f"{label} {len(names)} 项，" + "、".join(names[:5])[:160])
+        summary.append("快照保持不变。用 tool_search 查询最新定义，再用 tool_execute 调用，已移除的请勿调用。")
+        return "\n".join(summary)
+
+    if sum(map(len, (tools_added, tools_updated, tools_removed, mcp_added, mcp_removed))) > 5:
+        return digest()
+
     if tools_added:
         lines.append(f"🟢 新增工具（{_AVAILABLE_NOTE}）：")
         for name in tools_added:
@@ -115,4 +127,5 @@ def hook(event: str, context: dict) -> str:
     if mcp_removed:
         lines.append("🔴 移除 MCP 服务器（其 mcp__ 前缀工具一并失效，请勿再调用）：" + ", ".join(mcp_removed))
 
-    return "\n".join(lines)
+    text = "\n".join(lines)
+    return text if len(text) <= 2000 else digest()

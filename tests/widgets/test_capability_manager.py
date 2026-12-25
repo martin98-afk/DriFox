@@ -264,6 +264,7 @@ def test_loading_and_pin_preferences_do_not_enable_plugins(monkeypatch):
     cfg = SimpleNamespace(
         tool_loading=SimpleNamespace(value="auto"),
         pinned_tools=SimpleNamespace(value=[]),
+        ai_capability_state=SimpleNamespace(value={}),
         set=lambda item, value, save: setattr(item, "value", value),
     )
     panel = SimpleNamespace(cfg=cfg, _reload=MagicMock(), _plugin_manager=MagicMock())
@@ -290,3 +291,18 @@ def test_mcp_deep_link_waits_for_document():
     panel._send_pending_mcp_server()
     panel._send_pending_mcp_server()
     panel.call_js.assert_called_once_with("openCapabilityMcp", "wiki")
+
+
+def test_hide_runtime_plugins_without_tools(tmp_path, monkeypatch):
+    pm = MagicMock()
+    pm.list_plugins.return_value = [
+        SimpleNamespace(name=name, path=tmp_path / name, version="1", is_system=True, description="", components={"tools": True})
+        for name in ("python-runtime", "node-runtime", "real")
+    ]
+    pm.disabled_items.side_effect = lambda name, tab: ["docs"] if name == "real" else []
+    monkeypatch.setattr("app.tools._ensure_plugin_tools_loaded", lambda: None)
+    monkeypatch.setattr("app.tools.registry.ToolRegistry.get_instance", MagicMock())
+    panel = SimpleNamespace(cfg=page.Settings.get_instance(), _plugin_manager=lambda: pm, catalog=page.ToolCatalog(tmp_path))
+    result = page.CapabilityPage._components(panel, "tools")
+    assert [g["id"] for g in result["groups"]] == ["real"]
+    assert result["groups"][0]["items"][0]["checked"] is False

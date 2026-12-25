@@ -129,6 +129,7 @@ def test_tool_executor_trigger_hooks_false_skips_hooks():
         session_manager = None
 
     te._backend = _Backend()
+    te._session_id = ""
     te._workdir = ""
 
     te._trigger_post_tool_use("read", {}, None, enabled=False)

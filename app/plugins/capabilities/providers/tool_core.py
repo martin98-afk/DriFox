@@ -39,6 +39,15 @@ def register(registry) -> None:
             "delete": target.window_state_delete,
         }
 
+    def _manage_capabilities(host: Any, ctx: Any):
+        if ctx.plugin != "capability-manager":
+            return None
+        from functools import partial
+
+        from app.core.services.capability_management import manage
+
+        return partial(manage, executor=host) if host is not None else manage
+
     def _lsp(host: Any):
         bt = getattr(host, "_builtin_tools", None)
         return getattr(bt, "_lsp_tools", None) if bt is not None else None
@@ -818,6 +827,7 @@ def register(registry) -> None:
     registry.register("provider.list", model_meta.provider_list, surface="tool", owner="core:tool")
     registry.register("model.enumerate", model_meta.model_enumerate, surface="tool", owner="core:tool")
     registry.register("tool.read", _tool_read, surface="tool", owner="core:tool")
+    registry.register("capability.manage", _manage_capabilities, surface="tool", owner="core:tool")
     registry.register("tool.register", _tool_register, surface="tool", owner="core:tool")
     registry.register("tool.unregister", _tool_unregister, surface="tool", owner="core:tool")
     registry.register("plugin.deps", _plugin_deps, surface="tool", owner="core:tool")

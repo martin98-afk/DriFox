@@ -1,7 +1,7 @@
 /* 复用设置页的 el、makeSwitch、makeRow 以及同一条本地消息通道。 */
 registerPage('capabilities', function (row) {
     const tabs = {overview:'总览',tools:'工具',skills:'技能',mcp:'MCP',hooks:'钩子',lsp:'LSP',agents:'智能体'};
-    const hints = {tools:'选择助手能用的工具',skills:'查看和导入技能',mcp:'连接外部服务',hooks:'设置自动执行的操作',lsp:'管理代码诊断',agents:'查看分工与指令'};
+    const hints = {tools:'选择助手能用的工具',skills:'管理常用技能和导入',mcp:'连接外部服务',hooks:'设置自动执行的操作',lsp:'管理代码诊断',agents:'查看分工与指令'};
     let expandedServer='';
     const root = el('div','caps'), top = el('header','ca-top'), nav = el('nav','ca-nav'), main = el('div','ca-main');
     let tab = row.tab, data, request = 0, docRequest = 0, filter = '全部', selected = '', docPath = '', raw = false;
@@ -149,6 +149,15 @@ registerPage('capabilities', function (row) {
         box.removeAttribute('aria-labelledby');box.setAttribute('aria-label',label);
         box.addEventListener('click',()=>explain(state.values.tool_loading));
         line.append(copy,box);main.append(line);
+        if(!info.managerAvailable&&!info.managed)return;
+        const ai=el('div','ca-loading ca-ai'),summary=el('div','ca-grow');
+        const detail=el('div','ca-note','新对话可自动管理工具、常用技能和提示钩子。脚本和网络钩子需你确认。');
+        summary.append(el('strong','','AI 接管'),detail);
+        if(info.managed&&info.last)summary.append(el('div','ca-note','最近 · '+info.last));
+        const delegate=makeSwitch({key:'ai_capability_management'},info.managed,'');
+        delegate.removeAttribute('aria-labelledby');delegate.setAttribute('aria-label','AI 接管');
+        delegate.title='开启后新对话会主动管理能力。关闭后停止自动调整，保留已有设置。';
+        ai.append(summary,delegate);main.append(ai);
     }
     function tokenText(info){
         if(Number.isFinite(info.tokens))return '~'+info.tokens.toLocaleString('en-US')+' tokens';
@@ -198,7 +207,7 @@ registerPage('capabilities', function (row) {
         for(const g of data.groups||[])for(const it of g.items){total++;if(active(it,g))on++}
         const tokens=tokenText(data);
         const detail=(tokens?' · '+(narrow?compactTokens(tokens):tokens):'');
-        meter.textContent=narrow?(on+'/'+total+detail):(`${{lsp:'运行中'}[tab]||'已启用'} ${on}/${total}`+detail);
+        meter.textContent=narrow?(on+'/'+total+detail):(`${{lsp:'运行中',skills:'常用'}[tab]||'已启用'} ${on}/${total}`+detail);
         meter.title=({skills:'已启用技能简介的提示词估算',lsp:'按语言服务器运行状态筛选，未安装的服务归入未运行'})[tab]||'当前分类总数';
     }
     function filters(){
@@ -207,7 +216,8 @@ registerPage('capabilities', function (row) {
         const labels=tab==='mcp'?[]:byLoading?['全部','常驻','按需','已关闭']:['全部','已启用','已关闭'];
         if(labels.length&&!labels.includes(filter))filter='全部';
         for(const label of labels){
-            const text=tab==='lsp'?({'已启用':'运行中','已关闭':'未运行'}[label]||label):label;
+            const text=tab==='lsp'?({'已启用':'运行中','已关闭':'未运行'}[label]||label):
+                tab==='skills'?({'已启用':'常用','已关闭':'其他'}[label]||label):label;
             const b=button(text,()=>{filter=label;opened=false;selected='';lastSelByTab[tab]='';draw(true)});
             b.classList.toggle('selected',label===filter);b.setAttribute('aria-pressed',String(label===filter));
             choices.append(b);
@@ -390,7 +400,8 @@ registerPage('capabilities', function (row) {
             const preview=keyword&&found.length?found.slice(0,3).map(i=>i.label).join(' · '):hint;
             title.append(el('strong','',tabs[name]),el('div','ca-note',preview));
             const summary=keyword&&found.length?found.length+' 项匹配':!items.length?'暂无':(name==='lsp'?'运行中 ':'已启用 ')+count;
-            tile.append(title,el('span','ca-number',page.error||summary),el('span','ca-arrow'));
+            const countText=name==='skills'?summary.replace('已启用','常用'):summary;
+            tile.append(title,el('span','ca-number',page.error||countText),el('span','ca-arrow'));
             if(page.unknown)tile.title=page.unknown+' 组暂无明细，未计入数量';
             wall.append(tile);
         }
@@ -1001,13 +1012,15 @@ registerPage('capabilities', function (row) {
 
     // ── Hook 编辑/新增覆盖层（替代已在 9c5545ce8 删除的 Qt HookEditCard） ─────────
     let hookEditorOverlay = null;
+    const pendingDrafts=[];
 
     window.openHookForm = id => openHookEditorOverlay(String(id || ''));
-    window.openCapabilityAndEditHooks = function(id){
-        openHookEditorOverlay(String(id || ''));
+    window.openCapabilityAndEditHooks = function(id,draft){
+        if(draft&&hookEditorOverlay){pendingDrafts.push([id,draft]);return}
+        openHookEditorOverlay(String(id || ''),draft);
     };
 
-    function openHookEditorOverlay(hookId){
+    function openHookEditorOverlay(hookId,draft=null){
         closeHookEditorOverlay(true);
         hookId = String(hookId || '');
 
@@ -1024,6 +1037,7 @@ registerPage('capabilities', function (row) {
         const cancelBtn = button('‹ 取消', () => closeHookEditorOverlay(), 'ca-btn ca-he-back');
         cancelBtn.title = '放弃修改并返回（Esc）';
         const title = el('strong', 'ca-he-title', hookId ? '编辑 Hook' : '添加 Hook');
+        if(draft)title.textContent='检查 AI 钩子草稿';
         title.title = title.textContent;
         const actions = el('div', 'ca-he-actions');
         const saveTop = button('保存', () => saveHookFormData(), 'ca-btn ca-save-primary ca-he-save');
@@ -1058,7 +1072,9 @@ registerPage('capabilities', function (row) {
 
         bridge.detail('hook_form', JSON.stringify({mode: 'load', id: hookId}), res => {
             if(hookEditorOverlay !== st) return;
-            paintHookEditorForm(read(res));
+            const form=read(res);
+            if(draft&&form.ok)Object.assign(form,draft);
+            paintHookEditorForm(form);
         });
     }
 
@@ -1074,6 +1090,9 @@ registerPage('capabilities', function (row) {
         hookEditorOverlay = null;
         document.removeEventListener('keydown', st.keyGuard, true);
         if(st.overlay && st.overlay.parentNode) st.overlay.parentNode.removeChild(st.overlay);
+        if(pendingDrafts.length)setTimeout(()=>{
+            if(!hookEditorOverlay&&pendingDrafts.length)openHookEditorOverlay(...pendingDrafts.shift());
+        },0);
     }
 
     function makeHookFormSelect(options, value, onChange, ariaLabel){

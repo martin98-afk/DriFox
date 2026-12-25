@@ -14,7 +14,7 @@ from qfluentwidgets import InfoBar, InfoBarIcon, InfoBarPosition, PushButton
 class _ConfirmBridge(QObject):
     requested = pyqtSignal(str, object, str, object)
     dismissed = pyqtSignal(object)
-    failed = pyqtSignal(str, str)
+    failed = pyqtSignal(str, str, object)
 
     def __init__(self, parent):
         super().__init__(parent)
@@ -25,7 +25,7 @@ class _ConfirmBridge(QObject):
         self.dismissed.connect(self._close, Qt.QueuedConnection)
         parent.aboutToQuit.connect(self._cancel_all)
 
-    def _show_failure(self, name, hint):
+    def _show_failure(self, name, hint, recovery):
         from app.widgets.tab_manager_window import TabManagerWindow
 
         parent = TabManagerWindow.get_instance() or QApplication.activeWindow()
@@ -50,14 +50,21 @@ class _ConfirmBridge(QObject):
         def inspect():
             from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
 
-            registry = UIPluginRegistry.get_instance()
-            registry.reveal_floating_card("capability-manager")
-            page = registry.get_floating_card_widget("capability-manager")
-            if page is not None:
-                page.open_mcp_server(name)
-                bar.close()
+            try:
+                registry = UIPluginRegistry.get_instance()
+                registry.reveal_floating_card("capability-manager")
+                page = registry.get_floating_card_widget("capability-manager")
+                if page is not None:
+                    page.open_mcp_server(name)
+                    if recovery:
+                        page.start_mcp_recovery(name, recovery)
+                    bar.close()
+            except Exception:
+                logger.exception("[MCP] 无法打开服务设置")
+                bar.contentLabel.setText("请在能力管理 → MCP 中检查该服务。")
 
-        button = PushButton("检查设置", bar)
+        labels = {"oauth": "去授权", "key": "获取 API Key", "input": "填写 API Key"}
+        button = PushButton(labels[recovery.action] if recovery else "检查设置", bar)
         button.clicked.connect(inspect)
         bar.widgetLayout.addWidget(button, 0, Qt.AlignRight)
         bar.show()
@@ -131,10 +138,10 @@ def install() -> bool:
     return True
 
 
-def notify_connection_failure(name: str, hint: str) -> None:
+def notify_connection_failure(name: str, hint: str, recovery=None) -> None:
     """提示用户自行检查，不阻塞工具线程，也不代替启动授权。"""
     if _bridge is not None:
-        _bridge.failed.emit(name, hint)
+        _bridge.failed.emit(name, hint, recovery)
 
 
 async def ask_mcp_launch(name: str, argv: list, source: str | None) -> str | None:

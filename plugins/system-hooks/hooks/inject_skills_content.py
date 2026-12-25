@@ -80,10 +80,16 @@ def _build_block(workdir: str) -> str:
         return ""
     enabled = _enabled_names()
     parts = [_HEADER]
-    for skill in all_skills:
+    remaining = 1600
+    for skill in sorted(all_skills, key=lambda skill: skill.get("name") not in enabled):
         if skill.get("name") in enabled or skill.get("auto_enable"):
             display_name = skill.get("qualified_name", skill.get("name", ""))
-            parts.append(f"\n### {display_name}\n{skill.get('description', '')}\n")
+            line = f"\n### {display_name}\n{(skill.get('description') or '')[:120]}\n"
+            if len(line) > remaining:
+                parts.append('更多技能用 manage_skill(action="list", query="关键词") 查找。')
+                break
+            parts.append(line)
+            remaining -= len(line) + 1
     return "\n".join(parts) if len(parts) > 1 else ""
 
 def hook(event: str, context: dict) -> str:

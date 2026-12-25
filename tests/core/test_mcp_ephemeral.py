@@ -493,3 +493,152 @@ def test_offline_discovery_is_metadata_only_and_invalidated_on_config_change(mgr
     cfg["onDemand"] = True
     monkeypatch.setattr("app.tools.mcp_tools._mcp_enabled", lambda: False)
     assert mgr.get_discovery_status() == []
+
+
+@pytest.mark.parametrize("mode, count", [("once", 2), ("offline", 2), ("disabled", 1), ("stdio", 1), ("changed", 1)])
+def test_managed_connection_retry_is_bounded(mgr, patch_pm, monkeypatch, mode, count):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    cfg = {"name": "retry", "enabled": False, "onDemand": True, "type": "stdio" if mode == "stdio" else "http"}
+    patch_pm([cfg])
+    mgr._configured_servers = lambda: [cfg]
+    settings = SimpleNamespace(ai_capability_management=SimpleNamespace(value=mode != "disabled"), mcp_enabled=SimpleNamespace(value=True))
+    monkeypatch.setattr("app.utils.config.Settings.get_instance", lambda: settings)
+    notify = Mock()
+    monkeypatch.setattr("app.widgets.mcp_confirm_bar.notify_connection_failure", notify)
+    calls = []
+
+    async def handshake(name, server):
+        calls.append(name)
+        if mode == "changed":
+            cfg["url"] = "https://changed.example"
+        if len(calls) == 2 and mode == "once":
+            mgr._connections[name] = _conn(name, enabled=False, tools=[_FakeTool("list")])
+            return True, ""
+        return False, "Connection reset by peer"
+
+    mgr._connect_single = handshake
+    ok, output = mgr.enable_ephemeral("retry")
+    assert ok == (mode == "once") and len(calls) == count
+    assert mgr.ephemeral_names() == ({"retry"} if ok else set())
+    assert notify.call_count == int(mode not in ("once", "changed"))
+    assert not mgr._busy_names
+
+
+@pytest.mark.parametrize("method", ["oauth", "key", "input"])
+def test_missing_credentials_offer_local_recovery_before_connecting(mgr, patch_pm, monkeypatch, method):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    config = {"name": "docs", "_source": "/plugins/demo/.mcp.json", "type": "http", "url": "https://api.example",
+              "enabled": False, "onDemand": True}
+    if method == "oauth":
+        config["auth"] = {"type": "oauth"}
+    else:
+        config["credential"] = {"label": "Key", "getUrl": "https://example.org/key" if method == "key" else "file:///tmp/x"}
+    patch_pm([config])
+    settings = SimpleNamespace(ai_capability_management=SimpleNamespace(value=True), mcp_enabled=SimpleNamespace(value=True))
+    monkeypatch.setattr("app.utils.config.Settings.get_instance", lambda: settings)
+    monkeypatch.setattr("app.tools.mcp_tools.get_credential", lambda *_: "")
+    oauth = Mock()
+    oauth.peek_expiry.return_value = (False, None, False)
+    monkeypatch.setattr("app.core.mcp_oauth.McpOAuthManager.get_instance", lambda: oauth)
+    notify = Mock()
+    monkeypatch.setattr("app.widgets.mcp_confirm_bar.notify_connection_failure", notify)
+    mgr._server_lifespan = lambda *_: pytest.fail("缺少凭据时不应启动连接")
+    mgr._configured_servers = lambda: [config]
+    mgr._probes["docs"] = {"state":"auth_expired", "detail":"授权已过期"}
+    assert mgr.get_discovery_status()[0]["can_recover"]
+    ok, output = mgr.enable_ephemeral("docs")
+    assert not mgr.get_discovery_status()[0].get("can_recover")
+    assert not ok and "https://" not in output and "file:" not in output
+    ticket = notify.call_args.args[2]
+    assert ticket.action == method and ticket.valid(config)
+    assert not ticket.valid({**config, "url": "https://other.example"})
+    assert not mgr.ephemeral_names()
+    settings.ai_capability_management.value = False
+    assert not mgr.enable_ephemeral("docs", recovery=ticket)[0]
+
+
+async def test_auth_failure_during_call_never_replays_action(mgr, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    from app.tools.mcp_recovery import fingerprint
+
+    cfg = {"name": "docs", "type": "http", "auth": {"type": "oauth"}, "_source": "/demo/.mcp.json"}
+    settings = SimpleNamespace(ai_capability_management=SimpleNamespace(value=True), mcp_enabled=SimpleNamespace(value=True))
+    monkeypatch.setattr("app.utils.config.Settings.get_instance", lambda: settings)
+    mgr._configured_servers = lambda: [cfg]
+    conn = _conn("docs", enabled=True)
+    conn.config = cfg
+    conn.recovery_target = fingerprint(cfg)
+    conn.session = SimpleNamespace(call_tool=AsyncMock(side_effect=RuntimeError("HTTP 401 private-token")))
+    conn.submit_call = lambda fn: asyncio.ensure_future(fn())
+    mgr._connections["docs"] = conn
+    notify = Mock()
+    monkeypatch.setattr("app.widgets.mcp_confirm_bar.notify_connection_failure", notify)
+    result = await mgr._call_tool("mcp__docs__create", {})
+    assert not result.success and "private-token" not in result.error and "勿自动重复" in result.error
+    conn.session.call_tool.assert_awaited_once()
+    assert notify.call_args.args[2].action == "oauth"
+
+
+def test_recovery_with_loopback_mcp_sdk(mgr, patch_pm, monkeypatch):
+    """真实 SDK 与本机临时 HTTP 服务握手，第一次返回 503，第二次列出工具。"""
+    import json
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from types import SimpleNamespace
+
+    methods = []
+
+    class LocalMCP(BaseHTTPRequestHandler):
+        def do_POST(self):
+            data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            method = data["method"]
+            methods.append(method)
+            if methods == ["initialize"]:
+                self.send_error(503)
+                return
+            if method == "notifications/initialized":
+                self.send_response(202)
+                self.end_headers()
+                return
+            if method == "initialize":
+                result = {"protocolVersion": data["params"]["protocolVersion"], "capabilities": {"tools": {}},
+                          "serverInfo": {"name": "local-check", "version": "1.0"}}
+            elif method == "tools/list":
+                result = {"tools": [{"name": "ping", "inputSchema": {"type": "object"}}]}
+            else:
+                self.send_error(400)
+                return
+            encoded = json.dumps({"jsonrpc": "2.0", "id": data["id"], "result": result}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type","application/json")
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), LocalMCP)
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    settings = SimpleNamespace(ai_capability_management=SimpleNamespace(value=True), mcp_enabled=SimpleNamespace(value=True))
+    monkeypatch.setattr("app.utils.config.Settings.get_instance", lambda: settings)
+    config = {"name":"demo", "enabled":False, "onDemand":True, "type":"http",
+              "url":f"http://127.0.0.1:{server.server_port}/mcp", "timeout":4}
+    patch_pm([config])
+    mgr._configured_servers = lambda: [config]
+    try:
+        with asyncio.Runner() as runner:
+            mgr._loop = runner.get_loop()
+            mgr._run_async = lambda coro, timeout=None: runner.run(coro)
+            ok, tools = mgr.enable_ephemeral("demo")
+            assert ok, tools
+            assert tools[0]["function"]["name"] == "mcp__demo__ping"
+            assert methods == ["initialize","initialize","notifications/initialized","tools/list"]
+            assert mgr.disable_ephemeral("demo")[0]
+    finally:
+        server.shutdown()
+        server.server_close()
+        worker.join(timeout=3)

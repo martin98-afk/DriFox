@@ -6,7 +6,7 @@
     "type": "system",
     "author": {"name": "DriFox Contributors"},
     "icon": {"light": "icon.svg", "dark": "icon_dark.svg"},
-    "components": {"ui": true},
+    "components": {"ui": true, "tools": true},
     "api_version": 2,
-    "capabilities": []
+    "capabilities": ["capability.manage", "config.read"]
 }

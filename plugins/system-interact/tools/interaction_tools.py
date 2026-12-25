@@ -13,6 +13,14 @@ from app.plugins.sdk import ToolResult
 from app.plugins.sdk import make_summarize_from_preview
 
 GROUP_INTERACTION = "交互与技能"
+_PAGE = {"type": "integer", "minimum": 1, "description": "list 页码，从 1 开始"}
+
+
+def _page(value):
+    try:
+        return max(1, int(value or 1))
+    except (ValueError, TypeError, OverflowError):
+        return 1
 
 
 _SKILL_SCHEMA = {
@@ -110,12 +118,13 @@ _MANAGE_SKILL_SCHEMA = {
     "type": "function",
     "function": {
         "name": "manage_skill",
-        "description": "技能管理(只读指导)。list=清单(来源/位置/agent_created，可按 query/source 过滤，超 30 降为精简视图)；create/modify/delete 不改文件，只返回路径、SKILL.md 模板与步骤，由你用 write/edit/bash 执行。仅用户目录内 agent_created: true 的自建技能可改可删；删前须用户确认。",
+        "description": "技能管理(只读指导)。list=清单(来源/位置/agent_created，可按 query/source 过滤，每页 16 条)；create/modify/delete 不改文件，只返回路径、SKILL.md 模板与步骤，由你用 write/edit/bash 执行。仅用户目录内 agent_created: true 的自建技能可改可删；删前须用户确认。",
         "parameters": {
             "type": "object",
             "properties": {
                 "action": {"type": "string", "enum": ["list", "create", "modify", "delete"], "description": "list=清单；create=新建指引；modify=编辑指引；delete=删除指引"},
                 "name": {"type": "string", "description": "create/modify/delete 必填：技能名（小写字母/数字/中划线）"},
+                "page": _PAGE,
                 "query": {"type": "string", "description": "list 可选：按技能名/描述子串过滤（不分大小写），如「visualization」"},
                 "source": {"type": "string", "description": "list 可选：按来源过滤（system/user/插件名子串）"},
             },
@@ -143,7 +152,7 @@ def _agent_created_check(skill: dict) -> tuple[bool, str]:
     return True, ""
 
 
-def _skill_inventory(query: str = "", source: str = "", workdir: str = "") -> str:
+def _skill_inventory(query: str = "", source: str = "", workdir: str = "", page=1) -> str:
     from app.plugins.sdk import get_app_data_dir, get_local_skills
 
     skills = get_local_skills(project_dir=workdir or None)
@@ -175,11 +184,14 @@ def _skill_inventory(query: str = "", source: str = "", workdir: str = "") -> st
     # 无过滤且量大时降为单行精简视图，避免全量输出被截断
     brief = not q and not src and len(rows) > 30
     lines = [f"共 {len(skills)} 个技能，匹配 {len(rows)} 个："]
-    for s, tag, src_name, desc in rows:
+    start = (page - 1) * 16
+    for s, tag, src_name, desc in rows[start:start + 16]:
         if brief:
             lines.append(f"- {s['qualified_name']}{tag}（{src_name}）")
         else:
             lines.append(f"- {s['qualified_name']}{tag}（来源: {src_name}）\n  {desc[:100]}\n  位置: {s['path']}")
+    if start + 16 < len(rows):
+        lines.append(f"下一页 page={page + 1}")
     if brief:
         lines.append("\n超过 30 个，已显示精简视图；用 query（名称/描述子串）或 source（system/user/插件名）过滤查看详情。")
     lines.append(f"\n仅 [agent_created] 技能可用 modify/delete；create 的新技能放用户技能目录：{user_base}")
@@ -266,7 +278,7 @@ def _manage_skill_impl(tool_ctx, **kwargs):
     name = kwargs.get("name", "")
     if action == "list":
         wd = (tool_ctx or {}).get("workdir") or ""
-        return ToolResult(True, content=_skill_inventory(kwargs.get("query", ""), kwargs.get("source", ""), workdir=wd))
+        return ToolResult(True, content=_skill_inventory(kwargs.get("query", ""), kwargs.get("source", ""), workdir=wd, page=_page(kwargs.get("page"))))
     if action == "create":
         return ToolResult(True, content=_guide_create(name))
     if action == "modify":
@@ -294,9 +306,10 @@ _MCP_MANAGE_SCHEMA = {
                     "enum": ["list", "enable", "disable"],
                     "description": "list=全部(默认)；enable=临时开启；disable=关闭临时的",
                 },
+                "page": _PAGE,
                 "name": {
                     "type": "string",
-                    "description": "服务器名(enable/disable 必填，取 list 的 name)",
+                    "description": "服务器名，list 可按名称过滤，enable/disable 必填",
                 },
             },
         },
@@ -314,14 +327,15 @@ _MCP_STATE_CN = {
 }
 
 
-def _mcp_render_list(status: list) -> str:
+def _mcp_render_list(status: list, page=1) -> str:
     """把 get_status() 的结构渲染成模型可读文本（避免裸 dict 白烧 token）"""
     if not status:
         return (
             "没有任何 MCP 服务器配置。需要新增请让用户在「能力管理 → MCP」中配置。"
         )
     lines = [f"MCP 服务器共 {len(status)} 个："]
-    for item in status:
+    start = (page - 1) * 12
+    for item in status[start:start + 12]:
         name = item.get("name", "?")
         if item.get("ephemeral"):
             tag = "临时开启"
@@ -340,13 +354,17 @@ def _mcp_render_list(status: list) -> str:
             line += f" → 可临时开启：action=\"enable\", name=\"{name}\""
         elif item.get("ephemeral"):
             line += f" → 用完请关闭：action=\"disable\", name=\"{name}\""
-        if item.get("state") == "auth_expired":
+        if item.get("can_recover"):
+            line += " → 需要时用 enable 请求恢复一次，等待授权或结果"
+        elif item.get("state") == "auth_expired":
             line += " → 授权已失效，需在「能力管理 → MCP」重新授权"
         lines.append(line)
-        if item.get("state") == "failed":
+        if item.get("state") == "failed" and not item.get("can_recover"):
             lines.append("    请用户在「能力管理 → MCP」中检查此服务，确认修复后再重试。")
         if tools:
-            lines.append(f"    工具：{', '.join(tools)}")
+            lines.append(f"    工具：{', '.join(tools[:5])}" + ("…" if len(tools) > 5 else ""))
+    if start + 12 < len(status):
+        lines.append(f"下一页 page={page + 1}")
     lines.append("")
     lines.append(
         "说明：已列出的工具可直接调用，其余用 tool_search 查询后用 tool_execute 调用。"
@@ -371,7 +389,9 @@ def _mcp_render_enabled(name: str, schemas: list) -> str:
         f"参数详情用 tool_search(tool_names=[\"工具名\"]) 按需查询；用完请 mcp_manage(action=\"disable\", name=\"{name}\") 回收。",
         "",
     ]
-    for schema in schemas:
+    if len(schemas) > 12:
+        lines.append(f"仅列前 12 个。用 tool_search(mode='list', group='MCP·{name}') 分页浏览全部。")
+    for schema in schemas[:12]:
         fn = schema.get("function", {}) or {}
         desc_lines = (fn.get("description") or "（无描述）").strip().splitlines()
         desc = desc_lines[0].strip() if desc_lines else "（无描述）"
@@ -389,7 +409,12 @@ def _mcp_manage_impl(tool_ctx, **kwargs):
     name = (kwargs.get("name") or "").strip()
 
     if action == "list":
-        return ToolResult(True, content=_mcp_render_list(service.get_status()))
+        servers = service.get_status()
+        if name:
+            servers = [row for row in servers if name.casefold() in row["name"].casefold()]
+            if not servers:
+                return ToolResult(True, content="未找到匹配的 MCP 服务。")
+        return ToolResult(True, content=_mcp_render_list(servers, _page(kwargs.get("page"))))
 
     if action not in ("enable", "disable"):
         return ToolResult(False, error=f"未知 action: {action}（支持 list/enable/disable）")

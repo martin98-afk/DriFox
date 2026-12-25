@@ -290,3 +290,20 @@ def test_lazy_mcp_list_and_search_use_last_known_purpose_without_schema(monkeypa
     assert "mcp_manage" in exact and "enable" in exact and "Parameters:" not in exact
     broken = m._search_impl(ctx, queries=["broken"]).content
     assert "检查" in broken and "enable" not in broken
+
+
+def test_catalog_paging_and_exact_lookup_beyond_preview(monkeypatch):
+    tools = [(f"extra{i:05d}", "", "docs", "searchable", []) for i in range(1001)]
+    _setup_registry(monkeypatch, tools)
+    first = m._search_impl(mode="list", group="docs").content
+    assert "page=2" in first and "extra01000" not in first
+    assert "extra01000" in m._search_impl(mode="list", group="docs", page=51).content
+    assert "extra01000" in m._search_impl(queries=["searchable"], page=201).content
+    assert "Parameters:" in m._search_impl(tool_names=["extra01000"]).content
+
+
+def test_large_definition_only_expands_when_requested(monkeypatch):
+    _setup_registry(monkeypatch, [("large", "", "docs", "a" * 10000, [])])
+    preview = m._search_impl(queries=["large"]).content
+    assert "large" in preview and len(preview) < 500
+    assert "a" * 10000 in m._search_impl(tool_names=["large"]).content

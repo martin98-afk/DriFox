@@ -310,6 +310,7 @@ class _McpListBridge(QObject):
 
         self._hotConnectResult.connect(self._on_hot_connect_result)
         self._tokenCountReady.connect(self.setCount)
+        self._recoveries = {}
         self._authorizeDone.connect(self._on_authorize_done)
         self._unbindDone.connect(self._on_unbind_done)
         QTimer.singleShot(500, self._refresh_status_dots)
@@ -496,6 +497,41 @@ class _McpListBridge(QObject):
 
     # ── 授权 / 解绑 ─────────────────────────────────
 
+    def start_recovery(self, name, recovery):
+        """用户点击后才打开外部授权页面，再次核对服务和接管开关。"""
+        config = next((s for s in self._get_servers() if s.get("name") == name), None)
+        if not recovery.valid(config):
+            return
+        self._recoveries[name] = recovery
+        if recovery.action == "oauth":
+            self._on_authorize_server(name)
+        elif recovery.action == "key":
+            self._open_get_url(name)
+
+    def _resume_recovery(self, name, config):
+        import threading
+
+        recovery = self._recoveries.pop(name, None)
+        if not recovery:
+            return False
+        if not recovery.valid(config):
+            return True
+        manager = self._get_mcp_manager()
+        self._clear_probe(name)
+
+        def reconnect():
+            try:
+                ok, message = manager.enable_ephemeral(name, recovery=recovery)
+            except Exception:
+                ok, message = False, "自动重连失败，请检查服务状态。"
+            try:
+                self._hotConnectResult.emit(name, ok, "" if ok else str(message))
+            except RuntimeError:
+                pass  # 用户已关闭页面
+
+        threading.Thread(target=reconnect, name="mcp-recovery", daemon=True).start()
+        return True
+
     def _on_authorize_server(self, name: str) -> None:
         from pathlib import Path
 
@@ -560,11 +596,14 @@ class _McpListBridge(QObject):
 
         if ok:
             self._clear_probe(name)
+        else:
+            self._recoveries.pop(name, None)
         self._set_auth_state(name, "authorized" if ok else "authorize")
         parent = self._card.window()
         if ok:
             cfg = next((s for s in self._get_servers() if s.get("name", "") == name), None)
-            connect = cfg and cfg.get("enabled", True) and self.cfg.mcp_enabled.value
+            recovering = self._resume_recovery(name, cfg)
+            connect = not recovering and cfg and cfg.get("enabled", True) and self.cfg.mcp_enabled.value
             InfoBar.success(
                 "授权成功",
                 f"「{name}」已授权" + ("，正在连接…" if connect else ""),
@@ -690,7 +729,9 @@ class _McpListBridge(QObject):
         """Key 保存后重连该服务器（先断开，下一轮事件循环再连）"""
         servers = {s.get("name"): s for s in self._get_servers()}
         config = servers.get(name)
-        if config is None or not config.get("enabled", True):
+        if self._resume_recovery(name, config):
+            return
+        if config is None or not config.get("enabled", True) or not self.cfg.mcp_enabled.value:
             return
         self._hot_disconnect(name)
         QTimer.singleShot(0, lambda: self._hot_connect(name, config, force=True))
@@ -698,14 +739,16 @@ class _McpListBridge(QObject):
     def _open_get_url(self, name: str) -> None:
         import webbrowser
 
+        from app.tools.mcp_recovery import key_page
+
         server = next((s for s in self._get_servers() if s.get("name") == name), None)
-        url = str(((server or {}).get("credential") or {}).get("getUrl") or "")
+        url = key_page(server or {})
         if not url:
             return
         try:
             webbrowser.open(url)
         except Exception as e:  # noqa: BLE001
-            logger.warning(f"[MCP] 打开申请页失败 {url}: {e}")
+            logger.warning(f"[MCP] 打开申请页失败：{type(e).__name__}")
 
     # ── 开关（防抖）─────────────────────────────────
 
@@ -1227,6 +1270,8 @@ class CapabilityActions:
                 "danger": authorized,
             }
 
+        from app.tools.mcp_recovery import key_page
+
         cred_item = None
         cred = data.get("credential")
         if isinstance(cred, dict) and cred:
@@ -1244,7 +1289,7 @@ class CapabilityActions:
                 "label": cred.get("label") or "Key",
                 "placeholder": cred.get("placeholder") or "粘贴 Key 后自动保存",
                 "value": value,
-                "get_url": cred.get("getUrl") or "",
+                "get_url": key_page(data),
             }
 
         return {

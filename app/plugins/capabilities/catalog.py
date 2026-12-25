@@ -194,6 +194,7 @@ CATALOG: Dict[str, CapabilitySpec] = {
         _spec("ui.icons", _L, "主题图标集（Fluent 图标接口）", _UI),
         # ── 工具 ──
         _spec("tool.read", _L, "工具注册表元数据查询", _BOTH),
+        _spec("capability.manage", _H, "按用户授权管理常用工具、技能和钩子", _TOOL),
         _spec(
             "tool.register",
             _H,

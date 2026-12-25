@@ -2453,7 +2453,8 @@ def _config_write(host: Any):
     _SECRET_HINTS = ("key", "token", "secret", "password", "credential")
 
     def write(key: str, value: Any, save: bool = True) -> bool:
-        if not key:
+        # 接管授权和人工覆盖记录只能由能力管理写入。
+        if not key or key in {"ai_capability_management", "ai_capability_state"}:
             return False
         if any(h in key.lower() for h in _SECRET_HINTS):
             logger.warning(f"[Capability] config.write 拒绝密钥类字段: {key}")

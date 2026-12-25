@@ -45,6 +45,7 @@ docs/plugins/*
 !docs/plugins/mcp-oauth.md
 !docs/plugins/capabilities.md
 !docs/plugins/coding-tools.md
+!docs/plugins/capability-flow.html
 !docs/plugins/subagents.md
 
 # Build artifacts

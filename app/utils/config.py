@@ -1175,6 +1175,8 @@ class Settings(QConfig):
     # 主对话工具定义的加载偏好，不改变插件开关和执行审批。
     tool_loading = OptionsConfigItem("Tools", "Loading", "auto", OptionsValidator(["auto", "full"]))
     pinned_tools = ConfigItem("Tools", "Pinned", [])
+    ai_capability_management = ConfigItem("Tools", "AIManagement", False, BoolValidator())
+    ai_capability_state = ConfigItem("Tools", "AIState", {})
 
     # ========== MCP 服务器配置 ==========
     mcp_servers = ConfigItem("MCP", "Servers", [], ListDictValidator())

@@ -20,6 +20,12 @@ from __future__ import annotations
 from app.plugins.contracts.hook_policy import (
     HookDecision,
     HookEvent,
+    PluginChangedEvent,
+    PostToolUseEvent,
+    PreToolUseEvent,
+    SessionStartEvent,
+    StopEvent,
+    TeamMailEvent,
 )
 
 
@@ -30,7 +36,11 @@ class TeamMemberHookPolicy:
     scope = "team_member"
 
     def should_trigger(self, event: HookEvent) -> HookDecision:
-        return HookDecision.TRIGGER
+        if isinstance(
+            event, (PreToolUseEvent, PostToolUseEvent, SessionStartEvent, StopEvent, TeamMailEvent, PluginChangedEvent)
+        ):
+            return HookDecision.TRIGGER
+        return HookDecision.SKIP
 
 
 def register(registry):
