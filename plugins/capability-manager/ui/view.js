@@ -1,7 +1,8 @@
 /* 复用设置页的 el、makeSwitch、makeRow 以及同一条本地消息通道。 */
 registerPage('capabilities', function (row) {
     const tabs = {overview:'总览',tools:'工具',skills:'技能',mcp:'MCP',hooks:'钩子',lsp:'LSP',agents:'智能体'};
-    const hints = {tools:'按插件查看工具、参数和使用说明',skills:'浏览技能主文档与参考文件',mcp:'管理服务器、连接与授权',hooks:'查看触发事件与执行内容',lsp:'查看语言服务、安装与诊断',agents:'查看智能体职责和指令'};
+    const hints = {tools:'选择助手能用的工具',skills:'查看和导入技能',mcp:'连接外部服务',hooks:'设置自动执行的操作',lsp:'管理代码诊断',agents:'查看分工与指令'};
+    let expandedServer='';
     const root = el('div','caps'), top = el('header','ca-top'), nav = el('nav','ca-nav'), main = el('div','ca-main');
     let tab = row.tab, data, request = 0, docRequest = 0, filter = '全部', selected = '', docPath = '', raw = false;
     let detailPos = 0, skillCleanup = null;
@@ -79,7 +80,7 @@ registerPage('capabilities', function (row) {
         if(!keep)opened=false;
         tab=name;hint.textContent=tab==='overview'?'搜索全部能力  /':'搜索'+tabs[tab]+'  /';
         hint.hidden=!!q.value;
-        nav.textContent='';
+        nav.textContent='';nav.hidden=name==='overview';
         for(const [key,label] of Object.entries(tabs)){
             const b=button(label,()=>load(key),'ca-tab'); b.setAttribute('aria-pressed',String(key===name)); nav.append(b);
         }
@@ -111,6 +112,7 @@ registerPage('capabilities', function (row) {
         if(data&&tab!=='overview')updateMeter();
     };
     function match(item,keyword){
+        if(!keyword)return true;
         const haystack=[item.label,item.id,item.detail,item.source,item.search,item.name,item.badge,item.desc].join(' ').toLowerCase();
         return keyword.split(/\s+/).every(word=>haystack.includes(word));
     }
@@ -130,23 +132,19 @@ registerPage('capabilities', function (row) {
     }
     function loadingBar(info){
         if(!info)return;
-        const bar=el('div','ca-loading'),line=el('div','ca-line');
-        const options=[
-            ['auto','智能按需','预载常用和固定的工具，其余由模型搜索'],
-            ['full','全部预载','预载助手和角色允许的全部工具定义']
-        ];
-        line.append(el('strong','','新对话工具加载'),segments('新对话工具加载',options,info.mode,
-            mode=>bridge.setValue('tool_loading',mode)));
-        const desc=info.mode==='full'?'预载助手允许的工具和已连接的 MCP 工具。':
-            !info.ready?'工具搜索或中转已停用，当前保留全部可用定义。':
-            '常用工具直接调用，其他工具和 MCP 由模型搜索。';
-        bar.append(line,el('div','ca-note',desc+' 仍按原权限审批。'));
-        if(info.mode==='auto'&&info.ready){
-            const stats=el('div','ca-loading-stats');
-            stats.append(el('span','',info.direct+' 个预载'),el('span','',info.deferred+' 个按需'),el('span','ca-note','不含 MCP · 助手可进一步限制'));
-            bar.append(stats);
+        const line=el('div','ca-loading'),copy=el('div','ca-grow');
+        const label='按需加载工具',enabled=info.mode==='auto';
+        const note=el('div','ca-note');
+        function explain(on){
+            note.textContent=on?(info.ready?'新对话只加载常用工具，其他由助手自动查找。':'请先启用工具搜索和中转，当前仍加载全部工具。'):
+                '新对话会加载所有允许使用的工具。';
         }
-        main.append(bar);
+        explain(enabled);
+        copy.append(el('strong','',label),note);
+        const box=makeSwitch({key:'tool_loading'},enabled,'');
+        box.removeAttribute('aria-labelledby');box.setAttribute('aria-label',label);
+        box.addEventListener('click',()=>explain(state.values.tool_loading));
+        line.append(copy,box);main.append(line);
     }
     function tokenText(info){
         if(Number.isFinite(info.tokens))return '~'+info.tokens.toLocaleString('en-US')+' tokens';
@@ -158,8 +156,6 @@ registerPage('capabilities', function (row) {
         return g.available!==false && g.checked!==false && (state.values[it.key]??it.checked)===true;
     }
     function accepts(it,g){
-        if(filter==='按需')return tab==='mcp'?it.mode==='auto':active(it,g)&&it.loading==='deferred';
-        if(filter==='已固定')return !!it.pinned;
         return filter==='全部'||(filter==='已启用')===active(it,g);
     }
     // 只在收到新快照时归一化，筛选、启停和详情共享同一个条目对象。
@@ -185,24 +181,22 @@ registerPage('capabilities', function (row) {
         if(!meter||!data)return;
         let total=0,on=0;
         for(const g of data.groups||[])for(const it of g.items){total++;if(active(it,g))on++}
-        const tokens=tab==='mcp'?'':tokenText(data);
+        const tokens=tokenText(data);
         const detail=(tokens?' · '+(narrow?compactTokens(tokens):tokens):'');
         meter.textContent=narrow?(on+'/'+total+detail):(`${{lsp:'运行中'}[tab]||'已启用'} ${on}/${total}`+detail);
-        if(tab==='mcp')meter.textContent=state.values.mcp_global?'已启用 '+on+'/'+total:'总开关已关';
-        meter.title=({tools:'默认主对话工具定义估算',skills:'已启用技能简介的提示词估算',mcp:'常连和按需均计入已启用，实际连接状态见各行',lsp:'按语言服务器运行状态筛选，未安装的服务归入未运行'})[tab]||'当前分类总数';
+        meter.title=({skills:'已启用技能简介的提示词估算',lsp:'按语言服务器运行状态筛选，未安装的服务归入未运行'})[tab]||'当前分类总数';
     }
     function filters(){
         const bar=el('div','ca-filter'),choices=el('div','ca-choices');
-        const labels=['全部','已启用','已关闭'];
-        if(tab==='tools')labels.push('按需','已固定');
-        if(tab==='mcp')labels.push('按需');
+        const labels=tab==='mcp'?[]:['全部','已启用','已关闭'];
         for(const label of labels){
             const text=tab==='lsp'?({'已启用':'运行中','已关闭':'未运行'}[label]||label):label;
             const b=button(text,()=>{filter=label;opened=false;selected='';lastSelByTab[tab]='';draw(true)});
             b.classList.toggle('selected',label===filter);b.setAttribute('aria-pressed',String(label===filter));
             choices.append(b);
         }
-        bar.append(choices);
+        if(labels.length)bar.append(choices);
+        if(tab==='mcp')bar.classList.add('ca-connections');
         for(const row of data.rows||[]){
             const key=row.global_key||(row.type==='switch'?row.key:null);
             if(key){
@@ -215,12 +209,12 @@ registerPage('capabilities', function (row) {
         }
         if(tab==='mcp'||tab==='skills'){
             const imp=button('',()=>openImport(tab),'ca-btn ca-importbtn');
-            imp.append(el('span','ca-wide-only','从其他 agent 导入…'),el('span','ca-narrow-only','导入'));
+            imp.textContent='导入';
             imp.title='从其他 agent 导入';
             bar.append(imp);
         }
-        if(narrow&&tab!=='tools'&&tab!=='mcp'&&tab!=='lsp')bar.append(el('span','ca-note ca-tip','点击条目查看详情'));
-        bar.append(el('span','ca-meter'));main.append(bar);updateMeter();
+        if(tab!=='mcp'&&tab!=='tools')bar.append(el('span','ca-meter'));
+        main.append(bar);updateMeter();
     }
     const oldBadge=window.__setBadge,oldMcp=window.__setMcpSummary;
     window.__setBadge=(key,text,tone)=>{
@@ -242,7 +236,7 @@ registerPage('capabilities', function (row) {
     window.__setMcpState=(name,text,tone)=>{
         const it=server(name);if(!it)return;
         it.badge=text;it.tone=tone;
-        if(it.statusNode){it.statusNode.textContent=text;it.statusNode.dataset.tone=tone}
+        if(it.statusNode){it.statusNode.textContent=text;it.statusNode.dataset.tone=tone;it.statusNode.hidden=text==='已关闭'||text==='待调用'}
     };
     window.__setMcpTokens=(name,text)=>{
         const it=server(name);if(!it)return;
@@ -292,27 +286,43 @@ registerPage('capabilities', function (row) {
             serverTools(it);
         }
     };
-    // 服务器的配置、鉴权和连接状态必须同时可见，不依赖选中或展开。
+    // 每次只展开一个服务，凭据、命令和管理操作收在行内。
     function serverRow(it){
-        const row=el('div','ca-server'),head=el('div','ca-server-head');
+        const row=el('div','ca-server'),body=el('div','ca-server-body');
+        const head=button('',()=>{
+            const open=body.hidden;
+            for(const other of main.querySelectorAll('.ca-server-head[aria-expanded=true]')){
+                other.setAttribute('aria-expanded','false');other.nextElementSibling.hidden=true;
+            }
+            expandedServer=open?it.name:'';
+            body.hidden=!open;head.setAttribute('aria-expanded',String(open));
+        },'ca-server-head');
+        body.hidden=expandedServer!==it.name;
+        head.setAttribute('aria-expanded',String(!body.hidden));
         if(it.icon){const img=el('img','mcp-icon');img.src=it.icon;img.alt='';head.append(img)}
-        const title=el('div','ca-grow');title.append(el('strong','',it.name));
+        const title=el('span','ca-grow');title.append(el('strong','',it.name));
         it.statusNode=el('span','ca-status',it.badge);it.statusNode.dataset.tone=it.tone;
         it.tokenNode=el('span','ca-note',it.tokens);
         const modes=[
-            ['always','常连','应用启动时连接'],
-            ['auto','按需','允许模型在需要时临时连接，用完请求断开'],
-            ['off','关闭','禁止模型启动此服务']
+            ['auto','按需连接','助手用到时才连接，用完可断开。'],
+            ['always','始终连接','打开应用时自动连接。'],
+            ['off','关闭','助手无法连接此服务。']
         ];
+        const current=el('span','ca-mode'),description=el('div','ca-note ca-mode-note');
+        function explain(value){
+            const [,label,hint]=modes.find(([key])=>key===value);
+            current.textContent=label;description.textContent=hint;
+        }
+        explain(it.mode);
         const mode=segments(it.name+' 连接方式',modes,it.mode,value=>{
             it.mode=value;it.checked=value==='always';state.values[it.key]=it.checked;
-            bridge.setValue('mcp_mode:'+it.name,value);
-            if(filter!=='全部')draw();
-            else updateMeter();
+            explain(value);bridge.setValue('mcp_mode:'+it.name,value);
         });
-        title.append(it.statusNode);head.append(title,mode);row.append(head);
-        if(it.desc){const desc=el('div','ca-note ca-endpoint',it.desc);desc.title=it.desc;row.append(desc)}
-        it.toolNode=el('div','ca-tool-list');row.append(it.toolNode);serverTools(it);
+        it.statusNode.hidden=it.badge==='已关闭'||it.badge==='待调用';
+        title.append(it.statusNode);head.append(title,current,el('span','ca-arrow'));
+        row.append(head,body);body.append(mode,description);
+        if(it.desc){const desc=el('div','ca-note ca-endpoint',it.desc);desc.title=it.desc;body.append(desc)}
+        it.toolNode=el('div','ca-tool-list');body.append(it.toolNode);serverTools(it);
         const actions=el('div','ca-line ca-actions');actions.append(it.tokenNode);
         it.tokenNode.title='已发现的全部工具定义大小，不代表每轮实际用量';
         if(it.auth){it.authNode=actionButton(it.auth);actions.append(it.authNode)}
@@ -333,9 +343,9 @@ registerPage('capabilities', function (row) {
             field.onchange=commit;field.onblur=commit;
             line.append(el('span','ca-note',caption),field);
             if(it.cred.get_url)line.append(actionButton({label:'获取 Key',action:'mcp:getkey:'+it.name,hint:it.cred.get_url}));
-            row.append(line);
+            body.append(line);
         }
-        row.append(actions);return row;
+        body.append(actions);return row;
     }
     function hookMeta(it, forDetail=false){
         const tags=el('div', forDetail?'ca-dtags':'ca-hook-tags');
@@ -356,19 +366,15 @@ registerPage('capabilities', function (row) {
             const found=items.filter(it=>match(it,keyword));
             if(keyword&&!found.length&&!tabs[name].toLowerCase().includes(keyword))continue;
             const tile=button('',()=>load(name,false,keyword&&found.length?keyword:''),'ca-tile');
-            const line=el('div','ca-line');line.append(el('strong','',tabs[name]),el('span','ca-number',page.error||`${count} / ${items.length} ${name==='lsp'?'运行中':'启用'}`));
-            const track=el('div','ca-track'),bar=el('div');bar.style.width=(items.length?count/items.length*100:0)+'%';track.append(bar);
-            tile.append(line,track,el('div','ca-note',keyword&&found.length?found.slice(0,4).map(i=>i.label).join(' · '):hint));
-            if(tokenText(page))tile.append(el('span','ca-meter',tokenText(page)));
-            if(page.unknown)tile.append(el('small','ca-note',`${page.unknown} 组暂无明细，未计入数量`));
+            const title=el('div','ca-grow');
+            const preview=keyword&&found.length?found.slice(0,3).map(i=>i.label).join(' · '):hint;
+            title.append(el('strong','',tabs[name]),el('div','ca-note',preview));
+            const summary=keyword&&found.length?found.length+' 项匹配':!items.length?'暂无':(name==='lsp'?'运行中 ':'已启用 ')+count;
+            tile.append(title,el('span','ca-number',page.error||summary),el('span','ca-arrow'));
+            if(page.unknown)tile.title=page.unknown+' 组暂无明细，未计入数量';
             wall.append(tile);
         }
         if(!wall.childElementCount)wall.append(el('p','ca-note','没有匹配的能力'));
-        if(!keyword){
-            const actions=el('div','ca-line ca-short');
-            actions.append(button('管理固定工具',()=>load('tools',false,'','已固定')),button('设置 MCP 连接方式',()=>load('mcp')));
-            main.append(actions);
-        }
     }
     function docs(host,item){
         const id=++docRequest;
@@ -594,16 +600,18 @@ registerPage('capabilities', function (row) {
 
         for(const g of data.groups||[]){
             const off=g.available===false||g.checked===false;
-            const items=g.items.filter(it=>keyword.split(/\s+/).every(w=>match(it,w)||match(g,w))&&accepts(it,g));
+            const terms=keyword.split(/\s+/).filter(w=>!match(g,w));
+            const items=g.items.filter(it=>terms.every(w=>match(it,w))&&accepts(it,g));
             if(!items.length&&(data.rows||g.items.length||!match(g,keyword)||filter!=='全部'))continue;
 
             const head=el('div','ca-line ca-group'),caption=el('div','ca-grow');
             const gTitle = hooks && g.badge ? g.badge : g.label;
             const gSub  = hooks && g.badge ? (g.key+' · '+items.length+' 项')
                         : (g.available===false?'插件不可用':off?'组已停用 · 保留单项设置':`${items.length} 项`);
-            caption.append(el('strong','',gTitle),el('div','ca-note',gSub));
+            caption.append(el('strong','',gTitle));
+            if(off||tab!=='tools')caption.append(el('div','ca-note',gSub));
             head.append(caption);
-            list.append(head);
+            if(!servers)list.append(head);
 
             if(!hooks){
                 // 工具/智能体组总开关保持原样；hooks 各事件分组原本无总开关，后续逻辑也对齐不写 g.key
@@ -669,7 +677,7 @@ registerPage('capabilities', function (row) {
                 rowBtn.setAttribute('data-item-k',it.key);
                 rowBtn.setAttribute('aria-expanded','false');
                 rowBtn.append(el('span','ca-chev'),el('strong','',it.label));
-                if(it.id&&it.id!==it.label){
+                if(tab!=='tools'&&it.id&&it.id!==it.label){
                     rowBtn.append(el('div','ca-note ca-idnote',it.id));
                 }
                 rowBtn.title=it.label||'';
@@ -682,11 +690,6 @@ registerPage('capabilities', function (row) {
                 }
                 rowBtn.classList.toggle('is-open',opened&&selected===it.key);
                 line.append(rowBtn);
-                if(tab==='tools'&&it.loading&&active(it,g)){
-                    const kind=it.pinned?'固定':it.loading==='direct'?'预载':'按需';
-                    line.append(el('span','ca-kind'+(it.pinned?' pinned':''),kind));
-                }
-
                 let sw=null;
                 if(it.switch!==false){
                     sw=toggle(it,off,()=>{
@@ -783,11 +786,11 @@ registerPage('capabilities', function (row) {
                 const st=el('span','ca-status-inline',it.badge||'');st.dataset.tone=it.tone||'';crumbs.append(st);
             }
             if(tab==='tools'&&it.loading&&(it.pinned||it.loading==='deferred')){
-                const pin=button(it.pinned?'取消固定':'固定为预载',()=>{
+                const pin=button(it.pinned?'取消固定':'固定为常用',()=>{
                     pin.disabled=true;
                     bridge.setValue('pin_tool:'+it.id,String(!it.pinned));
                 },'ca-btn ca-dbtn');
-                pin.title='新对话生效，遵循助手和角色限制';crumbs.append(pin);
+                pin.title='固定后，新对话会直接加载这个工具';crumbs.append(pin);
             }
             dbody.append(crumbs);
             if(it.id&&it.id!==it.label)dbody.append(el('code','ca-idcode',it.id));
@@ -943,7 +946,7 @@ registerPage('capabilities', function (row) {
             opened=false;root.classList.remove('reading');
             if(!list.childElementCount){
                 const empty=el('div','ca-empty-text');
-                empty.append(el('p','ca-note',filter==='已固定'?'打开按需工具的详情，选择「固定为预载」。':'没有匹配的条目'));
+                empty.append(el('p','ca-note',tab==='mcp'&&!keyword?'还没有服务，可添加或导入。':'没有匹配的条目'));
                 if(keyword||filter!=='全部')empty.append(button('显示全部',()=>{filter='全部';q.value='';q.oninput()}));
                 list.append(empty);
             }
@@ -1443,9 +1446,6 @@ registerPage('capabilities', function (row) {
         ++docRequest;main.textContent='';main.classList.toggle('panes',!!data?.groups);if(!data)return;
         if(data.error){main.textContent=data.error;return}
         const keyword=q.value.trim().toLowerCase();
-        if(tab==='tools')loadingBar(data.loading);
-        if(tab==='mcp')main.append(el('div','ca-note ca-mcp-guide',
-            '常连随应用启动。按需允许模型临时连接，启动仍需通过原有审批。关闭后模型无法启动服务。'));
         if(tab!=='overview')filters();
         if(tab==='overview'){
             overview(keyword);
@@ -1598,7 +1598,7 @@ registerPage('capabilities', function (row) {
         if(!hookEditorOverlay&&!importState&&((e.key==='/'&&!e.target.matches('input,textarea'))||
             ((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='f'))){e.preventDefault();q.focus();q.select()}
         if(e.target===q&&e.key==='Enter'&&!e.isComposing){
-            e.preventDefault();main.querySelector('.ca-tile,.ca-name')?.click();return;
+            e.preventDefault();main.querySelector('.ca-tile,.ca-name,.ca-server-head')?.click();return;
         }
         if(e.key==='F5'){e.preventDefault();load(tab,true);return}
         if(e.key==='Escape'){

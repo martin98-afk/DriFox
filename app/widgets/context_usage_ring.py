@@ -307,8 +307,8 @@ class ContextUsageRing(QWidget):
 
         w = self.width()
         h = self.height()
-        margin = 2
-        stroke_w = 2.5
+        margin = 3
+        stroke_w = 2.0
 
         # === 水填效果：缓存命中率 ===
         if self._cache_hit_rate >= 0.05:

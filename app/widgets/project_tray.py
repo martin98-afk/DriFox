@@ -493,9 +493,10 @@ class ProjectTray(QFrame):
         self.handle.setAccessibleName(f"切换项目，当前为 {label}")
         self.setStyleSheet(f"""
             QFrame#projectTray {{ background: transparent; border: none; }}
-            QPushButton#projectTrayHandle {{ {get_font_family_css()} {font_size_css(12)} color: {Colors.TEXT_PRIMARY};
+            QPushButton#projectTrayHandle {{ {get_font_family_css()} {font_size_css(11)} color: {Colors.TEXT_SECONDARY};
                 background: transparent; border: 1px solid transparent; border-radius: 8px; padding: 4px 26px 4px 6px; }}
-            QPushButton#projectTrayHandle:hover, QPushButton#projectTrayHandle:pressed {{ background: {Colors.HOVER_BG}; }}
+            QPushButton#projectTrayHandle:hover, QPushButton#projectTrayHandle:pressed {{
+                color: {Colors.TEXT_PRIMARY}; background: {Colors.HOVER_BG}; }}
             QPushButton#projectTrayHandle:focus {{ border-color: {Colors.INPUT_BORDER}; }}
         """)
         self.handle.setIcon(get_icon("新建会话_temp" if temporary else "folder"))

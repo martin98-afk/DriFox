@@ -434,3 +434,20 @@ class TestNoGhostState:
         assert status["resident"]["ephemeral"] is False
         assert status["temp"]["ephemeral"] is True
         assert status["off"]["ephemeral"] is False
+
+
+@pytest.mark.parametrize("global_on", [True, False])
+async def test_queued_call_rechecks_switches_before_execution(mgr, monkeypatch, global_on):
+    """关闭总开关或单个服务后，旧对话里的调用也不能继续执行。"""
+    from unittest.mock import AsyncMock
+
+    conn = _conn("wiki", enabled=True)
+    conn.config["_source"] = "/plugins/wiki/.mcp.json"
+    conn.session = AsyncMock()
+    conn.submit_call = lambda task: asyncio.create_task(task())
+    mgr._connections = {"wiki": conn}
+    mgr._configured_servers = lambda: [{**conn.config, "enabled": not global_on}]
+    monkeypatch.setattr("app.tools.mcp_tools._mcp_enabled", lambda: global_on)
+    result = await mgr._call_tool("mcp__wiki__read", {})
+    assert not result.success and "已关闭" in result.error
+    conn.session.call_tool.assert_not_awaited()

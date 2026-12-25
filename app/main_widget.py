@@ -147,6 +147,7 @@ from app.widgets.bottom_input_area import (
     AttachmentOverflowChip,
     InputGlowUnderlay,
 )
+from app.widgets.composer_buttons import ComposerButton, model_button_text
 from app.widgets.conversation.helpers import image_path_to_data_uri as _image_path_to_data_uri
 
 # TabManagerWindow 延迟导入：133 处 InfoBar parent 统一表达式（get_instance() or self.window()）
@@ -4375,18 +4376,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if capsule_layout is None:
             return
 
-        Colors.refresh()
-        btn_capsule_style = f"""
-            TransparentToolButton {{ background: transparent; border: none; }}
-            TransparentToolButton:hover {{ background: {Colors.HOVER_BG_STRONG}; border-radius: 5px; }}
-        """
-
         def _make_btn(info):
-            icon = self._resolve_input_button_icon(info)
-            btn = TransparentToolButton(icon, self._toolbar_capsule)
-            btn.setFixedSize(24, 24)
+            btn = ComposerButton(self._toolbar_capsule)
+            btn.setIcon(self._resolve_input_button_icon(info))
             btn.setToolTip(info.tooltip or info.button_id)
-            btn.setStyleSheet(btn_capsule_style)
+            btn.setAccessibleName(info.tooltip or info.button_id)
             btn.setObjectName(info.button_id)  # 供其他插件锚点匹配
             btn._plugin_input_info = info  # 供主题切换时刷新图标
             btn.clicked.connect(lambda checked=False, i=info: self._on_plugin_input_button_clicked(i))
@@ -8787,7 +8781,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     def _get_model_btn_text_style(self) -> str:
         """动态构建模型按钮文字样式（运行时重新计算 font_size_css）"""
         Colors.refresh()
-        return f"color: {Colors.TEXT_PRIMARY}; {font_size_css(13)} font-weight: 500; background: transparent;"
+        return (
+            f"color: {Colors.TEXT_PRIMARY}; {font_size_css(11)} "
+            "font-weight: normal; background: transparent; border: none;"
+        )
 
     def _refresh_provider_icon_pixmap(self):
         """按当前主题重设输入框模型按钮的服务商 icon 位图。
@@ -8803,13 +8800,16 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if pname in self._valid_configs:
             pname = self._valid_configs[pname].get("provider_name", pname)
         icon = get_provider_icon(pname) if pname else None
-        if icon and not icon.isNull():
-            pm = icon.pixmap(15, 15)
-            if pm.width() != pm.height():
-                pm = pm.scaled(15, 15, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-            self._model_btn_icon.setPixmap(pm)
-        else:
-            self._model_btn_icon.setPixmap(get_icon("大模型").pixmap(15, 15))
+        if not icon or icon.isNull():
+            icon = get_icon("大模型")
+        # 按屏幕像素密度取样，避免小图标被放大后发虚。
+        ratio = self._model_btn_icon.devicePixelRatioF()
+        side = round(15 * ratio)
+        pm = icon.pixmap(side, side)
+        if max(pm.width(), pm.height()) > side:
+            pm = pm.scaled(side, side, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        pm.setDevicePixelRatio(ratio)
+        self._model_btn_icon.setPixmap(pm)
 
     def _update_model_selector_btn(self):
         """更新模型选择按钮的图标和文字显示"""
@@ -8831,7 +8831,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         # 设置文字（用 display_name 给用户看，避免 UUID 显示）
         if self._current_provider_name and self._current_model_name:
-            self._model_btn_text.setText(self._current_model_name)
+            self._model_btn_text.setText(model_button_text(self._current_model_name))
             caps = resolve_capabilities_for_model(self._current_model_name, self._current_provider_def_name())
             note = caps.get("note", "")
             # 第一行：服务商 · 模型 · 价格(单位在末尾一次) · 多模态/思考
@@ -8863,74 +8863,26 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._model_btn_text.setText("选择模型")
             self.current_model_btn.setToolTip("")
 
+        self.current_model_btn.setAccessibleName(self.current_model_btn.toolTip() or "选择模型")
         self._update_balance_display()
         self._update_settings_effort_btn()
 
-    def _effort_capsule_colors(self, effort: str):
-        """思考强度等级 → 胶囊配色 (text, bg, border)。
-
-        色阶语义：low 绿 / medium 蓝 / high 琥珀 / max 紫；未知等级默认蓝。
-        """
-        Colors.refresh()
-        palette = {
-            # low 用饱和绿（SUCCESS）替代淡绿，浅色主题下仍清晰可读
-            "low": (Colors.SUCCESS, "rgba(34,197,94,0.14)", "rgba(34,197,94,0.35)"),
-            "medium": (Colors.RING_NORMAL, "rgba(90,169,255,0.10)", "rgba(90,169,255,0.30)"),
-            "high": (Colors.TAG_ORANGE_TEXT, "rgba(255,179,102,0.12)", "rgba(255,179,102,0.30)"),
-            "max": (Colors.TAG_PURPLE_TEXT, "rgba(179,136,255,0.12)", "rgba(179,136,255,0.30)"),
-        }
-        return palette.get(str(effort or "").lower(), palette["medium"])
-
-    def _get_settings_effort_style(self, effort: str = "") -> str:
-        """思考强度胶囊样式（主题感知：背景/文字色随主题与等级刷新）"""
-        text_color, bg_color, border_color = self._effort_capsule_colors(effort)
-        return f"""
-            QLabel {{
-                background: {bg_color};
-                color: {text_color};
-                border: 1px solid {border_color};
-                border-radius: 5px;
-                padding: 1px 3px;
-                {font_size_css(10)}
-                font-weight: 600;
-                {get_font_family_css()}
-            }}
-        """
-
     def _update_settings_effort_btn(self):
-        """参数配置按钮显示当前思考强度（模型支持 reasoning_effort 且思考开启时）。
-
-        显示条件：模型能力 thinking_param == "reasoning_effort"（可调强度等级）、
-        当前配置里有"思考等级"值、且思考模式为开启。
-        开关型思考（thinking）/ 无等级模型 / 思考模式关闭 → 只显图标。
-
-        等级会经 normalize_reasoning_effort 强制校验：保存值不在该模型
-        reasoning_effort_values 中时回退到中间值，胶囊颜色随等级变化。
-        """
-        if not hasattr(self, "_settings_effort_label") or not hasattr(self, "effort_btn"):
+        """仅在启用分级思考时展示模型支持的强度。"""
+        if not hasattr(self, "effort_btn"):
             return
-        text = ""
         effort = ""
-        tooltip = "点击切换思考强度等级"
-        try:
-            if self._current_model_name:
-                caps = resolve_capabilities_for_model(self._current_model_name, self._current_provider_def_name())
-                if caps.get("supports_thinking") and caps.get("thinking_param") == "reasoning_effort":
-                    config = self._get_current_model_config()
-                    raw_effort = config.get("思考等级", "")
-                    thinking_mode = config.get("思考模式", True)
-                    # 思考模式关闭 → reasoning_effort 不会随请求发送，不显示强度
-                    if raw_effort and self._is_thinking_enabled(thinking_mode):
-                        # 强制校验：无效等级回退到该模型可选值的中间配置
-                        effort = normalize_reasoning_effort(raw_effort, caps.get("reasoning_effort_values"))
-                        text = effort
-                        tooltip = f"点击切换思考强度等级 · 当前: {effort}"
-        finally:
-            self._settings_effort_label.setText(text)
-            self._settings_effort_label.setVisible(bool(text))
-            self.effort_btn.setVisible(bool(text))
-            self._settings_effort_label.setStyleSheet(self._get_settings_effort_style(effort))
-            self.effort_btn.setToolTip(tooltip)
+        values = []
+        if self._current_model_name:
+            caps = resolve_capabilities_for_model(self._current_model_name, self._current_provider_def_name())
+            if caps.get("supports_thinking") and caps.get("thinking_param") == "reasoning_effort":
+                config = self._get_current_model_config()
+                raw_effort = config.get("思考等级", "")
+                if raw_effort and self._is_thinking_enabled(config.get("思考模式", True)):
+                    values = caps.get("reasoning_effort_values") or []
+                    effort = normalize_reasoning_effort(raw_effort, values)
+        self.effort_btn.set_level(effort, values)
+        self.effort_btn.setVisible(bool(effort))
 
     @staticmethod
     def _is_thinking_enabled(value) -> bool:

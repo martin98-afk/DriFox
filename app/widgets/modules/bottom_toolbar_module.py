@@ -30,15 +30,15 @@ class BottomToolbarModule(UIModule):
     module_id = "bottom_toolbar"
 
     def build(self, host) -> None:
-        from PyQt5.QtCore import QSize, Qt
+        from PyQt5.QtCore import Qt
         from PyQt5.QtGui import QColor
         from PyQt5.QtWidgets import (
             QGraphicsDropShadowEffect,
-            QLabel,
             QHBoxLayout,
+            QLabel,
+            QSizePolicy,
             QWidget,
         )
-        from qfluentwidgets import TransparentToolButton
         from app.utils.design_tokens import Colors
         from app.utils.utils import get_icon
         from app.widgets.bottom_input_area import InputGlowUnderlay
@@ -46,7 +46,8 @@ class BottomToolbarModule(UIModule):
             batch_install_hover_tooltips,
             install_hover_tooltip,
         )
-        from app.widgets.ui_helpers import MODEL_BTN_STYLE
+        from app.widgets.composer_buttons import ComposerButton, EffortButton
+        from app.widgets.elided_label import _ElidedLabel
 
         # bottom_layout 由 input_card 段创建并挂到 _bottom_input_container
         bottom_layout = host._bottom_input_container.layout()
@@ -94,18 +95,6 @@ class BottomToolbarModule(UIModule):
             QWidget#modelSepLine {{
                 background: {Colors.BORDER};
             }}
-            QWidget#settingsEffortBtn {{
-                background: transparent;
-                border: none;
-                border-radius: 8px;
-            }}
-            QWidget#settingsEffortBtn:hover {{
-                background: {Colors.HOVER_BG_STRONG};
-            }}
-            QWidget#effortCycleBtn {{
-                background: transparent;
-                border: none;
-            }}
         """)
         toolbar_layout = QHBoxLayout(toolbar_widget)
         toolbar_layout.setContentsMargins(0, 0, 0, 0)
@@ -113,7 +102,7 @@ class BottomToolbarModule(UIModule):
         # 内部子项统一 28px 时无需对齐；当前 26/28/28 混用 → VCenter 兜底
         toolbar_layout.setAlignment(Qt.AlignVCenter)
 
-        # 模型选择（无边框，只保留背景）
+        # 模型选择、思考强度与用量
         host._model_btn_container = QWidget(toolbar_widget)
         host._model_btn_container.setObjectName("toolTransparentBg")
         host._model_btn_container.setFixedHeight(28)
@@ -121,7 +110,7 @@ class BottomToolbarModule(UIModule):
         # 一体化视觉：去背景胶囊（卡中卡），模型区直接落在输入卡底色上
         # （样式由 toolbar_widget 聚合 QSS 的 #toolTransparentBg 提供）
         model_layout = QHBoxLayout(host._model_btn_container)
-        model_layout.setContentsMargins(8, 0, 4, 0)
+        model_layout.setContentsMargins(2, 0, 2, 0)
         model_layout.setSpacing(0)
         # 模型胶囊内竖向分隔线：把 [模型名] | [思考强度+配置] | [用量上下文] 三组分开
         host._model_sep_name = QWidget(host._model_btn_container)
@@ -135,42 +124,36 @@ class BottomToolbarModule(UIModule):
         host._model_sep_usage.setFixedSize(1, 16)
         host._model_sep_usage.setAttribute(Qt.WA_TransparentForMouseEvents)
         host._model_sep_usage.setVisible(False)  # 同上：去分隔线
-        host.current_model_btn = QWidget(host._model_btn_container)
-        host.current_model_btn.setCursor(Qt.PointingHandCursor)
-        host.current_model_btn.setStyleSheet(MODEL_BTN_STYLE)
-        host.current_model_btn.mousePressEvent = lambda e: host._toggle_model_selector_card()
+        host.current_model_btn = ComposerButton(host._model_btn_container, model=True)
+        host.current_model_btn.setAccessibleName("选择模型")
+        host.current_model_btn.clicked.connect(lambda: host._toggle_model_selector_card())
         btn_layout = QHBoxLayout(host.current_model_btn)
-        btn_layout.setContentsMargins(2, 2, 0, 2)
-        btn_layout.setSpacing(4)
+        btn_layout.setContentsMargins(9, 0, 24, 0)
+        btn_layout.setSpacing(6)
         host._model_btn_icon = QLabel(host.current_model_btn)
         host._model_btn_icon.setObjectName("toolTransparentBg")
-        host._model_btn_icon.setFixedSize(18, 18)
-        host._model_btn_icon.setScaledContents(True)
-        host._model_btn_icon.setPixmap(get_icon("大模型").pixmap(18, 18))
+        host._model_btn_icon.setFixedSize(15, 15)
+        host._model_btn_icon.setAttribute(Qt.WA_TransparentForMouseEvents)
+        host._model_btn_icon.setAlignment(Qt.AlignCenter)
+        host._model_btn_icon.setPixmap(get_icon("大模型").pixmap(15, 15))
         btn_layout.addWidget(host._model_btn_icon)
-        host._model_btn_text = QLabel("选择模型", host.current_model_btn)
+        host._model_btn_text = _ElidedLabel("选择模型", host.current_model_btn)
+        host._model_btn_text.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
+        host._model_btn_text.setMinimumWidth(16)
+        host._model_btn_text.setMaximumWidth(260)
+        host._model_btn_text.setAttribute(Qt.WA_TransparentForMouseEvents)
         host._model_btn_text.setStyleSheet(host._get_model_btn_text_style())
         btn_layout.addWidget(host._model_btn_text)
         model_layout.addWidget(host.current_model_btn, 1)
-        model_layout.addSpacing(6)
         model_layout.addWidget(host._model_sep_name)
-        model_layout.addSpacing(6)
+        model_layout.addSpacing(5)
 
         # 思考强度胶囊（独立控件，与配置卡片按钮分离）：模型支持 reasoning_effort
         # 且思考模式开启时显示当前等级；点击直接循环轮换等级（方便快速调强度）
-        host.effort_btn = QWidget(host._model_btn_container)
-        host.effort_btn.setObjectName("effortCycleBtn")
-        host.effort_btn.setCursor(Qt.PointingHandCursor)
-        host.effort_btn.setToolTip("点击切换思考强度等级")
-        host.effort_btn.mousePressEvent = lambda e: host._cycle_effort_level(e)
-        effort_btn_layout = QHBoxLayout(host.effort_btn)
-        effort_btn_layout.setContentsMargins(0, 0, 0, 0)
-        effort_btn_layout.setSpacing(0)
-        host._settings_effort_label = QLabel("", host.effort_btn)
-        host._settings_effort_label.setAttribute(Qt.WA_TransparentForMouseEvents)  # 点击穿透到外层轮换按钮
-        host._settings_effort_label.setStyleSheet(host._get_settings_effort_style())
-        host.effort_btn.hide()  # 模型能力加载后按实际思考等级显示
-        effort_btn_layout.addWidget(host._settings_effort_label)
+        host.effort_btn = EffortButton(host._model_btn_container)
+        host._settings_effort_label = host.effort_btn.label
+        host.effort_btn.clicked.connect(lambda: host._cycle_effort_level())
+        host.effort_btn.hide()
         model_layout.addWidget(host.effort_btn)
         model_layout.addWidget(host._model_sep_usage)
 
@@ -199,12 +182,6 @@ class BottomToolbarModule(UIModule):
         capsule_layout.setContentsMargins(3, 1, 3, 1)
         capsule_layout.setSpacing(2)
 
-        Colors.refresh()
-        btn_capsule_style = f"""
-            TransparentToolButton {{ background: transparent; border: none; }}
-            TransparentToolButton:hover {{ background: {Colors.HOVER_BG_STRONG}; border-radius: 5px; }}
-        """
-
         # 长期记忆按钮已移除 —— 记忆功能完全迁移到右侧工作台（WorkbenchPanel 记忆页）。
         # 历史会话按钮已移除 —— 历史会话完全迁移到右侧工作台（WorkbenchPanel「历史会话」页签）。
         # 老插件若仍以 memory/history 作为 position 锚点，主程序 _build_plugin_input_buttons
@@ -214,10 +191,10 @@ class BottomToolbarModule(UIModule):
         host.history_btn = None
 
         # 新建对话按钮（从右上移到右下）
-        host.new_session_btn = TransparentToolButton(get_icon("新会话"), host._toolbar_capsule)
-        host.new_session_btn.setFixedSize(24, 24)
-        host.new_session_btn.setStyleSheet(btn_capsule_style)
+        host.new_session_btn = ComposerButton(host._toolbar_capsule)
+        host.new_session_btn.setIcon(get_icon("新会话"))
         host.new_session_btn.setToolTip("新建对话")
+        host.new_session_btn.setAccessibleName("新建对话")
         host.new_session_btn.setObjectName("new_session")  # Phase E：插件按钮 position 锚点
         # 唯一新建页草稿：进入新建态（发消息前不占标签页），历史页签让位
         # （lambda 避开 clicked 信号的 checked 位置参数误传）

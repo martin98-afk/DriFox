@@ -4,9 +4,27 @@ from collections.abc import Iterable
 
 _DISCOVERY = {"tool_search", "tool_execute"}
 _DIRECT = _DISCOVERY | {
-    "programmatic", "read", "grep", "glob", "list", "write", "edit", "multi_edit", "bash",
-    "question", "skill", "mcp_manage", "subagent", "subagent_thread", "todowrite", "todoread", "websearch", "webfetch",
-    "team_manage", "team_task", "team_send_message",
+    "programmatic",
+    "read",
+    "grep",
+    "glob",
+    "list",
+    "write",
+    "edit",
+    "multi_edit",
+    "bash",
+    "question",
+    "skill",
+    "mcp_manage",
+    "subagent",
+    "subagent_thread",
+    "todowrite",
+    "todoread",
+    "websearch",
+    "webfetch",
+    "team_manage",
+    "team_task",
+    "team_send_message",
 }
 
 
@@ -69,7 +87,6 @@ def conversation_tools(schemas: list[dict]) -> list[dict]:
         manager = PluginManager.get_instance()
         if manager.is_initialized():
             servers = [
-                s["name"] for s in manager.get_mcp_servers()
-                if not s.get("enabled", True) and s.get("onDemand") is True
+                s["name"] for s in manager.get_mcp_servers() if not s.get("enabled", True) and s.get("onDemand") is True
             ]
     return project_tools(schemas, cfg, servers=servers)

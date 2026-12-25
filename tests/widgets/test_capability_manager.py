@@ -258,3 +258,24 @@ def test_hook_form_js_uses_matcher_chips_and_puts_exec_first_in_detail():
     assert build.index("execCard=el(") < build.index("const ctx=el('section','ca-ctx')")
     assert build.index("dbody.append(execCard)") < build.index("dbody.append(ctx)")
     assert ".ca-exec-top" in css and ".ca-he-chips" in css
+
+
+def test_loading_and_pin_preferences_do_not_enable_plugins(monkeypatch):
+    cfg = SimpleNamespace(
+        tool_loading=SimpleNamespace(value="auto"),
+        pinned_tools=SimpleNamespace(value=[]),
+        set=lambda item, value, save: setattr(item, "value", value),
+    )
+    panel = SimpleNamespace(cfg=cfg, _reload=MagicMock(), _plugin_manager=MagicMock())
+    registry = SimpleNamespace(has=lambda name: name == "wiki")
+    monkeypatch.setattr("app.tools.registry.ToolRegistry.get_instance", lambda: registry)
+    update = page.CapabilityPage.write_value
+    update(panel, "tool_loading", "false")
+    assert cfg.tool_loading.value == "full"
+    update(panel, "tool_loading", "true")
+    update(panel, "pin_tool:wiki", "true")
+    update(panel, "pin_tool:unknown", "true")
+    assert cfg.tool_loading.value == "auto" and cfg.pinned_tools.value == ["wiki"]
+    update(panel, "pin_tool:wiki", "false")
+    assert cfg.pinned_tools.value == []
+    panel._plugin_manager.assert_not_called()

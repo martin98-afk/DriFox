@@ -1878,9 +1878,10 @@ class MCPClientManager:
             if not _mcp_enabled():
                 return ToolResult(False, error="MCP 总开关已关闭")
             # 已冻结的工具列表、排队调用都不能越过用户后来关闭的服务。
-            if conn.config.get("_source"):
+            source = getattr(conn, "config", {}).get("_source")
+            if source:
                 current_cfg = next((s for s in self._configured_servers() if s.get("name") == server_name), None)
-                if not current_cfg or current_cfg.get("_source") != conn.config["_source"] or not (
+                if not current_cfg or current_cfg.get("_source") != source or not (
                     current_cfg.get("enabled", True)
                     or (current_cfg.get("onDemand") is True and server_name in self.ephemeral_names())
                 ):
@@ -2036,7 +2037,7 @@ class MCPClientManager:
             if name not in self._ephemeral:
                 return False, (
                     f"'{name}' 不是临时开启的服务器，本工具不能关闭它。"
-                    f"如需关闭常驻服务器，请用户在「设置 → MCP 连接器」中操作。"
+                    f"如需关闭常驻服务器，请用户在「能力管理 → MCP」中设置连接方式。"
                 )
         with self._busy_lock:
             if name in self._busy_names:

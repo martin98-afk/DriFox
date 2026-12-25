@@ -22,7 +22,9 @@ def _config(mode="auto", pins=()):
 
 
 def test_discovery_keeps_order_and_only_advertises_servers():
-    schemas = _schemas("read", "tool_search", "wiki", "mcp__docs__create", "calendar", "tool_execute", "mcp__docs__list")
+    schemas = _schemas(
+        "read", "tool_search", "wiki", "mcp__docs__create", "calendar", "tool_execute", "mcp__docs__list"
+    )
     before = deepcopy(schemas)
     result = project_tools(schemas, _config(pins=["calendar", "missing"]))
     assert [s["function"]["name"] for s in result] == ["read", "tool_search", "calendar", "tool_execute"]
@@ -75,3 +77,20 @@ def test_cached_registry_does_not_freeze_mcp_across_sessions(monkeypatch):
     assert len(tools.get_builtin_tools_schema(builtin_tools=bt)) == 2
     assert tools.get_builtin_tools_schema(builtin_tools=bt) == _schemas("read")
     reg.schemas.assert_called_once()
+
+
+def test_ui_snapshot_keeps_mode_until_new_session(monkeypatch):
+    from app.core.engines.ui.engine import UIEngine
+
+    cfg = _config()
+    monkeypatch.setattr("app.utils.config.Settings.get_instance", lambda: cfg)
+    engine = UIEngine.__new__(UIEngine)
+    engine._tools_snapshot_key = lambda sid: (sid,)
+    engine._current_agent = "build"
+    schemas = _schemas("read", "tool_search", "tool_execute", "wiki")
+    engine._aggregate_tools = lambda sid: schemas
+    first = engine.get_session_tools_schema("one")
+    assert len(first) == 3
+    cfg.tool_loading.value = "full"
+    assert engine.get_session_tools_schema("one") == first
+    assert engine.get_session_tools_schema("two") == schemas

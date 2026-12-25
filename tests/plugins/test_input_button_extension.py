@@ -14,7 +14,6 @@ from PyQt5.QtWidgets import QHBoxLayout, QVBoxLayout, QWidget
 from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
 
 
-
 @pytest.fixture()
 def widget(qtbot):
     """轻量窗口骨架：仅工具栏胶囊，避免构造完整 OpenAIChatToolWindow"""
@@ -120,7 +119,12 @@ def test_build_buttons_renders(qtbot, widget, fresh_registry):
     def _on_click(ctx):
         clicks.append(ctx)
 
-    fresh_registry.register_input_button("demo", "btn-1", tooltip="插件按钮", on_click=_on_click)
+    from PyQt5.QtCore import QPoint
+
+    right_clicks = []
+    fresh_registry.register_input_button(
+        "demo", "btn-1", tooltip="插件按钮", on_click=_on_click, on_right_click=right_clicks.append
+    )
     widget._build_plugin_input_buttons()
 
     capsule = widget._toolbar_capsule
@@ -131,6 +135,9 @@ def test_build_buttons_renders(qtbot, widget, fresh_registry):
     assert len(clicks) == 1
     assert clicks[0]["button_id"] == "btn-1"
     assert clicks[0]["window_id"] == "test-window"
+    buttons[0].customContextMenuRequested.emit(QPoint(2, 2))
+    assert [ctx["button_id"] for ctx in right_clicks] == ["btn-1"]
+    assert len(clicks) == 1
 
 
 def test_rebuild_idempotent(qtbot, widget, fresh_registry):

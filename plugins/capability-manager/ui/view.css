@@ -25,21 +25,22 @@ html,body,#root,#root>.section,#root>.section>.section-body,.caps{height:100%;mi
 .ca-main{flex:1;min-height:0;overflow:auto;padding:14px 2px 16px}
 /* 自绘滚动条是 10px 覆盖式轨道，贴容器右缘不占布局；总览卡片必须让出这段宽度。 */
 .ca-main:not(.panes){padding-right:12px}
-.ca-wall{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(290px,100%),1fr));gap:12px}
-.caps .ca-tile{border:1px solid var(--border);border-radius:11px;padding:17px 16px;min-width:0;background:var(--sunken)}
-.caps .ca-tile:hover{border-color:var(--accent)}
-.ca-tile strong{font-size:1.143em}
-.ca-number{font-variant-numeric:tabular-nums;font-size:.929em}
-.ca-track{height:4px;border-radius:5px;background:var(--border);margin:14px 0;overflow:hidden}
-.ca-track>div{height:100%;background:var(--accent)}
-.ca-short{margin-top:16px}
+.ca-nav[hidden]{display:none}
+.ca-wall{display:flex;flex-direction:column}
+.caps .ca-tile,.ca-loading,.caps .ca-server-head{display:flex;align-items:center;gap:14px;width:100%;text-align:left;padding:13px 10px}
+.caps .ca-tile{border-radius:0;border-bottom:1px solid var(--border)}
+.ca-tile:last-child{border-bottom:0}
+.ca-tile .ca-note,.ca-loading .ca-note{margin-top:2px}
+.ca-number,.ca-mode{flex:none;color:var(--text-secondary);font-size:.9em;font-variant-numeric:tabular-nums}
+.ca-arrow{width:7px;height:7px;flex:none;border:solid var(--text-secondary);border-width:1.5px 1.5px 0 0;transform:rotate(45deg);margin-right:4px}
+.ca-loading{border-radius:9px;background:var(--sunken);padding:14px;margin-bottom:8px}
+.ca-loading .switch{flex-shrink:0}
 .ca-note{font-weight:400;font-size:.857em;color:var(--text-secondary);overflow-wrap:anywhere}
 .ca-narrow-only{display:none}
 .ca-filter,.ca-choices{display:flex;align-items:center;flex-wrap:wrap;gap:5px}
 .ca-filter .ca-option{display:inline-flex;gap:6px;align-items:center;margin:0 4px;flex:none;width:auto}
 .ca-filter{margin:0 0 10px;min-height:34px;flex-shrink:0}
 .ca-meter{display:inline-block;margin-left:auto;padding:3px 8px;border-radius:6px;color:var(--text-secondary);font-size:.857em;line-height:20px;font-variant-numeric:tabular-nums;white-space:nowrap;background:var(--sunken)}
-.ca-tile .ca-meter{margin-top:8px;padding:0;background:none}
 .ca-main .plugins-toolbar .plugins-summary{display:none}
 .caps .ca-close{position:relative;display:grid;place-items:center;flex:none;width:32px;height:32px;border:0;border-radius:8px;padding:0;background:transparent;color:var(--text-secondary);transition:background .14s,color .14s}
 .caps .ca-close::before,.caps .ca-close::after{content:'';position:absolute;left:50%;top:50%;width:14px;height:1.5px;border-radius:1px;background:currentColor}
@@ -93,14 +94,10 @@ html,body,#root,#root>.section,#root>.section>.section-body,.caps{height:100%;mi
 .reading .ca-split{grid-template-columns:minmax(0,1fr);height:100%}
 .ca-main .plugin-row{flex-wrap:wrap}
 .ca-main .hook-command,.ca-main .mcp-desc{white-space:normal;overflow-wrap:anywhere;max-width:100%}
-.caps .ca-tile{background:radial-gradient(ellipse at top left,color-mix(in srgb,var(--accent) 11%,transparent),transparent 75%),var(--sunken);transition:border-color .16s,box-shadow .16s}
-.caps .ca-tile:hover{box-shadow:inset 0 0 22px color-mix(in srgb,var(--accent) 9%,transparent)}
-.ca-track>div{border-radius:inherit;background:linear-gradient(90deg,color-mix(in srgb,var(--accent) 55%,transparent),var(--accent))}
-.caps .ca-tab[aria-pressed=true]{background:linear-gradient(transparent,color-mix(in srgb,var(--accent) 12%,transparent))}
 .caps .ca-name.selected{box-shadow:inset 3px 0 var(--accent)}
 .ca-grip{display:none}
 @media(max-width:610px){
- .caps{padding:0 8px}.ca-wall{gap:9px}
+ .caps{padding:0 8px}
  .ca-top{gap:7px;padding:9px 0 6px}.ca-top>strong{font-size:1.143em}
  .ca-nav{display:grid;grid-template-columns:repeat(6,minmax(0,1fr)) minmax(48px,1.2fr);gap:0}
  .caps .ca-tab{font-size:.929em;text-align:center;padding:8px 0;white-space:nowrap}
@@ -139,7 +136,7 @@ html,body,#root,#root>.section,#root>.section>.section-body,.caps{height:100%;mi
  .ca-search{grid-column:1/-1;grid-row:2;width:100%}
 }
 
-/* MCP 用单栏内滚，所有管理动作与各自服务同屏。 */
+/* MCP 单栏，展开查看连接方式与配置。 */
 .ca-split.ca-servers{grid-template-columns:minmax(0,1fr)}
 .ca-servers .ca-list{border:0;background:transparent;padding:0 12px 14px}
 .ca-servers .ca-group,.ca-hooks .ca-group{padding:12px 4px 8px;color:var(--accent)}
@@ -438,33 +435,34 @@ html,body,#root,#root>.section,#root>.section>.section-body,.caps{height:100%;mi
  .ca-he-card{padding:11px 12px}
 }
 
-/* 用同一组分段按钮表达对话加载策略与服务连接方式，保留开关给启停操作。 */
-.ca-loading,.ca-mcp-guide{flex:none;padding:11px 14px;margin-bottom:12px;border:1px solid var(--border);border-radius:10px;background:var(--sunken)}
-.ca-loading>.ca-note{margin-top:5px}
-.ca-loading-stats{display:flex;align-items:baseline;gap:4px 14px;flex-wrap:wrap;margin-top:8px;font-size:.94em;font-variant-numeric:tabular-nums}
-.ca-loading-stats>span:first-child{color:var(--accent);font-weight:600}
-.ca-segments{display:inline-flex;flex:none;gap:2px;background:var(--surface);border:1px solid var(--border);padding:2px;border-radius:8px}
+/* 主要操作常显，配置细节按服务展开。 */
+.ca-choices .ca-btn{border-color:transparent;padding:4px 10px;color:var(--text-secondary)}
+.ca-choices .ca-btn.selected{color:var(--accent);font-weight:600}
+.ca-filter.ca-connections .ca-option{order:0;flex:0 0 auto;margin:0 auto 0 4px;gap:10px}
+.ca-servers .ca-list{padding:0 10px}
+.ca-server+.ca-server{border-top:1px solid var(--border)}
+.caps .ca-server-head{border:0;background:none;cursor:pointer;padding:15px 6px;gap:10px}
+.ca-server-head:hover{background:var(--hover)}
+.ca-server-head[aria-expanded=true] .ca-arrow{transform:rotate(135deg)}
+.ca-server-head .ca-grow strong{font-weight:550;overflow-wrap:anywhere;min-width:0}
+.ca-server-head .mcp-icon{width:1.25em;height:1.25em;object-fit:contain}
+.ca-server-body{padding:2px 6px 16px}
+.ca-server-body[hidden],.ca-status[hidden]{display:none}
+.ca-mode-note{margin:6px 0 12px}
+.ca-server-body .ca-endpoint{font-family:monospace;font-size:.81em}
+.ca-segments{display:inline-flex;gap:2px;background:var(--sunken);border:1px solid var(--border);padding:2px;border-radius:8px}
 .caps .ca-segment,.caps .ca-show-tools{border:none;background:none;color:var(--text-secondary);font-size:.92em;white-space:nowrap;border-radius:6px;padding:4px 10px}
 .caps .ca-segment:hover,.caps .ca-show-tools:hover{background:var(--hover)}
 .caps .ca-segment[aria-pressed=true]{background:var(--selected);color:var(--accent);font-weight:600}
-.ca-kind{flex:none;font-size:.8em;color:var(--text-secondary);margin:0 6px}
-.ca-kind.pinned{color:var(--accent);font-weight:600}
-.ca-server-head{flex-wrap:wrap}
-.ca-server-head .ca-grow{min-width:110px}
 .caps .ca-show-tools{padding:3px 4px;color:var(--accent)}
 .ca-show-tools::before{content:'›';display:inline-block;margin-right:6px}
 .ca-show-tools[aria-expanded=true]::before{transform:rotate(90deg)}
 .ca-tool-names:not([hidden]){display:flex;flex-wrap:wrap;gap:4px;margin:5px 0;user-select:text}
 .ca-tool-names code{background:var(--sunken);padding:3px 6px;border-radius:4px;font-size:.9em}
-.ca-loading .ca-line>strong{flex:1 0 auto}
-.ca-empty-text{padding:12px}
 @media(max-width:610px){
- .ca-loading,.ca-mcp-guide{padding:8px 10px;margin-bottom:8px}
- .ca-loading-stats,.ca-loading>.ca-note{display:none}
- .ca-loading .ca-line{gap:4px}
- .ca-loading .ca-line>strong{font-size:.92em}
- .ca-filter .ca-choices{gap:3px}
- .caps .ca-segment{padding:4px 7px}
- .ca-kind{margin:0 3px}
- .ca-filter .ca-btn{padding:4px 7px}
+ .ca-loading,.caps .ca-tile{padding:11px 9px;gap:8px}
+ .caps .ca-segment{padding:5px 7px}
+ .ca-filter .ca-btn{padding:4px 8px}
+ .ca-server-head .ca-status{font-size:.8em}
+ .ca-servers .ca-list{padding:0 6px}
 }

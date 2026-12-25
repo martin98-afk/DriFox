@@ -1,0 +1,208 @@
+"""输入区按钮的绘制和短时悬停过渡。"""
+
+from PyQt5.QtCore import QEvent, QEasingCurve, QPointF, QRectF, QSize, Qt, QVariantAnimation
+from PyQt5.QtGui import QIcon, QLinearGradient, QPainter, QPen, QPolygonF
+from PyQt5.QtWidgets import QHBoxLayout, QLabel, QSizePolicy, QToolButton
+
+from app.utils.design_tokens import Animations, Colors, font_size_css, qcolor_from_token
+from app.utils.utils import get_font_family_css
+
+
+def model_button_text(model_id: str) -> str:
+    """只缩写输入框内的路由名称。完整标识用于提示、选模和请求。"""
+    if "://" in model_id or model_id.startswith(("/", "./", "../")):
+        return model_id
+    return model_id.rsplit("/", 1)[-1] or model_id
+
+
+class HoverMotion(QVariantAnimation):
+    """鼠标快速进出时从当前帧反向，隐藏时停止。"""
+
+    def __init__(self, button):
+        super().__init__(button)
+        self.progress = 0.0
+        self.setEasingCurve(QEasingCurve.OutCubic)
+        self.setDuration(Animations.EXIT_MS)
+        self.valueChanged.connect(self._apply)
+        button.installEventFilter(self)
+
+    def _apply(self, value):
+        self.progress = value
+        self.parent().update()
+
+    def eventFilter(self, button, event):
+        kind = event.type()
+        if kind in (QEvent.Enter, QEvent.Leave, QEvent.Hide, QEvent.EnabledChange):
+            target = float(kind == QEvent.Enter and button.isEnabled())
+            self.stop()
+            if kind in (QEvent.Hide, QEvent.EnabledChange) or not Animations.motion_enabled():
+                self._apply(target)
+            elif target != self.progress:
+                start = self.progress
+                self.setCurrentTime(0)
+                self.setStartValue(start)
+                self.setEndValue(target)
+                self.start()
+        return False
+
+
+class ComposerButton(QToolButton):
+    """模型选择器和工具按钮共享主题色高光，保留插件原图标。"""
+
+    def __init__(self, parent, *, model=False, inline=False):
+        super().__init__(parent)
+        self._model = model
+        self._hover = HoverMotion(self)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.TabFocus)
+        self.setAutoRaise(True)
+        self.setFixedHeight(28)
+        if model or inline:
+            self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        else:
+            self.setFixedWidth(28)
+            self.setIconSize(QSize(16, 16))
+
+    def sizeHint(self):
+        if self.layout():
+            return self.layout().sizeHint()
+        return QSize(28, 28)
+
+    def minimumSizeHint(self):
+        if self.layout():
+            return self.layout().minimumSize()
+        return QSize(28, 28)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        hover = self._hover.progress
+        if not self.isEnabled():
+            painter.setOpacity(0.45)
+        accent = qcolor_from_token(Colors.TEXT_ACCENT)
+        base = 14 if self._model else 0
+        intensity = base + round(21 * hover) + (14 if self.isDown() else 0)
+        if intensity or self.hasFocus():
+            rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+            fill = QLinearGradient(rect.topLeft(), rect.bottomRight())
+            accent.setAlpha(intensity)
+            fill.setColorAt(0, accent)
+            accent.setAlpha(intensity // 2)
+            fill.setColorAt(1, accent)
+            if self._model and 0 < hover < 1:
+                accent.setAlpha(round(intensity * (1 - 0.5 * hover) + 72 * hover * (1 - hover)))
+                fill.setColorAt(hover, accent)
+            accent.setAlpha(145 if self.hasFocus() else round(intensity * 1.5))
+            painter.setPen(QPen(accent, 1))
+            painter.setBrush(fill)
+            painter.drawRoundedRect(rect, 9, 9)
+
+        self._draw_content(painter, hover)
+
+    def _draw_content(self, painter, hover):
+        lift = hover if Animations.motion_enabled() else 0.0
+        if self._model:
+            # 选模面板向上展开，箭头随悬停轻抬。
+            x, y = self.width() - 13, self.height() / 2 - lift
+            ink = qcolor_from_token(Colors.TEXT_ACCENT if hover > 0.5 else Colors.TEXT_SECONDARY)
+            painter.setPen(QPen(ink, 1.4, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawPolyline(QPolygonF([QPointF(x - 3.5, y + 1.5), QPointF(x, y - 2), QPointF(x + 3.5, y + 1.5)]))
+        else:
+            painter.translate(0, 0 if self.isDown() else -lift)
+            if self.isEnabled():
+                painter.setOpacity(0.78 + 0.22 * hover)
+            icon = self.icon()
+            size = self.iconSize().width()
+            inset = (self.width() - size) // 2
+            icon.paint(painter, inset, inset, size, size, Qt.AlignCenter, QIcon.Normal)
+
+
+class EffortButton(ComposerButton):
+    """以短标签和刻度显示思考强度，切换时只对刻度做过渡。"""
+
+    _LABELS = {
+        "minimal": "极简",
+        "low": "轻量",
+        "medium": "均衡",
+        "high": "深入",
+        "xhigh": "极致",
+        "max": "最高",
+        "auto": "自动",
+    }
+    _OFF = {"none", "no_think", "nothink", "off", "disabled"}
+
+    def __init__(self, parent):
+        super().__init__(parent, inline=True)
+        self.setObjectName("effortCycleBtn")
+        self.label = QLabel(self)
+        self.label.setTextFormat(Qt.PlainText)
+        self.label.setAttribute(Qt.WA_TransparentForMouseEvents)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(23, 0, 5, 0)
+        layout.addWidget(self.label)
+        self._amount = self._target = 0.0
+        self._transition = QVariantAnimation(self)
+        self._transition.setDuration(Animations.ENTER_MS)
+        self._transition.setEasingCurve(QEasingCurve.InOutCubic)
+        self._transition.valueChanged.connect(self._set_amount)
+
+    def _set_amount(self, amount):
+        self._amount = amount
+        self.update()
+
+    def set_level(self, effort: str, values):
+        """按模型实际支持的顺序点亮刻度，提示里保留原始值。"""
+        key = effort.lower()
+        levels = [str(v).lower() for v in (values or [])]
+        active = [v for v in levels if v not in self._OFF]
+        title = "关闭" if key in self._OFF else self._LABELS.get(key, effort)
+        self.label.setStyleSheet(
+            f"background: transparent; border: none; color: {Colors.TEXT_PRIMARY}; "
+            f"{get_font_family_css()} {font_size_css(10)}"
+        )
+        self.label.setText(self.label.fontMetrics().elidedText(title, Qt.ElideMiddle, 78))
+        self.setAccessibleName(f"思考强度 · {title}")
+        hint = " · 点击切换" if len(levels) > 1 else ""
+        self.setToolTip(f"思考强度 · {title}（{effort}）{hint}" if effort else "")
+        self.setCursor(Qt.PointingHandCursor if len(levels) > 1 else Qt.ArrowCursor)
+        if not effort or key in self._OFF:
+            target = 0.0
+        elif len(active) > 1 and key in active:
+            target = 1.0 + 3.0 * active.index(key) / (len(active) - 1)
+        else:
+            target = {"minimal": 1.0, "low": 1.0, "high": 3.0, "xhigh": 4.0, "max": 4.0}.get(key, 2.0)
+        if self.isVisible() and effort and Animations.motion_enabled():
+            if target == self._target:
+                return
+            self._transition.stop()
+            self._transition.setStartValue(self._amount)
+            self._transition.setEndValue(target)
+            self._transition.start()
+        else:
+            self._transition.stop()
+            self._set_amount(target)
+        self._target = target
+
+    def hideEvent(self, event):
+        self._transition.stop()
+        self._set_amount(self._target)
+        super().hideEvent(event)
+
+    def _draw_content(self, painter, hover):
+        # 每格依次增高并点亮，未点亮的格子保留细浅的轮廓。
+        ink = qcolor_from_token(Colors.TEXT_ACCENT)
+        track = qcolor_from_token(Colors.TEXT_SECONDARY)
+        track.setAlpha(66)
+        lift = hover if Animations.motion_enabled() and not self.isDown() else 0
+        painter.setPen(Qt.NoPen)
+        for i in range(4):
+            amount = max(0.0, min(1.0, self._amount - i))
+            height = 5 + i * 2.5 + (1 + lift) * amount
+            bar = QRectF(5 + 3.5 * i, 20 - height, 2.5, height)
+            painter.setBrush(track)
+            painter.drawRoundedRect(bar, 1.25, 1.25)
+            if amount:
+                ink.setAlpha(round(255 * amount))
+                painter.setBrush(ink)
+                painter.drawRoundedRect(bar, 1.25, 1.25)

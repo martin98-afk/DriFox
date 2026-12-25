@@ -8,6 +8,7 @@ from loguru import logger
 from PyQt5.QtCore import QTimer, pyqtSignal
 from PyQt5.QtWidgets import QSizePolicy
 
+from app.plugins.contracts.plugin_display import plugin_display_name
 from app.utils.config import Settings
 from app.utils.utils import get_app_data_dir
 from app.widgets.cards.global_card_controller import get_global_card_controller
@@ -139,8 +140,8 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
 
     def write_value(self, key, raw):
         if key == "tool_loading":
-            if raw in ("auto", "full"):
-                self.cfg.set(self.cfg.tool_loading, raw, save=True)
+            if raw in ("true", "false"):
+                self.cfg.set(self.cfg.tool_loading, "auto" if raw == "true" else "full", save=True)
                 self._reload.start()
         elif key.startswith("pin_tool:"):
             from app.tools.registry import ToolRegistry
@@ -461,7 +462,7 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
                 if isinstance(parsed, dict):
                     cfg = parsed
             except Exception:
-                logger.warning(f"[CapabilityPage] 读取用户 Hooks 文件失败，写入前重建结构")
+                logger.warning("[CapabilityPage] 读取用户 Hooks 文件失败，写入前重建结构")
         raw_map = cfg.get("hooks") if isinstance(cfg.get("hooks"), dict) else None
         if raw_map is None:
             # 兼容顶层直接是事件的写法，统一升级为标准 {"hooks": {...}}
@@ -490,9 +491,7 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
     def _components(self, tab, overview=False):
         pm = self._plugin_manager()
         live = defaultdict(list)
-        token_cost = {}
         if tab == "tools":
-            from app.core.infra.token_estimator import estimate_tokens
             from app.tools import _ensure_plugin_tools_loaded, compact_tool_schemas
             from app.tools.registry import ToolRegistry
             from app.tools.tool_loading import can_defer, pinned_names, project_tools
@@ -510,17 +509,7 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
             loading = {
                 "mode": self.cfg.tool_loading.value,
                 "ready": can_defer(names),
-                "direct": len(direct),
-                "deferred": len(names - direct),
             }
-            try:
-                token_cost = {
-                    schema["function"]["name"]: estimate_tokens(json.dumps(schema, ensure_ascii=False, sort_keys=True))
-                    for schema in projected
-                }
-            except Exception as exc:
-                logger.debug(f"工具定义估算不可用：{exc}")
-                token_cost = None
         groups = []
         for plugin in sorted(pm.list_plugins(), key=lambda p: (not p.is_system, p.name)):
             if not plugin.components.get(tab):
@@ -537,8 +526,6 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
                     if key in names:
                         tool["loading"] = "direct" if key in direct else "deferred"
                         tool["pinned"] = key in pins
-                    if token_cost is not None:
-                        tool["tokens"] = token_cost.get(key, 0)
             else:
                 items = []
                 from app.plugins.component_items import list_component_items
@@ -556,7 +543,8 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
                 item.update(key=f"item:{name}:{tab}:{item['id']}", checked=item["id"] not in disabled)
             groups.append(
                 {
-                    "label": name,
+                    "label": plugin_display_name(getattr(plugin, "manifest", {})) or name,
+                    "id": name,
                     "detail": plugin.description,
                     "key": f"comp:{name}:{tab}",
                     "available": available,
@@ -567,11 +555,6 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
         result = {"groups": groups}
         if tab == "tools":
             result["loading"] = loading
-        if tab == "tools" and token_cost is not None:
-            result["tokens"] = sum(
-                item["tokens"] for group in groups if group["available"] and group["checked"]
-                for item in group["items"] if item["checked"]
-            )
         return result
 
     def _data(self, tab, overview=False):
@@ -711,8 +694,7 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
                             }
                         )
                 overview[name] = {
-                    "items": records, "unknown": unknown, "tokens": data.get("tokens"),
-                    "summary": data.get("summary", ""), "loading": data.get("loading"),
+                    "items": records, "unknown": unknown, "loading": data.get("loading"),
                 }
             except Exception:
                 logger.exception(f"读取能力目录失败：{name}")
