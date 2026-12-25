@@ -105,6 +105,11 @@ class TurnEvents:
     def before_request(self, worker, messages):
         if not self.steering and (reason := self.emit("before_request")):
             return reason
+        if getattr(self, "_quality_pending", None):
+            from app.core.services.capability_quality import take_correction
+
+            if note := take_correction(self):
+                self.steering.extend(context_messages("capability-quality", note))
         if self.steering:
             messages.extend(self.steering)
             worker._append_to_api_cache(self.steering)

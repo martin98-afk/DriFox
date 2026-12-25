@@ -3,7 +3,7 @@
 
 外观对齐输入框上沿的项目选择器（``app/widgets/project_tray.py`` 的
 ``_ProjectMenu``）：独立 Qt.Tool 浮层（Qt.Popup 在 macOS 拿不到 IME 的
-key window，搜索框组词会失效）、搜索框 + 「分支」分组 + 列表，底部依次是
+key window，搜索框组词会失效）、搜索框 + 列表，底部并排显示
 「新建子工作树」「管理工作树」两个入口。
 
 先显示已有工作树（主仓库在前），再异步补齐未检出的本地分支。
@@ -15,7 +15,7 @@ from __future__ import annotations
 import os
 
 from loguru import logger
-from PyQt5.QtCore import QEvent, QPoint, QRect, QSize, Qt
+from PyQt5.QtCore import QEvent, QRect, QSize, Qt
 from PyQt5.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -38,10 +38,12 @@ from app.plugins.sdk import (
     Colors,
     GitWorktreeDetector,
     WorkspaceSelector,
+    add_tray_actions,
     font_size_css,
     get_font_family_css,
     get_icon,
     get_unified_scrollbar_style,
+    position_tray_menu,
     scale_font_size,
 )
 
@@ -301,16 +303,17 @@ class WorktreeMenu(QWidget):
         search_icon.setPixmap(get_icon("Search").pixmap(14, 14))
         search_row.addWidget(search_icon)
         self.search = QLineEdit(panel)
-        placeholder = f"搜索{project}分支" if project else "搜索分支"
+        placeholder = f"搜索 {project} 分支" if project else "搜索分支"
         self.search.setPlaceholderText(placeholder)
         self.search.setAccessibleName(placeholder)
         search_row.addWidget(self.search)
         layout.addLayout(search_row)
         layout.addWidget(self._divider(panel))
 
-        self._group = QLabel("分支", panel)
+        self._group = QLabel("仅主仓库可切换分支", panel)
         self._group.setObjectName("branchMenuGroup")
         self._group.setContentsMargins(8, 2, 0, 0)
+        self._group.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         layout.addWidget(self._group)
 
         self.list = QListWidget(panel)
@@ -332,23 +335,13 @@ class WorktreeMenu(QWidget):
         layout.addWidget(self._empty)
 
         layout.addWidget(self._divider(panel))
-        self.new_worktree = QPushButton(get_icon("新建"), "新建子工作树", panel)
+        self.new_worktree = QPushButton("新建子工作树", panel)
         self.new_worktree.setObjectName("branchMenuNew")
-        self.new_worktree.setIconSize(QSize(15, 15))
-        self.new_worktree.setCursor(Qt.PointingHandCursor)
-        self.new_worktree.setAccessibleName("新建子工作树")
-        self.new_worktree.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.new_worktree.clicked.connect(self._new_worktree)
-        layout.addWidget(self.new_worktree)
-
-        self.manage = QPushButton(get_icon("根目录"), "管理工作树", panel)
+        self.manage = QPushButton("管理工作树", panel)
         self.manage.setObjectName("branchMenuManage")
-        self.manage.setIconSize(QSize(15, 15))
-        self.manage.setCursor(Qt.PointingHandCursor)
-        self.manage.setAccessibleName("管理工作树")
-        self.manage.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.manage.clicked.connect(self._manage_worktrees)
-        layout.addWidget(self.manage)
+        add_tray_actions(layout, [self.new_worktree, self.manage])
 
         self.setStyleSheet(f"""
             QWidget#branchMenuPopup {{ background: transparent; border: none; }}
@@ -390,14 +383,14 @@ class WorktreeMenu(QWidget):
         self._main_branch = main["branch"] if main else ""
         self._can_switch_branch = bool(main and main["current"])
         self.new_worktree.setEnabled(bool(self._repo_root))
-        self._group.setText("分支")
+        self._group.hide()
         self.list.clear()
         for entry in self._entries:
             item = QListWidgetItem(get_icon("folder"), entry["label"], self.list)
             item.setData(Qt.ItemDataRole.UserRole, entry["path"])
             item.setData(_CHECK_ROLE, entry["current"])
-            kind = "主仓库" if entry["main"] else "工作树"
-            item.setToolTip(f"{kind} · {entry['label']}\n{entry['path']}")
+            if not entry["main"]:
+                item.setToolTip(entry["path"])
             item.setSizeHint(QSize(0, self._row_height))
 
         if self._entries:
@@ -422,13 +415,13 @@ class WorktreeMenu(QWidget):
             item = QListWidgetItem(icon, branch, self.list)
             item.setData(_LOCAL_BRANCH_ROLE, branch)
             item.setSizeHint(QSize(0, self._row_height))
-            if self._can_switch_branch:
-                item.setToolTip(f"切换到本地分支 {branch}\n{self._repo_root}")
-            else:
+            if not self._can_switch_branch:
                 item.setFlags(Qt.ItemFlag.NoItemFlags)
                 item.setToolTip(f"请先回到主仓库，再切换到 {branch}")
+            elif self.list.fontMetrics().horizontalAdvance(branch) > self.list.width() - 60:
+                item.setToolTip(branch)
         if self.list.count() > len(self._entries) and not self._can_switch_branch:
-            self._group.setText("分支 · 仅主仓库可切换分支")
+            self._group.show()
         self._filter(self.search.text())
 
     # ── 生命周期 ──
@@ -448,32 +441,7 @@ class WorktreeMenu(QWidget):
         return line
 
     def _position(self) -> None:
-        anchor = self._anchor
-        screen = None
-        if anchor is not None:
-            screen = QApplication.screenAt(anchor.mapToGlobal(QPoint(0, 0)))
-        screen = screen or QApplication.primaryScreen()
-        bounds = screen.availableGeometry() if screen is not None else None
-        width = min(_MENU_WIDTH, bounds.width()) if bounds is not None else _MENU_WIDTH
-        panel = self._panel
-        panel.setFixedWidth(width)
-        if panel.layout() is not None:
-            panel.layout().invalidate()
-        self.layout().invalidate()
-        height = panel.sizeHint().height()
-        self.setFixedSize(width, height)
-        if anchor is None:
-            return
-        top_left = anchor.mapToGlobal(QPoint(0, 0))
-        x = top_left.x()
-        y = top_left.y() - height - 4
-        if bounds is not None:
-            if y < bounds.top():
-                # 标题栏分支标签贴着屏幕顶端：上方放不下改向下弹
-                y = top_left.y() + anchor.height() + 5
-            x = min(max(x, bounds.left()), bounds.right() - width + 1)
-            y = min(max(y, bounds.top()), bounds.bottom() - height + 1)
-        self.move(x, y)
+        position_tray_menu(self, self._anchor, self.list, self._row_height, _MENU_WIDTH, self._host)
 
     # ── 过滤与选择 ──
 
@@ -508,7 +476,7 @@ class WorktreeMenu(QWidget):
         self.list.setVisible(matches > 0)
         self._empty.setVisible(matches == 0)
         rows = max(1, min(matches, _MAX_ROWS))
-        self.list.setFixedHeight(self._row_height * rows + 2)
+        self.list.setFixedHeight(self._row_height * rows)
         if self.isVisible():
             self._position()
 

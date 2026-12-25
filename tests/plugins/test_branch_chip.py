@@ -101,12 +101,12 @@ def test_worktree_menu_lists_worktrees_and_switches(branch_mod, qapp, monkeypatc
         assert first.text() == "main" and first.data(menu_mod._CHECK_ROLE) is True
         assert second.text() == "feat/x" and second.data(menu_mod._CHECK_ROLE) is False
         assert second.data(Qt.UserRole) == str(wt_dir)
-        assert menu.search.placeholderText() == "搜索DriFox-Servo分支"
+        assert menu.search.placeholderText() == "搜索 DriFox-Servo 分支"
         assert menu.new_worktree.text() == "新建子工作树" and menu.manage.text() == "管理工作树"
-        panel_layout = menu._panel.layout()
-        assert panel_layout.indexOf(menu.new_worktree) < panel_layout.indexOf(
-            menu.manage
-        ), "新建子工作树按钮要在管理工作树之上"
+        assert menu.new_worktree.y() == menu.manage.y()
+        assert menu.new_worktree.geometry().right() < menu.manage.x()
+        assert menu.new_worktree.y() > menu.list.geometry().bottom()
+        assert menu._group.isHidden()
         menu.search.setText("feat")
         assert first.isHidden() and not second.isHidden()
         assert menu.list.currentItem() is second, "过滤后选中应跟随可见匹配项"

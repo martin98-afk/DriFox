@@ -114,6 +114,14 @@ def test_restore_rebuilds_collapsed_state(qapp):
     assert win._tab_panel.sync_calls == 0  # 折叠态一致，UI 形态无需刷新
 
 
+def test_initial_narrow_snapshot_does_not_collapse_expanded_sidebar(qapp):
+    win = _StubWindow([308, 792, 0])
+    win._tab_panel._auto_collapse_suppressed = True
+    TabManagerWindow._restore_tab_frame_after_tab_switch(win, 95, False)
+    assert win._splitter.sizes() == [308, 792, 0]
+    assert not win._tab_panel._auto_collapse_suppressed
+
+
 def test_restore_noop_when_unchanged(qapp):
     """切页未挤压：零操作（不覆盖用户当前宽度）"""
     win = _StubWindow([414, 786, 0])

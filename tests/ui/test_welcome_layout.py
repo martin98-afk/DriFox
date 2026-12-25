@@ -173,6 +173,12 @@ def test_welcome_temporary_scope_round_trip(ui_app, qtbot, ui_capture):
     try:
         window.input_area.setPlainText("临时态来回切换保留草稿")
         menu = open_menu()
+        actions = menu.findChildren(QPushButton)
+        assert [button.text() for button in actions] == ["临时会话", "新建项目", "管理项目"]
+        assert all(
+            button.y() == menu.temporary_action.y() and button.width() >= button.sizeHint().width()
+            for button in actions
+        )
         assert menu.temporary_action.y() > menu.projects.geometry().bottom()
         QTest.mouseClick(menu.temporary_action, Qt.LeftButton)
         qtbot.waitUntil(lambda: window._is_temp_scope)
@@ -482,7 +488,22 @@ def test_home_position_before_plugins_load(ui_app, qtbot, monkeypatch):
     before = composer.geometry()
     assert before.width() <= 702 and before.bottom() < window.height() - 70
     assert window.new_session_btn is None
+    from app.widgets.welcome_fox import WelcomeFox
+
+    positions = []
+    paint = WelcomeFox.paintEvent
+
+    def track_first_paint(fox, event):
+        viewer = fox.parentWidget()
+        if viewer.window() is window.window():
+            positions.append((fox.geometry().center().x(), viewer.width() // 2, fox.y()))
+        paint(fox, event)
+
+    monkeypatch.setattr(WelcomeFox, "paintEvent", track_first_paint)
     window._release_welcome_build_hold()
     qtbot.waitUntil(lambda: footer._card is not None and footer._card.isVisible())
     qtbot.waitUntil(lambda: footer.height() == footer.sizeHint().height())
     assert composer.geometry() == before
+    qtbot.waitUntil(lambda: bool(positions))
+    center, expected, y = positions[0]
+    assert abs(center - expected) <= 1 and y > 0

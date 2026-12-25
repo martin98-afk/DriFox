@@ -12808,9 +12808,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         logger.info(f"[_on_agent_changed] Switching from {self._current_agent} to {agent_name}")
 
         self._pending_agent_switch = None
+        same_agent = self._current_agent == agent_name
         self._current_agent = agent_name
         self.backend.switch_agent(agent_name)
         self._update_agent_status(agent_name)
+        # 启动时引擎就绪后会补发当前助手。原生首页与助手内容无关，避免销毁再绘制造成闪烁。
+        footer = self.__dict__.get("_welcome_footer")
+        if same_agent and footer is not None and footer.showing_home:
+            return
         # 🛡️ 失效欢迎卡片缓存：卡片内容依赖 _current_agent（智能体名称/描述）。
         # 切换智能体不影响当前会话消息，但若欢迎卡片正在显示需重建。
         self._invalidate_welcome_card()

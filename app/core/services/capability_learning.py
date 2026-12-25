@@ -65,7 +65,9 @@ def _store(scope, sample):
             "(id INTEGER PRIMARY KEY, scope TEXT NOT NULL, stamp REAL NOT NULL, sample BLOB NOT NULL)"
         )
         now = time.time()
-        row = db.execute("INSERT INTO observations(scope,stamp,sample) VALUES(?,?,?)", (scope, now, orjson.dumps(sample)))
+        row = db.execute(
+            "INSERT INTO observations(scope,stamp,sample) VALUES(?,?,?)", (scope, now, orjson.dumps(sample))
+        )
         db.execute(
             "DELETE FROM observations WHERE stamp < ? OR id <= (SELECT MAX(id) FROM observations) - ?",
             (now - 30 * _DAY, _LIMIT),
@@ -83,7 +85,11 @@ class Advice:
 
 def _recommend(scope, vectors, revision):
     """相似任务的近期证据做平滑加权。只接受当前仍可见、定义相同的候选。"""
+    from app.core.services import capability_quality as quality
+
     totals = [defaultdict(lambda: [0.0, 0.0]) for _ in vectors]
+    latest = {}
+    resolved = set()
     failures = defaultdict(list)
     now = time.time()
     best = 0.0
@@ -94,23 +100,32 @@ def _recommend(scope, vectors, revision):
         age = 0.5 ** (max(0, now - stamp) / (7 * _DAY))
         matches = [_similarity(vector, event["features"]) for vector in vectors]
         chain = event.get("chain")
-        if max(matches) < 0.62 and event["ok"] and not chain:
+        reason = quality.negative(event)
+        if max(matches, default=0) < 0.62 and not reason and not chain:
             continue
         if event["revision"] != revision(key):
             continue
-        if not event["ok"]:
+        grade = quality.evidence(event)
+        if reason:
             failures[key].append(event["features"])
         for i, score in enumerate(matches):
             if score < 0.62:
                 continue
             weight = age * score**2
             success, failure = totals[i][key]
-            if event["ok"]:
+            if reason or grade != "execution":
+                latest.setdefault((i, key), (reason, age))
+                if i not in resolved:
+                    if reason and not advice.reflection:
+                        advice.reflection = quality.REASONS[reason]
+                    resolved.add(i)
+            if not reason:
                 # 慢调用和大返回仅作弱修正，不能让一次快速失败胜过成功。
                 cost = min(0.12, event["ms"] / 500000 + event["size"] / 1000000)
-                success += weight * (1 - cost)
+                strength = {"accepted": 3.0, "verified": 2.0, "execution": 0.5}[grade]
+                success += strength * weight * (1 - cost)
             else:
-                failure += weight
+                failure += weight * (1 if reason == "error" else 3)
             totals[i][key] = [success, failure]
         if not chain or len(vectors) not in (1, len(chain)):
             continue
@@ -124,18 +139,34 @@ def _recommend(scope, vectors, revision):
             similarity = min(_similarity(vec, item["features"]) for vec, item in zip(vectors, chain))
             if similarity < 0.72:
                 continue
-        if age * similarity <= best:
-            continue
         keys = tuple(tuple(item["key"]) for item in chain)
+        if reason:
+            continue
+        confidence = {"accepted": 1.0, "verified": 0.85, "execution": 0.4}[grade]
+        if confidence * age * similarity <= best:
+            continue
         # 记录按时间倒序扫描，只让更新的失败否决旧组合。
         if any(
             revision(k) != item["revision"] or any(_similarity(old, item["features"]) >= 0.62 for old in failures[k])
             for k, item in zip(keys, chain)
         ):
             continue
-        best, advice.recipe = age * similarity, keys
+        if grade != "execution":
+            # 新交付已覆盖整条路径，旧失败仍影响对应能力的排序，但无需再提示已解决的问题。
+            resolved.update(range(len(vectors)))
+            for index, member in enumerate(keys):
+                latest.setdefault((index if len(vectors)>1 else 0, member), ("", age))
+        best, advice.recipe, advice.grade = confidence * age * similarity, keys, grade
+    if advice.recipe and advice.grade == "execution":
+        if any(reason and reason != "error" and key in advice.recipe for (_, key), (reason, _) in latest.items()):
+            advice.recipe = ()
     for i, rows in enumerate(totals):
         factors = {key: 0.42 * (ok - fail) / (2 + ok + fail) for key, (ok, fail) in rows.items()}
+        # 一批旧的调用成功不能淹没最近明确的退回或验收失败。
+        for key in factors:
+            reason, age = latest.get((i, key), ("", 0))
+            if reason and reason != "error":
+                factors[key] = min(factors[key], -0.38 * age)
         if advice.recipe:
             for key in advice.recipe if len(vectors) == 1 else [advice.recipe[i]]:
                 factors[key] = factors.get(key, 0) + 0.15 * best
@@ -216,9 +247,12 @@ class Attempt:
         if reason := quality.negative(event):
             quality.request_correction(events, run.trace, self.step, reason)
         elif self.serial and self.key[0] != "agent" and self.step == len(run.completed):
+            quality.clear_correction(events, run.trace, self.step)
             run.completed.append(item)
             if len(run.completed) == len(run.vectors):
                 event["complete"] = all(part["check"] == "verified" for part in run.completed)
+                if event["complete"]:
+                    events._quality_pending = (run.trace, self.step, "verified")
                 if len(run.completed) > 1:
                     event["chain"] = run.completed
         run.last = None

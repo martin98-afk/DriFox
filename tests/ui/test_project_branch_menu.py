@@ -5,7 +5,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import QPoint, Qt
 
 from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
 
@@ -24,6 +24,8 @@ def test_welcome_branch_switch_refreshes_chip(ui_app, qtbot, tmp_path, monkeypat
     git("init", "-qb", "main")
     git("commit", "-q", "--allow-empty", "-m", "init")
     git("branch", "feature/drawer")
+    for number in range(8):
+        git("branch", f"topic-{number}")
     window = ui_app["chat_window"]
     tm = ui_app["tm"]
     qtbot.waitUntil(lambda: not window._initialization_in_progress, timeout=30000)
@@ -47,7 +49,17 @@ def test_welcome_branch_switch_refreshes_chip(ui_app, qtbot, tmp_path, monkeypat
         monkeypatch.setattr(tm, "_windows", [])
     qtbot.mouseClick(chip, Qt.MouseButton.LeftButton)
     menu = chip._worktree_menu
+    bottom = menu.geometry().bottom()
+    qtbot.waitUntil(lambda: menu.list.count() == 10)
+    qtbot.waitUntil(lambda: menu.list.verticalScrollBar().maximum() > 0)
+    assert menu.geometry().top() >= tm.mapToGlobal(QPoint()).y() + 40
+    assert menu.geometry().bottom() == bottom < chip.mapToGlobal(QPoint()).y()
+    assert menu.list.height() % menu._row_height == 0
+    assert menu.new_worktree.y() > menu.list.geometry().bottom()
+    assert menu._group.isHidden()
+    assert not menu.list.item(1).toolTip()
     menu.search.setText("feature/drawer")
+    assert menu.geometry().bottom() == bottom
     qtbot.waitUntil(lambda: menu.list.currentItem() is not None and menu.list.currentItem().text() == "feature/drawer")
     qtbot.keyClick(menu.search, Qt.Key.Key_Return)
     qtbot.waitUntil(lambda: chip.text() == "feature/drawer", timeout=5000)

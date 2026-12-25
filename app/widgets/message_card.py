@@ -398,6 +398,8 @@ class _EmptyWelcomeViewer(QWidget):
         size = min(128, width, max(0, self.height() - title_height - 44))
         self._icon.setFixedSize(size, size)
         self._icon.setVisible(size >= 48)
+        # 头像从初始化的小尺寸恢复可见时，首绘前就要完成居中，不能等下一轮 LayoutRequest。
+        self.layout().activate()
 
     def text(self) -> str:
         """保留纯文本操作提示，视觉提示由输入框提供。"""

@@ -60,6 +60,10 @@ class WelcomeFooter(QWidget):
         window.installEventFilter(self)
         composer.installEventFilter(self)
 
+    @property
+    def showing_home(self) -> bool:
+        return self._card is not None and self._home is True
+
     def prepare(self, home: bool):
         """首帧先确定输入框位置，不等待欢迎卡片延迟创建或插件装载。"""
         if self._card is None:

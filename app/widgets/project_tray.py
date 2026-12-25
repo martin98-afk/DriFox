@@ -35,6 +35,78 @@ class _ProjectRow(QStyledItemDelegate):
             get_icon("check").paint(painter, QRect(rect.right() - 24, rect.center().y() - 7, 14, 14))
 
 
+def add_tray_actions(layout, buttons):
+    """底部操作共用一行，每个文字入口保留等宽的点击区。"""
+    actions = QHBoxLayout()
+    actions.setSpacing(3)
+    layout.addLayout(actions)
+    for index, button in enumerate(buttons):
+        if index:
+            line = QFrame(button.parentWidget())
+            line.setFixedSize(1, 13)
+            line.setStyleSheet(f"background: {Colors.BORDER}; border: none;")
+            actions.addWidget(line, 0, Qt.AlignmentFlag.AlignVCenter)
+        button.setCursor(Qt.CursorShape.PointingHandCursor)
+        button.setStyleSheet(f"""
+            QPushButton {{ {get_font_family_css()} {font_size_css(11)} color: {Colors.TEXT_SECONDARY};
+                border: none; border-radius: 6px; background: transparent; padding: 6px 5px; text-align: center; }}
+            QPushButton:hover, QPushButton:focus {{ color: {Colors.TEXT_PRIMARY}; background: {Colors.HOVER_BG}; }}
+            QPushButton:disabled {{ color: {Colors.TEXT_MUTED}; }}
+        """)
+        actions.addWidget(button, 1)
+
+
+def position_tray_menu(menu, anchor, items, row_height, width, host=None):
+    """项目和分支菜单共用定位。先确定展开方向，再压缩列表，搜索时保持入口一侧不动。"""
+    point = anchor.mapToGlobal(QPoint()) if anchor is not None else QPoint()
+    screen = QApplication.screenAt(point) or menu.screen()
+    bounds = screen.availableGeometry()
+    if anchor is not None and isinstance(host, QWidget):
+        window = anchor.window()
+        rect = QRect(window.mapToGlobal(QPoint()), window.size()).adjusted(8, 40, -8, -8)
+        visible = rect.intersected(bounds)
+        bounds = visible if visible.contains(point) else rect
+
+    # 大字号时按钮的最小宽度可能超过菜单默认宽度，优先保留完整文字。
+    panel = items.parentWidget()
+    width = max(width, panel.layout().totalMinimumSize().width())
+    menu.setFixedWidth(min(width, bounds.width()))
+
+    def measure():
+        # 异步分支刚加入时，外层布局还缓存着只有一个分支时的高度。
+        layout = panel.layout()
+        layout.invalidate()
+        return layout.totalSizeHint().height()
+
+    height = measure()
+    if anchor is None:
+        menu.setFixedHeight(height)
+        return
+
+    above = point.y() - 4 - bounds.top()
+    below = point.y() + anchor.height() + 4
+    # 标题栏入口向下展开。首页即便异步补齐分支，也只增加完整行，不翻转菜单。
+    fixed = height - (items.height() if not items.isHidden() else row_height)
+    down = above < fixed + row_height and bounds.bottom() + 1 - below > above
+    available = bounds.bottom() + 1 - below if down else above
+    if height > available and not items.isHidden():
+        items.setFixedHeight(max(1, (available - fixed) // row_height) * row_height)
+        height = measure()
+    menu.setFixedHeight(height)
+
+    x = point.x()
+    if not down and isinstance(host, QWidget):
+        title = host.findChild(QLabel, "welcomeEmptyTitle")
+        if title is not None and title.isVisible():
+            text_width = title.fontMetrics().horizontalAdvance(title.text())
+            left = title.mapToGlobal(title.rect().center()).x() - text_width // 2
+            x = min(x, max(x + anchor.width(), left - 12) - menu.width())
+    y = below if down else point.y() - height - 4
+    x = min(max(x, bounds.left()), bounds.right() - menu.width() + 1)
+    y = min(max(y, bounds.top()), bounds.bottom() - height + 1)
+    menu.move(x, y)
+
+
 class TrayMenu(QWidget):
     """独立浮层。项目过滤及窗口尺寸都不会改变输入区几何。
 
@@ -150,30 +222,10 @@ class TrayMenu(QWidget):
         self.projects.setFixedHeight(self._row_height * max(1, min(count, 7)))
         self._position()
 
-    def _menu_bounds(self, screen_rect):
-        return screen_rect
-
-    def _menu_left(self, anchor):
-        return anchor.x()
-
     def _position(self):
-        anchor = self.tray.handle.mapToGlobal(QPoint())
-        screen = QApplication.screenAt(anchor) or self.tray.screen()
-        bounds = self._menu_bounds(screen.availableGeometry())
-        self.setFixedWidth(min(self._menu_width, bounds.width()))
-        self.panel_layout.invalidate()
-        height = self.panel_layout.totalSizeHint().height()
-        # 首页输入框居中，菜单上方空间可能不足。收短可滚动的列表，过滤时保持底边贴住入口。
-        overflow = height - (anchor.y() - bounds.top() - 4)
-        if overflow > 0 and not self.projects.isHidden():
-            rows = (self.projects.height() - overflow) // self._row_height
-            self.projects.setFixedHeight(max(1, rows) * self._row_height)
-            self.panel_layout.invalidate()
-            height = self.panel_layout.totalSizeHint().height()
-        self.setFixedHeight(height)
-        x = min(max(self._menu_left(anchor), bounds.left()), bounds.right() - self.width() + 1)
-        y = max(bounds.top(), anchor.y() - self.height() - 4)
-        self.move(x, min(y, bounds.bottom() - self.height() + 1))
+        position_tray_menu(
+            self, self.tray.handle, self.projects, self._row_height, self._menu_width, getattr(self.tray, "_host", None)
+        )
 
     def _choose(self, item):
         if self.isVisible() and item is not None and not item.isHidden():
@@ -220,46 +272,28 @@ class TrayMenu(QWidget):
 
 
 class _ProjectMenu(TrayMenu):
-    def _menu_bounds(self, screen_rect):
-        # 居中首页上方只有半个窗口，给标题栏留出空间。
-        window = self.tray.window()
-        rect = QRect(window.mapToGlobal(QPoint()), window.size()).adjusted(8, 40, -8, -8)
-        visible = rect.intersected(screen_rect)
-        return visible if visible.contains(self.tray.handle.mapToGlobal(QPoint())) else rect
-
-    def _menu_left(self, anchor):
-        # 首页尽量让出问候语，弹层仍覆盖入口的横向位置。
-        host = self.tray._host
-        if host is not None:
-            title = host.findChild(QLabel, "welcomeEmptyTitle")
-            if title is not None and title.isVisible():
-                text_width = title.fontMetrics().horizontalAdvance(title.text())
-                left = title.mapToGlobal(title.rect().center()).x() - text_width // 2
-                return min(anchor.x(), max(anchor.x() + self.tray.handle.width(), left - 12) - self.width())
-        return anchor.x()
-
     def _populate(self, panel, layout):
         tray = self.tray
         for name in dict.fromkeys([tray.project, *tray.list_projects()]):
             item = QListWidgetItem(get_icon("folder"), name, self.projects)
             item.setData(Qt.UserRole, not tray.temporary and name == tray.project)
         layout.addWidget(self._divider(panel))
-        for text, icon, signal in (
-            ("临时会话", "新建会话_temp", tray.temporarySelected),
-            ("新建项目", "folder-plus", tray.createRequested),
-            ("管理项目", "folder", tray.manageRequested),
+        buttons = []
+        for text, signal in (
+            ("临时会话", tray.temporarySelected),
+            ("新建项目", tray.createRequested),
+            ("管理项目", tray.manageRequested),
         ):
-            action = QPushButton(get_icon(icon), text, panel)
-            action.setIconSize(QSize(15, 15))
-            action.setCursor(Qt.PointingHandCursor)
+            action = QPushButton(text, panel)
             action.clicked.connect(self.close)
             action.clicked.connect(signal)
-            layout.addWidget(action)
+            buttons.append(action)
             if text == "临时会话":
                 self.temporary_action = action
                 action.setToolTip("切换为临时会话（不进入历史）")
-            elif tray.temporary:
-                action.hide()
+                if tray.temporary:
+                    break
+        add_tray_actions(layout, buttons)
 
     def _select(self, item):
         self.tray.projectSelected.emit(item.text())

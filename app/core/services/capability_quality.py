@@ -146,7 +146,7 @@ def _link(messages, turn, call_hash):
 def deliver(events, messages, response):
     """仅在正常交付最终回复时调用。错误、取消、中间输出、工具要求提前停止均不走此路径。"""
     run = getattr(events, "_capability_discovery", None)
-    if not run or not run.last or not response or not response.strip():
+    if not run or not run.last or not isinstance(response, str) or not response.strip():
         return
     try:
         if not _enabled() or events.closed:
@@ -165,8 +165,10 @@ def deliver(events, messages, response):
                 return
             sample.update(delivered=True, call=call_hash)
             db.execute("UPDATE observations SET sample=? WHERE id=?", (orjson.dumps(sample), rowid))
-            db.execute("CREATE TABLE IF NOT EXISTS deliveries (target TEXT PRIMARY KEY, "
-                       "observation INTEGER UNIQUE REFERENCES observations(id) ON DELETE CASCADE)")
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS deliveries (target TEXT PRIMARY KEY, "
+                "observation INTEGER UNIQUE REFERENCES observations(id) ON DELETE CASCADE)"
+            )
             db.execute("INSERT OR REPLACE INTO deliveries VALUES(?,?)", (_target(events.sid, turn), rowid))
     except Exception as exc:
         logger.debug(f"[能力验收] 忽略未能关联的交付 {type(exc).__name__}")
@@ -174,7 +176,13 @@ def deliver(events, messages, response):
 
 def feedback(session, turn, *, trace=None, rating=None):
     """读取评价或在用户明确选择后替换原评价。空串撤销，重复选择不增加样本。"""
-    if not turn or not session or getattr(session, "is_temp", False) or not session.session_id or not _enabled():
+    if (
+        not turn
+        or not session
+        or getattr(session, "is_temp", False)
+        or not getattr(session, "session_id", None)
+        or not _enabled()
+    ):
         return None
     if rating is not None and (not trace or rating not in (*RATINGS, "")):
         return None
@@ -199,6 +207,43 @@ def feedback(session, turn, *, trace=None, rating=None):
                     return None
                 sample["rating"] = rating
                 db.execute("UPDATE observations SET sample=? WHERE id=?", (orjson.dumps(sample), row[0]))
-            return {k: sample.get(k) for k in ("trace", "ok", "check", "complete", "rating")}
-    except (sqlite3.Error, ValueError, KeyError):
+            return {k: sample.get(k) for k in ("trace", "ok", "check", "rating")} | {
+                "complete": bool(sample.get("complete"))
+            }
+    except sqlite3.Error, ValueError, KeyError:
         return None
+
+
+def request_correction(events, trace, step, reason):
+    """每轮至多两条，每个问题只提示一次。不插入用户原文或结果数据。"""
+    if len(getattr(events, "_quality_sent", ())) >= 2:
+        return
+    events._quality_pending = (trace, step, reason)
+
+
+def clear_correction(events, trace, step):
+    pending = getattr(events, "_quality_pending", None)
+    if pending and pending[:2] == (trace, step):
+        events._quality_pending = None
+
+
+def take_correction(events):
+    pending = getattr(events, "_quality_pending", None)
+    events._quality_pending = None
+    if not pending or events.closed or not _enabled():
+        return ""
+    trace, step, reason = pending
+    run = getattr(events, "_capability_discovery", None)
+    if not run or trace != run.trace:
+        return ""
+    if reason == "verified":
+        if getattr(events, "_quality_confirmed", False):
+            return ""
+        events._quality_confirmed = True
+        return "各步预设条件已通过。交付前对照用户原始要求检查遗漏，不要代替用户确认采纳。"
+    sent = vars(events).setdefault("_quality_sent", set())
+    issue = (step, reason)
+    if issue in sent or len(sent) >= 2:
+        return ""
+    sent.add(issue)
+    return f"第 {step + 1} 步：{REASONS[reason]}不要重复有副作用的操作。仍无法核验时说明缺口，不要宣称完成。"

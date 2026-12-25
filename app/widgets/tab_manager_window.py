@@ -4909,6 +4909,10 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             return
         if abs(sizes[0] - prev_left_w) <= 1 and bool(panel._collapsed) == prev_collapsed:
             return  # 未被挤压：零操作
+        # 首次切页可能在主窗落位前拍到极窄的临时宽度。用它覆盖已展开的侧栏会触发
+        # 一轮自动收起再展开，连带首页头像和输入框左右移动。
+        if not prev_collapsed and prev_left_w <= _EXPANDED_MIN_FRAME_WIDTH < sizes[0]:
+            return
         # ★ 空间守卫：当前已折叠、目标却是展开态时，若几何放不下「目标宽 +
         #   聊天最小宽 + 工作台」（或目标宽本身落在折叠区），放弃恢复。
         #   否则 setSizes 会被 QSplitter 钳回折叠区，TabPanel.resizeEvent

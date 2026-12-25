@@ -257,7 +257,7 @@ def _search_sources(ctx, schemas, denied, in_team, discover):
     return local, _dynamic_index(tuple(rows)), get, items
 
 
-def _ranked_page(ctx, schemas, steps, denied, in_team, discover, skip, page, size):
+def _ranked_page(ctx, schemas, steps, denied, in_team, discover, skip, page, size, checks):
     local, dynamic, get, items = _search_sources(ctx, schemas, denied, in_team, discover)
 
     def resolve(key):
@@ -272,7 +272,9 @@ def _ranked_page(ctx, schemas, steps, denied, in_team, discover, skip, page, siz
         return None
 
     prepare = ctx.get("prepare_discovery")
-    learning = prepare(steps, resolve) if prepare else None
+    learning = prepare(steps, resolve, checks) if prepare else None
+    if checks is not None and not learning:
+        raise ValueError("本轮未启用验收，请去掉 checks 搜索并自行核验结果。")
     rankings = []
     for i, step in enumerate(steps):
         weights = learning.advice.weights[i] if learning else None
@@ -286,7 +288,7 @@ def _ranked_page(ctx, schemas, steps, denied, in_team, discover, skip, page, siz
             return results, more, ()
         try:
             learning.offer(results)
-            return results, more, learning.advice.recipe
+            return results, more, learning.advice
         except Exception as exc:
             logger.debug(f"[tool_search] 跳过候选记录 {type(exc).__name__}")
             return results, more, ()
@@ -317,7 +319,8 @@ def _ranked_page(ctx, schemas, steps, denied, in_team, discover, skip, page, siz
     return finish(False)
 
 
-def _discover_result(matches, more, page, steps, recipe=()):
+def _discover_result(matches, more, page, steps, advice=None):
+    recipe = advice.recipe if advice else ()
     if not matches:
         return ToolResult(True, content="未找到可用能力。请拆分任务、换关键词或用 mode=list 查看目录。")
     lines = ["按步骤列出候选。未列出的工具先用 tool_names 单查，再用 tool_execute。技能先读，按实际结果衔接下一步。"]
@@ -325,7 +328,10 @@ def _discover_result(matches, more, page, steps, recipe=()):
     visible = {(step, kind, schema["function"]["name"]) for step, kind, schema in matches}
     reuse = recipe and all((1 if len(steps) == 1 else i, *key) in visible for i, key in enumerate(recipe, 1))
     if reuse:
-        lines.append("★ 按序标出过往调用均成功的组合。重新核对参数和本次结果。")
+        evidence = {"accepted": "曾获用户采纳", "verified": "曾通过各步验收", "execution": "仅调用成功，未确认交付质量"}
+        lines.append(f"★ 过往组合{evidence[advice.grade]}。本次仍须核验。")
+    if advice and advice.reflection and page == 1:
+        lines.append(advice.reflection)
     for i, step in enumerate(steps, 1):
         candidates = [(kind, schema) for n, kind, schema in matches if i == n]
         if len(steps) > 1:
@@ -554,6 +560,8 @@ def _search_impl(tool_ctx=None, **kw):
     except TypeError, ValueError, OverflowError:
         return ToolResult(False, error="page 必须是正整数")
     discover = mode == "discover"
+    if kw.get("checks") is not None and not discover:
+        return ToolResult(False, error="checks 仅用于 discover。")
     if discover and (kw.get("tool_names") or kw.get("schema_path")):
         return ToolResult(False, error="discover 用 queries 描述任务，精确查询请使用 search。")
     if mode == "list":
@@ -610,19 +618,23 @@ def _search_impl(tool_ctx=None, **kw):
             return ToolResult(False, error="拆分后超过 8 步，请分批搜索。")
         if discover and kw.get("top_k") is None:
             top_k = max(top_k, len(steps))
-        matches, more, recipe = _ranked_page(
-            tool_ctx or {},
-            mcp_schemas,
-            steps,
-            denied,
-            in_team,
-            discover,
-            {_fname(x) for x in results},
-            page,
-            min(top_k, 8) if discover else top_k,
-        )
+        try:
+            matches, more, advice = _ranked_page(
+                tool_ctx or {},
+                mcp_schemas,
+                steps,
+                denied,
+                in_team,
+                discover,
+                {_fname(x) for x in results},
+                page,
+                min(top_k, 8) if discover else top_k,
+                kw.get("checks"),
+            )
+        except ValueError as exc:
+            return ToolResult(False, error=str(exc))
         if discover:
-            return _discover_result(matches, more, page, steps, recipe)
+            return _discover_result(matches, more, page, steps, advice)
         results.extend(schema for _, _, schema in matches)
         if matches:
             detail_count += 1
@@ -724,6 +736,11 @@ _SCHEMA = {
                     "type": "array",
                     "items": {"type": "string"},
                     "description": "任务描述或分步关键词，按顺序列出，最多 8 步",
+                },
+                "checks": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": '接管时 discover 可按步骤预设验收，依据用户目标填 contains:文本、json:/status="ready"、exit_zero、written 或空串。失败时修正后复核。',
                 },
                 "tool_names": {
                     "type": "array",
