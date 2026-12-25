@@ -80,7 +80,19 @@ def summary(rows):
         for group in ["all", *dict.fromkeys(r["split"] for r in samples)]:
             selected = [r for r in samples if group == "all" or r["split"] == group]
             stats = {"n": len(selected)}
-            for key in ("first", "top3", "solved", "calls", "hint", "method", "wrong_hint", "chars", "context", "lazy_chars", "lazy_search"):
+            for key in (
+                "first",
+                "top3",
+                "solved",
+                "calls",
+                "hint",
+                "method",
+                "wrong_hint",
+                "chars",
+                "context",
+                "lazy_chars",
+                "lazy_search",
+            ):
                 if key in selected[0]:
                     stats[key] = round(mean(row[key] for row in selected), 4)
             stats["p95_ms"] = sorted(row["ms"] for row in selected)[ceil(0.95 * len(selected)) - 1]
@@ -135,7 +147,7 @@ def test_selection(direct, monkeypatch, mirror, corpus):
                 ("near", f"请查询{topic}并返回 JSON 字段 {field}", preferred, field, target),
                 ("reword", f"获取{topic}的资料后请输出字段 {field}", preferred, field, target),
                 ("alias", f"给我查查{synonym}并报告 {field}", preferred, field, target),
-                ("changed_field", f"请查询{topic}并返回 JSON 字段 {other}", alternate, other, 1-target),
+                ("changed_field", f"请查询{topic}并返回 JSON 字段 {other}", alternate, other, 1 - target),
             ]
         for split, text, label, wanted, number in checks:
             cases.append((split, text, label, wanted, 2 * i + number))
@@ -146,9 +158,9 @@ def test_selection(direct, monkeypatch, mirror, corpus):
         assert direct.invoke(good).success
         assert direct.deliver(str(phase[0] + value))["complete"]
     # 未见过的候选，描述能区分，检查历史权重是否挤掉新工具。
-    fresh = [("项目工单","count"),("分支保护","status"),("依赖包","version"),("下载进度","percent")]
+    fresh = [("项目工单", "count"), ("分支保护", "status"), ("依赖包", "version"), ("下载进度", "percent")]
     if validation:
-        fresh = [("编译缓存","size"), ("同步任务","duration"), ("线上告警","count"), ("快照备份","status")]
+        fresh = [("编译缓存", "size"), ("同步任务", "duration"), ("线上告警", "count"), ("快照备份", "status")]
     for i, (topic, field) in enumerate(fresh):
         name = f"fresh_{i}"
         add_endpoint(direct, name, topic, field, 100 + i, phase)
@@ -188,11 +200,23 @@ def test_selection(direct, monkeypatch, mirror, corpus):
         # 反事实开销：若直接尝试已提示的接口且取得字段，可省掉一次搜索。不是实测模型选择。
         lookup_needed = not (hint and calls == 1 and answer is not None)
         return dict(
-            lazy_chars=len(note) + len(menu)*lookup_needed, lazy_search=lookup_needed,
-            split=split, query=text, expected=label, order=order, search=names(menu),
-            first=order[:1] == [label], top3=label in order, solved=answer == phase[0] + number, calls=calls,
-            hint=bool(hint), method="已验证方法" in note, wrong_hint=bool(hint and hint[0]!=label),
-            chars=len(note), context=len(note) + len(menu), ms=latency,
+            lazy_chars=len(note) + len(menu) * lookup_needed,
+            lazy_search=lookup_needed,
+            split=split,
+            query=text,
+            expected=label,
+            order=order,
+            search=names(menu),
+            first=order[:1] == [label],
+            top3=label in order,
+            solved=answer == phase[0] + number,
+            calls=calls,
+            hint=bool(hint),
+            method="已验证方法" in note,
+            wrong_hint=bool(hint and hint[0] != label),
+            chars=len(note),
+            context=len(note) + len(menu),
+            ms=latency,
         )
 
     rows = modes(direct, monkeypatch, cases, evaluate)
@@ -206,7 +230,10 @@ def test_selection(direct, monkeypatch, mirror, corpus):
         for key in ("first", "solved"):
             baseline = sum(row[key] for row in control if row["mode"] == "base")
             assert all(sum(row[key] for row in control if row["mode"] == mode) >= baseline for mode in MODES[1:])
-    assert any(row["method"] for row in rows if row["split"] == "near")
+    near = [r for r in rows if r["split"] == "near" and r["mode"] == "full"]
+    assert any(r["method"] for r in near) and all(r["first"] for r in near)
+    baseline = sum(r["solved"] for r in rows if r["mode"] == "base")
+    assert all(sum(r["solved"] for r in rows if r["mode"] == mode) >= baseline for mode in MODES[1:])
 
 
 def test_coding_guard(direct, coding, monkeypatch):
@@ -226,8 +253,16 @@ def test_coding_guard(direct, coding, monkeypatch):
         coding.events.turn_id = "bench"
         note = "".join(m["content"] for m in coding.notes)
         order = names(coding.search(text, top_k=3))
-        return dict(split="coding", query=text, expected=target, order=order, first=order[:1] == [target],
-                    top3=target in order, chars=len(note), ms=elapsed(start))
+        return dict(
+            split="coding",
+            query=text,
+            expected=target,
+            order=order,
+            first=order[:1] == [target],
+            top3=target in order,
+            chars=len(note),
+            ms=elapsed(start),
+        )
 
     rows = modes(coding, monkeypatch, cases, evaluate)
     save("coding", dict(summary=summary(rows), rows=rows))
@@ -248,12 +283,28 @@ def test_repair_transfer(direct, monkeypatch, tmp_path):
     assert card["verified"] == card["recovered"] == 1
     cases = [
         ("positive", text)
-        for text in ("请修复窗口滚动异常", "帮我修复窗口滚动异常问题", "修复窗口的滚动异常", "修正窗口滚动异常",
-                     "窗口滚动异常请修复", "排查窗口滚动错位", "解决滚动条跳动问题", "fix scroll position bug")
+        for text in (
+            "请修复窗口滚动异常",
+            "帮我修复窗口滚动异常问题",
+            "修复窗口的滚动异常",
+            "修正窗口滚动异常",
+            "窗口滚动异常请修复",
+            "排查窗口滚动错位",
+            "解决滚动条跳动问题",
+            "fix scroll position bug",
+        )
     ] + [
         ("negative", text)
-        for text in ("修复窗口启动异常", "修复数据库连接异常", "查询窗口滚动异常", "只解释怎么修复窗口滚动异常",
-                     "不要修复窗口滚动异常", "修复窗口布局异常", "修复插件启动异常", "写一篇窗口滚动异常的说明")
+        for text in (
+            "修复窗口启动异常",
+            "修复数据库连接异常",
+            "查询窗口滚动异常",
+            "只解释怎么修复窗口滚动异常",
+            "不要修复窗口滚动异常",
+            "修复窗口布局异常",
+            "修复插件启动异常",
+            "写一篇窗口滚动异常的说明",
+        )
     ]
 
     def evaluate(case):
@@ -261,8 +312,14 @@ def test_repair_transfer(direct, monkeypatch, tmp_path):
         start = perf_counter_ns()
         direct.start(text)
         note = "\n".join(m["content"] for m in direct.notes)
-        return dict(split=split, query=text, method="已验证方法" in note,
-                    hint="bash → read → write → bash" in note, chars=len(note), ms=elapsed(start))
+        return dict(
+            split=split,
+            query=text,
+            method="已验证方法" in note,
+            hint="bash → read → write → bash" in note,
+            chars=len(note),
+            ms=elapsed(start),
+        )
 
     rows = modes(direct, monkeypatch, cases, evaluate)
     # 让相同场景再次失败，检验旧方法冻结与复核恢复。
@@ -275,6 +332,7 @@ def test_repair_transfer(direct, monkeypatch, tmp_path):
     assert not direct.invoke("bash", command=COMMAND, description="复现").success
     correct(direct)
     restored = evaluate(("restore", TASK))
-    save("repair",dict(summary=summary(rows), rows=rows, frozen=frozen, restored=restored))
+    save("repair", dict(summary=summary(rows), rows=rows, frozen=frozen, restored=restored))
     assert restored["hint"] and all(r["chars"] <= 260 for r in rows)
     assert not any(row["method"] for row in rows if row["split"] == "negative")
+    assert any(row["hint"] for row in rows if row["mode"] == "full" and row["split"] == "positive")

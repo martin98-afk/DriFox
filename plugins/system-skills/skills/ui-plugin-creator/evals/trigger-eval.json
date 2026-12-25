@@ -108,6 +108,24 @@
       "type": "ambiguous",
       "query": "帮我加个面板",
       "expected_route": "ambiguous:浮动卡片/工作台页/主程序改动三选，先 question 确认载体再路由"
+    },
+    {
+      "id": "R01",
+      "type": "positive",
+      "query": "把已有设置卡迁移到原生控件，原来的确认和取消要保留",
+      "expected_route": "ui-plugin-creator:native-controls"
+    },
+    {
+      "id": "R02",
+      "type": "positive",
+      "query": "用 QFW 做插件的设置表单",
+      "expected_route": "ui-plugin-creator:禁用该依赖，使用原生 SDK 控件"
+    },
+    {
+      "id": "R03",
+      "type": "positive",
+      "query": "插件的菜单和遮罩表单怎么跟随主题",
+      "expected_route": "ui-plugin-creator:native-controls"
     }
   ]
 }

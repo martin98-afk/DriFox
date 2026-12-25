@@ -29,6 +29,8 @@ _TITLES = {
     "write": "写入文件并核对内容",
     "answer": "提取并交付指定字段",
     "task": "组合工具完成任务",
+    "patch": "读取文件并修改后回读",
+    "locate": "搜索代码并读取相关文件",
 }
 _ACTIONS = {
     "read": "读取目标内容",
@@ -206,10 +208,75 @@ def _route(rows):
     ]
 
 
+def _fragment(events, *, legacy=False):
+    """查找有操作证据的短路径。旧库只证明同组共现，不能证明同一文件。"""
+    reads, hits = {}, {}
+    candidate = None
+    for event in events:
+        if quality.negative(event):
+            return None
+        if event.get("parallel"):
+            reads.clear()
+            hits.clear()
+            candidate = None
+            continue
+        artifact = "" if legacy else event.get("artifact")
+        name = event["key"][1]
+        if name == "grep" and event.get("criterion") == "page" and event["check"] == "unchecked":
+            for key in [""] if legacy else event.get("hits", []):
+                hits[key] = event
+        if artifact is None or event["check"] != "observed":
+            continue
+        if name == "read" and event.get("criterion") == "read":
+            reads[artifact] = event
+            if artifact in hits and not candidate:
+                candidate = ("locate", [hits[artifact], event])
+        if name in ("write", "edit", "multi_edit") and event.get("criterion") == "write":
+            if artifact in reads:
+                candidate = ("patch", [reads[artifact], event])
+    return candidate
+
+
+def _legacy(scope, rows):
+    """只读投影旧版直接调用。没有任务身份时，禁止写回、自动提示或计入已验证。"""
+    events = [event for _, event in reversed(rows)]
+    fragment = _fragment(events, legacy=True)
+    if not fragment:
+        return
+    kind, selected = fragment
+    route = [(e["key"], e["revision"], e["criterion"]) for e in selected]
+    key = learning._digest((scope, "legacy", kind, route))
+    return dict(
+        kind=kind,
+        subject="",
+        method_id=key,
+        features=learning._vector(_TITLES[kind], scope),
+        route=route,
+        proof="",
+        issue="",
+        reason="",
+        cause="",
+        switched=False,
+        reused=False,
+        continued=False,
+        legacy=True,
+        traces=[events[0]["trace"]],
+        members=[k for k, _ in lessons.paths(scope, selected)],
+    )
+
+
 def _distill(task, rows):
     events = _route(rows)
-    if not events or any(e.get("parallel") for e in events):
+    if not events:
         return
+    # 并行探查的完成顺序不能构成因果证据。可独立采信后续串行操作。
+    boundary = max((i + 1 for i, e in enumerate(events) if e.get("parallel")), default=0)
+    if boundary:
+        if any(quality.negative(e) or e["criterion"] not in ("read", "image", "page", "") for e in events[:boundary]):
+            return
+        events = events[boundary:]
+        if not events:
+            return
     if not task.method_id and not task.write_steps and len({tuple(e["key"]) for e in events}) < 2:
         return
     for _, tail in reversed(rows):
@@ -255,11 +322,25 @@ def _distill(task, rows):
             failed = None
     if not issue and not regression and not proof and failed:
         issue = quality.negative(failed)
-    if not (issue or regression or proof or writes):
-        return
-    if not issue and not regression and not proof and task.kind not in ("repair", "change"):
-        return
-    if batch:
+    fragment = None
+    if not (issue or regression or proof):
+        if task.kind in ("task", "change", "repair") and not task.write_steps:
+            fragment = _fragment(events)
+            if fragment and fragment[0] == "locate" and writes:
+                fragment = None
+        if not fragment and (not writes or task.kind not in ("repair", "change")):
+            return
+    if fragment:
+        action, selected = fragment
+        if (
+            action == "patch"
+            and suite
+            and last["check"] in ("observed", "verified")
+            and not any(e.get("test_edit") for e in events)
+        ):
+            action = "tested"
+            selected.append(last)
+    elif batch:
         selected = [events[i] for i in writes]
     elif regression and failed is not None:
         edit = events[writes[-1]]
@@ -292,6 +373,7 @@ def _distill(task, rows):
     reason = quality.negative(failed) if failed else ""
     return dict(
         kind=task.kind,
+        action=action if fragment else "",
         subject=task.subject,
         method_id=task.method_id or learning._digest((task.scope, "method", task.kind, task.vector)),
         features=task.vector,
@@ -329,8 +411,19 @@ def seal(events, messages):
     rowid, tail = task.rows[-1]
     if links[tail["link"]] != 1:
         return
-    last_tool = next((m for m in reversed(messages) if m.get("role") == "tool"), {})
-    if tail["link"] != learning._digest((turn, last_tool.get("tool_call_id"))):
+    admin = ("todowrite", "update_handoff")
+    last_tool = next(
+        (
+            m
+            for m in reversed(messages)
+            if m.get("role") == "tool" and (tail["key"][1] in admin or m.get("name") not in admin)
+        ),
+        {},
+    )
+    trailing = tail["link"] != learning._digest((turn, last_tool.get("tool_call_id")))
+    if trailing and not any(
+        m.get("role") == "tool" and tail["link"] == learning._digest((turn, m.get("tool_call_id"))) for m in messages
+    ):
         return
     ids = {i: e["link"] for i, e in task.rows[-_LIMIT:]}
     with learning._LOCK, closing(sqlite3.connect(learning._db_path(), timeout=0.2)) as db, db:
@@ -349,7 +442,8 @@ def seal(events, messages):
         if len(rows) != len(ids) or rows[-1][0] != rowid or rows[-1][1].get("method"):
             return
         method = _distill(task, rows)
-        if method:
+        # 未采样的尾部步骤不能支撑整体验收，仅保留已独立核对的文件操作。
+        if method and (not trailing or method.get("action") in ("patch", "locate")):
             sample = rows[-1][1]
             sample["method"] = method
             db.execute("UPDATE observations SET sample=? WHERE id=?", (orjson.dumps(sample), rowid))
@@ -359,13 +453,24 @@ def groups(scope, rows, excluded):
     """按目标归并修订，续轮只计一次。倒序返回，新的明确失败能够冻结旧做法。"""
     by_goal = defaultdict(list)
     seen = set()
+    legacy = defaultdict(list)
     for stamp, event in rows:
+        if (
+            not event.get("unit")
+            and not event.get("evidence_version")
+            and event.get("origin") == "direct"
+            and event["trace"] not in excluded
+        ):
+            legacy[event["trace"]].append((stamp, event))
         item = event.get("method")
         if not item or event["unit"] in seen or excluded.intersection(item["traces"]):
             continue
         seen.add(event["unit"])
         key = item["method_id"]
         by_goal[key].append((stamp, item))
+    for group in legacy.values():
+        if item := _legacy(scope, group):
+            by_goal[item["method_id"]].append((group[0][0], item))
     return by_goal
 
 
@@ -377,6 +482,11 @@ def rule(item):
     hint = _CAUSES.get(item["cause"], ("", ""))[1]
     if item["issue"]:
         return hint or quality.REASONS[item["issue"]]
+    action = item.get("action") or item["kind"]
+    if action == "locate":
+        return "先搜索关键字，再读取命中文件的上下文，核对是否为目标位置。"
+    if action in ("patch", "tested"):
+        return "先读取目标文件，修改后回读核对内容。" + ("再运行测试并检查摘要。" if action == "tested" else "")
     if item["proof"] == "batch":
         return "按目标文件分别核对路径与内容，每次写入后回读，交付前逐项检查遗漏。"
     if item["proof"] == "regression":
@@ -387,6 +497,20 @@ def rule(item):
         return "原工具未满足条件，改用另一工具后通过核验。" + _ACTIONS.get(item["route"][-1][2], "复核结果") + "。"
     steps = list(dict.fromkeys(_ACTIONS.get(kind, "核对返回结果") for _, _, kind in item["route"]))
     return " → ".join(steps) + "。"
+
+
+def title(item):
+    name = item.get("action") or item["kind"]
+    return (item["subject"] + " · " if item["subject"] else "") + (
+        "修改文件后回读并测试" if name == "tested" else _TITLES[name]
+    )
+
+
+def available(item, revision):
+    return all(
+        k[0] == "tool" and k[1].isidentifier() and len(k[1]) <= 40 and revision(tuple(k)) == rev
+        for k, rev, _ in item["route"]
+    )
 
 
 def card(scope, key, history, mode) -> dict:
@@ -400,17 +524,24 @@ def card(scope, key, history, mode) -> dict:
         "batch": "各文件已在写入时分别回读，未重新检查之后的变化。",
     }
     effect = proof.get(item["proof"], "暂无完整验证，自动模式不会推荐这条路径。")
+    if item.get("legacy"):
+        evidence = "读取和写入回读有记录" if item["kind"] == "patch" else "检索后读到了内容"
+        effect = f"旧记录中{evidence}，无法确认目标文件一致或任务完成。"
+    elif action := item.get("action"):
+        effect = {
+            "locate": "读取了搜索命中的同一文件，定位结论仍需核对。",
+            "patch": "同一文件修改后已回读，功能效果尚未验证。",
+            "tested": "同一文件已回读，测试通过。缺少原始失败或覆盖证据。",
+        }[action]
     if item["issue"] and good:
         effect = "新失败已暂停旧做法，等待复核。"
     if mode == "pause":
         effect = "已暂停复用。" + effect
-    title = _TITLES[item["kind"]]
-    if item["subject"]:
-        title = item["subject"] + " · " + title
     return dict(
         id=key,
-        title=title,
+        title=title(item),
         method=True,
+        operation=bool(item.get("action")),
         scope=scope[:8],
         mode=mode,
         tools=[k[1] for k, _, _ in item["route"]],
@@ -431,7 +562,12 @@ def card(scope, key, history, mode) -> dict:
     )
 
 
-def advise(events, revision, visible):
+def reference(lesson, trials):
+    item = current(trials)
+    return learning._digest((lesson, trials[0][0], item["route"], item["proof"], item["issue"]))[:16]
+
+
+def advise(events, revision, visible, *, compact=False):
     task = getattr(events, "_task_path", None)
     if not task:
         return ""
@@ -459,13 +595,9 @@ def advise(events, revision, visible):
                 task.method_id = lesson
                 return ""
             continue
-        route = item["route"]
-        if any(
-            k[0] != "tool" or not k[1].isidentifier() or len(k[1]) > 40 or revision(tuple(k)) != rev
-            for k, rev, _ in route
-        ):
+        if not available(item, revision):
             continue
-        if not item["proof"] and not item["issue"] and mode != "prefer":
+        if not item["proof"] and not item["issue"] and mode != "prefer" and not item.get("action"):
             continue
         rank = (mode == "prefer", score, trials[0][0])
         if not best or rank > best[0]:
@@ -475,13 +607,25 @@ def advise(events, revision, visible):
     _, item, task.method_id = best
     if item["issue"]:
         return "同类任务上次未通过核验。" + rule(item)
+
+    def invitation():
+        if "tool_search" not in visible:
+            return ""
+        token = reference(task.method_id, history[task.method_id])
+        grade = "已验证方法" if item["proof"] else "待验证步骤"
+        return f'本项目有相似任务的{grade}，可用 tool_search(mode=experience, experience_id="{token}") 查看做法和依据。'
+
+    if compact or (item.get("action") and settings.get(task.method_id) != "prefer"):
+        return invitation()
     keys = tuple(tuple(k) for k, _, _ in item["route"])
     task.offered = keys
     label = "同类任务的已验证方法" if item["proof"] else "人工优先的未验证方法"
     names = " → ".join(name for _, name in keys)
     extra = "未列出的工具先查参数再中转。" if any(name not in visible for _, name in keys) else ""
     note = f"{label}（{names}）。{rule(item)}{extra}按本次目标和权限重新验证。"
+    if item["switched"] and item["kind"] == "answer" and len(keys) == 1:
+        note = f"{label}。曾改用 {names} 取得所需字段。{extra}优先单独查询，核对本次原值，缺失再换来源。"
     if len(note) > 180:
         task.offered = ()
-        return ""
+        return invitation()
     return note

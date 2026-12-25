@@ -1,8 +1,9 @@
 ---
 name: ui-plugin-creator
-description: "DriFox UI 插件技能。何时使用：用户要在插件内做「看得见」的界面——创建/修改/美化/调试浮动卡片（悬浮卡）、回复底部折叠面板、内容块渲染器、消息元素工厂、欢迎页插件 tab、输入区按钮、侧栏入口、右键菜单、设置卡、工作台页签。触发语：「加个悬浮卡/浮动卡」「消息里渲染 xxx」「欢迎页加个入口」「输入框加个按钮」「卡片显示不出来/不刷新」「美化这个插件的界面」。新建完整 UI 插件时骨架+manifest 交给 plugin-creator，本技能只管 UI 载体部分。不适用：非 UI 组件与插件发布 → plugin-creator；改 app/ 主程序 widget → drifox-dev。"
+description: "DriFox UI 插件技能。何时使用：用户要在插件内做「看得见」的界面——原生控件迁移、设置表单、菜单、创建/修改/美化/调试浮动卡片（悬浮卡）、回复底部折叠面板、内容块渲染器、消息元素工厂、欢迎页插件 tab、输入区按钮、侧栏入口、右键菜单、设置卡、工作台页签。触发语：「加个悬浮卡/浮动卡」「消息里渲染 xxx」「欢迎页加个入口」「输入框加个按钮」「卡片显示不出来/不刷新」「美化这个插件的界面」。新建完整 UI 插件时骨架+manifest 交给 plugin-creator，本技能只管 UI 载体部分。不适用：非 UI 组件与插件发布 → plugin-creator；改 app/ 主程序 widget → drifox-dev。"
 license: GPL-3.0-or-later
-compatibility: Requires DriFox UI plugin extension points (register_ui 契约); Python 3.10+
+metadata:
+  compatibility: "Requires DriFox UI plugin extension points (register_ui 契约); Python 3.10+"
 allowed-tools: Read, Glob, Grep, Write, Edit, Bash(python:*), question
 ---
 
@@ -15,34 +16,25 @@ allowed-tools: Read, Glob, Grep, Write, Edit, Bash(python:*), question
 | 需求 | 归属 |
 |------|------|
 | 插件内 UI 载体（浮动卡/渲染器/工厂/欢迎 tab/输入按钮/工作台页） | **本技能** |
-| 插件界面用 HTML/JS 写、需 QWebEngineView + QWebChannel 桥 | **本技能定壳，桥接与前端工程转 plugin-creator** `plugin-creator/references/hybrid-web-ui.md` |
+| 插件界面用 HTML/JS 写、需 SDK WebView（Servo）+ QWebChannel 桥 | **本技能定壳，桥接与前端工程转 plugin-creator** `plugin-creator/references/hybrid-web-ui.md` |
 | 完整 UI 插件的骨架、manifest、发布 | plugin-creator（本包只管 UI 载体） |
 | 纯工具 / hook / provider / 命令等非 UI 组件 | plugin-creator |
 | 改 app/ 主程序内的 widget | drifox-dev |
 | 写 skill 本身 | skill-creator |
 
-## 1. 前置链（新建必走，不可跳）
+## 1. 原生界面与迁移规则
 
-**新建 UI 插件的硬顺序**：
-
-```
-brainstorming（需求边界） → frontend-design（视觉稿） → 本技能（代码落地）
-```
-
-> 🛑 即使"很简单的卡片"也不跳过——需求理解偏差是返工主因。
-
-**例外**：修改现有插件（调样式/加按钮/换文案）免前置，直接读 `references/modifying.md`。
-
-**frontend-design 未安装降级**：skill 加载失败时告知用户二选一：
-
-a) 安装：本机曾装于 `~/.drifox/plugins/frontend-design/`，若已被移入 `plugins-disabled` 可直接恢复；
-b) 跳过设计稿直接实现，但动手前必须用 question 确认三要素：**布局结构、配色方案、交互流程**。禁止无确认直接编码。
+- **禁止使用 QFW（QFluentWidgets）及其变体**。禁止直接、延迟或动态导入，禁止通过依赖、内嵌包、兼容层或回退引入。维护旧插件时移除旧依赖、私有控件补丁和残留资源，保留功能、布局、快捷键及交互。
+- 使用 PyQt5 和 `app.plugins.sdk`。原生控件、表单、菜单、设置卡和迁移验收见 references/native-controls.md。数据和操作走声明能力，不导入 `app.ui`、`app.widgets`、`app.utils` 或 `app.core`。
+- 需求明确时直接实现。仅在载体、关键交互或权限范围无法确定时澄清。复杂设计可按需用 brainstorming 或 frontend-design。修改已有插件读 `references/modifying.md`。
+- 会话相关组件先读 `plugin-creator/references/session-lifecycle.md`，工具结果优先查 `plugin-creator/references/components/tools.md` 的 `result_view`。启动动画由 plugin-creator 处理。
 
 ## 2. 触发与第一动作（组件类型决策树）
 
 | 用户说 | 组件类型 | 必读 references |
 |--------|---------|-----------------|
-| "加个卡片""设置界面""统计面板""管理界面" | **浮动卡片** | `templates-cards.md` |
+| "加个卡片""统计面板""管理界面" | **浮动卡片** | `templates-cards.md` |
+| "原生设置卡""菜单""遮罩表单""迁移旧控件" | **SDK 原生控件** | `native-controls.md` |
 | "加个图表""柱状图""折线图""水平条形图" | **图表控件** | `widgets-charts.md`（先读 §〇 硬规则；快起用 `assets/charts_refined.py`） |
 | "统计卡片""数字指标""KPI 卡" | **统计卡片** | `widgets-statcard.md` |
 | "读 SQLite""查 14 天数据""字段 fallback" | **SQLite 读取** | `widgets-sqlite.md` |
@@ -58,13 +50,13 @@ b) 跳过设计稿直接实现，但动手前必须用 question 确认三要素�
 | "顶部 tab 展示自定义列表""替换会话列表区域" | **标题栏配套列表** | `templates-entries.md` §11 |
 | "标题栏加常驻 tab""顶部 tab 入口" | **标题栏常驻 tab** | `templates-entries.md` |
 | "右侧加个页""工作台加 tab""常驻内容页" | **右侧工作台页** | `templates-workbench.md` |
-| "界面用 HTML/JS 写""内嵌网页""接 xterm/播放器/图表库" | **混合 UI（Qt 壳 + WebEngine）** | 转 plugin-creator 的 `plugin-creator/references/hybrid-web-ui.md` |
+| "界面用 HTML/JS 写""内嵌网页""接 xterm/播放器/图表库" | **混合 UI（Qt 壳 + Servo）** | 转 plugin-creator 的 `plugin-creator/references/hybrid-web-ui.md` |
 | "界面要现代软件观感""要动画""列表很长要流畅" | **Web 页面应用（推荐）** | `templates-webui.md`（复制 `assets/webui/` 到插件 `ui/`） |
 | "独立弹窗""弹出窗口""独立出软件窗口""工具窗" | **独立弹窗** | `templates-window.md` |
 | "回复底部增加折叠面板""像更改栏一样显示摘要" | **消息卡内嵌面板** | `templates-card-slots.md` §16.7 |
 | "消息卡片加按钮""用户消息按钮""页脚加信息""页脚统计" | **消息卡片槽位** | `templates-card-slots.md` |
 | "做个插件市场""安装/管理插件" | **完整插件** | `templates-plugins.md` + `architecture.md` |
-| "插件要 requests/PIL/... 第三方包" | **外部依赖（_vendor/）** | `templates-plugins.md`（§五） |
+| "第三方包" | **依赖声明** | `plugin-creator/references/manifest.md` 的 `dependencies.pip` |
 | "插件要设置项/配置卡/API Key 配置" | **声明式配置** | `plugin-config.md` |
 | "改现有插件""加个按钮""调样式" | **修改现有插件** | `modifying.md` |
 
@@ -77,8 +69,7 @@ b) 跳过设计稿直接实现，但动手前必须用 question 确认三要素�
 
 | 阶段 | 读取 | 何时使用 |
 |------|------|---------|
-| 0 需求澄清 | brainstorming | 新建插件前 |
-| 0 UI 设计 | frontend-design | 设计稿产出（未装见 §1 降级） |
+| 0 需求与视觉 | 按需澄清 | 仅在有关键歧义时 |
 | 1 组件选型 | 本文件 §2 决策树 | 任务进入时 |
 | 1 架构认知 | architecture.md | 扩展点全景 |
 | 2 开发流程 | workflow.md | scaffold→迭代→验证 |
@@ -107,8 +98,8 @@ b) 跳过设计稿直接实现，但动手前必须用 question 确认三要素�
 ## 4. 硬停止（触达即停）
 
 1. 无 UI 载体（纯工具/hook/provider/命令）→ 停，转 plugin-creator
-2. 新建插件未过 brainstorming → 停，先补前置
-3. frontend-design 未安装且用户未选降级 → 停，先走 §1 降级确认
+2. 禁用依赖检查失败 → 先完成迁移再交付
+3. 缺少宿主能力 → 核实目标版本契约，禁止访问内部模块绕过
 4. 改主程序 app/ 内 widget → 停，转 drifox-dev
 5. "加个面板/卡片"载体不明 → 停，question 问清再动
 6. 消息工厂（99% 场景用浮动卡片）→ 提示确认后才能用
@@ -118,9 +109,11 @@ b) 跳过设计稿直接实现，但动手前必须用 question 确认三要素�
 ```bash
 # 技能包结构自检（本包校验，两包通用脚本）
 python ../plugin-creator/scripts/check_skill_package.py .
+# 每次生成、修改和发布前，检查目标插件（含清单和内嵌依赖）
+python ../plugin-creator/scripts/check_plugin_imports.py ~/.drifox/plugins/<name>
 ```
 
-运行时验证（主题色实测 / 性能 / 跨环境 / 打包）按 `references/checklist.md` 执行；静态可判项已由脚本覆盖，人工只做运行时部分。
+运行时验证（主题色实测 / 性能 / 跨环境 / 打包）按 `references/checklist.md` 执行；静态检查不能证明宿主可加载或交互正常。
 **改样式/布局/重做卡片 → 先读 `references/checklist.md` §16「视觉自优化闭环」**：合成数据 → 独立预览进程连拍 → 读图 + 读数字 → 改 → 重拍，两三轮再交付。
 
 ## 6. 闭环
@@ -133,7 +126,7 @@ python ../plugin-creator/scripts/check_skill_package.py .
 
 ```
 ui-plugin-creator（本技能）
-├─ 🟡 新建插件 → 先 brainstorming，再 frontend-design，本技能负责代码落地
+├─ 🟡 新建插件 → plugin-creator 负责骨架，本技能负责界面
 ├─ 遵循 drifox-dev 编码规范 → drifox-dev/references/conventions.md
 ├─ 复杂功能拆多步 → subagent-driven-development
 └─ 调试 bug → diagnose

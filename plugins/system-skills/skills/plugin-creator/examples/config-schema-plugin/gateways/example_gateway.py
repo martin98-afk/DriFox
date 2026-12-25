@@ -22,20 +22,12 @@ Adapter 收发逻辑全部省略，只保留配置与注册契约的完整链路
 
 PLUGIN_NAME = "config-schema-example"  # [改名] 与 plugin.json name 一致
 
-_CAPS: dict = {}
-
 
 def _cap(cap_id: str):
-    """取宿主能力（按 manifest capabilities 裁剪；后台线程无 ctx 也可用）。"""
-    cap = _CAPS.get(cap_id)
-    if cap is None:
-        from app.plugins.sdk import caps_for
+    """每次按当前插件声明取能力，不跨会话缓存。"""
+    from app.plugins.sdk import caps_for
 
-        cap = caps_for(cap_id, plugin=PLUGIN_NAME, surface="ui")
-        if cap is None:
-            return None
-        _CAPS[cap_id] = cap
-    return cap
+    return caps_for(cap_id, plugin=PLUGIN_NAME, surface="ui")
 
 
 def _config() -> dict:
@@ -58,7 +50,7 @@ def _set_enabled(enabled: bool) -> None:
 
 def _validate() -> tuple:
     """返回 (是否可启用, 未配置原因)。"""
-    return bool(_config()["api_secret"]), "Secret 未配置"
+    return False, "仅演示配置，尚未实现平台适配器"
 
 
 # Adapter 骨架：真实插件要实现收发消息，此处仅示意「自读配置」。
@@ -79,11 +71,11 @@ def register(registry) -> None:
 
     registry.register(
         GatewayPlatformDef(
-            platform_id="example",          # [改名] 平台唯一标识
-            display_name="Example",         # [改名] 界面展示名
-            adapter_factory=lambda: None,   # [必改] 换成无参 Adapter 类
+            platform_id="example",  # [改名] 平台唯一标识
+            display_name="Example",  # [改名] 界面展示名
+            adapter_factory=lambda: None,  # [必改] 换成无参 Adapter 类
             check_requirements=lambda: True,  # [按需] 依赖（SDK/deps）检查
-            is_enabled=lambda: _config()["enabled"],
+            is_enabled=lambda: False,  # 实现适配器后再接入 _config()["enabled"]
             set_enabled=_set_enabled,
             validate=_validate,
             ui_order=99,

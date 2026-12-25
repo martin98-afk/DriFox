@@ -366,6 +366,7 @@ class Attempt:
     suite: str = ""
     test_edit: bool = False
     artifact: str = ""
+    search_root: str = ""
 
     def finish(self, result, events, call_id):
         from app.core.services import capability_quality as quality
@@ -403,6 +404,7 @@ class Attempt:
         content = getattr(result, "content", None)
         event: dict = dict(
             item,
+            evidence_version=2,
             ok=ok,
             trace=run.trace,
             step=self.step,
@@ -417,6 +419,15 @@ class Attempt:
         task = getattr(events, "_task_path", None)
         if task and call_id and task.scope == run.scope:
             task.tag(event, events._learning_turn, call_id, self.start)
+            if self.search_root and ok and check == "unchecked":
+                data = getattr(result, "data", None)
+                refs = data.get("refs") if isinstance(data, dict) else None
+                if isinstance(refs, dict):
+                    event["hits"] = [
+                        _digest((run.scope, os.path.normcase(os.path.normpath(os.path.join(self.search_root, path)))))
+                        for path in list(refs)[:16]
+                        if isinstance(path, str)
+                    ]
             if self.artifact:
                 event["artifact"] = self.artifact
             if self.test_edit:
@@ -495,8 +506,36 @@ def _scope(context):
 
 def attach(ctx):
     """仅由宿主为内置检索入口提供当轮接口，临时会话、关闭接管和角色禁用时不学习。"""
-    if prepare := _preparer(get_active_tool_context(), ctx["denied_tools"]):
+    context = get_active_tool_context()
+    if prepare := _preparer(context, ctx["denied_tools"]):
         ctx["prepare_discovery"] = prepare
+        events = context["events"]
+        if not getattr(events, "child", False) and getattr(events, "allowed_tools", None) is None:
+
+            def lookup(queries, reference, page, size):
+                from app.core.services.capability_recall import search
+
+                try:
+                    with _LOCK:
+                        spent = getattr(events, "_experience_chars", 0)
+                        if spent >= 1000:
+                            return "本轮经验已达上限，请依据现有证据继续。"
+                        # 并发查询先预留单次详情上限，数据库查询不占用全局锁。
+                        turn = getattr(events, "_learning_turn", None)
+                        events._experience_chars = spent + 400
+                    result = ""
+                    try:
+                        result = search(context, ctx, queries, reference, page, size)
+                    finally:
+                        with _LOCK:
+                            if turn == getattr(events, "_learning_turn", None):
+                                events._experience_chars += len(result) - 400
+                    return result if turn == getattr(events, "_learning_turn", None) else "任务已更新，请重新查询。"
+                except Exception as exc:
+                    logger.debug(f"[经验检索] 本轮不可用 {type(exc).__name__}")
+                    return "历史方法暂不可用，请按本次要求选择工具。"
+
+            ctx["lookup_experience"] = lookup
 
 
 def _preparer(context, denied):
@@ -603,6 +642,7 @@ def bind_task(events, worker):
         events._capability_discovery = events._direct_run = events._quality_pending = events._quality_latest = None
     events._learning_turn = turn
     events._task_path = None
+    events._experience_chars = 0
     events._mcp_problem = None
     events._prior_choice = None
     events._direct_task = None
@@ -802,8 +842,16 @@ def _direct_attempt(context, events, key, entry, args):
         )
     )
     # 长任务中保留后半段预算给主操作、落盘和测试，避免前置排查耗尽观察机会。
+    if run.attempts >= 28 and name == "bash" and not acceptance.is_test_command(str(args.get("command") or "")):
+        return None
     if run.attempts >= 16:
-        if name == "bash" and (auxiliary or run.goals[index].tests):
+        if name == "read" and auxiliary and args.get("path") and method and run.attempts < 22:
+            # 后段最多再记录六次新文件读取，给真实修改和测试保留空间。
+            path = os.path.normcase(os.path.normpath(os.path.join(context["workdir"], str(args["path"]))))
+            artifact = _digest((run.scope, path))
+            if any(e.get("artifact") == artifact for _, e in method.rows):
+                return None
+        elif name == "bash" and (auxiliary or run.goals[index].tests):
             if not acceptance.is_test_command(str(args.get("command") or "")):
                 return None
         elif auxiliary and name not in ("write", "edit", "multi_edit") and key[0] != "mcp":
@@ -859,6 +907,8 @@ def begin(tool, args, *, entry=None):
                         # 准备命令不能占掉同一步真正的测试调用。
                         attempt.serial = False
                         attempt.auxiliary = True
+                    if attempt.automatic.kind == "page" and tool == "grep":
+                        attempt.search_root = context["workdir"]
                     if attempt.automatic.kind in ("write", "read") and args.get("path"):
                         path = os.path.normcase(os.path.normpath(os.path.join(context["workdir"], str(args["path"]))))
                         attempt.artifact = _digest((plan.scope, path))

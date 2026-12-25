@@ -108,6 +108,24 @@
       "type": "near-miss",
       "query": "参考 terminal 插件那样，用 xterm.js 做前端、Python 管 PTY，做成新插件",
       "expected_route": "near-miss:混合 UI 路线，但先分清扩展点（工作台页签 vs 浮动卡）与桥的调用面"
+    },
+    {
+      "id": "R01",
+      "type": "positive",
+      "query": "给我做个启动动画插件，开场显示一颗跳动的小球",
+      "expected_route": "plugin-creator:startup_animation"
+    },
+    {
+      "id": "R02",
+      "type": "positive",
+      "query": "让后台定时插件只给原会话发消息",
+      "expected_route": "plugin-creator:session-lifecycle"
+    },
+    {
+      "id": "R03",
+      "type": "positive",
+      "query": "工具已经注册但本轮找不到，帮我验证按需发现",
+      "expected_route": "plugin-creator:工具发现与工具快照"
     }
   ]
 }

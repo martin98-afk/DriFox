@@ -244,6 +244,7 @@ def _search_sources(ctx, schemas, denied, in_team, discover):
 
 def _surface_alternative(ranked, relevance, learning, size, get, resolve, skip):
     """单步检索保留首选与分页顺序，只调整一个备选位置。"""
+
     def eligible(name):
         return name not in skip and getattr(get(name), "danger", None) == "safe" and resolve(("tool", name))
 
@@ -283,7 +284,9 @@ def _ranked_page(ctx, schemas, steps, denied, in_team, discover, skip, page, siz
     rankings = []
     for i, step in enumerate(steps):
         weights = learning.advice.weights[i] if learning else None
-        explore = bool(learning and discover and weights and size >= 2 and len(steps) == 1 and not learning.advice.recipe)
+        explore = bool(
+            learning and discover and weights and size >= 2 and len(steps) == 1 and not learning.advice.recipe
+        )
         relevance = {} if explore else None
         ranked = local.rank(step, dynamic, strict=not discover, feedback=weights, relevance=relevance)
         if explore:
@@ -614,6 +617,14 @@ def _search_impl(tool_ctx=None, **kw):
     if len(queries) > 8 or any(len(q) > 512 for q in queries):
         return ToolResult(False, error="每次最多 8 条查询，每条不超过 512 字符，请分批搜索。")
     top_k = _clamp_top_k(kw.get("top_k"))
+    if mode == "experience" or (mode == "search" and str(kw.get("experience_id") or "").strip()):
+        lookup = (tool_ctx or {}).get("lookup_experience")
+        if not lookup:
+            return ToolResult(True, content="当前会话未开启经验检索。请按本次要求选择工具。")
+        reference = str(kw.get("experience_id") or "").strip()
+        if not queries and not reference:
+            return ToolResult(False, error="用 queries 描述当前任务，或传入检索返回的 experience_id。")
+        return ToolResult(True, content=lookup(queries, reference, page, min(top_k, 3)))
     if discover and not queries:
         return ToolResult(False, error="请用 queries 描述任务，多个步骤按顺序填写。")
     if not queries and not tool_names:
@@ -759,7 +770,7 @@ _SCHEMA = {
     "function": {
         "name": _SELF_NAME,
         "description": (
-            "已加载工具直接调用。未知能力用 mode=discover 按任务步骤找工具、技能、MCP、子代理。"
+            "已加载工具直接调用。多个工具难选时先用 mode=experience 查历史方法，按需展开。未知能力用 mode=discover 按任务步骤找工具、技能、MCP、子代理。"
             "未加载时用 tool_names 查参数，tool_execute 调用。DriFox 用法查 drifox-help。"
         ),
         "parameters": {
@@ -767,9 +778,10 @@ _SCHEMA = {
             "properties": {
                 "mode": {
                     "type": "string",
-                    "enum": ["search", "discover", "list"],
+                    "enum": ["search", "discover", "list", "experience"],
                     "description": "discover 找组合，search 查定义（默认），list 列目录",
                 },
+                "experience_id": {"type": "string", "description": "experience 按检索返回的 ID 加载步骤和验证依据"},
                 "queries": {
                     "type": "array",
                     "items": {"type": "string"},

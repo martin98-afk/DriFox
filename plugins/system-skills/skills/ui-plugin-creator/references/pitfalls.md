@@ -376,22 +376,9 @@ key = data["LLM"]["SavedProviders"]["xxx"]["API_KEY"]   # enc:v2:… 或 ""
 - 老主程序上若弹窗内容不刷新，检查宿主版本是否走激活路径
   （`PluginWindow._build_content` 调 `show_card()`）。
 
-## 20. FramelessWindow 自建窗口：内容把标题栏盖住 → 拖不动、点不到按钮
-**症状**：基于 `qframelesswindow.FramelessWindow` 自建窗口时，内容页铺满整个窗口，
-标题栏被压在下面——窗口拖不动、最小化/关闭点不到。
-**原因**：`FramelessWindow` 的 `titleBar` 是**浮动子控件**（不进布局，靠
-`resizeEvent` 定位在顶部 `(0, 0, w, titleBar.height())`）；内容页后创建 z-order 更高，
-且根布局 margins=0 时内容从 y=0 起铺。
-**修法**：
-```python
-lay = QVBoxLayout(self)
-lay.setContentsMargins(0, self.titleBar.height(), 0, 0)  # 顶部留出标题栏高度
-lay.addWidget(content)
-self.titleBar.raise_()   # content 晚于 titleBar 创建，必须再置顶一次
-```
-（参考实现：`plugins/` 下任一用 `register_window` 的插件；TabManagerWindow 同款在
-`main_layout.setContentsMargins(0, self.titleBar.height(), 0, 0)`。）
----
+## 20. 独立窗口拖动和标题栏
+
+由 `register_window` 接管窗口外壳与标题栏。内容页只构造自身 QWidget、设置布局和响应主题切换。迁移自建窗口时移除旧的无边框窗口依赖、手工标题栏及拖动事件过滤器，核对原有最小尺寸、快捷键与关闭动作。
 
 ## 21. CSS 模板用双花括号 + `.replace()` 填充 → 整份样式表静默失效
 
@@ -594,14 +581,14 @@ _found: Optional[Path] = None
 def _host_data_dir() -> Optional[Path]:
     """宿主数据目录：可选增强，拿不到就用约定路径继续
 
-    ⚠️ 宿主内部模块（app/ 下），仅作增强，绝不能是硬依赖 ——
+    仅通过 SDK 获取目录。
     宿主重构 / 插件跑在裸解释器里都必须能降级。见 §27。
     """
     env_dir = os.environ.get("DRIFOX_DATA_DIR")
     if env_dir:
         return Path(env_dir)
     try:
-        from app.utils.utils import get_app_data_dir   # 宿主内部实现
+        from app.plugins.sdk import get_app_data_dir
 
         return Path(get_app_data_dir())
     except Exception:
@@ -651,39 +638,9 @@ def _find_db() -> Optional[Path]:
 
 ---
 
-## 27. 自包含优先：宿主内部模块只能作「可选增强」
+## 27. 公开接口与独立测试
 
-**症状**：插件在某宿主版本上突然整块失效（`ImportError` 传播到 UI 加载），
-或某个功能静默降级没人发现。
-
-**原因**：插件把宿主**内部实现**（`app/` 下任何模块）当成硬依赖 ——
-它没有稳定性承诺，宿主重构即失效；插件也可能被单独 import 测试（无宿主）。
-
-**修法**：约定路径/纯 stdlib 自取为主，宿主 import 一律 try/except 降级。
-
-```python
-# ❌ 硬依赖：宿主重构或裸解释器环境直接炸
-from app.utils.utils import get_app_data_dir
-db = Path(get_app_data_dir()) / "sessions.db"
-
-# ✅ 自包含为主 + 宿主为可选增强
-def _host_data_dir():
-    try:
-        from app.utils.utils import get_app_data_dir   # 仅增强
-        return Path(get_app_data_dir())
-    except Exception:
-        return None
-# 拿不到就用自己的约定路径继续（见 §26）
-```
-
-**判据**：把插件的 `ui/` 目录单独拷出来、删掉所有 `app.*` import，
-它应该仍能跑出正确结果（只是可能用默认路径/默认色）。
-
-**例外**：经 `UIPluginRegistry` 注册表拿到的**正式扩展点**
-（`registry.get_instance()`、`ctx["is_dark"]`、`design_tokens.scale_font_size`）
-可以用——那是宿主承诺的契约；但仍建议 try/except + 缺省值，别让异常冒到渲染层。
-
----
+通过 SDK 导入 `get_app_data_dir` 和设计令牌。读宿主会话优先用 `session.history` 等能力，不绕过授权读取内部存储。裸解释器测试可注入假数据目录与能力替身，禁止用内部模块、未声明依赖或硬编码用户路径作为回退。
 
 ## 28. 无头截图是唯一能查出 CSS 失效的手段
 
@@ -1012,9 +969,9 @@ return provider, model
 
 ## 40. 工作台页内容贴边 → 吃掉外框 1px 描边
 
-**症状**：插件页在工作台里打开后，页面左右下三边看不出外框描边，内容和相邻的工作树 / 历史页比少一圈线，像是「顶到边框外面」。内嵌 `QWebEngineView` 的页最明显（左右两条竖线整段消失），纯 Qt 控件页在浅色底上仅表现为边缘少 1px 灰线，不易察觉。
+**症状**：插件页在工作台里打开后，页面左右下三边看不出外框描边，内容和相邻的工作树 / 历史页比少一圈线，像是「顶到边框外面」。内嵌 `WebView` 的页最明显（左右两条竖线整段消失），纯 Qt 控件页在浅色底上仅表现为边缘少 1px 灰线，不易察觉。
 
-**原因**：工作台外框 `_WorkbenchFrame(_ThemedPanel)` 用 `paintEvent` 自绘圆角底 + **1px 边框**（`app/widgets/tab_manager_window.py` 的 `_ThemedPanel.paintEvent`，`QRectF(bounds).adjusted(0.5, 0.5, -0.5, -0.5)`），而外框布局是 `setContentsMargins(0, 0, 0, 0)`（用户要求内容无缝填充）。描边因此落在窗格最外那一列像素上；父 `paintEvent` 先执行、子控件后绘制，页面根布局留 0 边距就会把描边盖掉。`QWebEngineView` 走原生 / 独立合成层，不是「可能盖」，是必然盖。
+**原因**：工作台外框 `_WorkbenchFrame(_ThemedPanel)` 用 `paintEvent` 自绘圆角底 + **1px 边框**（`app/widgets/tab_manager_window.py` 的 `_ThemedPanel.paintEvent`，`QRectF(bounds).adjusted(0.5, 0.5, -0.5, -0.5)`），而外框布局是 `setContentsMargins(0, 0, 0, 0)`（用户要求内容无缝填充）。描边因此落在窗格最外那一列像素上；父 `paintEvent` 先执行、子控件后绘制，页面根布局留 0 边距就会把描边盖掉。`WebView` 走原生 / 独立合成层，不是「可能盖」，是必然盖。
 
 **修法**：工作台页（含 `register_floating_card(container="right")` 被挂成工作台动态 tab 的卡片）根布局留 **左右下各 1px**，上边不用留（页签条在 stack 之外，macOS 另有 header spacer）。宿主内置终端页就是这个写法。
 
@@ -1037,7 +994,7 @@ class MyPage(QWidget):
 **症状**：后台采集完成后 tab 不刷新；偶发崩溃或 `QObject: wrapped C/C++ object has been deleted`；首次进入显示「加载中」后永远不更新；或数据到了却闪一下又回到占位。
 
 **原因**（四个独立缺陷，常叠加）：
-1. **worker 线程直接 `UIEventBus.publish`**：publish 是**同步直调**，订阅回调就在 worker 线程执行。`MessageCard._on_refresh` 会碰 QWidget / QWebEngineView，轻则刷新丢失，重则崩溃。
+1. **worker 线程直接 `UIEventBus.publish`**：publish 是**同步直调**，订阅回调就在 worker 线程执行。`MessageCard._on_refresh` 会碰 QWidget / WebView，轻则刷新丢失，重则崩溃。
 2. **`_Bridge(QObject)` 归属错**：在 worker 线程构造，或连接用默认 `AutoConnection` 但接收者线程无事件循环 → slot 不在 GUI 线程。必须显式 `Qt.QueuedConnection`，且 bridge 在主线程（render_func 内）首次构造。
 3. **极速回填被旧 body 覆盖**：采集在 `render_func` 返回前完成，当场 publish → 新 body 写进 `_pending_welcome_md`，随后 `set_welcome_content` 外层又用旧 body 覆盖。占位 DOM 还没挂载，事件也可能被 `mode_key != _welcome_mode` 丢弃。
 4. **自激循环双刷**：`render_func` 每次都 `start_fetch`，缓存命中又投递 → `render_func → start_fetch → deliver → render_func`，同一 tab 反复重渲。

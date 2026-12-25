@@ -57,7 +57,7 @@ def _profile_frame(t):
     painter.setRenderHint(QPainter.Antialiasing)
     painter.translate(143, 137.5)
     painter.scale(2, 2)
-    fox._fox(painter, *fox._pose(t))
+    fox._fox(painter, fox._pose(t))
     painter.end()
     return image
 
@@ -105,6 +105,45 @@ def test_return_jumps_and_folds_back_into_the_logo():
         assert _frame(round(t * 1000)) != _frame(0)
 
 
+def test_landings_anchor_the_belly_while_the_body_settles():
+    # 直接检查绘制出来的狐狸，排除半透明的阴影、远景光点和气泡。
+    def silhouette(ms):
+        frame = _frame(ms)
+        center = round(frame.width() / 2 + fox._position(ms / 1000)[0])
+        rows = [
+            y
+            for y in range(frame.height())
+            if any(
+                color.alpha() > 200 and color.red() > 220 and color.green() < 165
+                for x in range(center - 75, center + 26, 4)
+                for color in (frame.pixelColor(x, y),)
+            )
+        ]
+        return min(rows), max(rows)
+
+    for start, end in ((790, 890), (1210, 1300), (1650, 1900), (3940, 4025), (4390, 4490), (5005, 5210)):
+        times = range(start, end + 1, 10)
+        contacts = [fox._position(ms / 1000) for ms in times]
+        assert all(pos[:3] == contacts[0][:3] and pos[3] == 0 for pos in contacts)
+        top, bottom = zip(*(silhouette(ms) for ms in times))
+        assert max(bottom) - min(bottom) <= 1, start
+        assert max(top) - min(top) >= 4, start
+
+
+def test_landing_follow_through_and_return_pose():
+    # 近景落地：先压肩，再甩耳，最后尾尖回弹。
+    times = range(1650, 1890, 5)
+    poses = {ms: fox._pose(ms / 1000) for ms in times}
+    shoulder = min(times, key=lambda ms: poses[ms].lift)
+    ear = max(times, key=lambda ms: poses[ms].flick)
+    tail = min(times, key=lambda ms: poses[ms].wave)
+    assert shoulder + 30 <= ear and ear + 30 <= tail
+    # 去程探头，回程收颈卷尾，最后一跃再探头。
+    approach, retreat, last = (fox._pose(t) for t in (1.42, 3.77, 4.68))
+    assert min(approach.lean, last.lean) > 15 and retreat.lean < -10
+    assert approach.curl == last.curl == 0 and retreat.curl > 0.9
+
+
 def test_camera_and_turn_have_bounded_frame_steps():
     times = [i / 60 for i in range(round(fox.DURATION_MS * 0.06) + 1)]
     poses = [fox._pose(t) for t in times]
@@ -116,7 +155,7 @@ def test_camera_and_turn_have_bounded_frame_steps():
 
 def test_logo_blend_stays_opaque_and_neck_is_continuous():
     # 直接把两层半透明图叠在一起会使不透明的区域在中间帧闪暗。
-    for ms in (160, 250, 340, 5080, 5175, 5270):
+    for ms in (160, 202, 245, 5205, 5262, 5320):
         assert _frame(ms).pixelColor(240, 210).alpha() >= 250
     # 靠近后抬头的第一帧不应出现轮廓跳变。
     before, after = _frame(1869), _frame(1871)
@@ -136,7 +175,7 @@ def test_belly_and_curled_tail_form_a_single_silhouette():
         painter = QPainter(image)
         painter.setRenderHint(QPainter.Antialiasing)
         painter.translate(160, 160)
-        fox._fox(painter, *fox._pose(ms / 1000))
+        fox._fox(painter, fox._pose(ms / 1000))
         painter.end()
         for y in (26, 32, 38):
             row = [x for x in range(-130, 131) if image.pixelColor(x + 160, y + 160).alpha() > 180]

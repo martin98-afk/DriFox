@@ -184,7 +184,7 @@ registerPage('capabilities', function (row) {
     }
     function readHistory(host,request){
         const view=request.view||'results';
-        const stage=request.stage||'已验证';
+        const stage=request.stage??'';
         const methods=request.methods??(view==='results');
         const label={results:'学习成果',process:'学习过程',records:'执行记录'};
         const lesson=view==='results'?undefined:request.lesson;
@@ -211,8 +211,9 @@ registerPage('capabilities', function (row) {
                     methods?'tasks':'tools',type=>readHistory(host,{view,methods:type==='tasks',page:1})));
                 const counts=result.counts||{};
                 const options=['已验证','待验证','待修正'].map(s=>[s,s+' '+(counts[s]||0),s]);
+                options.unshift(['','全部','查看所有状态']);
                 meta.append(segments('近 30 天的验收状态',options,stage,
-                    s=>readHistory(host,{view,stage:s,page:1})),el('span','ca-note','近 30 天'));
+                    s=>readHistory(host,{view,stage:s,methods,page:1})),el('span','ca-note','近 30 天'));
             }else{
                 meta.append(el('span','ca-note ca-grow','本机近 30 天 · '+result.total+' '+units[view]));
             }
@@ -221,14 +222,14 @@ registerPage('capabilities', function (row) {
             if(!result.rows.length){
                 const empty={records:'暂无执行记录。',process:'暂无参与学习的操作。辅助调用可在执行记录中查看。'};
                 const message=stage==='已验证'?'暂无通过整体验收的经验。工具调用成功后，还需要核对任务结果和最终交付。':'暂无'+stage+'的经验。';
-                const taskEmpty=methods&&stage==='已验证'?'暂无已验证的方法。完成一次修正并复测原用例后，可在这里查看做法和证据。':message;
+                const taskEmpty=methods&&!stage?'还没有可归纳的步骤。搜索后读取命中文件、修改后回读或修复后复测都能积累方法。':message;
                 host.append(el('div','ca-note',empty[view]||taskEmpty));
                 return;
             }
             if(view==='results'){
                 for(const item of result.rows){
                     const card=el('div','ca-lesson'),line=el('div','ca-line');
-                    const badge=el('span','ca-status-inline',item.stage);
+                    const badge=el('span','ca-status-inline',item.operation?'步骤已核验 · 目标待验证':item.stage);
                     badge.dataset.tone=item.stage==='已验证'?'ok':item.stage==='待修正'?'warn':'';
                     line.append(el('strong','ca-grow',item.title),badge);
                     const route=el('div','ca-route',item.tools.join(' → '));

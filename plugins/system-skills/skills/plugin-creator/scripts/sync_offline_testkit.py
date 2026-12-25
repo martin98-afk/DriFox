@@ -41,16 +41,28 @@ def main():
         parts.extend(["", "    " + ast.get_source_segment(ui, methods[name])])
     sources["panel_registry.py"] = "\n".join(parts) + "\n"
     import sys
+
     sys.path.insert(0, str(root))
+    from app.plugins import sdk
     from tools.eol_guard import write_text_keep_eol
 
+    provisional = sorted(name for name in sdk.__all__ if sdk.sdk_stability(name) == "provisional")
+    sdk_doc = skill / "references/sdk-provisional.md"
+    sdk_source = (
+        "# 临时 SDK 符号\n\n"
+        "由 `scripts/sync_offline_testkit.py` 从宿主导出。通过 `app.plugins.sdk` 按需导入，"
+        "签名可能变化，先在目标版本验证。原生 UI 见 `ui-plugin-creator/references/native-controls.md`。"
+        "持有宿主状态或执行动作仍需对应的声明能力。\n\n" + "".join(f"- `{name}`\n" for name in provisional)
+    )
+
     stale = []
-    for name, source in sources.items():
-        target = kit / name
+    outputs = {kit / name: source for name, source in sources.items()}
+    outputs[sdk_doc] = sdk_source
+    for target, source in outputs.items():
         if target.exists() and target.read_text(encoding="utf-8") == source:
             continue
         if check:
-            stale.append(name)
+            stale.append(str(target.relative_to(skill)))
         else:
             target.parent.mkdir(parents=True, exist_ok=True)
             write_text_keep_eol(target, source)

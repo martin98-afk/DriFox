@@ -1,12 +1,12 @@
 ---
-description: 插件可用面权威清单——装机环境下能 import 什么、106 个稳定 SDK 符号、101 个能力 ID、何时不能用主程序内部路径
+description: 插件可用面权威清单——装机环境下能 import 什么、稳定 SDK 符号、能力 ID、何时不能用主程序内部路径
 ---
 
 # 插件可用面（装机环境下唯一可信的边界）
 
 **这一篇回答一个问题：用户装的是编译后的软件，插件代码能依赖什么？**
 
-答案很硬：**只能依赖下面列出的四类面**。其余路径在装机环境里根本不存在。
+答案很硬：**优先依赖下列公开接口**。其余路径在装机环境里根本不存在。
 
 仅在测试进程使用随技能分发的能力目录、注册表和能力池源码。如何为公开能力传入替身、校验声明与调用形态，见 [脱离宿主测试](testing.md#脱离宿主)。
 
@@ -30,28 +30,15 @@ DriFox/
 
 ---
 
-## 一、合法 import 面（6 个前缀）
+## 一、插件边界
 
-来源：宿主 `plugin_import_guard` 的 `ALLOWED_PREFIXES`，与 `app.plugins.sdk` 的 docstring 一致。这 6 个前缀就是插件全部合法 import 面：
+新插件优先导入 `app.plugins.sdk` 和 `app.plugins.contracts`。组件注册使用宿主传入的 registry，宿主的运行状态与动作使用声明的能力。配置走 `plugin.config.read` 和 `plugin.config.write`。源码仓库的 `tools/plugin_import_guard.py` 负责检查模块边界，通过静态检查也不意味着可以绕过能力池。
 
-| 前缀 | 里面有什么 |
-|---|---|
-| `app.plugins.sdk` | **106 个稳定符号**，见下节。这是主力面 |
-| `app.plugins.contracts` | 全部 Protocol / dataclass 契约（23 个文件） |
-| `app.plugins.registries` | 注册表单例（`get_instance()`） |
-| `app.plugins.capabilities` | 能力目录 `CATALOG`、建池、`caps_for` |
-| `app.plugins.managers.plugin_manager` | 插件清单查询（marketplace / installer 类需要） |
-| `app.plugins.managers.plugin_config_store` | 自己的配置存储 |
-| `app.plugins.deps_loader` | 依赖安装器 |
-| `app.core.sync.config_sync` | 云同步注册型扩展点 |
-
-除此之外的 `app.*` 一律非法。`plugin_import_guard.py` 会扫出来。
-
-**注意 `system` 插件例外**：`plugins/system-*` 是主程序内部契约的插件化实现，它们 deep import 主程序是设计如此，不计入违规。你写的是用户插件，没有这个豁免。
+系统插件可能依赖内部实现，不能把这些导入照搬给用户插件。不要修改插件类型来绕过检查。控件见 [临时 SDK 清单](sdk-provisional.md)。
 
 ---
 
-## 二、106 个稳定 SDK 符号（`app.plugins.sdk`）
+## 二、稳定 SDK 符号（`app.plugins.sdk`）
 
 这是**唯一保证跨版本不破的面**。sdk 的 docstring 写得很明确：
 
@@ -113,7 +100,7 @@ DriFox/
 
 ### 主题 / 事件总线 / 主窗口
 
-`theme_manager` `alive_window_instances` `UIEventBus` `EV_WELCOME_TAB_REFRESHED` `EV_PROJECT_CHANGED` `EV_THEME_CHANGED` `TabManagerWindow`
+`theme_manager` `alive_window_instances` `UIEventBus` `EV_WELCOME_TAB_REFRESHED` `EV_PLUGIN_ENTRIES_CHANGED` `EV_PROJECT_CHANGED` `EV_THEME_CHANGED` `TabManagerWindow`
 
 `theme_manager` 是单例，常用方法：`is_light_theme()` / `get_current_theme_id()` / `register_refresh_target()` / `unregister_refresh_target()`。订阅主题变化、取 Dialog 父窗口、遍历存活窗口都走这里。`UIEventBus.publish` 是**同步直调**（订阅回调在调用线程执行），只能在 GUI 线程调用；worker 线程先经 queued signal 回主线程。
 
@@ -151,7 +138,7 @@ print(sdk_stability("ToolResult"))   # 'stable'
 
 ---
 
-## 三、101 个能力 ID（`ctx["capabilities"]` / `caps_for`）
+## 三、能力 ID（`ctx["capabilities"]` / `caps_for`）
 
 需要宿主运行时状态、有副作用的动作，全走能力池。清单见 `references/manifest.md` 的「能力目录全集」。
 
@@ -165,7 +152,7 @@ print(sdk_stability("ToolResult"))   # 'stable'
 ```python
 from app.plugins.sdk import caps_for
 
-notify = caps_for("ui.notify")
+notify = caps_for("ui.notify", plugin="my-plugin", surface="ui")
 if notify:
     notify("插件已加载")
 ```
@@ -212,14 +199,9 @@ python tools/plugin_import_guard.py --strict
 
 遇到「我需要 X」时，按这个顺序找：
 
-1. **SDK 有吗**？`from app.plugins.sdk import X` —— 106 个符号，优先
-2. **能力池有吗**？对照 `manifest.md` 的 101 个能力 ID
-3. **契约里有吗**？`app.plugins.contracts` 的 Protocol/dataclass
-4. **注册表能拿吗**？`app.plugins.registries` 的单例
-5. **`ctx["services"]` 有吗**？19 个服务
-6. **都没有** → 这个能力不存在或不开放。**报告用户，不要造 workaround**
-
-第 6 条是硬停止。deep import `app.core.xxx` 写出来的插件，用户升级主程序后大概率静默碎掉，而且碎在运行时某个不常走的分支。
+1. 纯函数和类型查 [稳定 SDK](sdk-api.md) 与 [临时 SDK](sdk-provisional.md)，组件签名查对应公开契约。
+2. 宿主操作查 `manifest.md` 的能力目录，核对调用面、权限与值类型。
+3. 未收录时核实目标版本。无法确认就报告缺少的接口，不通过私有模块、全局单例或自行建池绕行。
 
 ---
 

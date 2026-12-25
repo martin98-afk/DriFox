@@ -117,7 +117,7 @@ def _fetch_data(self) -> dict:
         "error": None,
     }
 
-# 3. 如果插件不在 _vendor/，需要把 requests 加进去（见 templates-plugins.md）
+# 3. 优先用 net.http，必须使用业务依赖时在清单中声明（见 templates-plugins.md）
 ```
 
 ### 2.5 改容器（bottom → top / full）

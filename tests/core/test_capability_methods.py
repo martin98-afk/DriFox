@@ -294,3 +294,240 @@ def test_followup_matches_second_file_by_path_and_keeps_separate_proofs(direct):
     (card,) = page()["rows"]
     assert card["tools"] == ["write", "write"] and card["attempts"] == 1
     assert "first.txt" not in str(card)
+
+
+def test_statistical_learning_respects_both_requested_field_and_source(direct):
+    from app.core.services import capability_learning as learning
+
+    direct.add("primary", "查询项目快照", lambda: sdk.ToolResult(True, content='{"version":"v3"}'))
+    direct.add("secondary", "查询项目快照", lambda: sdk.ToolResult(True, content='{"status":"ready"}'))
+    direct.start("查询项目快照并返回 JSON 字段 version 的原值")
+    direct.invoke("secondary")
+    direct.invoke("primary")
+    assert direct.deliver("v3")["complete"]
+
+    scope = direct.events._direct_run.scope
+    revisions = {tuple(e["key"]): e["revision"] for _, e in learning._history(scope)}
+
+    def feedback(query):
+        return learning._recommend(scope, [learning._vector(query, scope)], revisions.get)
+
+    same = feedback("请帮我查询项目快照并返回 JSON 字段 version")
+    assert same.weights[0]["tool", "primary"] > 0
+    assert same.weights[0]["tool", "secondary"] < 0
+    for different in (
+        "查询项目快照并返回 JSON 字段 status 的原值",
+        "查询历史项目快照并返回 JSON 字段 version 的原值",
+        "查询项目快照并返回 JSON 字段 version 的上月值",
+    ):
+        changed = feedback(different)
+        assert not changed.weights[0] and not changed.reflection
+        direct.start(different)
+        assert not direct.notes
+    assert "项目快照并返回".encode() not in direct.path.read_bytes()
+
+
+def recall(direct, **args):
+    result = direct.call("tool_search", mode="experience", **args)
+    assert result.success, result.error
+    return result.content
+
+
+def test_on_demand_recall_is_small_revocable_and_is_not_itself_reuse(direct, monkeypatch):
+    from app.core.services import capability_learning as learning
+
+    card = learn_switch(direct)
+    monkeypatch.setattr(learning, "_prior_advice", lambda *_: "")
+    direct.start("返回 JSON 字段 total 的原值")
+    before = direct.path.read_bytes()
+    result = recall(direct, queries=["total"], checks=[""], tool_names=[], schema_path="")
+    assert "已验证" in result and "correct" not in result and len(result) <= 240
+    token = result.split()[0]
+    detail = recall(direct, experience_id=token)
+    assert "correct" in detail and "89374" not in detail and len(detail) <= 400
+    assert before == direct.path.read_bytes() and page()["rows"][0]["reused"] == 0
+    direct.invoke("correct")
+    assert direct.deliver("89374")["method"]["reused"]
+    direct.start("返回 JSON 字段 total 的原值")
+    token = recall(direct, queries=["total"]).split()[0]
+    page(lesson=card["id"], mode="pause")
+    assert "correct" not in recall(direct, experience_id=token)
+    page(lesson=card["id"], mode="auto")
+    direct.denied.add("correct")
+    assert "correct" not in recall(direct, experience_id=token)
+    direct.denied.clear()
+    direct.start("返回 JSON 字段 price 的原值")
+    assert "correct" not in recall(direct, experience_id=token)
+    direct.start("返回 JSON 字段 total 的原值")
+    assert "correct" in recall(direct, experience_id=token)
+    direct.reg.get("correct").description = "新版"
+    assert "correct" not in recall(direct, experience_id=token)
+
+
+def test_grep_read_only_links_actual_hit_and_reuses_after_detail(direct, tmp_path):
+    (tmp_path / "main.py").write_bytes(b"def do_work(): pass\n")
+    (tmp_path / "other.py").write_bytes(b"# other\n")
+    for path in ("other.py", "main.py", "main.py"):
+        direct.start("定位任务执行代码")
+        if page()["total"]:
+            assert "mode=experience" in str(direct.notes)
+            token = recall(direct, queries=["定位任务执行代码"]).split()[0]
+            detail = direct.call("tool_search", experience_id=token).content
+            assert "grep → read" in detail and "同一文件" in detail
+        assert direct.invoke("grep", pattern="do_work", path=".").success
+        assert direct.invoke("read", path=path).success
+        sample = direct.deliver()
+        if path == "other.py":
+            assert "method" not in sample and not page()["rows"]
+        else:
+            assert sample["method"]["action"] == "locate" and not sample.get("complete")
+    (card,) = page()["rows"]
+    assert card["reused"] == 1 and card["verified"] == 0
+    assert b"main.py" not in direct.path.read_bytes() and b"do_work" not in direct.path.read_bytes()
+
+
+@SHELL
+def test_same_file_patch_followed_by_green_only_is_a_limited_method(direct, tmp_path):
+    prepare(tmp_path)
+    direct.start(TASK)
+    sample = correct(direct)
+    assert sample["method"]["action"] == "tested" and not sample["method"]["proof"]
+    (card,) = page()["rows"]
+    assert "缺少" in card["effect"] and not card["verified"]
+    direct.start(TASK)
+    assert "已验证方法" not in str(direct.notes)
+    text = recall(direct, queries=["修复滚动异常"])
+    assert "待验证" in text
+    assert "测试通过" in recall(direct, experience_id=text.split()[0])
+
+
+def test_legacy_readback_only_projects_a_candidate_in_the_same_trace(direct, tmp_path):
+    import sqlite3
+    from contextlib import closing
+
+    (tmp_path / "main.py").write_bytes(b"# original\n")
+    direct.start("修改文件")
+    direct.invoke("read", path="main.py")
+    direct.invoke("write", path="main.py", content="# changed", description="写入")
+    assert not page()["rows"]
+    with closing(sqlite3.connect(direct.path)) as db, db:
+        for i, raw in db.execute("SELECT id,sample FROM observations").fetchall():
+            row = json.loads(raw)
+            for key in ("root", "unit", "artifact", "link", "evidence_version"):
+                row.pop(key, None)
+            db.execute("UPDATE observations SET sample=? WHERE id=?", (json.dumps(row).encode(), i))
+    before = direct.path.read_bytes()
+    (card,) = page()["rows"]
+    assert card["stage"] == "待验证" and "旧记录" in card["effect"]
+    direct.start("修改文件")
+    assert not direct.notes
+    result = recall(direct, queries=["修改文件"])
+    assert "待验证" in result
+    token = result.split()[0]
+    assert "旧记录" in recall(direct, experience_id=token)
+    assert before == direct.path.read_bytes()
+    trace = page("process", lesson=card["id"])["rows"][0]["trace"]
+    page("records", trace=trace, exclude=True)
+    assert not page()["rows"] and "旧记录" not in recall(direct, experience_id=token)
+    page("records", trace=trace, exclude=False)
+    assert page()["rows"][0]["id"] == card["id"]
+
+
+def test_parallel_probes_do_not_discard_independent_later_read_and_edit(direct, tmp_path):
+    import sqlite3
+    from contextlib import closing
+
+    (tmp_path / "app.txt").write_bytes(b"one")
+    direct.start("修改文件")
+    direct.invoke("read", path="app.txt")
+    with closing(sqlite3.connect(direct.path)) as db, db:
+        row = dict(direct.latest_sample(), parallel=True)
+        db.execute("UPDATE observations SET sample=?", (json.dumps(row).encode(),))
+    direct.invoke("read", path="app.txt")
+    direct.invoke("edit", path="app.txt", oldString="one", newString="two", description="替换")
+    assert direct.deliver()["method"]["action"] == "patch"
+    assert not page(stage="已验证")["total"]
+
+
+def test_long_investigation_keeps_new_target_read_and_late_patch(direct, tmp_path):
+    for name in ("setup", "target"):
+        (tmp_path / name).write_bytes(b"old")
+    direct.start("修改文件")
+    for _ in range(24):
+        direct.invoke("read", path="setup")
+    direct.invoke("read", path="target")
+    direct.invoke("edit", path="target", oldString="old", newString="new", description="修改")
+    direct.invoke("read", path="setup")
+    sample = direct.deliver()
+    assert sample["method"]["action"] == "patch"
+    assert page("records")["total"] == 18
+
+
+@pytest.mark.parametrize("restriction", ["role", "disabled", "denied", "child", "restricted"])
+def test_reference_must_not_cross_current_access_boundaries(direct, restriction):
+    learn_switch(direct)
+    direct.start("返回 JSON 字段 total 的原值")
+    token = recall(direct, queries=["total"]).split()[0]
+    assert "correct" in recall(direct, experience_id=token)
+    if restriction == "role":
+        direct.ex._current_agent_name = lambda *_: "someone_else"
+    elif restriction == "disabled":
+        direct.setting.value = False
+    elif restriction == "denied":
+        direct.denied.add("manage_capabilities")
+    elif restriction == "child":
+        direct.events.child = True
+    else:
+        direct.events.allowed_tools = {"tool_search"}
+    assert "correct" not in recall(direct, experience_id=token)
+
+
+def test_lookup_does_not_replace_active_discovery_and_has_a_turn_budget(direct):
+    learn_switch(direct)
+    direct.start("返回 JSON 字段 total 的原值")
+    direct.search("取总数")
+    discovery = direct.events._capability_discovery
+    token = recall(direct, queries=["total"]).split()[0]
+    replies = [recall(direct, experience_id=token) for _ in range(18)]
+    assert "上限" in replies[-1] and "correct" in replies[0]
+    assert direct.events._capability_discovery is discovery
+    direct.start("返回 JSON 字段 total 的原值")
+    assert "correct" in recall(direct, experience_id=token)
+
+
+def test_compact_hint_opens_one_detail_and_new_failure_revokes_it(direct, monkeypatch):
+    import re
+    from app.core.services import capability_methods as methods
+
+    learn_switch(direct)
+    advise = methods.advise
+    monkeypatch.setattr(methods, "advise", lambda *args: advise(*args, compact=True))
+    direct.start("返回 JSON 字段 total 的原值")
+    note = direct.notes[0]["content"]
+    assert "correct" not in note
+    token = re.search(r'experience_id="([0-9a-f]{16})"', note)[1]
+    assert "correct" in recall(direct, experience_id=token)
+    direct.invoke("correct")
+    direct.deliver("错了")
+    direct.start("返回 JSON 字段 total 的原值")
+    assert "correct" not in recall(direct, experience_id=token)
+    token = recall(direct, queries=["total"]).split()[0]
+    result = recall(direct, experience_id=token)
+    assert "暂停沿用" in result and "correct" not in result
+
+
+def test_lookup_also_supports_tool_only_history_without_claiming_login(direct):
+    direct.add("ssh_list_connections", "列出 SSH 连接")
+    direct.start("查看已保存的 SSH 连接")
+    direct.invoke("ssh_list_connections")
+    direct.deliver()
+    assert not page()["rows"]
+    direct.start("查看已保存的 SSH 连接")
+    summary = recall(direct, queries=["查看已保存的 SSH 连接"])
+    assert "工具 ·" in summary and "待验证" in summary
+    token = summary.split()[0]
+    detail = recall(direct, experience_id=token)
+    assert "ssh_list_connections" in detail and "无法证明已经登录" in detail
+    card = records('{"view":"results"}')["rows"][0]
+    records(json.dumps({"view": "results", "lesson": card["id"], "mode": "pause"}))
+    assert "ssh_list_connections" not in recall(direct, experience_id=token)

@@ -89,7 +89,7 @@ def register_ui(registry):
 |---|---|
 | `UIModule` | 就本文这个。它要求改宿主属性名，等于和主程序内部实现强耦合，主程序一重构就断 |
 | `EngineHost` | 对话引擎可用的宿主服务面，`ctx["services"]` 的全部 19 键。**这是你要用的，不是要绕的**，见下节 |
-| `ConversationStackFactory` | 文件头自己写着「本版：声明 + 签名漂移守卫」，**没有注册表和激活机制**，插件现在只能 deep import 绕过 |
+| `ConversationStackFactory` | 文件头自己写着「本版：声明 + 签名漂移守卫」，**没有注册表和激活机制**，插件不可通过内部导入绕过 |
 
 #### EngineHost 的 19 个服务（`ctx["services"]`）
 
@@ -121,7 +121,7 @@ def my_card_context(ctx):
     provider_cfg = ctx["services"]["get_provider_config"]("my-provider")
 ```
 
-**注意分工**：这 19 个是「服务函数」，与 ability 池（`ctx["capabilities"]` 的 101 个能力）是两套东西。能力池按 manifest 声明裁剪、可审计；services 恒注入、不裁剪。**优先用 capabilities**，能力不够时才用 services，因为这层更贴近内部实现。
+**注意分工**：这 19 个是「服务函数」，与 ability 池（`ctx["capabilities"]` 的声明能力）是两套东西。能力池按 manifest 声明裁剪、可审计；services 恒注入、不裁剪。**优先用 capabilities**，禁止用 services 绕过声明或权限。
 
 **统一原则**：这三层要动主程序内部结构，主程序重构时没有兼容承诺。文档不展开它们，是因为照着写出来的插件在主程序升级后大概率碎掉，而且碎得静默。
 

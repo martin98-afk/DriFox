@@ -165,10 +165,7 @@ _split_<platform> / _format_<platform>_text / _is_group_chat
 
 ### 写新插件时
 
-1. **先查 SDK**：`from app.plugins.sdk import X`，77 个稳定符号里有没有
-2. **再查能力池**：101 个 ID，看 `manifest.md`
-3. **要越界时问自己**：这个 import 在装机环境里能跑吗？（`app.core.*` / `app.utils.*` / `app.tools.*` / `app.widgets.*` 都不行）
-4. **确实没有替代**（如网关基类），记下依赖，在 manifest 里把 `min_host_version` 和 `drifox.max_version` 钉死
+以上统计仅反映当时的生态。当前接口以 `sdk-api.md`、`sdk-provisional.md` 和 `manifest.md` 为准。网关基类已由 SDK 提供。禁止照搬内部导入。
 
 ### 改现有插件时
 

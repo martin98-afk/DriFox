@@ -61,6 +61,7 @@ python tools/validate_plugins.py
 | `config_schema` | object | 无 | E1 配置契约，见下节 |
 | `api_version` | int | `1` | 插件 API 契约版本。`>= 2` 时 `capabilities` 缺失按空清单处理（从严） |
 | `capabilities` | string[] | 无 | 能力池声明，见下节 |
+| `ptc_parallel` | bool | 未声明 | 宿主识别此清单字段，但当前加载器未自动继承。仅对可并行的安全工具显式传 `metadata={"ptc_parallel": True}`，以实际注册结果为准。 |
 | `module_prefixes` | string[] | 无（默认用目录名） | 热重载/卸载时要摘除的模块前缀。插件自己往 `sys.modules` 塞过与目录名不同名的一级包时才需声明 |
 
 ### `components` 子字段
@@ -88,11 +89,12 @@ python tools/validate_plugins.py
   "transports": true,
   "stream_sinks": true,
   "context_tiers": true,
-  "budget_resolvers": true
+  "budget_resolvers": true,
+  "startup_animation": true
 }
 ```
 
-全部 22 个 flag。每个 `true` 的 flag 必须有对应目录/文件（否则 `validate_plugins.py` 报错）。
+宿主按目录和入口文件实际探测组件，覆盖清单中的 `components`。每个 `true` 的 flag 必须有对应目录/文件（否则 `validate_plugins.py` 报错）。
 
 `context_tiers` 与 `budget_resolvers` 对应的目录是 `context_tiers/` 和 `budget_resolvers/`，由 `ContextPolicyRegistry` 消费（`register_tier` / `register_budget_resolver`），不走 `ui/`。
 
@@ -234,7 +236,7 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 ### 能力目录全集
 
 唯一真相是能力目录 `CATALOG`（`from app.plugins.capabilities.catalog import CATALOG` 可读）。快照
-（2026-12-05 对齐 101 条；新增能力以主程序为准）：
+随技能分发，新增能力以目标版本公开目录为准。会话操作见 [会话生命周期](session-lifecycle.md)。
 
 > **能替代直连的三条优先用**：读自己的配置走 `plugin.config.read`（别 import
 > `PluginConfigStore`）、要一段模型输出走 `model.complete`（别自建 openai
@@ -253,7 +255,9 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | `session.list` | 窗口内存会话列表（`host.session_manager.sessions`） | ui |
 | `session.history` / `session.history.write` | **持久化**历史会话只读面 / 改写（置顶·移动·归档·恢复·删除·导入） | ui |
 | `session.manage` / `session.invalidate` | 切换·新建当前会话 / 失效 system_prompt 缓存 | ui |
-| `session.interrupt` / `session.new` / `session.send` | 停流 / 新建会话 / 发消息驱动一轮对话（均入队语义；send 支持 mode=queue/skip/hook、ephemeral、`window_id` 定向） | ui, tool |
+| `session.interrupt` / `session.new` / `session.send` | 停流 / 新建会话 / 发消息驱动一轮对话（均入队语义；send 支持 mode=queue/skip/hook、ephemeral、`window_id` 与 `expected_session_id` 定向） | ui, tool |
+| `session.lifecycle` | 会话状态、所属窗口、后台事件与移除通知 | ui |
+| `session.handoff` | 在原请求成功结束后将文档与继续指令交给新会话 | tool |
 | `session.persist` | 把会话快照落库，不依赖窗口（headless 会话用） | ui |
 | `session.title.commit` | 带守卫地提交会话标题（落库 + 首存团队元数据 + 跨窗口 UI 刷新） | ui |
 | `session.focus` | 激活指定窗口并切换到指定 `session_id` | ui |
@@ -270,7 +274,9 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | `tool.register` / `tool.unregister` | **运行时**注册/注销插件工具（`source` 强制 `plugin:<name>`、`danger` 必填；卸载/重载时宿主按 source 兜底清理） | ui, tool |
 | `tool.inject` | 向 LLM 注入工具（改变模型可见行为） | **ui** |
 | `file.open` | 打开本地文件：注册接管项（priority 链）或把路径交接管链，无人接管降级系统程序。`value_style=value` | ui |
-| `ui.icons` | 主题图标集（Fluent 图标接口） | ui |
+| `capability.manage` | 经用户授权管理常用工具、技能和钩子，高权限 | tool |
+| `ui.diff.review` | UI 线程取得准备函数，后台准备补丁，回 UI 线程展示。会话失效取消 | ui |
+| `ui.icons` | 主题图标集，原生控件也可用 SDK 的 `AppIcon` | ui |
 | `ui.widgets.edge_navigator` | 在插件视口创建带预览和书签的刻度导航控件 | ui |
 | `engine.session` / `engine.stack` | 创建引擎会话（消耗 token）/ 执行栈工厂 | ui |
 | `engine.session.resume` | 按 session_id 恢复已有会话的对话引擎（IM 等 headless 会话续用） | ui |
@@ -281,17 +287,19 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | `ui.notify` `ui.card.show` `ui.card.hide` | 弹 InfoBar / 显示浮动卡 / 隐藏浮动卡 | ui |
 | `ui.artifacts.show` | 向消息卡片成果栏推成果条目（image/video/html/text/file）；工具侧常规通道是 `ToolResult.artifacts` 免声明字段 | ui, tool |
 | `ui.exclusive` `ui.dialog` `ui.events` | 独占 UI 模式 / 文件与确认对话框 / UI 事件总线；`ui.events` 含全局对话报错 `conversation_error` 事件（payload: window_id/session_id/provider/model/message/error_type/timestamp），全局监听插件用它收所有窗口的事件 | ui |
-| `conversation.activity` | 跨窗口对话活动通知栈，提供 `subscribe(callback)` 与 `snapshot(limit)`，事件包含流、工具、提问、授权、完成、错误和会话切换 | ui |
+| `conversation.activity` | 跨窗口对话活动通知栈，提供 `subscribe(callback)` 与 `snapshot(limit)`，以及 `states()`、`subscribe_states(callback)`，事件包含流、工具、提问、授权、完成、错误和会话切换 | ui |
 | `permission.control` | 读取并提交指定窗口当前工具授权决定 | ui |
 | `question.control` | 提问卡控制：订阅提问生命周期 / 读当前题目与已答 / 驱动倒计时 / 代用户提交答案 | ui |
 | `stream.subscribe` | 订阅对话流事件（工具/流/错误/上下文/会话切换） | ui |
 | `stream.errors` | 订阅**宿主窗口**对话报错（结构化：window_id/服务商/模型/error_type）；全局监听全部窗口走 `ui.events` 的 `conversation_error` | ui |
 | `window.active` `window.current` `window.host` | 活跃窗口 / 窗口语义快照 / 宿主顶层窗口 | ui |
-| `window.list` `window.events` `window.workbench` | 窗口 id 集 / tab 切换事件 / 右侧工作台页 | ui |
+| `window.list` `window.events` `window.workbench` | 窗口 id 集 / tab 切换事件 / 右侧工作台页（`open_tab/close_tab/update_tab` 只管理本插件动态页签） | ui |
 | `window.focus_main` | 恢复主程序窗口并请求前台焦点 | ui |
 | `plugin.read` / `plugin.control` | 已安装插件列表 / 重载启停其他插件 | ui |
+| `plugin.entries` | 侧栏分组、激活、方位与固定状态 | ui |
+| `plugin.enable` | 启停其他插件并刷新界面，高权限，拒绝禁用自身 | ui |
 | `plugin.reload_components` | 插件启停后的全组件补载/补卸载（含 plugin_changed 广播，宿主侧封装） | ui |
-| `plugin.config.read` / `plugin.config.write` | 读写**本插件自己**的配置项（取值链 env → 存储值 → schema 默认由宿主实现；write 仅 `config_schema` 已声明字段） | ui, tool |
+| `plugin.config.read` / `plugin.config.write` | 读写**本插件自己**的配置项（取值链 env → 存储值 → schema 默认由宿主实现；write 仅 `config_schema` 已声明字段） | ui, tool / **ui** |
 | `plugin.deps` | 查询本插件依赖安装状态（缺失清单 / 环境问题）；装依赖仍由市场流程负责 | ui, tool |
 | `command.read` / `command.reload` | 命令列表 / 命令热重载 | ui |
 | `sync.register` | 注册本地目录进入云同步监控（目录内容打包备份到云端，数据外发） | ui |

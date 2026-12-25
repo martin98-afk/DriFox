@@ -6,7 +6,7 @@
 
 ```
 welcome-tab/
-├── plugin.json            # components: { "ui": true }
+├── .drifox-plugin/plugin.json            # components: { "ui": true }
 └── ui/
     ├── __init__.py        # register_ui(registry)：register_welcome_tab
     ├── _render.py         # render_example(ctx) -> 完整 HTML 片段（只读缓存）

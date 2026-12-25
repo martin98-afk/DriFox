@@ -1,8 +1,9 @@
 ---
 name: plugin-creator
-description: "DriFox 插件开发技能。何时使用：用户要新建可安装插件（脚手架→开发→调试→发布到 drifox-plugins 市场），或在既有插件内增改非 UI 组件：tools 工具、commands 命令、hooks、agents、skills、MCP、LSP、themes 主题、模型适配器、存储、序列化、provider、team_templates 等。触发语：「写个插件」「给插件加个工具/命令/hook」「接入 MCP」「做个主题」「打包发布插件」。新建完整 UI 插件时由本技能主导骨架+manifest，UI 载体部分桥接 ui-plugin-creator。不适用：只做插件内 UI 载体（浮动卡/渲染器/欢迎 tab）→ ui-plugin-creator；改 app/ 主程序 → drifox-dev；学习组件概念不产出安装物 → plugin-dev。"
+description: "新建、修改、调试或发布可安装的 DriFox 插件。覆盖工具与按需发现、会话事件和交接、命令、技能、钩子、模型、网关、MCP、主题、启动动画等。完整 UI 插件由本技能负责骨架、清单、能力和验证，界面部分交给 ui-plugin-creator。修改宿主代码用 drifox-dev。"
 license: GPL-3.0-or-later
-compatibility: Requires DriFox plugin system (目录即插件, register(registry) 契约); Python 3.10+
+metadata:
+  compatibility: "Requires DriFox plugin system (目录即插件, register(registry) 契约); Python 3.10+"
 allowed-tools: Read, Glob, Grep, Write, Edit, Bash(python:*), question
 ---
 
@@ -10,20 +11,12 @@ allowed-tools: Read, Glob, Grep, Write, Edit, Bash(python:*), question
 
 > 从需求到发布，构建可安装的 DriFox 插件。本文件是路由面：按需加载 `references/`，不在本文件找实现细节。
 
-## 0. 何时用我 / 何时交回对方
+## 0. 开发边界
 
-| 需求 | 归属 |
-|------|------|
-| 可安装插件（11 类组件 / manifest / 发布） | **本技能** |
-| 插件内 UI 载体（浮动卡/渲染器/欢迎 tab） | ui-plugin-creator |
-| 完整 UI 插件（如插件市场） | **本技能主导**骨架+manifest+发布，UI 载体桥接 ui-plugin-creator |
-| 改 app/ 主程序（含 plugins/system-* 内置） | drifox-dev |
-| 主程序 bug/崩溃/性能 | drifox-dev + diagnose |
-| 学习单组件概念，不产出安装物 | plugin-dev 分项技能 |
-| 写 skill 本身 | skill-creator |
-
-> plugin-dev 让位条款：用户在学习单个组件概念 → plugin-dev；一旦要产出可安装插件 → 本技能。
-> plugin-dev 各分项阅读指引：`~/.drifox/plugins/plugin-dev/skills/<name>/SKILL.md`（相对路径，需自行在用户插件根下查找；Claude Code 生态教程，字段语义与 DriFox 有差异，以本技能 references 为准）。
+- **禁止使用 QFW（QFluentWidgets）及其变体**。禁止直接或动态导入、声明依赖、内嵌副本、兼容层和回退。迁移旧插件时一并移除这些路径，保留原交互。原生 UI 用 PyQt5 和 `app.plugins.sdk`，网页用 SDK `WebView`（Servo）。
+- 新插件用 `api_version: 2` 并声明最少能力。宿主状态走能力池，不直连 backend、窗口内部信号、私有模块或全局单例。先看 references/manifest.md 和 references/sdk-api.md，原生控件等临时接口查 references/sdk-provisional.md。
+- 业务状态归属会话，跨线程操作先保留目标。定时任务、交接、后台会话与历史定位读 references/session-lifecycle.md。
+- 新建完整 UI 插件先完成骨架与声明，再按 ui-plugin-creator 选载体。已有插件只改界面可直接使用该技能。
 
 ## 1. 触发与第一动作
 
@@ -38,11 +31,12 @@ allowed-tools: Read, Glob, Grep, Write, Edit, Bash(python:*), question
 | "加个钩子""事件驱动" | Hooks | references/components/hooks.md |
 | "配置 MCP 服务器" | MCP | references/components/mcp.md |
 | "配置 LSP 语言服务器" | LSP | references/components/lsp.md |
+| "启动动画""启动开场" | 独立进程绘制 | references/components/startup-animation.md |
 | "做个主题""改配色""换区域放视频背景""主题带音乐" | Themes | references/components/themes.md |
 | "做 UI 卡片""浮动卡""顶部 tab 注册自定义列表" | UI | → 调用 ui-plugin-creator 技能 |
 | "界面用 HTML/JS 写""内嵌网页""接 xterm/播放器/图表库" | 混合 UI | references/hybrid-web-ui.md |
 | "替换整个对话区/模块级改宿主布局" | UI 模块级替换 | references/components/ui-modules.md |
-| "加个工具""做个 AI 工具" | Tools | references/components/tools.md |
+| "加个工具""工具发现/延迟加载""工具结果视图""PTC 并行" | Tools | references/components/tools.md |
 | "加个服务商""接新模型厂商" | Providers | references/components/providers.md |
 | "做团队模板""预设 @角色组合" | Team Templates | references/components/team-templates.md |
 | "hook 策略""控制 hook 触发" | Hook Policies | references/components/hook-policies.md |
@@ -92,6 +86,7 @@ your-plugin/
 ├── skills/<name>/SKILL.md       ← AI 技能
 ├── hooks/hooks.json + *.py      ← 事件钩子
 ├── themes/<name>/*.yaml         ← 配色
+├── startup_animation/__init__.py ← 独立进程绘制（paint）
 ├── ui/__init__.py + *.py        ← UI 组件（register_ui）
 ├── web/ + <core_pkg>/           ← 混合 UI：前端资源 / 业务包（禁 import PyQt，须进 module_prefixes）
 ├── tools/*.py + icons/          ← 工具（register(registry)）
@@ -117,7 +112,7 @@ your-plugin/
 > （cp1252 stdout、PowerShell 无续行、API Set 虚拟 DLL）见 drifox-plugins 仓库
 > `docs/runtime-plugins.md`，参考实现 `plugins/git-runtime/`、`plugins/python-runtime/`。
 
-22 类组件速查（字段细节、代码模板 → references/components.md）：
+组件速查（字段细节、代码模板 → references/components.md）：
 
 | 组件 | manifest flag | 触发方式 |
 |------|--------------|---------|
@@ -128,6 +123,7 @@ your-plugin/
 | MCP | `mcp: true` | DriFox 启动注入 |
 | LSP | `lsp: true` | DriFox 启动注入 |
 | Themes | `themes: true` | 用户 `/theme xx` |
+| Startup Animation | `startup_animation: true` | 用户启用并在外观页选中，下一次启动生效 |
 | UI | `ui: true` | 启动加载 + `/<card_id>` 命令 |
 | Tools | `tools: true` | AI 工具调用 |
 | Providers | `providers: true` | 用户选择模型/服务商 |
@@ -144,35 +140,24 @@ your-plugin/
 | Context Tiers | `context_tiers: true` | 上下文 cascade 按 order 逐层降级，达标即停 |
 | Budget Resolvers | `budget_resolvers: true` | 算 cascade 的输入预算（按模型上下文容量） |
 
-## 4. 硬停止（触达即停，不得绕行）
+## 4. 硬停止与兼容判断
 
-1. 要改 `app/` 主程序 → 停，转交 drifox-dev
-2. 一次性任务、无插件形态 → 停，not-a-skill，直接实现
-3. UI 载体开发（卡片/渲染器内部实现）→ 停，路由 ui-plugin-creator
-4. drifox-dev 未加载 → 停，先加载再继续
-5. 新建/修改对象不明 → 停，用 question 问清再动手
-6. `validate_plugins.py` 未通过 → 禁止提 PR
-7. 想用的 manifest 字段 / registry 方法在 references 清单里找不到 → 停，它不存在。如实告知并给最接近的真实形态，禁止编造或从其他生态移植
-8. 验证没跑或跑不了 → 停，如实报告「未验证」+ 缺什么、怎么补；禁止把「没报错」当「验证通过」
-9. 混合 UI 在 `@pyqtSlot` 里直接做网络/磁盘/进程等待 → 停，槽跑在 GUI 线程，必须走线程池 + request id 回传
-
-### 能力边界（清单之外不存在，别造）
-
-- manifest 顶层字段全集 = references/manifest.md 字段总表。`commands` / `agents` / `hooks` / `skills` / `mcpServers` / `permissions` / `manifest_version` 等是 Claude Code 等其他生态的键，DriFox 没有它们；组件一律 `components: {flag: true}` + 目录约定。
-- `register(registry)` 契约、字段名、返回形态以 references/components.md 各组件模板为准；模板之外的方法签名、辅助函数不存在。
-- 需要的能力在 capabilities 清单里没有 → 该能力不存在或未开放，报告用户，不造 workaround。
+- 不得引入禁用 UI 库。检查不通过时先移除依赖和旧实现，再验证。GUI 线程禁止网络、磁盘和进程等待。
+- 目标宿主的公开 SDK、能力目录及组件契约优先于技能快照。没有源码时查随包参考、离线目录和目标版本的公开接口。未收录只能说明尚未确认。无法核实则说明缺口，禁止捏造接口、越权或直接导入宿主内部实现。
+- 只修改插件时不改宿主。无法验证的环节明确列出。市场校验失败不得发布。
 
 ## 5. 验证
 
 ```bash
-# 本包自检（结构/引用/evals 完整性）
+# 本包自检（结构、示例清单、禁用依赖、触发用例格式）
 python scripts/check_skill_package.py .
-# manifest 字段表是否落后于宿主 schema（文档漂移检测）
+# 以下两项仅维护者在宿主源码仓库检查契约漂移
 python scripts/check_manifest_fields.py
+python scripts/sync_offline_testkit.py --check
 
-# 插件自身验证（不依赖宿主启动；删过函数/改过模块名必跑）
+# 每次交付前检查目标插件目录，包括禁用依赖、内嵌包、相对导入
 python scripts/check_plugin_imports.py ~/.drifox/plugins/<name>
-python -m py_compile ~/.drifox/plugins/<name>/ui/*.py
+python -m compileall -q ~/.drifox/plugins/<name>
 
 # 插件完整验证（在 drifox-plugins clone 中，发布前必做）
 python tools/validate_plugins.py plugins/<name> --strict

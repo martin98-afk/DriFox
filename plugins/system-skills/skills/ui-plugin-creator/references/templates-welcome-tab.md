@@ -8,7 +8,7 @@
 
 > 在欢迎卡片（会话初始卡片）新增一个 tab，内容为 **markdown 片段**
 > （纯 HTML + 内联 CSS，或含 ` ```echarts ` 代码块的交互式图表），
-> 经欢迎卡片 markdown→CodeWebViewer(QWebEngineView) 管线渲染。
+> 经欢迎卡片 markdown→CodeWebViewer(WebView) 管线渲染。
 > 参考实现：
 > - `calendar` 插件（.drifox/plugins/calendar/ui/__init__.py）— HTML + onclick 交互
 > - `context-stats` 插件（D:/work/drifox-plugins2/plugins/context-stats）— echarts 复杂图表
@@ -51,7 +51,7 @@ registry.register_welcome_tab(
 
 通过 register_welcome_tab 注册为欢迎卡片的新 tab（mode_key="<mode>"）。
 render_func 返回独立 HTML 片段（内联样式 + 预渲染内容 + onclick 切换），
-经欢迎卡片 markdown→CodeWebViewer(QWebEngineView) 管线渲染。
+经欢迎卡片 markdown→CodeWebViewer(WebView) 管线渲染。
 
 渲染约束（骨架 updateContent 用 innerHTML 注入内容）：
 - `<script>` 标签不会执行（HTML 规范，innerHTML 注入的 script 被忽略）→
@@ -245,7 +245,7 @@ def render_welcome_tab(ctx: Optional[dict] = None) -> str:
 
 - **`UIEventBus.publish` 是同步直调**：订阅回调在**调用 publish 的那个线程**执行。
   worker 线程直接 publish → `MessageCard._on_refresh` 在 worker 线程碰 QWidget /
-  QWebEngineView，轻则刷新丢失，重则崩溃。
+  WebView，轻则刷新丢失，重则崩溃。
 - **worker 线程只做 IO**：不碰 QWidget、不碰共享 Servo QProcess、不 publish。
 - **QObject 接收者必须归属 GUI 线程**：`_Bridge(QObject)` 在 render_func（GUI 线程）
   里首次构造；跨线程连接显式写 `Qt.QueuedConnection`，slot 才会排到 GUI 线程。

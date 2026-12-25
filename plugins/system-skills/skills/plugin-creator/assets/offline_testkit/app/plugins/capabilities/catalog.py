@@ -102,7 +102,7 @@ CATALOG: Dict[str, CapabilitySpec] = {
         _spec(
             "session.history",
             _M,
-            "持久化历史会话只读面（列表/归档/项目聚合/按 session_id 定位；经 HistoryManager）",
+            "持久化历史只读面（会话列表、按 session_id 定位、有限消息窗口与压缩状态；经 HistoryManager）",
             _UI,
         ),
         _spec(
@@ -124,6 +124,8 @@ CATALOG: Dict[str, CapabilitySpec] = {
             _UI,
         ),
         _spec("session.interrupt", _M, "停止当前流式输出（入队，本轮结束后执行）", _BOTH),
+        _spec("session.lifecycle", _M, "按会话查询所属窗口与忙闲状态，订阅前后台会话事件和移除通知", _UI),
+        _spec("session.handoff", _M, "将当前工具会话的文档和继续指令一次性交给新会话", _TOOL),
         _spec("session.new", _M, "新建会话（入队，停流后执行）", _BOTH),
         _spec("session.send", _M, "发消息驱动一轮对话（入队；ephemeral 不写会话不渲染；可按 window_id 定向）", _BOTH),
         _spec("session.focus", _M, "激活指定聊天窗口并切换到指定会话", _UI, value_style="factory"),
@@ -192,6 +194,7 @@ CATALOG: Dict[str, CapabilitySpec] = {
         _spec("ui.icons", _L, "主题图标集（AppIcon 接口）", _UI),
         # ── 工具 ──
         _spec("tool.read", _L, "工具注册表元数据查询", _BOTH),
+        _spec("capability.manage", _H, "按用户授权管理常用工具、技能和钩子", _TOOL),
         _spec(
             "tool.register",
             _H,
@@ -241,6 +244,7 @@ CATALOG: Dict[str, CapabilitySpec] = {
         _spec("ui.card.hide", _L, "隐藏浮动卡", _UI, ["hide_card"]),
         _spec("ui.exclusive", _M, "独占 UI 模式", _UI, ["enter_exclusive_ui_mode", "exit_exclusive_ui_mode"]),
         _spec("ui.widgets.edge_navigator", _L, "在插件视口创建带预览和书签的刻度导航控件", _UI),
+        _spec("ui.diff.review", _M, "在当前会话工作台复用差异审阅页（统一补丁）", _UI, value_style="factory"),
         _spec("ui.dialog", _L, "文件/目录选择、确认框、单行输入（跟随主题）", _UI),
         _spec("ui.events", _L, "订阅/发布 UI 事件总线（主题切换/欢迎页刷新/全局对话报错 conversation_error 等）", _UI),
         _spec(
@@ -288,7 +292,7 @@ CATALOG: Dict[str, CapabilitySpec] = {
         _spec(
             "window.workbench",
             _M,
-            "打开/刷新右侧工作台页；page(key) 取页面实例供插件对自己的页做原位操作",
+            "打开/刷新右侧工作台页、取页实例；open_tab/close_tab/update_tab 管理插件自己的动态工作台页签",
             _UI,
             value_style="value",
         ),
@@ -297,7 +301,7 @@ CATALOG: Dict[str, CapabilitySpec] = {
         _spec(
             "plugin.entries",
             _L,
-            "侧栏插件条目快照（已分组常驻/插件扩展弹窗）+ 激活 + 固定标记读写",
+            "侧栏插件条目快照（已分组常驻/插件扩展弹窗）+ 激活 + 方位迁移 + 固定标记读写",
             _UI,
         ),
         _spec(

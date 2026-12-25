@@ -1,5 +1,5 @@
 ---
-description: 18 类组件文档索引——按组件加载对应文件
+description: 插件组件文档索引——按组件加载对应文件
 ---
 
 # 组件文档索引
@@ -16,6 +16,7 @@ description: 18 类组件文档索引——按组件加载对应文件
 | [MCP（服务器配置）](components/mcp.md) | `mcp.md` |
 | [LSP（语言服务器）](components/lsp.md) | `lsp.md` |
 | [Themes（主题配色）](components/themes.md) | `themes.md` |
+| [Startup animation（启动动画）](components/startup-animation.md) | `startup-animation.md` |
 | [UI（界面组件）](components/ui.md) | `ui.md` |
 | [UI 模块级替换](components/ui-modules.md) | `ui-modules.md` |
 | [Metadata 键总表](components/metadata-keys.md) | `metadata-keys.md` |

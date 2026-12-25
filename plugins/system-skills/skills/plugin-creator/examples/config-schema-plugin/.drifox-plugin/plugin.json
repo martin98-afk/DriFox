@@ -1,0 +1,42 @@
+{
+  "name": "config-schema-example",
+  "description": "网关配置示例，不连接外部平台",
+  "version": "0.1.0",
+  "components": {
+    "gateways": true
+  },
+  "api_version": 2,
+  "capabilities": [
+    "plugin.config.read",
+    "plugin.config.write"
+  ],
+  "config_schema": {
+    "title": "示例网关配置",
+    "fields": [
+      {
+        "key": "enabled",
+        "label": "启用",
+        "type": "bool",
+        "default": false
+      },
+      {
+        "key": "endpoint",
+        "label": "端点",
+        "type": "text",
+        "default": "wss://example.com/ws"
+      },
+      {
+        "key": "api_secret",
+        "label": "密钥",
+        "type": "password",
+        "default": ""
+      },
+      {
+        "key": "reconnect_interval",
+        "label": "重连间隔（秒）",
+        "type": "number",
+        "default": 30
+      }
+    ]
+  }
+}

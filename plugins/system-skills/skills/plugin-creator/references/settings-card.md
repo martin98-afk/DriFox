@@ -63,7 +63,7 @@ self.viewLayout.addWidget(row)
 | 内容 | 控件 | 要点 |
 |------|------|------|
 | 单值枚举 | `ComboBox` | `addItem(label, userData=value)`，userData 必须关键字传 |
-| 可手填的枚举 | `EditableComboBox` | 继承 `QLineEdit`；选中后文本是 item label，真值取 `currentData()` |
+| 可手填的枚举 | `EditableComboBox` | 可编辑的 `QComboBox`。选中项读取 `currentData()`，手填文本读取 `currentText()`，不要误用旧选项的数据 |
 | URL / 路径 / 短文本 | `LineEdit` | 开 clearButton |
 | 密钥 | `PasswordLineEdit` | 不明文回显，不写日志 |
 | 多行文本 | `TextEdit` | 最小高度 ≥140 |
@@ -79,38 +79,10 @@ self.viewLayout.addWidget(row)
 - 长文本回显后 `setCursorPosition(0)`：默认光标在末尾，会把 `FunAudioLLM/CosyVoice2-0.5B` 显示成 `…2-0.5B`
 - 回显结束调一次状态刷新（置灰 / 联动），保证首屏就是正确状态
 
-## 6. 折叠高度
+## 6. 折叠高度与表单
 
-`ExpandSettingCard` 展开会把 `spaceWidget` 撑成内容等高，导致展开高度 = 内容 + 等高空白、卡片关不上。统一覆写：
-
-```python
-def _adjustViewSize(self):
-    h = self.viewLayout.sizeHint().height()
-    try:
-        self.spaceWidget.setFixedHeight(0)
-    except Exception:
-        pass
-    self.setFixedHeight(self.card.height() + (h if self.isExpand else 0))
-
-def setExpand(self, isExpand: bool):
-    if self.isExpand == isExpand:
-        return
-    self.isExpand = isExpand
-    self.setProperty("isExpand", isExpand)
-    self.setStyle(QApplication.style())
-    self.card.expandButton.setExpand(isExpand)
-    self._adjustViewSize()
-```
-
-卡片里有自动换行提示（`setWordWrap(True)`）时，`sizeHint()` 在未布局时按默认宽度算会少算高度，底部被截。此时按卡片实宽补一刀：
-
-```python
-width = self.width() - 96              # 卡片宽 - 左右边距
-if width > 200 and self.viewLayout.hasHeightForWidth():
-    h = max(h, self.viewLayout.heightForWidth(width))
-```
-
-不要用 `self.view.width()`：构造期它还是默认小值，会把提示行算成几十行高。
+使用 `from app.plugins.sdk import AppIcon, ExpandSettingCard`。通过 `super().__init__(AppIcon.SETTING, "连接", parent=parent)` 创建卡片。标题右侧用 `addWidget`，展开内容放在 `self.viewLayout`，子控件的父对象为 `self.view`。
+保留原生 `setExpand`、展开动画和高度管理。移除旧版占位控件及手写定高补丁。新增行或调整换行后验证展开、收起、窄宽度和大字号。完整例子见 `ui-plugin-creator/references/native-controls.md`。
 
 ## 7. 列表型卡
 
@@ -121,7 +93,7 @@ if width > 200 and self.viewLayout.hasHeightForWidth():
 - 空态与错误态用一行提示文字（灰 / 红），不用弹窗
 - 行尾按钮 `background: transparent` + 细边框，hover 才上色
 - 删除类操作二次确认，确认文案写清连带影响
-- 展开态增删行后补一次 `_adjustViewSize()`
+- 可变长列表优先使用独立设置页或自带滚动区的列表控件，避免依赖卡片私有高度方法。
 
 ## 8. 外部服务连通性测试（强烈建议）
 
@@ -201,11 +173,11 @@ worker 必须存到 `self._probe`，否则被 GC 掉线程直接死。
 
 | 现象 | 原因与修法 |
 |------|-----------|
-| 下拉选中文本被裁掉前半截 | `EditableComboBox` 回显后光标在末尾，`setCursorPosition(0)` |
+| 下拉选中文本被裁掉前半截 | `EditableComboBox` 用 `combo.lineEdit().setCursorPosition(0)` 复位光标 |
 | 选中音色/模型后配置被写坏 | 取的是 `text()`（item label）而非 `currentData()`（真值） |
 | `currentData()` 恒为 None | `addItem` 位置传参把值当成了 icon，`userData=` 必须关键字传 |
 | 枚举属性不存在导致整卡构建失败 | 枚举名不可凭记忆（`GLOBE` 不是 `GLOB`），用 `getattr(F, "X", None) or F.SETTING` |
-| 卡片展开后关不上 | 未归零 `spaceWidget`，见第 6 节 |
+| 卡片展开后关不上 | 检查是否覆写原生展开逻辑、手动定高或漏更新布局，见第 6 节 |
 | 自动换行提示被截掉 | `sizeHint()` 按默认宽度算少，用卡片实宽 `heightForWidth` 补 |
 | 未 show 时高度算少 | `sizeHint()` 在未显示时不完整，需要时手工累加 |
 | 设置卡与工具组件状态不同步 | UI 侧必须 import 同一顶层模块名复用实例，按路径重载会得到两个实例 |

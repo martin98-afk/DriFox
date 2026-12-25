@@ -9,7 +9,7 @@
 2026-11 实测：store.py 重构删掉 get_plugin_data_dir，ui/__init__.py 的延迟 import 留着，
 插件直接加载失败。
 
-检查范围：插件自身 .py 内部的相对 import（level >= 1）。第三方/宿主 import 不管。
+检查插件内相对导入，另查禁用的 UI 依赖、内嵌包与构建脚本。不会执行插件。
 
 用法：
     python scripts/check_plugin_imports.py <插件目录>
@@ -17,10 +17,13 @@
 
 退出码：0 全部符号可解析 / 1 存在缺失符号 / 2 路径不合法
 """
+
 from __future__ import annotations
 
 import argparse
 import ast
+import json
+import re
 import sys
 from pathlib import Path
 
@@ -56,11 +59,64 @@ def module_file(base: Path, modpath: tuple[str, ...]) -> Path | None:
     return None
 
 
+# 同时覆盖发行包、模块、拆词拼写与平台 wheel。迁移说明可在文档正文中保留。
+_FORBIDDEN_UI = re.compile(
+    r"(?<![a-z0-9])(?:(?:py(?:qt|side)[256]?[-_.]*)?q?fluent[-_.]*widgets?(?:[-_.]*pro)?|qfw)(?![a-z])",
+    re.IGNORECASE,
+)
+_SOURCE_SUFFIXES = {".py", ".pyw", ".pyi", ".spec", ".ui", ".qrc", ".qss", ".sh", ".bat", ".ps1", ".cmd"}
+_REQUIREMENT_SUFFIXES = {".toml", ".lock", ".cfg", ".ini", ".in", ".txt", ".yaml", ".yml"}
+
+
+def check_ui_dependencies(root: Path) -> list[str]:
+    """静态扫描，检查源码、清单、依赖列表和打包目录，不执行导入。"""
+    problems = []
+    for path in sorted(root.rglob("*")):
+        relative = path.relative_to(root)
+        if any(part in {".git", "__pycache__", ".venv", "node_modules"} for part in relative.parts):
+            continue
+        if _FORBIDDEN_UI.search(path.name):
+            problems.append(f"{relative}: 禁止随包分发旧 UI 库")
+            continue
+        if not path.is_file():
+            continue
+        suffix = path.suffix.lower()
+        manifest = path.name == "plugin.json"
+        if not (manifest or suffix in _SOURCE_SUFFIXES | _REQUIREMENT_SUFFIXES or path.name == "Pipfile"):
+            continue
+        source = path.read_text(encoding="utf-8-sig", errors="replace")
+        if manifest:
+            try:
+                data = json.loads(source)
+            except json.JSONDecodeError as exc:
+                problems.append(f"{relative}:{exc.lineno}: 清单 JSON 无效")
+                continue
+            if isinstance(data, dict):
+                source = json.dumps([data.get("dependencies"), data.get("deps")], ensure_ascii=False)
+        for line_no, line in enumerate(source.splitlines(), 1):
+            if line.lstrip().startswith("#"):
+                continue
+            if _FORBIDDEN_UI.search(line):
+                where = "dependencies/deps" if manifest else str(line_no)
+                problems.append(f"{relative}:{where}: 禁用的 UI 依赖，请迁移到 PyQt5 和 app.plugins.sdk")
+                break
+    return problems
+
+
 def check(plugin_dir: Path) -> list[str]:
     py_files = sorted(p for p in plugin_dir.rglob("*.py") if "__pycache__" not in p.parts)
-    trees = {p: ast.parse(p.read_text(encoding="utf-8")) for p in py_files}
+    problems = check_ui_dependencies(plugin_dir)
+    trees = {}
+    for path in py_files:
+        if any(
+            part in {".git", ".venv", "node_modules", "deps", "_vendor"} for part in path.relative_to(plugin_dir).parts
+        ):
+            continue  # 第三方包仍查禁用依赖，不按插件自身的相对导入约定检查
+        try:
+            trees[path] = ast.parse(path.read_text(encoding="utf-8-sig"))
+        except (SyntaxError, UnicodeError) as exc:
+            problems.append(f"{path.relative_to(plugin_dir)}: {exc}")
     exports = {p: top_level_names(t) for p, t in trees.items()}
-    problems: list[str] = []
 
     for path, tree in trees.items():
         for node in ast.walk(tree):
@@ -81,6 +137,8 @@ def check(plugin_dir: Path) -> list[str]:
             for alias in node.names:
                 if alias.name == "*":
                     continue
+                if not mod and module_file(base, (alias.name,)) in exports:
+                    continue
                 if alias.name not in exports[target]:
                     problems.append(
                         f"{path.relative_to(plugin_dir).as_posix()}:{node.lineno} "
@@ -91,7 +149,7 @@ def check(plugin_dir: Path) -> list[str]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="插件内相对 import 符号自检")
+    parser = argparse.ArgumentParser(description="相对 import 与禁用 UI 依赖自检")
     parser.add_argument("plugin_dir", type=Path)
     parser.add_argument("--quiet", action="store_true")
     args = parser.parse_args(argv)
@@ -103,13 +161,12 @@ def main(argv: list[str] | None = None) -> int:
     problems = check(args.plugin_dir.resolve())
     if not problems:
         if not args.quiet:
-            print(f"[OK] {args.plugin_dir.name}: 相对 import 符号全部可解析")
+            print(f"[OK] {args.plugin_dir.name}: 相对导入及禁用 UI 依赖检查通过")
         return 0
 
-    print(f"[FAIL] {args.plugin_dir.name}: {len(problems)} 处 import 指向不存在的符号")
+    print(f"[FAIL] {args.plugin_dir.name}: {len(problems)} 处导入或依赖问题")
     for line in problems:
         print(f"  - {line}")
-    print("修法：改 import 指向真实符号，或把被删的符号补回目标模块（延迟 import 只在加载时炸）")
     return 1
 
 

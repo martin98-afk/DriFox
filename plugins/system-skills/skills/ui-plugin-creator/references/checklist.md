@@ -182,16 +182,11 @@
 - [ ] 删除了 `__pycache__/` 和 `.pyc`（减小体积）
 - [ ] 是纯 Python 包，或 C 扩展包的目标平台/Python 版本完全匹配
 
-### 3.2 register_ui 配置
+### 3.2 依赖与热重载
 
-- [ ] 用 `Path(__file__).parent / "_vendor"` 而非硬编码路径
-- [ ] `register_ui` 开头**先清理 sys.modules** 中已缓存的 vendored 包（避免被提前 import 的同名包绕过 _vendor/）
-- [ ] `register_ui` 末尾加 `assert "_vendor" in <pkg>.__file__` 或日志，确认实际加载来源
-- [ ] 显式指定了 `vendor_packages` 列表（替换 `<package-a>` / `<package-b>`）
-
-### 3.3 热重载兼容性
-
-- [ ] 热重载后 `vendor_dir` 仍生效（`Path(__file__)` 在热重载时指向新位置，`sys.path.insert` 重复执行是安全的）
+- [ ] 原生 UI 仅依赖 PyQt5 和公开 SDK，运行 `check_plugin_imports.py` 验证禁用依赖已清除，覆盖独立安装脚本与打包目录。
+- [ ] 第三方业务依赖按清单声明，不修改其他插件或宿主的模块缓存。
+- [ ] 热重载前后来源正确，订阅、动作与菜单只保留一份。
 
 ### 3.4 打包测试
 
@@ -418,7 +413,7 @@ git commit -m "feat(<plugin-name>): <功能描述>"
 ```
 ### 12.6 异步回填与线程归属（如果用了后台采集）
 
-- [ ] `UIEventBus.publish` 只在 GUI 线程调用；worker 线程没有直接 publish（publish 是**同步直调**，订阅者会在 worker 线程碰 QWidget/QWebEngine）
+- [ ] `UIEventBus.publish` 只在 GUI 线程调用；worker 线程没有直接 publish（publish 是**同步直调**，订阅者会在 worker 线程碰 QWidget/WebView）
 - [ ] worker 线程没有直接操作 QWidget / 共享 Servo QProcess；只做 DB/HTTP/文件扫描
 - [ ] 接收者 `QObject`（`_Bridge`）在 GUI 线程构造；跨线程信号显式 `Qt.QueuedConnection`
 - [ ] 一次采集只通知一次：`done`/`failed` 互斥（勿用 `finished` 覆盖 QThread 内置信号），`_pending` 按 window_id 去重，缓存签名不变不刷新
@@ -528,8 +523,7 @@ git commit -m "feat(<plugin-name>): <功能描述>"
 
 - [ ] 左侧插件栏出现条目；点击**开/关切换**（未开→打开前置；已开→关闭）
 - [ ] 右键菜单有「弹出」（card 条目还应有 下/左/右/替换 方位项）
-- [ ] 标题栏可拖动、最小化/最大化/关闭可点（内容页没盖住标题栏——自建
-      FramelessWindow 时布局顶部留 `titleBar.height()` 且 `titleBar.raise_()`，坑见 pitfalls §20）
+- [ ] 窗口外壳与标题栏由宿主管理，内容页不覆盖标题栏，见 pitfalls §20。
 - [ ] **内容页数据加载走 `show_card()`**：打开即有数据+样式，不出现「黑块/空白」
       （坑见 pitfalls §19）；`__init__` 里不做重加载
 - [ ] 上下文取色走 ctx + fallback（深浅主题切换后窗口内容不误色）
@@ -570,10 +564,10 @@ git commit -m "feat(<plugin-name>): <功能描述>"
 5. **每张图旁边打印数字**（下方 16.2），图用来判断观感，数字用来定位根因。
 6. **改完重拍**，与上一轮同尺寸对比；只看新图看不出「变好了多少」。
 
-macOS 必须带平台前缀，且 `bash` 工具不支持 `VAR=val cmd` 写法，用 `env`：
+自动预览与测试在导入 Qt 前设置离屏平台，子进程继承同一设置。禁止激活真实窗口或驱动系统鼠标键盘。离屏缺少字体或合成支持时注明限制。
 
 ```bash
-env QT_QPA_PLATFORM=cocoa python3 .drifox/<task>/preview.py
+env QT_QPA_PLATFORM=offscreen python3 .drifox/<task>/preview.py
 ```
 
 ### 16.2 每张截图必打印的四组数字

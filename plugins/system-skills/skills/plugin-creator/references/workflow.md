@@ -29,35 +29,10 @@ brainstorming 技能
 
 ## 阶段二：Scaffold（四步）
 
-所有插件建立在 `~/.drifox/plugins/` 下，DriFox 的 watchfiles 会自动热加载。
-
-```
-① 获取 example-plugin 作为起点：
-
-   git clone --depth=1 --filter=blob:none --no-checkout \
-     https://github.com/martin98-afk/drifox-plugins.git /tmp/dfp
-   cd /tmp/dfp
-   git sparse-checkout set plugins/example-plugin
-   git checkout main
-   cp -r plugins/example-plugin ~/.drifox/plugins/<your-plugin>
-   rm -rf /tmp/dfp
-
-② 修改 manifest：
-   编辑 ~/.drifox/plugins/<your-plugin>/.drifox-plugin/plugin.json →
-   - name:        "<your-plugin>"（小写 kebab-case，与目录名一致）
-   - description: "一句话描述"
-   - version:     "0.1.0"
-   - author:      你的名字
-   - components:  只保留你需要的 flag
-
-③ 清理不需要的组件目录与文件：
-   用不到的组件直接删除对应目录，并在 plugin.json 中设为 false
-
-④ 按组件类型逐一实现（顺序建议见阶段三）
-```
-
-> 💡 也可以不复制，直接在 `~/.drifox/plugins/<your-plugin>/` 下手动建目录 + 写 plugin.json
-> （完整字段见 references/manifest.md）。最小真实骨架可直接参考本技能 `examples/` 目录。
+1. 确认开发目录和目标宿主实际使用的插件根。优先从本技能 `examples/` 或 `ui-plugin-creator/examples/` 复制最接近的骨架（包括隐藏目录），也可直接建目录。先在临时目录验证，无需下载模板。
+2. 写 `.drifox-plugin/plugin.json`，`name` 与目标目录同名，填写说明、版本、`api_version: 2`、最小 `capabilities` 和实际组件。见 `references/manifest.md`。
+3. 移除不需要的入口，替换所有示例名称，检查清单、依赖和安装脚本。原生 UI 只使用 PyQt5 和公开 SDK，遵守主技能的禁用依赖规则。
+4. 实现组件，运行 `scripts/check_plugin_imports.py <插件目录>`，按 `testing.md` 验证。只在任务包含安装或运行时调试时将插件放入实际插件根。
 
 ---
 

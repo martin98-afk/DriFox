@@ -39,7 +39,7 @@ description: metadata 键总表——register_* 各扩展点支持的附加元�
 
 ## 3. 工具（`tools/*.py` 的 `register`）
 
-全部集中在工具注册表的判定方法里（`is_protected()` / `is_no_prune()` / `is_no_offload()` / `is_interactive()` / `is_ui_managed()` / `permission_resolve_args()`，主程序内部实现）。
+由工具注册表、发现索引、脚本调度器等消费（`is_protected()` / `is_no_prune()` / `is_no_offload()` / `is_interactive()` / `is_ui_managed()` / `permission_resolve_args()`，主程序内部实现）。
 
 | 键 | 类型 | 判定方法 | 语义 |
 |---|---|---|---|
@@ -52,6 +52,8 @@ description: metadata 键总表——register_* 各扩展点支持的附加元�
 | `permission_task_agent` | bool | 同上 | 配合 `permission_task`：改用单个 `arguments["agent"]`（缺省 `"build"`），而非 `tasks` 列表 |
 | `permission_arg` | str | 同上 | 权限按 plain 模式解析，取 `arguments[该键值]` 作为判定参数 |
 | `subagent_task` | bool | `card_render_core.py:1489`、`render_helpers.py:1062`、`markdown_block_viewer.py:721`、`history_loader.py:37` | 渲染层按子智能体任务语义处理（表格样式 + 图标配色） |
+| `discovery_intent` | str | `CapabilityIndex.registry_rows` | 复用匹配的宿主操作意图，不用于授予权限 |
+| `ptc_parallel` | bool | 脚本执行器 | 仅显式允许安全、可重入的独立工具，限制见 `tools.md` |
 | `ordered_calls` | bool | `chat_worker.py:4429` | 同轮多次调用该工具时强制按顺序执行，不并发 |
 | `operation_icons` | dict | `render_helpers.py:695` | 按参数值切换图标。键为参数值，值为图标路径或资源名 |
 | `open_preview` | callable | `registry.py:346` | 结果可被预览时的激活回调 |
