@@ -13774,6 +13774,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             session.is_temp = enabled
             if enabled:
                 session.pin_on_first_save = False
+                session.sidebar_section_draft = ""
         if not enabled:
             # 从临时态切回普通：没有保留的临时会话时清掉整页临时目录；
             # 还有保留的临时会话（历史列表可切回）时目录要留着当工作目录
@@ -17787,7 +17788,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return
 
         scrolling = self._has_recent_user_scroll_input()
-        deadline = time.perf_counter() + (_SCROLL_RENDER_BUDGET_S if scrolling else 0.016)
+        # 给首屏正文、输入和页面回报预留同一帧内的时间，避免连续建卡占满 16ms。
+        deadline = time.perf_counter() + (_SCROLL_RENDER_BUDGET_S if scrolling else 0.007)
         new_count = 0
         attempted = False
         # 每次只消费进入本拍时的队列快照。不可见卡片的 ensure_rendered 会
@@ -17805,6 +17807,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 card.ensure_rendered()
                 if not getattr(card, "_lazy_rendered", False) and getattr(card, "_render_deferred", False) is True:
                     self._pending_lazy_cards.append(card)
+                    if time.perf_counter() >= deadline:
+                        break
                     continue
                 search_query = self.__dict__.get("_message_search_query", "")
                 if search_query:
@@ -17852,7 +17856,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             if not self._is_lazy_render_page_active():
                 self._lazy_batch_timer_active = False
                 return
-            QTimer.singleShot(16 if scrolling else 80, self._process_next_lazy_batch)
+            # 已经有进展时尽快续建；全部因隐藏而推迟时保留退避。
+            delay = 12 if scrolling else 16
+            progressed = len(self._pending_lazy_cards) < pending_this_tick
+            QTimer.singleShot(delay if progressed else 80, self._process_next_lazy_batch)
         else:
             finished_initial_load = self._loading_session
             self._loading_session = False

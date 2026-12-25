@@ -128,3 +128,96 @@ def test_pinned_project_only_has_direct_new_chat(qtbot, monkeypatch):
     assert not page.rpc_mark_read(["unknown"], False)["ok"]
     assert page.rpc_mark_read(["old"])["ok"]
     assert not page._history_rows()[0]["unread"]
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要本地 Servo 宿主")
+def test_section_drag_and_project_drop(qtbot, monkeypatch):
+    web = import_module("plugins.history-manager.ui.history_web_page")
+    records = [
+        {"session_id": "a", "project": "DriFox", "title": "界面", "pinned": True},
+        {"session_id": "b", "project": "Itera", "title": "插件"},
+        {"session_id": "c", "project": "Itera", "title": "工具"},
+    ]
+    saved = {"sections": [{"id": "custom:x", "name": "发布", "items": [], "sort": "manual"}]}
+
+    def update(sid, **patch):
+        next(row for row in records if row["session_id"] == sid).update(patch)
+        return True
+
+    apis = {
+        "project.read": {"list": lambda: ["DriFox", "Itera"]},
+        "session.history": {"list": lambda *args: records},
+        "session.history.write": {
+            "move_to_project": lambda sid, project: update(sid, project=project),
+            "set_pinned": lambda sid, pinned: update(sid, pinned=pinned),
+        },
+    }
+    monkeypatch.setattr(web, "_api", apis.get)
+    monkeypatch.setattr(web.HistoryPage, "_load_preferences", staticmethod(lambda: saved))
+    monkeypatch.setattr(web.HistoryPage, "_save_preferences", lambda self: saved.update(self._preferences) or True)
+    page = web.HistoryPage(context={"embedded": True})
+    qtbot.addWidget(page)
+    page.resize(300, 600)
+    page.show()
+    qtbot.waitUntil(lambda: page._ready, timeout=10000)
+    js = _reader(page, qtbot)
+    qtbot.waitUntil(lambda: js("!!document.querySelector('.project')") is True)
+
+    # 向页面派发事件，不使用系统指针。拖动前后都走页面自身的 DOM 命中、RPC 和回显。
+    page.run_js("""
+        window.testDrag = (from, to, pos, cancel) => {
+            const nodes = [...host.querySelectorAll('.list-item')];
+            const node = key => nodes.find(n => n.dataset.key === key);
+            const hit = (n, kind, ratio) => {
+                const b = n.getBoundingClientRect();
+                n.dispatchEvent(new PointerEvent(kind, {bubbles:true, pointerId:41, button:0, buttons:1,
+                    clientX:b.left+64, clientY:b.top+b.height*ratio}));
+            };
+            hit(node(from), 'pointerdown', .5);
+            hit(node(to), 'pointermove', pos);
+            if (cancel) document.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape'}));
+            hit(node(to), 'pointerup', pos);
+        };
+    """)
+
+    def drag(src, dest, y=0.5, cancel=False):
+        page.run_js(f"testDrag('{src}', '{dest}', {y}, {str(cancel).lower()})")
+        qtbot.waitUntil(lambda: js("!drag && !placing && !Object.keys(pendingPrefs).length") is True)
+
+    drag("project:Itera", "label:custom:x")
+    assert saved["sections"][0]["items"] == ["project:Itera"]
+    drag("history:pins:a", "project:Itera", 0.1)
+    assert saved["sections"][0]["items"] == ["a", "project:Itera"]
+    assert records[0]["project"] == "DriFox" and not records[0]["pinned"]
+    drag("history:custom:x:a", "project:Itera", cancel=True)
+    assert records[0]["project"] == "DriFox"
+    assert js("!document.querySelector('.drag-ghost,.drag-indicator,.drop-inside')") is True
+    drag("history:custom:x:a", "project:Itera")
+    assert records[0]["project"] == "Itera"
+    assert saved["sections"][0]["items"] == ["project:Itera"]
+    drag("history:c", "history:a", 0.15)
+    assert saved["orders"]["project:Itera"] == ["c", "a", "b"]
+    drag("label:projects", "label:custom:x", 0.1)
+    assert saved["sectionOrder"].index("projects") < saved["sectionOrder"].index("custom:x")
+    assert js("!prefs.folded.length && !prefs.collapsed.length") is True
+
+    # 同一会话也出现在最近，选区跟随具体行，转移时按会话 ID 去重。
+    page.run_js("""
+        for (const id of ['c', 'a']) {
+            const row = [...host.querySelectorAll('.history')].find(n => n.dataset.key === 'history:' + id);
+            row.querySelector('.pick').dispatchEvent(new MouseEvent('click', {bubbles:true, metaKey:true}));
+        }
+    """)
+    assert js("marked.size") == 2
+    drag("history:c", "label:custom:x")
+    assert saved["sections"][0]["items"] == ["c", "a", "project:Itera"]
+    assert js("marked.size") == 0
+    drag("history:custom:x:c", "label:projects", 0.1)
+    assert records[2]["pinned"]
+    assert saved["sections"][0]["items"] == ["a", "project:Itera"]
+    drag("project:Itera", "history:pins:c", 0.1)
+    assert saved["pinOrder"] == ["project:Itera", "c"]
+    assert saved["sections"][0]["items"] == ["a"]
+    drag("project:Itera", "label:projects")
+    assert saved["order"] == ["Itera", "DriFox"]
+    assert saved["pinOrder"] == ["c"]

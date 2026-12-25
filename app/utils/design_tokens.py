@@ -10,7 +10,7 @@ import ctypes
 import sys
 from typing import TYPE_CHECKING, Optional
 
-from PyQt5.QtCore import QEasingCurve, QSize
+from PyQt5.QtCore import QEasingCurve, QPropertyAnimation, QSize, pyqtSlot
 
 if TYPE_CHECKING:
     from PyQt5.QtGui import QColor
@@ -1482,36 +1482,41 @@ def get_unified_scrollbar_style(width: int = 6) -> str:
 
 
 
-def fade_in_widget(widget, duration: int = Animations.NORMAL_MS):
-    """为 widget 添加淡入动画（透明度 0→1），简洁克制"""
-    if not Animations.motion_enabled():
-        return  # reduced-motion：跳过淡入（控件默认 opacity 即 1）
-    from PyQt5.QtCore import QPropertyAnimation
-    from PyQt5.QtWidgets import QGraphicsOpacityEffect
+class _EntryFade(QPropertyAnimation):
+    """让 Qt 管理完成回调的生命周期，避免闭包跨卡片回收持有 widget。"""
 
-    effect = QGraphicsOpacityEffect(widget)
-    widget.setGraphicsEffect(effect)
-    anim = QPropertyAnimation(effect, b"opacity", widget)
-    anim.setDuration(duration)
-    anim.setStartValue(0.0)
-    anim.setEndValue(1.0)
-
-    def _drop_effect():
+    @pyqtSlot()
+    def drop_effect(self) -> None:
+        widget = self.parent()
+        if widget is None or getattr(widget, "_fade_anim", None) is not self:
+            return
         # 动画结束立即摘除 effect：带 effect 的 widget 走 Qt 离屏合成路径，
         # macOS 上后台标签页期间积累的绘制欠账在重新可见时不被补画
         # （表现为气泡底色缺失、露出场景背景图，resize 才恢复）。
         # 摘除后卡片回到常规绘制路径，也消除「父级常驻 effect + 子级 effect
         # 合成不可靠」这一历史坑的前提（2026-09-16「先显示随后消失」同因）。
-        try:
-            widget.setGraphicsEffect(None)
-        except RuntimeError:
-            return
         widget._fade_anim = None
+        if widget.graphicsEffect() is self.targetObject():
+            widget.setGraphicsEffect(None)
+        self.deleteLater()
 
-    anim.finished.connect(_drop_effect)
-    anim.start()
-    # 保持引用防止被回收
+
+def fade_in_widget(widget, duration: int = Animations.NORMAL_MS):
+    """为 widget 添加淡入动画（透明度 0→1），简洁克制"""
+    if not Animations.motion_enabled():
+        return  # reduced-motion：跳过淡入（控件默认 opacity 即 1）
+    from PyQt5.QtWidgets import QGraphicsOpacityEffect
+
+    effect = QGraphicsOpacityEffect(widget)
+    widget.setGraphicsEffect(effect)
+    anim = _EntryFade(effect, b"opacity", widget)
+    anim.setDuration(duration)
+    anim.setStartValue(0.0)
+    anim.setEndValue(1.0)
+
     widget._fade_anim = anim
+    anim.finished.connect(anim.drop_effect)
+    anim.start()
 
 
 

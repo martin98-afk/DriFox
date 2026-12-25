@@ -35,6 +35,7 @@ from PyQt5.QtCore import (
     QRect,
     QRectF,
     QSize,
+    QSizeF,
     Qt,
     QTimer,
     QUrl,
@@ -59,6 +60,8 @@ from PyQt5.QtGui import (
 )
 from PyQt5.QtWidgets import (
     QFrame,
+    QGraphicsScene,
+    QGraphicsView,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -85,12 +88,10 @@ except Exception:  # pragma: no cover
     QMediaPlayer = None
     _HAS_MULTIMEDIA = False
 try:
-    from PyQt5.QtMultimediaWidgets import QVideoWidget
-
-    _HAS_VIDEO_WIDGET = True
+    from PyQt5.QtMultimediaWidgets import QGraphicsVideoItem, QVideoWidget
 except Exception:  # pragma: no cover
+    QGraphicsVideoItem = None
     QVideoWidget = None
-    _HAS_VIDEO_WIDGET = False
 from qfluentwidgets import TransparentToolButton
 from qfluentwidgets import FluentIcon
 from app.plugins.sdk import caps_for
@@ -2426,6 +2427,27 @@ class _MdLinkBridge(QObject):
         self._page._open_md_link(href)
 
 
+class _SceneVideoView(QGraphicsView):
+    """在普通 Qt 视口绘制视频，不创建原生视频子窗口。"""
+
+    def __init__(self, parent: QWidget):
+        super().__init__(parent)
+        scene = QGraphicsScene(self)
+        self.setScene(scene)
+        self.output = QGraphicsVideoItem()
+        scene.addItem(self.output)
+        self.setFrameShape(QFrame.NoFrame)
+        self.setBackgroundBrush(QBrush(Qt.black))
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+
+    def resizeEvent(self, event):  # noqa: N802 (Qt 命名)
+        super().resizeEvent(event)
+        size = self.viewport().size()
+        self.setSceneRect(0, 0, size.width(), size.height())
+        self.output.setSize(QSizeF(size))
+
+
 class _MediaPlayerView(QWidget):
     """视频/音频播放器（QtMultimedia）：播放/暂停、进度、时间、音量、错误提示
 
@@ -2441,6 +2463,7 @@ class _MediaPlayerView(QWidget):
         self._duration = 0
         self._seeking = False
         self._player = None
+        self._video_attached = False
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -2452,14 +2475,22 @@ class _MediaPlayerView(QWidget):
         vh = QVBoxLayout(self._video_host)
         vh.setContentsMargins(0, 0, 0, 0)
         self._video = None
-        if _HAS_VIDEO_WIDGET:
-            try:
-                self._video = QVideoWidget(self._video_host)
-                self._video.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-                self._video.installEventFilter(self)
-                vh.addWidget(self._video)
-            except Exception:
-                self._video = None
+        self._video_output = None
+        try:
+            if sys.platform == "darwin":
+                # AVFoundation 的 QVideoWidget 播放时会把祖先和兄弟控件转成原生 NSView。
+                if QGraphicsVideoItem is not None:
+                    self._video = _SceneVideoView(self._video_host)
+                    self._video_output = self._video.output
+            elif QVideoWidget is not None:
+                self._video = self._video_output = QVideoWidget(self._video_host)
+        except Exception:
+            self._video = self._video_output = None
+        self._video_click_target = self._video.viewport() if isinstance(self._video, _SceneVideoView) else self._video
+        if self._video is not None:
+            self._video.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+            self._video_click_target.installEventFilter(self)
+            vh.addWidget(self._video)
 
         self._audio_card = QFrame(self)
         self._audio_card.setObjectName("media-audio-card")
@@ -2538,6 +2569,10 @@ class _MediaPlayerView(QWidget):
             return
         try:
             player.stop()
+            # 同一个页面可从视频切到音频；音频不能继承旧的视频输出。
+            if self._video_attached != video_mode:
+                player.setVideoOutput(self._video_output if video_mode else None)
+                self._video_attached = video_mode
             player.setMedia(QMediaContent(QUrl.fromLocalFile(path)))
         except Exception as e:  # noqa: BLE001
             self._show_error(f"媒体加载失败：{e}")
@@ -2585,7 +2620,10 @@ class _MediaPlayerView(QWidget):
         if not _HAS_MULTIMEDIA:
             return None
         try:
-            player = QMediaPlayer(self)
+            if isinstance(self._video, _SceneVideoView):
+                player = QMediaPlayer(self, QMediaPlayer.VideoSurface)
+            else:
+                player = QMediaPlayer(self)
         except Exception:
             return None
         player.positionChanged.connect(self._on_position)
@@ -2593,8 +2631,6 @@ class _MediaPlayerView(QWidget):
         player.mediaStatusChanged.connect(self._on_status)
         player.error.connect(self._on_error)
         player.stateChanged.connect(self._on_state)
-        if self._video is not None:
-            player.setVideoOutput(self._video)
         player.setVolume(self._volume.value())
         self._player = player
         return player
@@ -2701,8 +2737,9 @@ class _MediaPlayerView(QWidget):
         self._show_error(self._error_text())
 
     def eventFilter(self, obj, event):  # noqa: N802 (Qt 命名)
-        if obj is self._video and event.type() == QEvent.MouseButtonRelease and event.button() == Qt.LeftButton:
+        if obj is self._video_click_target and event.type() == QEvent.MouseButtonRelease and event.button() == Qt.LeftButton:
             self._toggle_play()
+            return True
         return super().eventFilter(obj, event)
 
     def keyPressEvent(self, event):  # noqa: N802 (Qt 命名)

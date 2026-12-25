@@ -56,6 +56,15 @@ def _pinned_draft_id(host: Any) -> str:
     return ""
 
 
+def _section_draft(host: Any) -> dict[str, str]:
+    manager = getattr(host, "session_manager", None)
+    session = manager.get_current_session() if manager else None
+    section = getattr(session, "sidebar_section_draft", "")
+    if isinstance(section, str) and section and not getattr(session, "is_temp", False):
+        return {"id": session.session_id, "section": section}
+    return {}
+
+
 def _session_history(host: Any):
     """历史会话只读面。
 
@@ -134,6 +143,7 @@ def _session_history(host: Any):
         "team_sessions": team_sessions,
         "temp_sessions": temp_sessions,
         "pinned_draft": lambda: _pinned_draft_id(host),
+        "section_draft": lambda: _section_draft(host),
     }
 
 
@@ -334,7 +344,7 @@ def _session_manage(host: Any):
             return False
         return True
 
-    def new_pinned(project: str = "") -> bool:
+    def new_placed(project: str = "", section: str = "") -> bool:
         """复用正常新建流程，只给目标空白草稿打标，不预写空历史。"""
         from app.widgets.ui_helpers import is_session_empty
 
@@ -352,8 +362,15 @@ def _session_manage(host: Any):
         draft = manager.get_current_session()
         if not draft or getattr(draft, "is_temp", False) or not is_session_empty(draft):
             return False
-        draft.pin_on_first_save = True
+        draft.pin_on_first_save = not section
+        draft.sidebar_section_draft = section
         _notify(host)
+        return True
+
+    def clear_section_draft(session_id: str) -> bool:
+        if not session_id or _section_draft(host).get("id") != session_id:
+            return False
+        host.session_manager.get_current_session().sidebar_section_draft = ""
         return True
 
     def cancel_draft_pin(session_id: str) -> bool:
@@ -396,7 +413,9 @@ def _session_manage(host: Any):
     return {
         "select": select,
         "new": new,
-        "new_pinned": new_pinned,
+        "new_pinned": lambda project="": new_placed(project),
+        "new_in_section": new_placed,
+        "clear_section_draft": clear_section_draft,
         "cancel_draft_pin": cancel_draft_pin,
         "new_temp": new_temp,
         "close_temp": close_temp,

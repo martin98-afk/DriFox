@@ -14,7 +14,7 @@ def test_project_state_counts_wired_from_rows_to_project_item():
     js = _read("view.js")
     assert "function projectStateCounts()" in js
     assert "const countsByProject = projectStateCounts();" in js
-    assert "pushProjectRows(pinnedRows, project, groups.get(project), countsByProject.get(project));" in js
+    assert "pushProjectRows(rows, project, groups.get(project), countsByProject.get(project));" in js
     assert "runCount: counts ? counts.running : 0" in js
     # 状态增量推送（applyStatePatch）也要重算项目计数，否则运行时状态变化不刷新摘要
     assert "const countsByProject = stateChanged ? projectStateCounts() : null;" in js

@@ -124,15 +124,20 @@ class _FirstPaintCover(QLabel):
         self.setWordWrap(True)
         self._frame: QPixmap | None = None
         self._frame_opacity = 1.0
+        self._frame_anim: QVariantAnimation | None = None
         self.apply_theme()
 
     def show_previous_frame(self, frame: QPixmap) -> None:
         """等待期间逐渐淡去旧正文，慢加载提示出现前释放快照。"""
         self._frame = frame
-        anim = QVariantAnimation(self)
+        anim = self._frame_anim = QVariantAnimation(self)
         anim.valueChanged.connect(self._set_frame_opacity)
         if not retarget(anim, 1.0, 0.0, duration=FRAME_FADE_MS, curve=Animations.EASE_IN_OUT, epsilon=0.01):
             self._set_frame_opacity(0.0)
+
+    def _stop_frame_animation(self) -> None:
+        if self._frame_anim is not None:
+            self._frame_anim.stop()
 
     def _set_frame_opacity(self, opacity: float) -> None:
         if opacity <= 0:
@@ -150,6 +155,8 @@ class _FirstPaintCover(QLabel):
 
     def fade_out(self, finished: Callable[[], None]) -> None:
         # 从揭示这一刻起即可操作新会话。只合成遮罩，不给 WebEngine 或消息树挂 effect。
+        # 一旦新会话就绪，整层淡出即可，不再同时逐帧重画旧会话截图。
+        self._stop_frame_animation()
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self._fade_effect = QGraphicsOpacityEffect(self)
         self._fade_effect.setOpacity(1.0)
@@ -159,6 +166,7 @@ class _FirstPaintCover(QLabel):
     def apply_theme(self) -> None:
         """按当前主题重刷底色/字色（主题切换随时可能落在等待窗口内）。"""
         try:
+            self._stop_frame_animation()
             self._frame = None
             bg = _cover_background()
             fg = _hint_color()
@@ -168,6 +176,7 @@ class _FirstPaintCover(QLabel):
 
     def set_hint_visible(self, visible: bool) -> None:
         if visible:
+            self._stop_frame_animation()
             self._frame = None
         text = HINT_TEXT if visible else ""
         if self.text() != text:

@@ -130,10 +130,10 @@ class ScrollFollowMixin:
             # 拖动滑块可能直接跨过数百轮，松手时优先加载落点。
             self._scroll_sync_timer.start(90)
         elif not self._scroll_sync_timer.isActive():
-            # [PERF] 滚动中同步拍从 32ms 收敛到 100ms：该拍只做「新进视口卡片
-            # 恢复/宽度同步」，非逐帧绘制，滚动本身由 Qt 原生滚动条即时跟手；
-            # 100ms 单次单发（singleShot）在停手后仍保证一次收尾同步，不留残态。
-            self._scroll_sync_timer.start(100)
+            # 长会话滚入占位区时尽早补上真实卡片，建卡自身受 4ms 预算限制。
+            # 普通布局更新维持低频，连续滚轮不重启已有计时器。
+            restore = self.__dict__.get("_batch_placeholders") and self._has_recent_user_scroll_input()
+            self._scroll_sync_timer.start(32 if restore else 100)
         # 用户刚移动视口后，把当前可见消息的位置记为锚点。后续 WebEngine
         # 高度回报、懒加载重建或列表回收改变布局时，按这条消息复位视口，避免
         # 用「距底距离」猜测收缩发生在哪一侧。输入钩子先于 setValue 调用，

@@ -698,6 +698,11 @@ class SendableTextEdit(TextEdit):
         """
         if self._ime_composing:
             return
+        # textChanged 先更新草稿快照。没有 @ 且无待关闭的提及时，不必再复制整段文字。
+        if not getattr(self, "_draft_has_at", True) and self._at_trigger_pos < 0:
+            card = self._get_file_mention_card()
+            if not (card and card.is_card_visible):
+                return
         if self._collapsing_mention:
             # 折叠自身引发的 textChanged：此时 @ 已被胶囊替换，重扫只会误判
             return
@@ -1728,6 +1733,7 @@ class SendableTextEdit(TextEdit):
         # perf: 入口取一次 toPlainText 全函数复用（原实现 has_text/历史比对/
         # placeholder 同步各取一次 = 3×O(n) 全量快照，粘贴大 prompt 白付 2 份拷贝）
         text = self.toPlainText()
+        self._draft_has_at = "@" in text
         has_text = bool(text.strip())
         # 在停止模式下，按钮应该始终可用（用于停止正在进行的请求）
         # 只在发送模式下才根据文本内容决定是否启用
@@ -3034,6 +3040,8 @@ class InputGlowUnderlay(QWidget):
         self._radius = self.DEFAULT_RADIUS
         # 辉光过渡动画：0..1 归一化插值 + from/target 快照，retarget 时从当前值续接
         self._glow_anim: Optional[QVariantAnimation] = None
+        self._ring_key = None
+        self._ring_image: QPixmap | None = None
         self._glow_from: tuple = (0, 0, 0, 0)
         self._glow_target: tuple = (0, 0, 0, 0)
 
@@ -3166,9 +3174,42 @@ class InputGlowUnderlay(QWidget):
         if self._pill_w <= 0 or self._pill_h <= 0:
             return
 
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
         rect = QRectF(self._pill_x, self._pill_y, self._pill_w, self._pill_h)
+        # 文字或光标只弄脏圆角内侧时，外圈没有任何像素需要绘制。
+        dirty = QRectF(event.rect())
+        inset = self._radius + 1
+        if rect.adjusted(inset, 1, -inset, -1).contains(dirty) or rect.adjusted(1, inset, -1, -inset).contains(dirty):
+            return
+        # 同一轮廓重复绘制才分配缓存。动画、拖动和自动增高时直接绘制，避免逐帧分配。
+        ratio = self.devicePixelRatioF()
+        key = (
+            self.size(), ratio, rect, self._radius, self._dark, self._color.rgb(),
+            self._primary_alpha, self._primary_blur, self._ambient_alpha, self._ambient_blur,
+        )
+        if key != self._ring_key:
+            self._ring_key = key
+            self._ring_image = None
+        elif self._ring_image is None and self.width() * self.height() * ratio**2 <= 1_000_000:
+            image = QPixmap(math.ceil(self.width() * ratio), math.ceil(self.height() * ratio))
+            image.setDevicePixelRatio(ratio)
+            image.fill(Qt.transparent)
+            layer = QPainter(image)
+            self._paint_outline(layer, rect)
+            layer.end()
+            self._ring_image = image
+        painter = QPainter(self)
+        if self._ring_image is not None:
+            painter.drawPixmap(0, 0, self._ring_image)
+        else:
+            self._paint_outline(painter, rect)
+        painter.end()
+
+    def hideEvent(self, event):
+        self._ring_image = self._ring_key = None
+        super().hideEvent(event)
+
+    def _paint_outline(self, painter: QPainter, rect: QRectF):
+        painter.setRenderHint(QPainter.Antialiasing)
         # 上层控件只能画轮廓外侧，防止投影压暗文字或在工具栏接缝处叠色。
         outside = QPainterPath()
         outside.addRect(QRectF(self.rect()))
@@ -3181,7 +3222,6 @@ class InputGlowUnderlay(QWidget):
         if self.has_visible_glow():
             self._paint_rings(painter, rect, self._color.rgb(), self._ambient_blur, self._ambient_alpha)
             self._paint_rings(painter, rect, self._color.rgb(), self._primary_blur, self._primary_alpha)
-        painter.end()
 
     def _paint_rings(self, painter: QPainter, rect: QRectF, rgb: int, blur: int, alpha: int):
         """按物理像素向外衰减，避免高分屏上相邻的 1px 画笔之间出现空隙。"""

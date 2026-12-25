@@ -256,6 +256,25 @@ def test_shadow_and_focus_ring_stay_outside_editor(qtbot):
     assert focus > shadow and inside == center == 0
 
 
+def test_steady_glow_reuses_pixels_and_drops_cache_when_hidden(qtbot):
+    w = _make_underlay()
+    qtbot.addWidget(w)
+    w.resize(224, 124)
+    w.set_pill_geometry(12, 12, 200, 100)
+    w.show()
+    w.set_glow(42, 4, 30, 8)
+    direct = w.grab().toImage()
+    assert w.grab().toImage() == direct
+    cached = w._ring_image
+    assert cached is not None
+    assert w.grab().toImage() == direct and w._ring_image is cached
+    w.set_color(QColor("#2563eb"), dark=True)
+    assert w.grab().toImage() != direct
+    w.grab()
+    w.hide()
+    assert w._ring_image is None
+
+
 def test_focus_reversal_before_first_tick_cancels_glow(qtbot, monkeypatch):
     from app.utils.design_tokens import Animations
 

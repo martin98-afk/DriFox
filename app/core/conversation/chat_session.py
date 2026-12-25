@@ -98,6 +98,7 @@ class ChatSession:
         self.is_temp: bool = False
         # 仅当前空白草稿有效，首次保存后以历史库中的 pinned 为准。
         self.pin_on_first_save: bool = False
+        self.sidebar_section_draft: str = ""
         # [PERF T33] 发送前处理缓存版本号：消息列表内容/顺序任何变化都自增，
         # 供 ContextBudgetAllocator 的 consolidate+token 估算缓存做失效判定。
         # 缓存本身不持久化（to_dict 不输出），进程内复用。

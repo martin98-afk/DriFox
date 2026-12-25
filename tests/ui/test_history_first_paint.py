@@ -468,6 +468,33 @@ def test_first_paint_long_session(ui_app, qtbot):
     _run_case(ui_app, qtbot, rounds=24, long_text=True, name="long")
 
 
+def test_heavy_history_delivers_last_paragraph(ui_app, qtbot):
+    from app.widgets import card_viewers
+
+    mw = ui_app["chat_window"]
+    _reset_to_empty_session(mw)
+    messages = _make_messages(1, False)
+    messages[1]["content"] = ("长历史的一段正文。\n\n```python\nprint(42)\n```\n\n" * 2800) + "最终段落已到达"
+    sid = _seed_history(mw, messages, "heavy-history")
+    mw._switch_to_session_by_id(sid)
+
+    def heavy_viewer():
+        for batch in mw._batch_cards:
+            for card in batch or []:
+                if card.role == "assistant" and isinstance(card.viewer, card_viewers.CodeWebViewer):
+                    return card.viewer
+        return None
+
+    qtbot.waitUntil(lambda: heavy_viewer() is not None, timeout=10000)
+    viewer = heavy_viewer()
+    qtbot.waitUntil(lambda: bool(viewer.__dict__.get("_history_text_scheduled")), timeout=10000)
+    qtbot.waitUntil(
+        lambda: bool(viewer._run_js_sync("document.body.textContent.includes('最终段落已到达')")), timeout=10000
+    )
+    qtbot.waitUntil(lambda: viewer._document_height > mw.chat_scroll_area.height())
+    assert not viewer.__dict__.get("_history_text_failed")
+
+
 def test_mixed_history_uses_native_text_and_renders_plugin_markup(ui_app, qtbot, monkeypatch):
     from PyQt5.QtWidgets import QLabel
 
