@@ -112,7 +112,8 @@ def fit_tool_budget(tools: list[dict], config: dict, pins: set[str] | None) -> l
     budget = resolve_context_budget(config) // 4
     if count_tools_tokens(tools, model) <= budget:
         return tools
-    keep = _DISCOVERY | pins
+    # read 是已授权会话的基础入口，预算收缩时仍直接提供定义。只筛选现有快照，不补回禁用工具。
+    keep = _DISCOVERY | pins | {"read"}
     by_name = {s["function"]["name"]: s for s in tools}
     # 小窗口先卸下可重建的目录预览，保留参数契约、固定项和实际调用指引。
     search = by_name["tool_search"]
@@ -130,7 +131,7 @@ def fit_tool_budget(tools: list[dict], config: dict, pins: set[str] | None) -> l
     required = [s for name, s in by_name.items() if name in keep]
     # 给延后加载的提示留空间。若必要项已超预算，交由请求层做最终检查。
     remaining = budget - count_tools_tokens(required, model) - 100
-    priority = ("read", "grep", "bash", "edit", "skill", "mcp_manage", "manage_capabilities", "question")
+    priority = ("grep", "bash", "edit", "skill", "mcp_manage", "manage_capabilities", "question")
     for name in dict.fromkeys((*priority, *by_name)):
         if name in keep or name not in by_name:
             continue

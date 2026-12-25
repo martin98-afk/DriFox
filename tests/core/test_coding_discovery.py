@@ -275,6 +275,13 @@ def test_snapshots_and_deferred_recovery(coding, monkeypatch):
             names = {s["function"]["name"] for s in available}
             assert {"tool_execute", "tool_search"} <= names
             assert count_tools_tokens(available) <= resolve_context_budget(config) // 4, (limit, mode)
+            if mode == "search":
+                assert names == {"tool_execute", "tool_search"}
+            else:
+                assert "read" in names
+                read = next(s["function"] for s in available if s["function"]["name"] == "read")
+                assert "本地图片" in read["description"] and "path" in read["parameters"]["required"]
+                assert not _hint(coding, "查看本地图片", available)
             if limit == 8192 and mode != "search":
                 assert {"read", "grep", "bash"} <= names
             for tool in TASKS.keys() - names:
@@ -448,3 +455,58 @@ def test_forwarded_local_png_reaches_visual_context(coding, tmp_path, monkeypatc
     url = revived[-1]["content"][-1]["image_url"]["url"]
     assert url.startswith("data:image/png;base64,")
     assert base64.b64decode(url.split(",", 1)[1]) == source.read_bytes()
+
+
+def test_small_ui_snapshot_reads_png_without_search(coding, tmp_path, monkeypatch, qapp):
+    from app.core.engines.ui.engine import UIEngine
+    from app.utils.config import Settings
+
+    config = {"模型名称": "gpt-4o", "声明_支持图像": True, "context_limit": 4096}
+    coding.cfg.mcp_enabled = SimpleNamespace(value=False)
+    coding.cfg.ai_capability_management = coding.setting
+    monkeypatch.setattr(Settings, "get_instance", lambda: coding.cfg)
+    monkeypatch.setattr("app.utils.app_paths.get_app_data_dir", lambda: tmp_path)
+    source = Path(__file__).resolve().parents[2] / "images" / "drifoxlogo.png"
+    (tmp_path / "demo.png").write_bytes(source.read_bytes())
+    session = ChatSession()
+    session.add_user_message("帮我查看本地图片 demo.png")
+    engine = UIEngine.__new__(UIEngine)
+    monkeypatch.setattr(engine, "_tools_snapshot_key", lambda sid: (sid,))
+    engine._current_agent = "build"
+    monkeypatch.setattr(engine, "_aggregate_tools", lambda sid: coding.schemas)
+    seen = []
+    errors = []
+    approvals = []
+    worker = OpenAIChatWorker(
+        messages=session.get_context_messages(),
+        session_messages=session.get_context_messages(),
+        session_id=session.session_id,
+        tools=engine.get_session_tools_schema(session.session_id, config),
+        tool_executor=ToolExecutor(workdir=str(tmp_path)),
+        llm_config=config,
+        permission_check_callback=lambda name, args: approvals.append(name) or "allow",
+    )
+
+    def model(messages, **kwargs):
+        seen.append(list(messages))
+        if len(seen) == 1:
+            worker._current_tool_calls["0"] = {
+                "id": "direct",
+                "type": "function",
+                "function": {"name": "read", "arguments": json.dumps({"path": "demo.png"})},
+            }
+            return True, False
+        worker._response_chunks.append("已读取图片")
+        worker._response_content_blocks.append({"type": "text", "text": "已读取图片"})
+        return False, False
+
+    monkeypatch.setattr(worker, "_make_api_call", model)
+    monkeypatch.setattr(worker, "_serialize_for_api", lambda msgs: SimpleNamespace(messages=list(msgs)))
+    monkeypatch.setattr(worker, "_trigger_worker_hook", lambda *a, **kw: None)
+    worker.error_occurred.connect(errors.append)
+    worker.run()
+    assert not errors
+    assert "read" in [s["function"]["name"] for s in worker.tools]
+    assert len(seen) == 2 and "capability-discovery" not in str(seen[0])
+    assert approvals == ["read"]
+    assert any(m.get("_hook_event") == "vision_inject" for m in seen[1])

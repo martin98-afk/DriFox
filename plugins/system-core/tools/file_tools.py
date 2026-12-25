@@ -403,19 +403,19 @@ _READ_SCHEMA = {
     "function": {
         "name": "read",
         "description": (
-            "读文件或查看本地图片（PNG/JPG 等）。文本返回 [ref] 供 edit 使用，省略 ref 沿用最近快照。"
-            "多处代码先 outline 再 symbols 一次读多个函数/类（仅 .py，嵌套写 A.b），免分页。"
-            "range 读连续行，默认 500 行，用 startline/endline 翻页；三种模式的区间同一 ref 可编辑。"
+            "直接读取文件或查看本地图片（PNG/JPG 等）。文本返回 edit 用的 [ref]，默认沿用最近快照。"
+            "Python 多处代码先 outline 再 symbols（可用 A.b）。"
+            "range 默认 500 行，按行号翻页。各模式共享可编辑快照。"
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "文件路径"},
-                "mode": {"type": "string", "enum": ["range", "outline", "symbols"], "description": "range=连续行（默认）；outline=符号索引；symbols=按名读多处"},
-                "symbols": {"type": "array", "items": {"type": "string"}, "description": "symbols 模式的目标名数组，如 [\"A.b\", \"func\"]；仅 .py，嵌套用点号"},
-                "startline": {"type": "integer", "description": "range 起始行号 (从1开始)", "default": 1},
-                "endline": {"type": "integer", "description": "range 末行（含），默认 startline+499"},
-                "show_line_numbers": {"type": "boolean", "description": "正文每行前加行号，便于 edit 指定区间", "default": False},
+                "mode": {"type": "string", "enum": ["range", "outline", "symbols"], "description": "连续行（默认）/符号索引/按名读取"},
+                "symbols": {"type": "array", "items": {"type": "string"}, "description": "Python 符号名列表"},
+                "startline": {"type": "integer", "description": "起始行（从 1 起）", "default": 1},
+                "endline": {"type": "integer", "description": "末行（含）"},
+                "show_line_numbers": {"type": "boolean", "description": "显示行号", "default": False},
             },
             "required": ["path"],
         },

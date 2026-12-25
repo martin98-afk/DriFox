@@ -727,8 +727,8 @@ _SCHEMA = {
     "function": {
         "name": _SELF_NAME,
         "description": (
-            "不确定用什么能力时，mode=discover 用自然语言描述任务或按步骤填写 queries，跨工具、技能、MCP、子代理找组合。"
-            "用 tool_names 单查参数，未列出的经 tool_execute 调用。DriFox 用法查 drifox-help。"
+            "已加载工具直接调用。未知能力用 mode=discover 按任务步骤找工具、技能、MCP、子代理。"
+            "未加载时用 tool_names 查参数，tool_execute 调用。DriFox 用法查 drifox-help。"
         ),
         "parameters": {
             "type": "object",
@@ -736,7 +736,7 @@ _SCHEMA = {
                 "mode": {
                     "type": "string",
                     "enum": ["search", "discover", "list"],
-                    "description": "discover 找能力组合，search（默认）查定义，list 列工具目录",
+                    "description": "discover 找组合，search 查定义（默认），list 列目录",
                 },
                 "queries": {
                     "type": "array",
@@ -746,7 +746,7 @@ _SCHEMA = {
                 "checks": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": '仅接管时 discover 可选验收。contains:文本、json:/status="ready"、answer:/total（回复需包含该公开字段原值）、bash 用 exit_zero、write 用 written，无条件省略，部分留空串。',
+                    "description": '仅 discover 接管时可选。逐步填 contains:文本、json:/status="ready"、answer:/total（回复含原值）、bash 用 exit_zero 或 write 用 written，空串跳过。',
                 },
                 "tool_names": {
                     "type": "array",

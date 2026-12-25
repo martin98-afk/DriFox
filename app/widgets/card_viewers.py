@@ -3219,21 +3219,22 @@ class CodeWebViewer(ServoView):
                     display: flex;
                     flex-direction: column;
                     max-height: none;
-                    padding: 2px 16px 4px;
+                    padding: 2px 16px;
                     --accent-soft: var(--panel-soft);
                     --accent-soft-strong: var(--row-hover);
                     overflow: auto;
                 }}
-                /* 垂直居中：内容不足一屏时上下留白对称；超出一屏时 auto 边距自动归零，
-                   从顶部开始正常滚动，不会裁掉首屏。 */
+                /* 插件卡片靠近输入区。长页的自动上边距归零，仍能从头滚动。 */
                 .welcome-page #content-placeholder {{
                     flex: 0 0 auto;
-                    margin: auto 0;
+                    margin: auto 0 0;
                     min-width: 0;
                     /* 悬停位移与阴影可画入 body 留白，滚动统一由 body 承担。 */
                     display: flow-root;
                     overflow-wrap: anywhere;
                 }}
+                .welcome-page #content-placeholder > #char-count:empty {{ display: none; }}
+                .welcome-page #welcome-plugin-root > p:last-child {{ margin-bottom: 0; }}
                 .welcome-page img, .welcome-page video, .welcome-page iframe, .welcome-page .echarts-container {{
                     box-sizing: border-box;
                     max-width: 100%;
@@ -3396,7 +3397,7 @@ class CodeWebViewer(ServoView):
                 #content-placeholder .v2-live-text.v2-live-html > :first-child {{ margin-top: 0; }}
                 #content-placeholder .v2-live-text.v2-live-html > :last-child {{ margin-bottom: 0; }}
                 /* 解决 Chromium 滚动容器 padding-bottom 不生效的 bug */
-                #content-placeholder::after {{
+                body:not(.welcome-page) #content-placeholder::after {{
                     content: '';
                     display: block;
                     height: 5px;

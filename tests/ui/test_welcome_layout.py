@@ -394,11 +394,22 @@ def test_guide_precedes_home_and_plugin_round_trip(ui_app, qtbot, monkeypatch, u
         assert abs(home.center().x() - window.rect().center().x()) <= 1
         assert home.width() <= 702
         assert not card.viewer.findChildren(QToolButton)
+        home_gap = card.viewer.height() - card.viewer._title.geometry().bottom() - 1
+        assert home_gap >= 24
         click_tab("home-test")
         qtbot.waitUntil(lambda: getattr(card.viewer, "_is_js_ready", False))
         qtbot.waitUntil(lambda: window._welcome_footer._outgoing is None)
         check_position()
         assert composer.y() > home.y() and composer.width() >= home.width()
+        # 短插件正文贴近输入区，不再把剩余空间均分到页面上下。
+        gaps = []
+        card.viewer.runJavaScript(
+            "document.body.clientHeight - document.getElementById('welcome-plugin-root').getBoundingClientRect().bottom",
+            gaps.append,
+        )
+        qtbot.waitUntil(lambda: bool(gaps))
+        assert 0 <= gaps[0] <= 3
+        assert card.viewer.height() == card.height()
         assert window.input_area.toPlainText() == "已有草稿"
         ui_capture(ui_app["tm"], "plugin")
         click_tab("sessions")
@@ -408,6 +419,7 @@ def test_guide_precedes_home_and_plugin_round_trip(ui_app, qtbot, monkeypatch, u
         check_position()
         assert window.input_area.toPlainText() == "已有草稿"
         assert window._attachments == [attachment]
+        assert card.viewer.height() - card.viewer._title.geometry().bottom() - 1 == home_gap
     finally:
         registry.unload_plugin(owner)
         window._clear_attachments()

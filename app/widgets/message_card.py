@@ -370,7 +370,8 @@ class _EmptyWelcomeViewer(QWidget):
         self.setObjectName("welcomeEmptyRoot")
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(24, 12, 24, 24)
+        # 问候语下的留白仅属于原生首页，插件页不共用这段间距。
+        outer.setContentsMargins(24, 12, 24, 30)
         outer.setSpacing(0)
         outer.addStretch(5)
 
@@ -393,9 +394,10 @@ class _EmptyWelcomeViewer(QWidget):
         self._fit_content()
 
     def _fit_content(self):
-        width = max(1, self.width() - 48)
+        area = self.rect().marginsRemoved(self.layout().contentsMargins())
+        width = max(1, area.width())
         title_height = self._title.heightForWidth(width)
-        size = min(128, width, max(0, self.height() - title_height - 44))
+        size = min(128, width, max(0, area.height() - title_height - 8))
         self._icon.setFixedSize(size, size)
         self._icon.setVisible(size >= 48)
         # 头像从初始化的小尺寸恢复可见时，首绘前就要完成居中，不能等下一轮 LayoutRequest。
@@ -2716,7 +2718,7 @@ class MessageCard(SimpleCardWidget):
             placeholder.setStyleSheet(_placeholder_qss())
             placeholder.setAlignment(Qt.AlignCenter)
             self._viewer_layout.addWidget(placeholder)
-            main.setContentsMargins(8, 0, 8, 6)
+            main.setContentsMargins(8, 0, 8, 0)
             main.setSpacing(10)
             self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
             main.addWidget(self._viewer_container, 1)
