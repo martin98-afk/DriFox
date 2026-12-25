@@ -331,24 +331,39 @@ def fetch_anthropic_oauth_usage(access_token: str) -> Optional[Dict[str, Any]]:
 
 
 def parse_codex_wham_usage(data: Any, now_sec: Optional[float] = None) -> Optional[Dict[str, Any]]:
-    """ChatGPT 用量：rate_limit.primary_window(5h) → rolling，secondary_window → weekly。"""
+    """ChatGPT 用量：按 limit_window_seconds 归类（约 5h → rolling，约 7d → weekly）。
+
+    不能按字段名硬编码 primary→rolling：Pro 账号的 primary_window 可能就是
+    7 天窗口（limit_window_seconds=604800），字段顺序不固定。缺窗口长度时
+    才回退旧口径（primary→rolling，secondary→weekly）。
+    """
     if not isinstance(data, dict):
         return None
     rate = data.get("rate_limit") if isinstance(data.get("rate_limit"), dict) else {}
     now = time.time() if now_sec is None else now_sec
     result: Dict[str, Optional[Dict[str, Any]]] = {"rolling": None, "weekly": None, "monthly": None}
-    for field, slot in (("primary_window", "rolling"), ("secondary_window", "weekly")):
+    for field in ("primary_window", "secondary_window"):
         window = rate.get(field)
         if not isinstance(window, dict):
             continue
         pct = _num(window.get("used_percent"))
         if pct is None:
             continue
+        span = _num(window.get("limit_window_seconds"))
+        if span is not None and span > 0:
+            slot = "weekly" if span >= 3 * 86400 else "rolling"
+        else:
+            slot = "rolling" if field == "primary_window" else "weekly"
+        if result[slot] is not None:
+            continue  # 两字段指向同一窗口时保留先到的
         reset_at = _num(window.get("reset_at"))
-        result[slot] = {
+        entry = {
             "percent": _clamp_pct(pct),
             "reset_sec": max(0, int(reset_at - now)) if reset_at else 0,
         }
+        if reset_at:
+            entry["reset_at"] = int(reset_at)
+        result[slot] = entry
     if any(v is not None for v in result.values()):
         return result
     return None

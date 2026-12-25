@@ -18,6 +18,9 @@
   "components": {
     "providers": true
   },
+  "capabilities": [
+    "ui.notify"
+  ],
   "config_schema": {
     "title": "CodeBuddy 自动任务",
     "fields": [

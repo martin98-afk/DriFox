@@ -159,7 +159,9 @@ def test_codex_wham_usage_windows(uf):
     out = uf.parse_codex_wham_usage(data, now_sec=1999999000)
     assert out["rolling"]["percent"] == 30
     assert out["rolling"]["reset_sec"] == 1000
+    assert out["rolling"]["reset_at"] == 2000000000
     assert out["weekly"]["percent"] == 70
+    assert out["weekly"]["reset_at"] == 2000003600
     assert out["monthly"] is None
 
 
@@ -168,6 +170,36 @@ def test_codex_wham_usage_null_secondary(uf):
     out = uf.parse_codex_wham_usage(data, now_sec=0)
     assert out["rolling"] == {"percent": 5, "reset_sec": 0}
     assert out["weekly"] is None
+
+
+def test_codex_wham_usage_pro_primary_is_weekly(uf):
+    """Pro 账号：primary_window 就是 7 天窗口（limit_window_seconds=604800）。
+
+    回归：按字段名硬编码 primary→rolling 会把周额度显示成 5 小时用量。
+    """
+    data = {
+        "plan_type": "pro",
+        "rate_limit": {
+            "primary_window": {"used_percent": 28, "reset_at": 2000003600, "limit_window_seconds": 604800},
+            "secondary_window": {"used_percent": 12, "reset_at": 2000001000, "limit_window_seconds": 18000},
+        },
+    }
+    out = uf.parse_codex_wham_usage(data, now_sec=1999999000)
+    assert out["weekly"]["percent"] == 28
+    assert out["weekly"]["reset_sec"] == 4600
+    assert out["rolling"]["percent"] == 12
+    assert out["rolling"]["reset_sec"] == 2000
+
+
+def test_codex_wham_usage_pro_weekly_only(uf):
+    data = {
+        "rate_limit": {
+            "primary_window": {"used_percent": 28, "reset_at": 2000003600, "limit_window_seconds": 604800}
+        }
+    }
+    out = uf.parse_codex_wham_usage(data, now_sec=1999999000)
+    assert out["weekly"]["percent"] == 28
+    assert out["rolling"] is None
 
 
 # ── OpenRouter / Vercel / MiniMax 余额 ─────────────────────────────

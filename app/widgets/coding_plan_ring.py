@@ -10,6 +10,9 @@ Tooltip 改造为自定义弹出控件（带 3 个进度条），显示用量百
 重置倒计时，进度条末端显示百分比数字。
 """
 
+import time
+from datetime import datetime, timedelta
+
 from PyQt5.QtCore import QPoint, QRectF, Qt, QTimer
 from PyQt5.QtGui import (
     QColor,
@@ -51,19 +54,23 @@ def _rate_color(base_color: QColor, percent: int) -> QColor:
     )
 
 
-def _format_reset(sec: int) -> str:
-    """将秒数格式化为可读的剩余时间"""
-    if sec is None or sec <= 0:
-        return "即将重置"
-    days = sec // 86400
-    hours = (sec % 86400) // 3600
-    minutes = (sec % 3600) // 60
-    if days > 0:
-        return f"{days}天{hours}小时{minutes}分后重置"
-    elif hours > 0:
-        return f"{hours}小时{minutes}分后重置"
-    else:
-        return f"{minutes}分后重置"
+def _format_reset_abs(reset_ts, now: float = None) -> str:
+    """绝对重置时刻：当天 HH:MM / 明天 HH:MM / 更远 MM/DD HH:MM，统一带「重置」后缀。"""
+    if not reset_ts:
+        return ""
+    try:
+        now_ts = time.time() if now is None else now
+        dt = datetime.fromtimestamp(float(reset_ts))
+        now_dt = datetime.fromtimestamp(now_ts)
+        if dt.date() == now_dt.date():
+            label = dt.strftime("%H:%M")
+        elif dt.date() == (now_dt.date() + timedelta(days=1)):
+            label = "明天 " + dt.strftime("%H:%M")
+        else:
+            label = dt.strftime("%m/%d %H:%M")
+        return f"{label} 重置"
+    except (TypeError, ValueError, OSError, OverflowError):
+        return ""
 
 
 def _parse_color(value, fallback: str = "#212126") -> QColor:
@@ -237,7 +244,7 @@ class CodingPlanTooltip(QWidget):
             vlay.setContentsMargins(0, 4, 0, 0)
             vlay.setSpacing(3)
 
-            # 标题行：标签 + 重置时间
+            # 标题行：标签 + 下次重置时间
             hrow = QHBoxLayout()
             hrow.setSpacing(8)
 
@@ -276,13 +283,15 @@ class CodingPlanTooltip(QWidget):
             data = layers.get(key) or {}
             pct = data.get("percent")
             reset_sec = data.get("reset_sec")
+            reset_at = data.get("reset_at")
             container, label_w, reset_w, bar = self._layer_rows[i]
 
             if pct is not None:
                 has_any = True
                 pct_int = max(0, min(100, int(pct)))
-                reset_str = _format_reset(reset_sec) if reset_sec else "即将重置"
-                reset_w.setText(reset_str)
+                if not reset_at and reset_sec and reset_sec > 0:
+                    reset_at = time.time() + float(reset_sec)
+                reset_w.setText(_format_reset_abs(reset_at) or "即将重置")
                 container.setVisible(True)
                 bar.set_data(pct_int, _rate_color(QColor(cfg["hue"]), pct_int))
             else:
@@ -347,9 +356,9 @@ class CodingPlanRing(QWidget):
 
         # 三层数据
         self._layers = {
-            "rolling": {"percent": None, "reset_sec": None},
-            "weekly": {"percent": None, "reset_sec": None},
-            "monthly": {"percent": None, "reset_sec": None},
+            "rolling": {"percent": None, "reset_sec": None, "reset_at": None},
+            "weekly": {"percent": None, "reset_sec": None, "reset_at": None},
+            "monthly": {"percent": None, "reset_sec": None, "reset_at": None},
         }
         self._has_data = False
 
@@ -386,10 +395,11 @@ class CodingPlanRing(QWidget):
                 self._layers[key] = {
                     "percent": max(0, min(100, int(data.get("percent", 0)))),
                     "reset_sec": data.get("reset_sec"),
+                    "reset_at": data.get("reset_at"),
                 }
                 has_any = True
             else:
-                self._layers[key] = {"percent": None, "reset_sec": None}
+                self._layers[key] = {"percent": None, "reset_sec": None, "reset_at": None}
 
         old = self._has_data
         self._has_data = has_any
@@ -407,7 +417,7 @@ class CodingPlanRing(QWidget):
         """清除数据并隐藏"""
         self._has_data = False
         for key in self._layers:
-            self._layers[key] = {"percent": None, "reset_sec": None}
+            self._layers[key] = {"percent": None, "reset_sec": None, "reset_at": None}
         self._tooltip.hide()
         self.setVisible(False)
 
