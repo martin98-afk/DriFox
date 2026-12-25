@@ -7510,6 +7510,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         except Exception:
             pass
 
+        from app.widgets.tab_manager_window import TabManagerWindow
+
         manager = TabManagerWindow.get_instance()
         if manager is not None and manager.get_current_window() is self:
             manager._sync_team_tray()

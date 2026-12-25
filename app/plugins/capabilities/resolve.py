@@ -183,11 +183,18 @@ def active_main_widget() -> Any:
 
 
 def _resolve_host(plugin: str, surface: str) -> Any:
-    """按插件名解析 host：绑定窗口 → 活跃窗口 → surface 默认 host。
+    """工具优先使用当前执行器，无调用上下文时才解析插件绑定或活跃窗口。
 
     绑定窗口可能已销毁（卡片所在窗口关闭后登记未清），失效即清登记并回落
     活跃窗口；否则固化的僵死引用会让该插件全部 host 相关能力静默失败。
     """
+    if surface == "tool":
+        # 后台工具也会经 SDK 取能力，应与 tool_ctx 注入的池绑定同一执行器。
+        from app.core.tools.execution_context import get_active_tool_context
+
+        executor = get_active_tool_context().get("tool_executor")
+        if executor is not None:
+            return executor
     host = _plugin_hosts.get(plugin)
     if host is not None:
         if host_alive(host):

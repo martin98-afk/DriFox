@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from loguru import logger
-from PyQt5.QtCore import QObject, pyqtSignal
+from PyQt5.QtCore import QObject, pyqtBoundSignal, pyqtSignal
 
 from app.core.conversation.events import SESSION_REMOVED
 from app.core.infra.ui_event_bus import UIEventBus
@@ -56,7 +56,10 @@ class _WindowEventBridge(QObject):
     信号给订阅者（同线程直连）。
     """
 
-    event = pyqtSignal(str, str, str, dict)  # event_name, window_id, session_id, payload
+    if TYPE_CHECKING:
+        forwarded: pyqtBoundSignal
+    else:
+        forwarded = pyqtSignal(str, str, str, dict)  # event_name, window_id, session_id, payload
 
     def __init__(self, window_id: str, widget: Any):
         super().__init__()
@@ -71,31 +74,29 @@ class _WindowEventBridge(QObject):
             return ""
 
     def on_stream_finished(self, response: Any = "") -> None:
-        self.event.emit(
+        self.forwarded.emit(
             "stream_finished", self._window_id, self._current_session_id(), {"response": str(response or "")}
         )
 
     def on_stream_started(self) -> None:
-        self.event.emit("stream_started", self._window_id, self._current_session_id(), {})
+        self.forwarded.emit("stream_started", self._window_id, self._current_session_id(), {})
 
     def on_messages_updated(self) -> None:
-        self.event.emit("messages_updated", self._window_id, self._current_session_id(), {})
+        self.forwarded.emit("messages_updated", self._window_id, self._current_session_id(), {})
 
     def on_error(self, error: Any = "") -> None:
-        self.event.emit(
-            "error_occurred", self._window_id, self._current_session_id(), {"error": str(error or "")}
-        )
+        self.forwarded.emit("error_occurred", self._window_id, self._current_session_id(), {"error": str(error or "")})
 
     def on_session_changed(self, session_id: Any = "") -> None:
         sid = str(session_id or "")
-        self.event.emit("session_changed", self._window_id, sid, {"session_id": sid})
+        self.forwarded.emit("session_changed", self._window_id, sid, {"session_id": sid})
 
     def on_session_event(self, session_id: Any = "", event_name: Any = "", payload: Any = None) -> None:
         """新后端 session_event(session_id, event_name, payload)：含后台会话与真实会话 id。"""
         name = str(event_name or "").strip()
         if not name:
             return
-        self.event.emit(name, self._window_id, str(session_id or ""), dict(payload or {}))
+        self.forwarded.emit(name, self._window_id, str(session_id or ""), dict(payload or {}))
 
 
 # backend 信号名 → 桥槽方法名
@@ -114,21 +115,29 @@ class _Subscription:
     def __init__(self, ctx, callback):
         self.ctx = ctx
         self.callback = callback
-        self.bridges = {}
+        self.bridges: dict[str, tuple[Any, _WindowEventBridge, list]] = {}
         self.bus = UIEventBus.get_instance()
         self.bus.subscribe(SESSION_REMOVED, self.removed, plugin_name=ctx.plugin)
         ctx.registry.track_subscription(ctx.plugin, self, callback)
 
+    def dispatch(self, event, window_id, session_id, payload):
+        if self.callback is None:
+            return
+        try:
+            self.callback(event, window_id, session_id, payload)
+        except Exception:
+            logger.exception(f"[session.lifecycle] 插件 {self.ctx.plugin} 处理事件 {event} 失败")
+
     def removed(self, payload):
         if self.callback and payload.get("session_id"):
-            self.callback(SESSION_REMOVED, payload.get("window_id", ""), payload["session_id"], {})
+            self.dispatch(SESSION_REMOVED, payload.get("window_id", ""), payload["session_id"], {})
 
     def detach(self, wid):
         _, bridge, connections = self.bridges.pop(wid)
         for signal, handler in connections:
             try:
                 signal.disconnect(handler)
-            except (TypeError, RuntimeError):
+            except TypeError, RuntimeError:
                 pass
         bridge.deleteLater()
 
@@ -146,8 +155,9 @@ class _Subscription:
                 continue
             bridge = _WindowEventBridge(wid, widget)
             connections = []
+            session_events = False
             for name, method in (("session_event", "on_session_event"), *_SIGNAL_HANDLERS.items()):
-                if connections and connections[0][1] == bridge.on_session_event and name != "session_changed":
+                if session_events and name != "session_changed":
                     continue
                 signal = getattr(backend, name, None)
                 handler = getattr(bridge, method)
@@ -156,13 +166,15 @@ class _Subscription:
                 try:
                     signal.connect(handler)
                     connections.append((signal, handler))
+                    if name == "session_event":
+                        session_events = True
                 except (AttributeError, RuntimeError, TypeError) as exc:
                     logger.debug(f"[session.lifecycle] 无法监听 {name}: {exc}")
             if not connections:
                 bridge.deleteLater()
                 continue
-            bridge.event.connect(self.callback)
-            connections.append((bridge.event, self.callback))
+            bridge.forwarded.connect(self.dispatch)
+            connections.append((bridge.forwarded, self.dispatch))
             self.bridges[wid] = (backend, bridge, connections)
 
     def disconnect(self, slot=None):

@@ -8,6 +8,7 @@ from PyQt5.QtSvg import QSvgRenderer
 from PyQt5.QtWidgets import QAbstractButton
 
 from app.utils.design_tokens import Animations
+from app.widgets.fox_run import draw_running_body
 
 # 坐标与原画统一，按各部位的旋转中心独立绘制。
 _ART = b"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200">
@@ -63,13 +64,13 @@ _ART = b"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200">
 
 class WelcomeFox(QAbstractButton):
     FADE_OUT_MS = 160
-    TURN_MS = 1200
+    TURN_MS = 1840
     FADE_IN_MS = 220
     SPIN_MS = FADE_OUT_MS + TURN_MS + FADE_IN_MS
 
     def __init__(self, parent):
         super().__init__(parent)
-        self.setAccessibleName("让小狐狸顺时针转一圈")
+        self.setAccessibleName("让小狐狸顺时针跑一圈")
         self.setObjectName("welcomeEmptyIcon")
         self.setFixedSize(128, 128)
         self.setCursor(Qt.PointingHandCursor)
@@ -181,12 +182,12 @@ class WelcomeFox(QAbstractButton):
         layer("aura")
         layer("shadow", 98, 183, sx=0.85 + wave * 0.14 - arc * 0.24)
 
-        # 光点跟随转身，阴影固定在地面。
+        # 追尾时光点留在外围，避免遮住耳尖。
         turn = self._spin_angle(progress)
         for i, (x, y) in enumerate(((24, 72), (178, 123), (95, 23))):
             shimmer = 0.34 + 0.18 * sin(phase * 2 + i * 2.1) + arc * 0.18
             p.save()
-            pose(100, 100, turn)
+            pose(100, 100, 16 * arc)
             p.translate(x, y)
             p.scale(shimmer, shimmer)
             p.rotate(phase * 180 / pi)
@@ -194,23 +195,38 @@ class WelcomeFox(QAbstractButton):
             layer("star")
             p.restore()
 
-        # 狐狸、气泡分开绘制。转身时以狐狸身体为中心，保持轮廓大小稳定。
+        # 只在头像内部沿圆周前进，四步一圈。头、耳、尾尖与四肢错开节拍。
         p.save()
-        scale = 1 + self._hover * 0.04 - 0.045 * arc
-        p.translate(0, wave * 5 - 1 + sin(phase * 2) - 6 * arc)
-        pose(97, 104, turn, scale, scale)
-        layer("body")
+        opening = (1 - cos(pi * min(1.0, min(progress, 1 - progress) / 0.145))) / 2
+        scale = 1 + self._hover * 0.04 * (1 - opening)
+        p.translate(0, (wave * 5 - 1 + sin(phase * 2)) * (1 - opening))
+        pose(100, 100, turn, scale, scale)
+        tilt = 4 * (wave - 1) - 3 * self._hover + 1.8 * sin(phase * 2)
+        tail = 6 * cos(phase + 0.5) + 2.5 * sin(phase * 3) - 2
+        stride = 4 * turn * pi / 180
+        if opening > 0:
+            draw_running_body(p, layer, stride, opening, tail)
+        else:
+            layer("body")
+
+        # 共用原头像的脸部和耳朵，跑动中向前探头，收步时回到同一套待机姿势。
         p.save()
-        pose(58, 100, 4 * (wave - 1) - 3 * self._hover + 1.8 * sin(phase * 2))
+        p.translate(opening * (12 + 6 * cos(stride)), opening * (-27 + 3 * sin(stride - 0.6)))
+        size = 1 - opening * 0.31
+        pose(58, 100, tilt * (1 - opening))
+        pose(66, 78, opening * (-9 + 5 * sin(stride)), size, size)
         layer("farEar")
         flick = max(0.0, 1 - abs(t - 0.6) * 12)
-        layer("ear", 56, 66, -15 * flick * sin(phase * 12 + 0.3))
+        ear = -15 * flick * sin(phase * 12 + 0.3)
+        layer("ear", 56, 66, ear * (1 - opening) - opening * (13 + 7 * sin(stride - 0.6)))
         layer("face")
         blink = min(1.0, min(abs(t - 0.14), abs(t - 0.74)) * 48)
-        layer("eye", 78, 78, sy=max(0.1, blink))
+        layer("eye", 78, 78, sy=max(0.1, blink, opening))
         p.restore()
-        layer("tail", 77, 150, 6 * cos(phase + 0.5) + 2.5 * sin(phase * 3) - 2)
+        if opening == 0:
+            layer("tail", 77, 150, tail)
         p.restore()
+
         if opacity <= 0:
             return
         p.save()

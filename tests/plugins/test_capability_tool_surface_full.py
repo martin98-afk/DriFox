@@ -50,11 +50,11 @@ class _FakeBackend:
         self.chat_engine = SimpleNamespace(_compactor="COMPACTOR")
         self._session = _FakeSession()
 
-    def get_current_session(self):
-        return self._session
+    def get_current_session(self, session_id=None):
+        return self._session if session_id in (None, self._session.session_id) else None
 
-    def save_messages_to_session(self, messages, task_prompt=""):
-        return None
+    def save_messages_to_session(self, messages, task_prompt="", session_id=None):
+        return self.get_current_session(session_id) is not None
 
 
 def _make_executor():
@@ -71,6 +71,7 @@ def _make_executor():
     ex._builtin_tools._get_session_messages = lambda: [{"role": "user", "content": "hi"}]
     ex._backend = _FakeBackend()
     ex._workdir = "/tmp/wd"
+    ex._workdir_user_set = True
     ex._call_id = "call-1"
     ex._sub_agent_manager = SimpleNamespace(anything="probe")
     ex._window_state = {}
@@ -192,6 +193,7 @@ def test_session_read_snapshot():
     assert snap["session_id"] == "sess-9"
     assert snap["messages"] == [{"role": "user", "content": "hi"}]
     assert snap["system_prompt"] == "SYS"
+    assert pool["session.read"]("other")["session_id"] == ""
 
 
 def test_session_read_empty_without_backend():
@@ -210,6 +212,7 @@ def test_session_read_empty_without_backend():
 def test_session_write_returns_count():
     pool = _pool({"session.write"})
     assert pool["session.write"]([{"role": "user"}]) == 1
+    assert pool["session.write"]([{"role": "user"}], session_id="other") == 0
 
 
 def test_session_write_zero_without_backend():

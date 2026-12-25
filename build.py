@@ -402,7 +402,7 @@ _MAC_INFO_PLIST = {
 
 
 def inject_macos_info_plist(dist_path):
-    """把 macOS 权限描述写入 .app 的 Info.plist（仅 Darwin 生效）。
+    """把 macOS 权限描述和启动环境写入 .app 的 Info.plist（仅 Darwin 生效）。
 
     PyInstaller 的 BUNDLE 在 assemble 阶段才写 Info.plist 并随即 adhoc 签名，
     CLI 参数表没有 info_plist 入口，故此处后置重写 plist 并重签。
@@ -429,8 +429,16 @@ def inject_macos_info_plist(dist_path):
     with open(plist_path, "rb") as fh:
         info = plistlib.load(fh)
     changed = {k: v for k, v in _MAC_INFO_PLIST.items() if info.get(k) != v}
+    # libmalloc 在 Python 入口之前读取配置。合并已有启动环境，尊重自定义构建的显式选择。
+    environment = info.get("LSEnvironment", {})
+    if "MallocSpaceEfficient" not in environment:
+        changed["LSEnvironment"] = {
+            **environment,
+            "MallocSpaceEfficient": "1",
+            "DRIFOX_BUNDLE_MALLOC_DEFAULT": "1",
+        }
     if not changed:
-        print("  [Plist] 权限描述已存在，仍需重签新增的 Servo 运行库")
+        print("  [Plist] 启动配置已存在，仍需重签新增的 Servo 运行库")
     else:
         info.update(changed)
         with open(plist_path, "wb") as fh:

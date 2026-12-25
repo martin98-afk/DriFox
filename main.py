@@ -9,6 +9,11 @@ import sys
 import time
 import warnings
 
+# macOS 启动应用包时 libmalloc 已读入默认策略，不把应用专用配置传给终端和工具进程。
+if sys.platform == "darwin" and os.environ.pop("DRIFOX_BUNDLE_MALLOC_DEFAULT", None) == "1":
+    if os.environ.get("MallocSpaceEfficient") == "1":
+        del os.environ["MallocSpaceEfficient"]
+
 # Loguru 创建默认 stderr 输出时即读取此设置。异常栈局部变量可能含模型凭据。
 os.environ["LOGURU_DIAGNOSE"] = "NO"
 

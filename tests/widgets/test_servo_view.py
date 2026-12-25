@@ -33,15 +33,19 @@ def test_servo_layout_default_is_macos_only_and_respects_override():
     mac_environment = QProcessEnvironment()
     _apply_servo_process_defaults(mac_environment, "darwin")
     assert mac_environment.value("DRIFOX_SERVO_PREFS") == '{"layout_threads":2}'
+    assert mac_environment.value("MallocSpaceEfficient") == "1"
 
     user_environment = QProcessEnvironment()
     user_environment.insert("DRIFOX_SERVO_PREFS", '{"layout_threads":4}')
+    user_environment.insert("MallocSpaceEfficient", "0")
     _apply_servo_process_defaults(user_environment, "darwin")
+    assert user_environment.value("MallocSpaceEfficient") == "0"
     assert user_environment.value("DRIFOX_SERVO_PREFS") == '{"layout_threads":4}'
 
     linux_environment = QProcessEnvironment()
     _apply_servo_process_defaults(linux_environment, "linux")
     assert not linux_environment.contains("DRIFOX_SERVO_PREFS")
+    assert not linux_environment.contains("MallocSpaceEfficient")
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="Cocoa 单独派发触控板滚动与捏合")

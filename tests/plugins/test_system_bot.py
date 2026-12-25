@@ -77,24 +77,38 @@ def test_web_tab(bot, qtbot, monkeypatch):
         assert evaluate(qtbot, sidebar, "return root.querySelector('.bt-tile').textContent.includes('Chief')")
         assert evaluate(qtbot, chat, "return root.querySelector('.sidebar').offsetWidth===0")
         tm.titleBar._sidebar_btn.click()
-        qtbot.waitUntil(lambda: panel.width()==panel._collapsed_min_width and not panel._animating)
-        assert evaluate(qtbot,sidebar,"""
+        qtbot.waitUntil(lambda: panel.width() == panel._collapsed_min_width and not panel._animating)
+        assert evaluate(
+            qtbot,
+            sidebar,
+            """
             const tile = root.querySelector('.bt-tile').getBoundingClientRect();
             const avatars = root.querySelectorAll('#list [data-id] > :is(.bt-mark,.bt-cluster)');
             return avatars.length===5 && root.getElementById('new').getBoundingClientRect().bottom<=tile.top &&
                 [...avatars].every(n=>{const r=n.getBoundingClientRect();
                     return r.width>0 && Math.abs(r.x+r.width/2-innerWidth/2)<1 && r.right<=innerWidth}) &&
                 !!root.querySelector('[aria-current=page]') && root.querySelector('.bt-unread').offsetWidth>0;
-        """)
-        evaluate(qtbot,sidebar,"root.querySelector('.bt-row').click();return true")
-        qtbot.waitUntil(lambda:bool(evaluate(qtbot,chat,"return root.getElementById('title').textContent.includes('小林')")))
-        evaluate(qtbot,sidebar,"root.querySelector('.bt-row').dispatchEvent(new MouseEvent('contextmenu'));return true")
-        qtbot.waitUntil(lambda:bool(evaluate(qtbot,chat,"return !!root.querySelector('.pi-context-menu')")))
-        evaluate(qtbot,sidebar,"root.querySelector('.bt-tile').click();return true")
-        qtbot.waitUntil(lambda:bool(evaluate(qtbot,chat,"return root.getElementById('title').textContent.includes('Chief')")))
-        assert evaluate(qtbot,chat,"const btn=root.getElementById('sidebar-show');if(!btn.offsetWidth)return false;btn.click();return true")
+        """,
+        )
+        evaluate(qtbot, sidebar, "root.querySelector('.bt-row').click();return true")
+        qtbot.waitUntil(
+            lambda: bool(evaluate(qtbot, chat, "return root.getElementById('title').textContent.includes('小林')"))
+        )
+        evaluate(
+            qtbot, sidebar, "root.querySelector('.bt-row').dispatchEvent(new MouseEvent('contextmenu'));return true"
+        )
+        qtbot.waitUntil(lambda: bool(evaluate(qtbot, chat, "return !!root.querySelector('.pi-context-menu')")))
+        evaluate(qtbot, sidebar, "root.querySelector('.bt-tile').click();return true")
+        qtbot.waitUntil(
+            lambda: bool(evaluate(qtbot, chat, "return root.getElementById('title').textContent.includes('Chief')"))
+        )
+        assert evaluate(
+            qtbot,
+            chat,
+            "const btn=root.getElementById('sidebar-show');if(!btn.offsetWidth)return false;btn.click();return true",
+        )
         qtbot.waitUntil(lambda: not panel._collapsed and not panel._animating)
-        qtbot.waitUntil(lambda: bool(evaluate(qtbot,sidebar,"return root.getElementById('account').offsetWidth>0")))
+        qtbot.waitUntil(lambda: bool(evaluate(qtbot, sidebar, "return root.getElementById('account').offsetWidth>0")))
         assert tm.titleBar._tabs[CHAT_TAB_ID].accessibleName() == "编码"
         assert evaluate(qtbot, sidebar, "return root.querySelectorAll('.bt-row').length") == 4
         evaluate(qtbot, sidebar, "root.getElementById('new').click();return true")
@@ -533,10 +547,127 @@ def test_aside_and_duplicate_submission(bot, monkeypatch, qtbot):
     for _ in range(2):
         c.api.invoke("team.private.send", payload)
     qtbot.waitUntil(lambda: not c.sides)
-    assert c.data["asides"][0]["answer"]=="解释"
+    assert c.data["asides"][0]["answer"] == "解释"
     assert not c.current["chat"]
     assert len(calls) == 1
     assert c.start(c.current, "继续")
     qtbot.waitUntil(lambda: not c.active)
     assert len(calls[-1]) == 2
     assert calls[-1][-1]["content"] == "继续"
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_web_interactive_tools(bot, qtbot, monkeypatch):
+    c = bot.controller()
+    c.current["questions"] = True
+    history = []
+
+    def stream(cfg, messages, *args):
+        history.append(messages[-1]["content"])
+        if len(history) == 1:
+            yield StreamEvent("tool_call_begin", tool_call_id="q", index=0, name="ask_user")
+            yield StreamEvent("tool_args_delta", index=0, text='{"question":"去哪里？"}')
+        elif len(history) == 2:
+            yield StreamEvent("tool_call_begin", tool_call_id="v", index=0, name="ask_form")
+            yield StreamEvent("tool_args_delta", index=0, text='{"title":"行程","labels":"日期\\n人数"}')
+        else:
+            yield StreamEvent("content_delta", text="已记录")
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    chat = bot.webview.Chat()
+    qtbot.addWidget(chat)
+    chat.resize(700, 640)
+    chat.show()
+    wait_web(qtbot, chat)
+
+    def js(code):
+        return evaluate(qtbot, chat, code)
+
+    assert c.start(c.current, "旅行")
+    qtbot.waitUntil(lambda: bool(js("return !!root.querySelector('[data-question-id]')")))
+    assert not c.api._snapshot_locked()["state"]["waiting"]
+    js("""const input=root.getElementById('content');input.value='杭州';input.dispatchEvent(new Event('input'));
+        root.getElementById('send').requestSubmit();return true""")
+    qtbot.waitUntil(lambda: bool(c.data["views"]))
+    qtbot.waitUntil(lambda: bool(js("return !!root.querySelector('[data-view-id] input')")))
+    js("""const fields=root.querySelectorAll('[data-view-id] input');
+        fields.forEach((f,i)=>{f.value=['明天','2'][i];f.dispatchEvent(new Event('input'))});
+        root.querySelector('[data-view-id] form').requestSubmit();return true""")
+    qtbot.waitUntil(lambda: not c.active)
+    assert history[1] == "杭州"
+    assert json.loads(history[2]) == {"日期": "明天", "人数": "2"}
+    assert c.data["views"][0]["status"] == "answered"
+    assert c.current["chat"][-1]["text"] == "已记录"
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_web_side_question_during_stream(bot, qtbot, monkeypatch):
+    c = bot.controller()
+    main = threading.Event()
+    side = threading.Event()
+
+    def stream(cfg, messages, *args):
+        if messages[-1]["content"] == "术语":
+            yield StreamEvent("content_delta", text="侧问第一段")
+            side.wait(10)
+            yield StreamEvent("content_delta", text="过期内容")
+        else:
+            yield StreamEvent("content_delta", text="主任务")
+            main.wait(10)
+            yield StreamEvent("content_delta", text="继续执行")
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    chat = bot.webview.Chat()
+    qtbot.addWidget(chat)
+    chat.resize(760, 680)
+    chat.show()
+    wait_web(qtbot, chat)
+
+    def js(code):
+        return evaluate(qtbot, chat, code)
+
+    try:
+        assert c.start(c.current, "主问题")
+        qtbot.waitUntil(lambda: bool(js("return root.getElementById('submit').type==='button'")))
+        js("""const input=root.getElementById('content');input.value='/side 术语';
+            input.dispatchEvent(new Event('input'));root.getElementById('submit').click();return true""")
+        qtbot.waitUntil(
+            lambda: bool(js("return root.querySelector('.pi-btw-answer')?.textContent.includes('侧问第一段')"))
+        )
+        js("root.querySelector('.pi-btw-card .bt-soft').click();return true")
+        qtbot.waitUntil(lambda: not c.sides)
+        assert c.active and c.data["asides"][0]["status"] == "cancelled"
+    finally:
+        main.set()
+        side.set()
+    qtbot.waitUntil(lambda: not c.active)
+    assert [row["text"] for row in c.current["chat"]] == ["主问题", "主任务继续执行"]
+    assert c.data["asides"][0]["answer"] == "侧问第一段"
+
+
+@pytest.mark.parametrize("approve", [True, False])
+def test_review_skill_requires_confirmation(bot, qtbot, monkeypatch, approve):
+    c = bot.controller()
+    b = c.current
+    b["chat"] = [bot.store.line("User", "整理"), bot.store.line(b["name"], "完成", botId=b["id"])]
+
+    def stream(cfg, messages, tools, *args):
+        assert not tools
+        yield StreamEvent("content_delta", text='{"name":"整理术语","description":"笔记","content":"按主题整理"}')
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+
+    def learning(action, **p):
+        return c.api.invoke("team.learning", dict(action=action, **p))
+
+    learning("review", botId=b["id"])
+    assert learning("review", botId=b["id"])["busy"]
+    qtbot.waitUntil(lambda: not c.reviews)
+    info = c.api._snapshot_locked()["state"]["learningNews"]
+    key = info["pending"][0]["id"]
+    assert learning("text", id=key)["text"] == "按主题整理"
+    assert not c.data["capabilities"]
+    learning("answer", id=key, approve=approve)
+    assert bool(c.data["capabilities"]) == approve
+    assert ("整理术语" in b["capabilities"]) == approve
+    assert not c.data["proposals"] and len(b["chat"]) == 2

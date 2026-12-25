@@ -13,6 +13,7 @@
 
 修复前本测试第 2 步红：emit 仍穿透（连接悬挂）。
 """
+
 import importlib.util
 import os
 import sys
@@ -29,10 +30,12 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 _ROOT = Path(__file__).resolve().parents[2]
 _UI_MODULE = "ui_plugin_system_timer"
 
+
 def _drain(ms):
     loop = QEventLoop()
     QTimer.singleShot(ms, loop.quit)
     loop.exec_()
+
 
 def _load_modules():
     """按 ui loader 同款方式加载 ui/__init__.py 与 scheduler.py（同模块名互认）"""
@@ -52,6 +55,7 @@ def _load_modules():
     sub_spec.loader.exec_module(sub)
     return mod, sub
 
+
 class _FakeBackend(QObject):
     """形状对齐 ChatBackend 被 timer 订阅的 5 个信号"""
 
@@ -61,18 +65,18 @@ class _FakeBackend(QObject):
     error_occurred = pyqtSignal(str)
     session_changed = pyqtSignal(str)
 
+
 class _FakeRegistry:
     def __init__(self):
         self._window_main_widgets: dict = {}
+
 
 def test_bridge_cleanup_disconnects_backend_signals(qapp, monkeypatch):
     ui_mod, sub_mod = _load_modules()
     TimerScheduler = sub_mod.TimerScheduler
 
     calls = []
-    monkeypatch.setattr(
-        TimerScheduler, "_on_event", lambda self, *a: calls.append(a[0] if a else "")
-    )
+    monkeypatch.setattr(TimerScheduler, "_on_event", lambda self, *a: calls.append(a[0] if a else ""))
 
     s = TimerScheduler()
     backend = _FakeBackend()
@@ -91,8 +95,11 @@ def test_bridge_cleanup_disconnects_backend_signals(qapp, monkeypatch):
     # 1. 建桥：订阅生效，backend emit 穿透到 _on_event
     s._ensure_subscriptions()
     signals = (
-        backend.stream_finished, backend.stream_started, backend.messages_updated,
-        backend.error_occurred, backend.session_changed,
+        backend.stream_finished,
+        backend.stream_started,
+        backend.messages_updated,
+        backend.error_occurred,
+        backend.session_changed,
     )
     assert all(backend.receivers(sig) == 1 for sig in signals)
     backend.stream_finished.emit("r1")
@@ -109,3 +116,38 @@ def test_bridge_cleanup_disconnects_backend_signals(qapp, monkeypatch):
     _drain(100)
     assert len(calls) == 1, "清桥后 emit 不得再穿透（悬挂连接未断开即回归）"
     s.stop()
+
+
+def test_replacing_backend_and_unloading_disconnects_queued_callbacks(qapp, monkeypatch):
+    from threading import Thread
+
+    from app.plugins.capabilities.registry import CapabilityRegistry
+    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from app.plugins.sdk import caps_for
+
+    old, new = _FakeBackend(), _FakeBackend()
+    widget = SimpleNamespace(backend=old)
+    reg = _FakeRegistry()
+    reg._window_main_widgets = {"host": widget}
+    monkeypatch.setattr(UIPluginRegistry, "get_instance", classmethod(lambda cls: reg))
+    events = []
+    api = caps_for("session.lifecycle", plugin="system-timer", surface="ui")()
+    handle = api["subscribe"](lambda *args: events.append(args))
+    try:
+        handle["refresh"]()
+        thread = Thread(target=old.stream_finished.emit, args=("late",))
+        thread.start()
+        thread.join()
+        widget.backend = new
+        handle["refresh"]()
+        _drain(50)
+        assert events == []
+        assert old.receivers(old.stream_finished) == 0
+        new.stream_finished.emit("live")
+        assert [event[3]["response"] for event in events] == ["live"]
+        CapabilityRegistry.get_instance().release_plugin("system-timer")
+        assert new.receivers(new.stream_finished) == 0
+        handle["refresh"]()
+        assert new.receivers(new.stream_finished) == 0
+    finally:
+        handle["close"]()

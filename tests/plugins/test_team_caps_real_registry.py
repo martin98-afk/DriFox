@@ -79,7 +79,9 @@ def test_team_spawn_uses_immediate_handler_when_registered(caps_env):
 
     register_immediate_handler("team_spawn", _handler)
     try:
-        backend = SimpleNamespace(_window_id="win_now", get_current_session=lambda: SimpleNamespace(session_id="origin"))
+        backend = SimpleNamespace(
+            _window_id="win_now", get_current_session=lambda: SimpleNamespace(session_id="origin")
+        )
         pool = caps_env["build"](host=SimpleNamespace(_backend=backend))
         v = pool["team.spawn"]
         receipt = v["spawn_members"](["leader", "build"], "run-x", leader_agent="leader", keep_current_active=True)
@@ -102,16 +104,22 @@ def test_team_facets_factory_style_readonly_facade(caps_env):
         assert isinstance(facade, caps_env["facade_cls"]), cap_id
 
 
-def test_background_team_actions_keep_caller_identity(caps_env):
+def test_background_team_actions_keep_caller_identity(caps_env, monkeypatch):
     from app.core.conversation.action_queue import get_action_queue
     from app.core.tools.execution_context import activate_tool_context, reset_tool_context
 
     backend = SimpleNamespace(_window_id="team-host", get_current_session=lambda: SimpleNamespace(session_id="front"))
     host = SimpleNamespace(_backend=backend)
-    spawn = caps_env["build"](host=host)["team.spawn"]
+    from app.plugins.capabilities import resolve
+    from app.plugins.sdk import caps_for
+
+    monkeypatch.setattr(resolve, "active_main_widget", lambda: SimpleNamespace(backend=backend))
     queue = get_action_queue()
     token = activate_tool_context({"tool_executor": host, "session_id": "origin"})
     try:
+        assert resolve._resolve_host("system-team", "ui") is not host
+        spawn = caps_for("team.spawn", plugin="system-team", surface="tool")
+        assert spawn is not None
         assert spawn["sync_caller_context"]()["window_id"] == "origin"
         assert spawn["clear_caller_context"]()["ok"]
         assert spawn["spawn_members"](["leader"], "r", leader_agent="leader", keep_current_active=True)["submitted"]

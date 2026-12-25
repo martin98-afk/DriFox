@@ -200,7 +200,20 @@ cfg = caps.legacy("get_provider_config", "model.config")(
 
 > `window_id` 定位宿主，`expected_session_id` 指定动作所属会话。工具线程调用 `session.interrupt`、`session.new` 和 `session.send` 时先入队。去重、失败回滚和停止按会话隔离。旧式 `new` 仅改写同批已入队的第一条同源继续指令。
 >
-通过 SDK 的 caps_for("session.lifecycle", surface="ui")() 取得只读接口。api["status"](session_id, window_id) 返回所属窗口 ID 和忙闲状态，找不到目标时返回空字典。api["subscribe"](callback) 返回订阅句柄。首次和窗口变化时调用 handle["refresh"]()，停止时调用 handle["close"]()，卸载时宿主自动断开所有连接。回调参数依次是事件名、窗口 ID、会话 ID 和事件数据。收到 session_removed 时只清理对应会话。订阅不授予发送权限，发送仍需单独声明 session.send。
+工具执行期间，SDK 在 tool 面解析能力时优先使用当前执行器，与工具上下文中注入的能力池一致。UI 面仍按插件绑定和活跃窗口解析。
+
+通过 SDK 获取会话生命周期接口和订阅句柄。
+
+~~~python
+api = caps_for("session.lifecycle", surface="ui")()
+status = api["status"](session_id, window_id)
+handle = api["subscribe"](on_session_event)
+handle["refresh"]()
+# 停止监听时调用
+handle["close"]()
+~~~
+
+查询返回所属窗口 ID 和忙闲状态，找不到目标时返回空字典。首次订阅和窗口变化时刷新连接，卸载时宿主自动断开所有连接。回调参数依次是事件名、窗口 ID、会话 ID 和事件数据。收到 session_removed 时只清理对应会话。订阅不授予发送权限，发送仍需单独声明 session.send。
 
 > 交接工具调用 `session.handoff(source_session_id=..., title=..., content=..., text=...)`。来源必须与当前工具执行上下文一致。返回 True 表示已入队，当前请求成功结束后才创建目标并发送继续指令。停止或失败会丢弃动作。目标的 `SessionStart` 上下文携带 `handoff` 字典，包括 `source_session_id`、`target_session_id` 和 `content`。插件核对目标后注入正文，不再读取旧的共享 `pending.json`。
 >
