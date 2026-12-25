@@ -147,19 +147,20 @@ class MaskDialogBase(QDialog):
             super().done(self._closing_result)
 
 
-class Dialog(MaskDialogBase):
-    def __init__(self, title, content, parent=None):
-        super().__init__(parent)
-        from .controls import BodyLabel, PrimaryPushButton, PushButton, StrongBodyLabel
+class FormDialog(MaskDialogBase):
+    """带确认和取消按钮的遮罩表单，插件向 viewLayout 添加内容。"""
 
-        self.widget.setFixedWidth(460)
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        from .controls import PrimaryPushButton, PushButton
+
+        self.widget.setMinimumWidth(400)
         layout = QVBoxLayout(self.widget)
         layout.setContentsMargins(26, 24, 26, 22)
         layout.setSpacing(16)
-        layout.addWidget(StrongBodyLabel(title, self.widget))
-        self._body = BodyLabel(content, self.widget)
-        self._body.setWordWrap(True)
-        layout.addWidget(self._body)
+        self.viewLayout = QVBoxLayout()
+        self.viewLayout.setSpacing(16)
+        layout.addLayout(self.viewLayout)
         row = QHBoxLayout()
         self.cancelButton = PushButton("取消", self.widget)
         self.yesButton = PrimaryPushButton("确认", self.widget)
@@ -169,6 +170,18 @@ class Dialog(MaskDialogBase):
         row.addWidget(self.cancelButton)
         row.addWidget(self.yesButton)
         layout.addLayout(row)
+
+
+class Dialog(FormDialog):
+    def __init__(self, title, content, parent=None):
+        super().__init__(parent)
+        from .controls import BodyLabel, StrongBodyLabel
+
+        self.widget.setFixedWidth(460)
+        self.viewLayout.addWidget(StrongBodyLabel(title, self.widget))
+        self._body = BodyLabel(content, self.widget)
+        self._body.setWordWrap(True)
+        self.viewLayout.addWidget(self._body)
 
     def setContentCopyable(self, enabled):
         self._body.setTextInteractionFlags(Qt.TextSelectableByMouse if enabled else Qt.NoTextInteraction)

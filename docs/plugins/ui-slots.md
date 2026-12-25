@@ -9,6 +9,11 @@
 `ui/__init__.py` 暴露 `def register_ui(registry)`，在加载时注册组件；
 **签名以本节为准**（`app/plugins/registries/ui_plugin_registry.py`），按文档写错会直接 `TypeError`。
 
+DriFox 0.8.0 的插件可从 `app.plugins.sdk` 按需导入 PyQt5 控件。设置页使用 `ExpandSettingCard`，
+向 `viewLayout` 添加表单行，向 `addWidget` 传入标题栏控件。动态增删行后调用 `_adjustViewSize()`。
+弹窗可使用 `FormDialog(parent)`，向 `viewLayout` 添加内容并设置 `yesButton` 和 `cancelButton` 的文案。
+菜单使用 `CheckableMenu` 和 `Action`，图标使用 `AppIcon`，深浅主题切换可通过 `on_theme_changed` 订阅。
+
 ### 1.1 渲染器 / 工厂（内容层）
 
 ```python

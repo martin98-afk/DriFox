@@ -110,3 +110,50 @@ def test_native_combo_and_search_preserve_data(qtbot):
     search.clear()
     assert search.completer().model().rowCount() == search.count() == 0
     assert not search.text()
+
+
+def test_plugin_form_and_menu(qtbot):
+    from app.plugins import sdk
+
+    host = QWidget()
+    qtbot.addWidget(host)
+    host.resize(800, 600)
+    host.show()
+    dialog = sdk.FormDialog(host)
+    field = sdk.LineEdit(dialog.widget)
+    dialog.viewLayout.addWidget(field)
+    dialog.yesButton.setText("提交")
+    QTimer.singleShot(20, dialog.yesButton.click)
+    assert dialog.exec_() == QDialog.Accepted
+    QTimer.singleShot(20, dialog.cancelButton.click)
+    assert dialog.exec_() == QDialog.Rejected
+
+    menu = sdk.CheckableMenu(host)
+    action = sdk.Action(sdk.AppIcon.EDIT, "编辑", menu, triggered=lambda: field.setText("编辑"))
+    menu.addAction(action)
+    action.trigger()
+    assert field.text() == "编辑"
+
+
+def test_plugin_settings_card_refresh_and_blocked_switch(qtbot):
+    from app.plugins import sdk
+
+    card = sdk.ExpandSettingCard(sdk.AppIcon.SETTING, "设置")
+    qtbot.addWidget(card)
+    switch = sdk.SwitchButton("关闭", card)
+    switch.setOnText("已启用")
+    card.addWidget(switch)
+    switch.blockSignals(True)
+    switch.setChecked(True)
+    switch.blockSignals(False)
+    assert switch.label.text() == "已启用"
+    card.viewLayout.addWidget(sdk.BodyLabel("第一行", card.view))
+    card.show()
+    card.setExpand(True)
+    card.viewLayout.addWidget(sdk.BodyLabel("第二行", card.view))
+    card._adjustViewSize()
+    assert card.view.isVisible()
+    assert card.height() == card.card.height() + card.viewLayout.sizeHint().height()
+    card.setExpand(False)
+    qtbot.waitUntil(card.view.isHidden)
+    assert card.height() == card.card.height()

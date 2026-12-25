@@ -150,6 +150,9 @@ class HyperlinkButton(TransparentPushButton):
         self.url = QUrl(url)
         self.clicked.connect(self._open)
 
+    def setUrl(self, url):
+        self.url = QUrl(url)
+
     def _open(self):
         QDesktopServices.openUrl(self.url)
 
@@ -289,6 +292,12 @@ class SwitchButton(QAbstractButton):
         self.toggled.connect(self._updateText)
         self.toggled.connect(self.checkedChanged)
         self._updateText()
+
+    def setChecked(self, checked):
+        super().setChecked(checked)
+        # 设置页回显会屏蔽 toggled 信号，标签仍需同步。
+        if self.signalsBlocked():
+            self._updateText()
 
     def _updateText(self):
         text = self._on if self.isChecked() else self._off

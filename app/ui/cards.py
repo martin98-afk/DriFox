@@ -29,10 +29,15 @@ class SimpleCardWidget(QFrame):
 class CardWidget(_Styled, SimpleCardWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._radius = 8
         self._init_style()
 
+    def setBorderRadius(self, radius):
+        self._radius = max(0, int(radius))
+        self._sync_style()
+
     def _style(self, c):
-        return f"CardWidget {{background:{c.CARD_BG.format(alpha=155)};border:1px solid {c.BORDER};border-radius:8px;}}"
+        return f"CardWidget {{background:{c.CARD_BG.format(alpha=155)};border:1px solid {c.BORDER};border-radius:{self._radius}px;}}"
 
 
 class CardSeparator(QFrame):
@@ -173,19 +178,16 @@ class ExpandSettingCard(QScrollArea):
         self.isExpand = isExpand
         self.card.expandButton.setExpand(isExpand)
         self.view.show()
-        height = self.card.height() + (self.viewLayout.sizeHint().height() if isExpand else 0)
+        height = self._target_height(isExpand)
         if not animate_expand_height(self, height, self._finish_expand):
             self._finish_expand()
 
+    def _target_height(self, is_expand):
+        return self.card.height() + (self.viewLayout.sizeHint().height() if is_expand else 0)
+
     def _finish_expand(self):
         self.view.setVisible(self.isExpand)
-        self.setFixedHeight(self.card.height() + (self.viewLayout.sizeHint().height() if self.isExpand else 0))
-
-
-class ExpandGroupSettingCard(ExpandSettingCard):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.widgets = []
+        self.setFixedHeight(self._target_height(self.isExpand))
 
     def _adjustViewSize(self):
         self.viewLayout.invalidate()
@@ -196,6 +198,12 @@ class ExpandGroupSettingCard(ExpandSettingCard):
             if animation is not None:
                 animation.stop()
             self._finish_expand()
+
+
+class ExpandGroupSettingCard(ExpandSettingCard):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.widgets = []
 
     def addGroupWidget(self, widget):
         self.widgets.append(widget)

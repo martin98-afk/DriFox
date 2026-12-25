@@ -16,7 +16,7 @@ class CheckableMenu(RoundedMenu):
 
 
 class Action(QAction):
-    def __init__(self, *args):
+    def __init__(self, *args, **kwargs):
         if args and isinstance(args[0], ThemeIcon):
             args = (args[0].qicon(), *args[1:])
-        super().__init__(*args)
+        super().__init__(*args, **kwargs)

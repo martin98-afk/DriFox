@@ -213,6 +213,11 @@ class _ActiveSettings:
 qconfig = _ActiveSettings()
 
 
+def on_theme_changed(callback):
+    """接收深浅主题切换通知。Qt 在接收控件销毁时自动断开槽。"""
+    return qconfig.themeChanged.connect(callback)
+
+
 def isDarkTheme():
     return qconfig.theme is Theme.DARK
 
