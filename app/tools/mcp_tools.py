@@ -807,6 +807,39 @@ def _mcp_enabled() -> bool:
     return bool(Settings.get_instance().mcp_enabled.value)
 
 
+def _connection_feedback(name: str, error: str, *, on_demand: bool) -> str:
+    """只向助手和提示条发送可操作的说明，避免回显 URL、凭据或子进程输出。"""
+    if "用户拒绝" in error or "安全策略拒绝" in error:
+        return "MCP 启动请求已被拒绝，请停止尝试，等待用户主动要求。"
+    if "配置已变更" in error or "启动已取消" in error:
+        return "MCP 配置已变更或启动已取消，请停止尝试。"
+    if "无法完成启动确认" in error:
+        return "未完成启动确认，请用户在桌面检查 MCP 设置，暂勿重试。"
+
+    detail = error.casefold()
+    if "环境变量未设置" in error:
+        hint = "请检查服务需要的环境变量。"
+    elif any(key in detail for key in ("凭据", "授权", "401", "403", "unauthorized", "forbidden")):
+        hint = "请检查密钥或重新授权。"
+    elif any(key in detail for key in ("超时", "timeout", "timed out")):
+        hint = "连接超时，请检查网络和服务是否正常运行。"
+    elif any(key in detail for key in ("no such file", "enoent", "启动命令", "找不到")):
+        hint = "请检查启动命令和程序安装路径。"
+    else:
+        hint = "请检查服务配置和运行状态。"
+    if on_demand:
+        try:
+            from app.widgets.mcp_confirm_bar import notify_connection_failure
+
+            notify_connection_failure(name, hint)
+        except Exception as exc:
+            logger.debug(f"[MCP] 无法显示连接提示：{exc}")
+    return (
+        f"MCP「{name}」连接失败。{hint}请告知用户在「能力管理 → MCP」中检查，"
+        "不要在聊天中索取密钥。等用户确认修复后再重试，可先继续其他工作。"
+    )
+
+
 class MCPClientManager:
     """
     MCP 客户端管理器（全局单例）
@@ -849,6 +882,8 @@ class MCPClientManager:
         # enabled=false），但连接本身可用 tool_execute 中转调用；
         # _connect_all / disconnect_missing 的孤儿清理必须豁免它。
         self._ephemeral: set = set()
+        # 只在本次运行中索引已成功连接过的按需工具，不保留参数和连接配置。
+        self._discovery_index: dict[str, tuple[int, tuple]] = {}
         # 全局 connect_all 去重：多窗口同时启动时只允许一次全量连接
         self._connect_all_running = False
         # 全量连接正在占用的服务器名（登记进 _busy_names，
@@ -1975,8 +2010,8 @@ class MCPClientManager:
 
             pm = PluginManager.get_instance()
             servers = pm.get_mcp_servers() if pm.is_initialized() else []
-        except Exception as e:
-            return False, f"读取 MCP 配置失败: {e}"
+        except Exception:
+            return False, "读取 MCP 配置失败，请检查能力管理中的 MCP 设置。"
         config = next((s for s in servers if s.get("name") == name), None)
         if config is None:
             return False, f"未找到名为 '{name}' 的 MCP 服务器配置（用 action=\"list\" 查看可用服务器名）"
@@ -2016,8 +2051,7 @@ class MCPClientManager:
             if not success:
                 with self._lock:
                     self._ephemeral.discard(name)
-                msg = error or "连接失败"
-                return False, msg
+                return False, _connection_feedback(name, str(error or ""), on_demand=not already_enabled)
             # 配置层本就开启的服务器：救活后归常驻，不留在临时集合里
             if already_enabled:
                 with self._lock:
@@ -2025,6 +2059,14 @@ class MCPClientManager:
             with self._lock:
                 conn = self._connections.get(name)
                 schemas = self._schemas_of(conn) if conn is not None else []
+                if not already_enabled:
+                    self._discovery_index[name] = (
+                        self._discovery_key(config),
+                        tuple(
+                            (fn["name"], (fn.get("description") or "")[:120])
+                            for fn in (schema["function"] for schema in schemas[:256])
+                        ),
+                    )
             logger.info(f"[MCP] '{name}' 临时开启成功，{len(schemas)} 个工具待中转调用")
             return True, schemas
         finally:
@@ -2055,6 +2097,28 @@ class MCPClientManager:
                 self._ephemeral.discard(name)
         logger.info(f"[MCP] '{name}' 临时开启已关闭")
         return True, ""
+
+    @staticmethod
+    def _discovery_key(config: dict) -> int:
+        return hash(json.dumps(config, sort_keys=True, default=str))
+
+    def get_discovery_status(self) -> list[dict]:
+        """离线提示只用于匹配，不作为已连接的可执行工具返回。"""
+        if not _mcp_enabled():
+            return []
+        configured = {s["name"]: s for s in self._configured_servers() if s.get("name")}
+        with self._lock:
+            index = self._discovery_index.copy()
+        result = []
+        for row in self.get_status():
+            name = row["name"]
+            if row["connected"] or name not in configured or not (row["onDemand"] or row["enabled"]):
+                continue
+            entry = index.get(name)
+            if row["onDemand"] and entry and entry[0] == self._discovery_key(configured[name]):
+                row["search_terms"] = entry[1]
+            result.append(row)
+        return result
 
     def _configured_servers(self) -> List[dict]:
         """配置侧的 MCP 服务器全集（含从未建连的）。

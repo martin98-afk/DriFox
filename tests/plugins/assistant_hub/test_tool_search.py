@@ -267,3 +267,26 @@ def test_lazy_mcp_hint_excludes_disabled_and_denied(monkeypatch):
     for denied in ("mcp", "mcp_manage"):
         result = m._search_impl({**ctx, "denied_tools": [denied]}, queries=["wiki"])
         assert "wiki-lazy" not in result.content
+
+
+def test_lazy_mcp_list_and_search_use_last_known_purpose_without_schema(monkeypatch):
+    _setup_registry(monkeypatch, [("local_docs", "文档", "查询", "查工单", [])])
+
+    class Services(_FakeMcp):
+        def get_discovery_status(self):
+            return [
+                {"name": "support", "onDemand": True, "search_terms": [("mcp__support__find", "查工单 private")]},
+                {"name": "broken", "onDemand": True, "state": "failed"},
+            ]
+
+    ctx = {"services": {"mcp": Services([])}}
+    listing = m._search_impl(ctx, mode="list").content
+    assert "support" in listing and "broken" in listing and "检查" in listing
+    assert "support" not in m._search_impl({**ctx, "denied_tools": ["mcp_manage"]}, mode="list").content
+    result = m._search_impl(ctx, queries=["查工单"]).content
+    assert "local_docs" in result and "support" in result and "private" not in result
+    assert "mcp__support__find" not in result
+    exact = m._search_impl(ctx, tool_names=["mcp__support__find"]).content
+    assert "mcp_manage" in exact and "enable" in exact and "Parameters:" not in exact
+    broken = m._search_impl(ctx, queries=["broken"]).content
+    assert "检查" in broken and "enable" not in broken

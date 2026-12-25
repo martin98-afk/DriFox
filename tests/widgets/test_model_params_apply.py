@@ -109,3 +109,43 @@ def test_composer_shortens_only_visible_model_name(window, raw):
     for config in (window._get_current_model_config(), window._get_session_model_config()):
         assert config["模型名称"] == raw
         assert config["温度"] == 0.17
+
+
+def test_effort_cycle_saves_raw_model_levels(window):
+    window.cfg.llm_model_overrides.value["Test||model"].update({"思考模式": True, "思考等级": "low"})
+    window._update_settings_effort_btn()
+    assert window._settings_effort_label.text() == "轻量"
+    for raw, title in (("high", "深入"), ("low", "轻量")):
+        window._cycle_effort_level()
+        assert window._get_current_model_config()["思考等级"] == raw
+        assert window._settings_effort_label.text() == title
+        assert raw in window.effort_btn.toolTip()
+
+
+def test_effort_meter_transitions_and_custom_levels(qtbot, monkeypatch):
+    from app.utils.design_tokens import Animations
+    from app.widgets.composer_buttons import EffortButton
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    button = EffortButton(None)
+    qtbot.addWidget(button)
+    levels = ["none", "low", "custom", "high", "xhigh"]
+    button.set_level("low", levels)
+    assert button._amount == 1
+    button.show()
+    button.set_level("xhigh", levels)
+    motion = button._transition
+    motion.setCurrentTime(motion.duration() // 2)
+    progress = button._amount
+    assert 1 < progress < 4
+    button.set_level("custom", levels)
+    assert button._amount == progress
+    assert button.label.text() == "custom"
+    button.hide()
+    assert motion.state() == motion.Stopped and button._amount == 2
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
+    button.show()
+    button.set_level("none", levels)
+    assert button._amount == 0 and motion.state() == motion.Stopped
+    assert button.label.text() == "关闭"

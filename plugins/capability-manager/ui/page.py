@@ -287,8 +287,20 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
         self._pending_edit_id = None
         self.call_js("openCapabilityAndEditHooks", hook_id)
 
+    def open_mcp_server(self, name: str) -> None:
+        self._pending_mcp_server = name
+        self._send_pending_mcp_server()
+
+    def _send_pending_mcp_server(self):
+        name = getattr(self, "_pending_mcp_server", None)
+        if name and self._view is not None and not self._loading:
+            self._pending_mcp_server = None
+            self.call_js("openCapabilityMcp", name)
+
     def _on_load_finished(self, ok: bool) -> None:
         super()._on_load_finished(ok)
+        if ok and getattr(self, "_pending_mcp_server", None):
+            QTimer.singleShot(150, self._send_pending_mcp_server)
         if ok and getattr(self, "_pending_edit_id", None) is not None:
             QTimer.singleShot(150, self._send_pending_hook_editor)
 
@@ -502,6 +514,7 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
                 live[reg.source].append(reg)
             # 用默认主对话口径预览，具体助手和角色可能进一步缩减可见范围。
             base = compact_tool_schemas([reg.schema for reg in entries if not reg.team_only])
+            team_only = {reg.name for reg in entries if reg.team_only}
             projected = project_tools(base, self.cfg)
             names = {s["function"]["name"] for s in base}
             direct = {s["function"]["name"] for s in projected}
@@ -526,6 +539,8 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
                     if key in names:
                         tool["loading"] = "direct" if key in direct else "deferred"
                         tool["pinned"] = key in pins
+                    elif key in team_only:
+                        tool["loading"] = "team"
             else:
                 items = []
                 from app.plugins.component_items import list_component_items

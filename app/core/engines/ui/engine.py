@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import threading
+from collections import OrderedDict
 from typing import Any, Callable, Dict, List, Optional
 
 from loguru import logger
@@ -120,6 +121,7 @@ class UIEngine(BaseEngine):
         # 注入 schema + tool_execute 中转调用，移除工具调用时返 Unknown tool。
         self._tools_snapshot: Optional[Dict[str, Any]] = None
         self._tools_snapshot_lock = threading.Lock()
+        self._recent_tool_snapshots = OrderedDict()
         # token 计算缓存（count_tools_tokens 要跑分词）：键 = (快照指纹, 模型, 校正比)
         self._tools_schema_cache: Dict[str, Any] = {
             "key": None,
@@ -527,6 +529,19 @@ class UIEngine(BaseEngine):
             snap = getattr(self, "_tools_snapshot", None)
             if snap is not None and snap.get("key") == key:
                 return snap
+            # 每个会话仅保留一份，角色或团队变化时丢弃该会话旧版本。
+            # 未分配 ID 的临时对话不能跨切换复用。
+            recent = getattr(self, "_recent_tool_snapshots", None)
+            if recent is None:
+                self._recent_tool_snapshots = recent = OrderedDict()
+            cached = recent.pop(session_id, None)
+            if snap is not None and snap["key"][0] and snap["key"][0] != session_id:
+                recent[snap["key"][0]] = snap
+                if len(recent) > 7:
+                    recent.popitem(last=False)
+            if cached is not None and cached["key"] == key:
+                self._tools_snapshot = cached
+                return cached
             from app.tools.tool_loading import conversation_tools
 
             tools = conversation_tools(self._aggregate_tools(session_id))
@@ -544,7 +559,7 @@ class UIEngine(BaseEngine):
         冻结动机：tools 是请求前缀最外层，任何变动都会击穿服务端 prompt cache。
         插件工具增删改、热重载、MCP 启停均不影响快照——新工具经 PluginChanged
         hook 注入 schema 后用 tool_execute 中转调用，调用时按注入的最新 schema 传参。
-        唯一例外：切会话 / 切 agent / 进出团队（_tools_snapshot_key）。
+        同一窗口保留最近 8 个会话，切 agent / 进出团队时重新建立（_tools_snapshot_key）。
         角色裁剪（agent.permission/tools → denied）只读静态配置，同一 key 下
         结果确定，不会让同一会话的快照内容漂移。
         """

@@ -279,3 +279,14 @@ def test_loading_and_pin_preferences_do_not_enable_plugins(monkeypatch):
     update(panel, "pin_tool:wiki", "false")
     assert cfg.pinned_tools.value == []
     panel._plugin_manager.assert_not_called()
+
+
+def test_mcp_deep_link_waits_for_document():
+    panel = SimpleNamespace(_view=None, _loading=True, call_js=MagicMock())
+    panel._send_pending_mcp_server = lambda: page.CapabilityPage._send_pending_mcp_server(panel)
+    page.CapabilityPage.open_mcp_server(panel, "wiki")
+    panel.call_js.assert_not_called()
+    panel._view, panel._loading = object(), False
+    panel._send_pending_mcp_server()
+    panel._send_pending_mcp_server()
+    panel.call_js.assert_called_once_with("openCapabilityMcp", "wiki")

@@ -98,7 +98,7 @@ class BottomToolbarModule(UIModule):
         """)
         toolbar_layout = QHBoxLayout(toolbar_widget)
         toolbar_layout.setContentsMargins(0, 0, 0, 0)
-        toolbar_layout.setSpacing(8)
+        toolbar_layout.setSpacing(2)
         # 内部子项统一 28px 时无需对齐；当前 26/28/28 混用 → VCenter 兜底
         toolbar_layout.setAlignment(Qt.AlignVCenter)
 
@@ -158,11 +158,10 @@ class BottomToolbarModule(UIModule):
         model_layout.addWidget(host._model_sep_usage)
 
         # 余额/用量/上下文放入模型选择胶囊内
-        model_layout.addSpacing(6)
+        model_layout.addSpacing(4)
         model_layout.addWidget(host.balance_display)
         model_layout.addWidget(host.coding_plan_ring)
         model_layout.addWidget(host.context_usage_ring)
-        model_layout.addSpacing(2)
 
         toolbar_layout.addWidget(host._model_btn_container)
 
@@ -179,7 +178,7 @@ class BottomToolbarModule(UIModule):
         Colors.refresh()
         # 一体化视觉：去右侧图标组背景胶囊（样式由聚合 QSS 提供）
         capsule_layout = QHBoxLayout(host._toolbar_capsule)
-        capsule_layout.setContentsMargins(3, 1, 3, 1)
+        capsule_layout.setContentsMargins(0, 1, 3, 1)
         capsule_layout.setSpacing(2)
 
         # 长期记忆按钮已移除 —— 记忆功能完全迁移到右侧工作台（WorkbenchPanel 记忆页）。

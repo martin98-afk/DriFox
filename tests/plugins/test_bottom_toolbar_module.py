@@ -35,7 +35,6 @@ def test_compose_builds_bottom_toolbar(fresh_registry, qapp):
     # host 方法桩（build 尾调用 / lambda 连接，真实 MainWidget 提供）
     for _m in (
         "_get_model_btn_text_style",
-        "_cycle_effort_level",
         "_show_soul_memory",
         "_toggle_history_card",
         "_build_plugin_input_buttons",
@@ -47,6 +46,7 @@ def test_compose_builds_bottom_toolbar(fresh_registry, qapp):
     clicks = []
     host._toggle_model_selector_card = lambda: clicks.append("model")
     host._new_chat_action = lambda: clicks.append("new_session")
+    host._cycle_effort_level = lambda: clicks.append("effort")
     report = compose(host, ["bottom_toolbar"], root_layout_factory=lambda h: None)
 
     assert report["bottom_toolbar"] == "system"
@@ -86,7 +86,8 @@ def test_compose_builds_bottom_toolbar(fresh_registry, qapp):
     assert host.new_session_btn.objectName() == "new_session"
     host.current_model_btn.click()
     host.new_session_btn.click()
-    assert clicks == ["model", "new_session"]
+    host.effort_btn.click()
+    assert clicks == ["model", "new_session", "effort"]
 
 
 def test_composer_hover_reverses_and_respects_reduced_motion(qtbot, monkeypatch):

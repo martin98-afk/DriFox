@@ -167,26 +167,43 @@ def _search_mcp(schemas: list, queries: list) -> list:
     return scored
 
 
-def _offline_hint(services: dict, terms: list) -> str:
-    """未命中工具时提示匹配的已配置服务；只读状态，不触发连接。"""
+def _offline_hint(services: dict, terms: list, denied: frozenset) -> str:
+    """离线按需服务只提示服务名；旧连接的描述只参与匹配，不能据此调用。"""
     mcp = services.get("mcp")
-    if mcp is None:
+    if mcp is None or denied & {"mcp", "mcp_manage"}:
         return ""
     try:
-        offline = {
-            row["name"]: row for row in mcp.get_status()
-            if not row.get("connected") and row.get("name") and (row.get("enabled", True) or row.get("onDemand"))
-        }
+        rows = (getattr(mcp, "get_discovery_status", None) or mcp.get_status)()
     except Exception:
         return ""
     tokens = [token.casefold() for term in terms for token in term.split()]
-    matches = sorted(name for name in offline if any(token in name.casefold() for token in tokens))
-    if not matches:
-        return ""
-    lazy = [name for name in matches if offline[name].get("onDemand")]
+    lazy, offline, failed = [], [], []
+    for row in rows:
+        name = row.get("name")
+        if not name or row.get("connected") or not (row.get("enabled", True) or row.get("onDemand")):
+            continue
+        if not tokens and not row.get("onDemand"):
+            continue
+        if tokens and not any(token in name.casefold() or token.startswith(f"mcp__{name}__".casefold()) for token in tokens):
+            if not any(
+                not _denied_hit(tool, denied) and _best_score([("name", tool), ("desc", desc)], terms)
+                for tool, desc in row.get("search_terms", ())
+            ):
+                continue
+        if row.get("state") in ("failed", "auth_expired"):
+            failed.append(name)
+        elif row.get("onDemand") and not row.get("busy"):
+            lazy.append(name)
+        else:
+            offline.append(name)
+    hints = []
     if lazy:
-        return " 匹配到按需 MCP 服务：" + "、".join(lazy[:8]) + "。用 mcp_manage 的 enable 临时连接，使用后 disable。"
-    return " 匹配到尚未连接的 MCP 服务：" + "、".join(matches[:8]) + "。可查 mcp_manage 的 list 操作了解状态。"
+        hints.append("按需 MCP 服务：" + "、".join(sorted(lazy)[:40]) + "。先用 mcp_manage 的 enable 临时连接，再搜索工具，用完 disable。")
+    if failed:
+        hints.append("连接异常：" + "、".join(sorted(failed)[:8]) + "。请用户检查设置并确认后再重试。")
+    if offline:
+        hints.append("尚未连接的 MCP 服务：" + "、".join(sorted(offline)[:8]) + "。可查 mcp_manage 的 list 操作了解状态。")
+    return "\n".join(hints)
 
 
 def _fname(schema: dict) -> str:
@@ -260,7 +277,10 @@ def _search_impl(tool_ctx=None, **kw):
     denied = frozenset((tool_ctx or {}).get("denied_tools") or ())
     mode = str(kw.get("mode") or "search").strip().lower()
     if mode == "list":
-        return ToolResult(True, content=_list_impl((tool_ctx or {}).get("services") or {}, denied))
+        services = (tool_ctx or {}).get("services") or {}
+        listing = _list_impl(services, denied)
+        hint = _offline_hint(services, [], denied)
+        return ToolResult(True, content=listing + ("\n\n" + hint if hint else ""))
     queries = _as_str_list(kw.get("queries"))
     tool_names = _as_str_list(kw.get("tool_names"))
     top_k = _clamp_top_k(kw.get("top_k"))
@@ -330,16 +350,17 @@ def _search_impl(tool_ctx=None, **kw):
         if matched:
             detail_count += 1
 
+    hint = _offline_hint(services, queries + tool_names, denied)
     if not results:
         return ToolResult(
             True,
             content="没有找到匹配的工具。可换中英文关键词或用 tool_names 精确查找。"
-            + ("" if denied & {"mcp", "mcp_manage"} else _offline_hint(services, queries + tool_names)),
+            + hint,
         )
 
     header = "已列工具直接调用，其余用 tool_execute。只列名称的候选可用 tool_names 获取完整参数。"
-    sections = [header]
-    used = len(header)
+    sections = [header, hint] if hint else [header]
+    used = len(header) + len(hint)
     deferred = []
     for index, schema in enumerate(results):
         fn = schema["function"]

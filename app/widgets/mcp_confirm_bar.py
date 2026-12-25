@@ -14,13 +14,53 @@ from qfluentwidgets import InfoBar, InfoBarIcon, InfoBarPosition, PushButton
 class _ConfirmBridge(QObject):
     requested = pyqtSignal(str, object, str, object)
     dismissed = pyqtSignal(object)
+    failed = pyqtSignal(str, str)
 
     def __init__(self, parent):
         super().__init__(parent)
         self._bars = {}
+        self._failures = {}
+        self.failed.connect(self._show_failure, Qt.QueuedConnection)
         self.requested.connect(self._show, Qt.QueuedConnection)
         self.dismissed.connect(self._close, Qt.QueuedConnection)
         parent.aboutToQuit.connect(self._cancel_all)
+
+    def _show_failure(self, name, hint):
+        from app.widgets.tab_manager_window import TabManagerWindow
+
+        parent = TabManagerWindow.get_instance() or QApplication.activeWindow()
+        if parent is None or name in self._failures:
+            return
+
+        bar = InfoBar(
+            icon=InfoBarIcon.WARNING,
+            title=f"MCP「{name}」连接失败",
+            content=hint,
+            orient=Qt.Vertical,
+            isClosable=True,
+            duration=15000,
+            position=InfoBarPosition.BOTTOM,
+            parent=parent,
+        )
+        bar.titleLabel.setTextFormat(Qt.PlainText)
+        bar.contentLabel.setTextFormat(Qt.PlainText)
+        self._failures[name] = bar
+        bar.destroyed.connect(lambda: self._failures.pop(name, None))
+
+        def inspect():
+            from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+            registry = UIPluginRegistry.get_instance()
+            registry.reveal_floating_card("capability-manager")
+            page = registry.get_floating_card_widget("capability-manager")
+            if page is not None:
+                page.open_mcp_server(name)
+                bar.close()
+
+        button = PushButton("检查设置", bar)
+        button.clicked.connect(inspect)
+        bar.widgetLayout.addWidget(button, 0, Qt.AlignRight)
+        bar.show()
 
     def _cancel_all(self):
         for reply in list(self._bars):
@@ -89,6 +129,12 @@ def install() -> bool:
     if _bridge is None:
         _bridge = _ConfirmBridge(app)
     return True
+
+
+def notify_connection_failure(name: str, hint: str) -> None:
+    """提示用户自行检查，不阻塞工具线程，也不代替启动授权。"""
+    if _bridge is not None:
+        _bridge.failed.emit(name, hint)
 
 
 async def ask_mcp_launch(name: str, argv: list, source: str | None) -> str | None:

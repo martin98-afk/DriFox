@@ -336,15 +336,15 @@ def _mcp_render_list(status: list) -> str:
         if tag == "按需" and state == "已关闭":
             state = "待连接"
         line = f"- {name}（{tag}·{state}，{len(tools)} 个工具）"
-        if tag == "按需":
+        if tag == "按需" and item.get("state") not in ("failed", "auth_expired", "connecting"):
             line += f" → 可临时开启：action=\"enable\", name=\"{name}\""
         elif item.get("ephemeral"):
             line += f" → 用完请关闭：action=\"disable\", name=\"{name}\""
         if item.get("state") == "auth_expired":
             line += " → 授权已失效，需在「能力管理 → MCP」重新授权"
         lines.append(line)
-        if item.get("error"):
-            lines.append(f"    错误：{item['error']}")
+        if item.get("state") == "failed":
+            lines.append("    请用户在「能力管理 → MCP」中检查此服务，确认修复后再重试。")
         if tools:
             lines.append(f"    工具：{', '.join(tools)}")
     lines.append("")

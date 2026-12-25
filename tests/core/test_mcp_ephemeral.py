@@ -37,6 +37,7 @@ def mgr():
     m._loop = None
     m._thread = None
     m._ephemeral = set()
+    m._discovery_index = {}
     m._probes = {}  # 探活结果缓存（get_status 合并）
     # get_status 会合并配置侧全集；固定为空以隔离本机真实 .mcp.json
     m._configured_servers = lambda: []
@@ -208,18 +209,22 @@ class TestEnableEphemeral:
         assert ok is False
         assert "未找到" in str(err)
 
-    def test_enable_failure_clears_ephemeral_mark(self, mgr, patch_pm):
+    def test_enable_failure_clears_ephemeral_mark(self, mgr, patch_pm, monkeypatch):
         """连接失败必须撤回临时标记，否则会留下永远清不掉的幽灵条目"""
         patch_pm([{"name": "temp", "enabled": False}])
 
+        notices = []
+        monkeypatch.setattr("app.widgets.mcp_confirm_bar.notify_connection_failure", lambda *args: notices.append(args))
+
         async def _fake_connect(name, config):
-            return False, "boom"
+            return False, "401 Unauthorized https://example.org?token=private-value"
 
         mgr._connect_single = _fake_connect
         ok, err = mgr.enable_ephemeral("temp")
 
         assert ok is False
-        assert "boom" in str(err)
+        assert "private-value" not in err and "确认修复后再重试" in err
+        assert notices == [("temp", "请检查密钥或重新授权。")]
         assert mgr.ephemeral_names() == set()
         assert "temp" not in mgr._busy_names, "失败后必须释放防重锁，否则该服务器永久不可再开"
 
@@ -451,3 +456,40 @@ async def test_queued_call_rechecks_switches_before_execution(mgr, monkeypatch, 
     result = await mgr._call_tool("mcp__wiki__read", {})
     assert not result.success and "已关闭" in result.error
     conn.session.call_tool.assert_not_awaited()
+
+
+@pytest.mark.parametrize("reason", ["用户拒绝了本次 MCP 启动", "启动命令或参数被 MCP 安全策略拒绝", "配置已变更"])
+def test_launch_denied_does_not_prompt_for_repair(monkeypatch, reason):
+    from app.tools.mcp_tools import _connection_feedback
+
+    monkeypatch.setattr("app.widgets.mcp_confirm_bar.notify_connection_failure", lambda *_: pytest.fail("不应再次打扰用户"))
+    assert "停止尝试" in _connection_feedback("docs", reason, on_demand=True)
+
+
+def test_offline_discovery_is_metadata_only_and_invalidated_on_config_change(mgr, patch_pm, monkeypatch):
+    cfg = {"name": "temp", "enabled": False, "onDemand": True, "command": "private-path"}
+    patch_pm([cfg])
+    monkeypatch.setattr("app.tools.mcp_tools._mcp_enabled", lambda: True)
+    mgr._configured_servers = lambda: [cfg]
+
+    async def connect(name, config):
+        tool = _FakeTool("find", "查工单", {"private-param": "not for discovery"})
+        mgr._connections[name] = _conn(name, enabled=False, tools=[tool])
+        return True, ""
+
+    mgr._connect_single = connect
+    assert mgr.enable_ephemeral("temp")[0]
+    assert mgr.get_discovery_status() == []
+    mgr._connections.clear()
+    mgr._ephemeral.clear()
+    assert mgr.get_tool_schemas(include_ephemeral=True) == []
+    row, = mgr.get_discovery_status()
+    assert row["search_terms"] == (("mcp__temp__find", "查工单"),)
+    assert "private" not in repr(row)
+    cfg["command"] = "new-target"
+    assert "search_terms" not in mgr.get_discovery_status()[0]
+    cfg["onDemand"] = False
+    assert mgr.get_discovery_status() == []
+    cfg["onDemand"] = True
+    monkeypatch.setattr("app.tools.mcp_tools._mcp_enabled", lambda: False)
+    assert mgr.get_discovery_status() == []

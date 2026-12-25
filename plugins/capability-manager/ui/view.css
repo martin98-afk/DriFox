@@ -71,6 +71,9 @@ html,body,#root,#root>.section,#root>.section>.section-body,.caps{height:100%;mi
 .ca-entry{padding:2px 5px 3px 0}
 .ca-entry strong{font-weight:500}
 .ca-list .switch{flex-shrink:0}
+.ca-tool-status{flex:none;font-size:.857em;margin-right:6px;color:var(--text-secondary)}
+.ca-tool-status[data-kind=direct]{color:var(--accent);font-weight:550}
+.ca-tool-status[hidden],.ca-server .ca-warning[hidden]{display:none}
 .ca-doctools{flex-wrap:nowrap;gap:6px;padding:8px 10px;border-bottom:1px solid var(--border)}
 .ca-doctools .ca-btn{flex-shrink:0;white-space:nowrap;padding:5px 8px}
 .ca-doctools .ca-picker{display:flex;align-items:center;gap:6px;flex:1 1 auto;min-width:0;border-color:transparent}
@@ -105,7 +108,7 @@ html,body,#root,#root>.section,#root>.section>.section-body,.caps{height:100%;mi
  .ca-list{border:0;padding:0 7px 8px}
  .ca-name .ca-note{display:inline;margin-left:8px}
  .ca-filter{gap:4px 4px;margin-bottom:6px;flex-shrink:0}
- .ca-filter .ca-choices{flex-wrap:nowrap;flex:0 0 auto;gap:3px}
+ .ca-filter .ca-choices{flex-wrap:wrap;gap:3px}
  .ca-filter .ca-btn{padding:2px 6px;font-size:.857em;border-radius:6px;white-space:nowrap}
  .ca-filter .ca-importbtn{order:5;padding:2px 8px;font-size:.857em;border-radius:6px;white-space:nowrap}
  .ca-filter .ca-meter{order:6;margin-left:auto;font-size:.786em;padding:1px 5px;line-height:18px}

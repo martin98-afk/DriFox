@@ -49,16 +49,23 @@ def project_tools(schemas: list[dict], settings, *, servers: Iterable[str] = ())
         elif name.startswith("mcp__"):
             connected.add(name.split("__", 2)[1])
         else:
-            catalog.append(name)
+            brief = (schema["function"].get("description") or "").strip().partition("\n")[0][:24].strip()
+            catalog.append(f"{name}（{brief}）" if brief else name)
 
-    def describe(label, items):
+    def describe(label, items, budget=480):
         entries = sorted(items)
-        line = "、".join(entries[:40])
-        return label + line[:480] + ("…" if len(entries) > 40 or len(line) > 480 else "")
+        shown = []
+        for entry in entries[:40]:
+            if len(entry) > budget:
+                break
+            shown.append(entry)
+            budget -= len(entry) + 1
+        tail = "…用 tool_search(mode=\"list\") 查看更多" if len(shown) < len(entries) else ""
+        return label + "、".join(shown) + tail
 
     hints = []
     if catalog:
-        hints.append(describe("按需工具（先搜索再用 tool_execute 调用）：", catalog))
+        hints.append(describe("按需工具（先搜索再用 tool_execute 调用）：", catalog, 1200))
     if connected:
         hints.append(describe("已连接的 MCP（按服务名和动作搜索）：", connected))
     if servers and discoverable and "mcp_manage" in names:

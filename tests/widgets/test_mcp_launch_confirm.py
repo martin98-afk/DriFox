@@ -48,3 +48,28 @@ async def test_retry_after_deny_and_expired_click(qapp, monkeypatch):
         qapp.processEvents()
         parent.close()
         bridge.deleteLater()
+
+
+def test_failure_notice_opens_server_once_without_launch(qapp, monkeypatch):
+    from unittest.mock import Mock
+
+    parent = QWidget()
+    bridge = mcp_confirm_bar._ConfirmBridge(qapp)
+    monkeypatch.setattr(TabManagerWindow, "get_instance", lambda: parent)
+    monkeypatch.setattr(mcp_confirm_bar, "_bridge", bridge)
+    registry = Mock()
+    monkeypatch.setattr("app.plugins.registries.ui_plugin_registry.UIPluginRegistry.get_instance", lambda: registry)
+    try:
+        for _ in range(2):
+            mcp_confirm_bar.notify_connection_failure("wiki", "请检查服务配置。")
+        qapp.processEvents()
+        assert not bridge._bars and list(bridge._failures) == ["wiki"]
+        btn = bridge._failures["wiki"].findChild(PushButton)
+        assert btn.text() == "检查设置"
+        btn.click()
+        registry.reveal_floating_card.assert_called_once_with("capability-manager")
+        registry.get_floating_card_widget.return_value.open_mcp_server.assert_called_once_with("wiki")
+    finally:
+        parent.close()
+        bridge.deleteLater()
+        qapp.processEvents()

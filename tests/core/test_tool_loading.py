@@ -94,3 +94,15 @@ def test_ui_snapshot_keeps_mode_until_new_session(monkeypatch):
     cfg.tool_loading.value = "full"
     assert engine.get_session_tools_schema("one") == first
     assert engine.get_session_tools_schema("two") == schemas
+    assert engine.get_session_tools_schema("one") == first
+    for i in range(8):
+        engine.get_session_tools_schema(f"later-{i}")
+    assert engine.get_session_tools_schema("one") == schemas
+
+
+def test_brief_catalog_is_bounded_and_points_to_live_search():
+    schemas = _schemas("tool_search", "tool_execute", "crm", *(f"extra_{i}" for i in range(60)))
+    schemas[2]["function"]["description"] = "查工单\n第二行不加载"
+    desc = project_tools(schemas, _config())[0]["function"]["description"]
+    assert "crm（查工单）" in desc and "第二行" not in desc
+    assert 'mode="list"' in desc and len(desc) < 1300
