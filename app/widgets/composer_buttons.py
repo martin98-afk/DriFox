@@ -1,10 +1,11 @@
 """输入区按钮的绘制和短时悬停过渡。"""
 
-from PyQt5.QtCore import QEvent, QEasingCurve, QPointF, QRectF, QSize, Qt, QVariantAnimation
+from PyQt5.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QVariantAnimation
 from PyQt5.QtGui import QIcon, QLinearGradient, QPainter, QPen, QPolygonF
 from PyQt5.QtWidgets import QHBoxLayout, QLabel, QSizePolicy, QToolButton
 
 from app.utils.design_tokens import Animations, Colors, font_size_css, qcolor_from_token
+from app.utils.motion import retarget
 from app.utils.utils import get_font_family_css
 
 
@@ -21,8 +22,6 @@ class HoverMotion(QVariantAnimation):
     def __init__(self, button):
         super().__init__(button)
         self.progress = 0.0
-        self.setEasingCurve(QEasingCurve.OutCubic)
-        self.setDuration(Animations.EXIT_MS)
         self.valueChanged.connect(self._apply)
         button.installEventFilter(self)
 
@@ -34,15 +33,9 @@ class HoverMotion(QVariantAnimation):
         kind = event.type()
         if kind in (QEvent.Enter, QEvent.Leave, QEvent.Hide, QEvent.EnabledChange):
             target = float(kind == QEvent.Enter and button.isEnabled())
-            self.stop()
-            if kind in (QEvent.Hide, QEvent.EnabledChange) or not Animations.motion_enabled():
+            duration = Animations.HOVER_MS if kind in (QEvent.Enter, QEvent.Leave) else 0
+            if not retarget(self, self.progress, target, duration=duration, curve=Animations.EASE_HOVER, epsilon=1 / 255):
                 self._apply(target)
-            elif target != self.progress:
-                start = self.progress
-                self.setCurrentTime(0)
-                self.setStartValue(start)
-                self.setEndValue(target)
-                self.start()
         return False
 
 
@@ -143,8 +136,6 @@ class EffortButton(ComposerButton):
         layout.addWidget(self.label)
         self._amount = self._target = 0.0
         self._transition = QVariantAnimation(self)
-        self._transition.setDuration(Animations.ENTER_MS)
-        self._transition.setEasingCurve(QEasingCurve.InOutCubic)
         self._transition.valueChanged.connect(self._set_amount)
 
     def _set_amount(self, amount):
@@ -157,10 +148,12 @@ class EffortButton(ComposerButton):
         levels = [str(v).lower() for v in (values or [])]
         active = [v for v in levels if v not in self._OFF]
         title = "关闭" if key in self._OFF else self._LABELS.get(key, effort)
-        self.label.setStyleSheet(
+        style = (
             f"background: transparent; border: none; color: {Colors.TEXT_PRIMARY}; "
             f"{get_font_family_css()} {font_size_css(10)}"
         )
+        if self.label.styleSheet() != style:
+            self.label.setStyleSheet(style)
         self.label.setText(self.label.fontMetrics().elidedText(title, Qt.ElideMiddle, 78))
         self.setAccessibleName(f"思考强度 · {title}")
         hint = " · 点击切换" if len(levels) > 1 else ""
@@ -172,17 +165,12 @@ class EffortButton(ComposerButton):
             target = 1.0 + 3.0 * active.index(key) / (len(active) - 1)
         else:
             target = {"minimal": 1.0, "low": 1.0, "high": 3.0, "xhigh": 4.0, "max": 4.0}.get(key, 2.0)
-        if self.isVisible() and effort and Animations.motion_enabled():
-            if target == self._target:
-                return
-            self._transition.stop()
-            self._transition.setStartValue(self._amount)
-            self._transition.setEndValue(target)
-            self._transition.start()
-        else:
-            self._transition.stop()
-            self._set_amount(target)
+        if target == self._target:
+            return
         self._target = target
+        duration = Animations.EXIT_MS if self.isVisible() and effort else 0
+        if not retarget(self._transition, self._amount, target, duration=duration, epsilon=0.01):
+            self._set_amount(target)
 
     def hideEvent(self, event):
         self._transition.stop()

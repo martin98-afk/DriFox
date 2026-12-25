@@ -15,6 +15,8 @@ from app.core.services import capability_learning as learning
 from app.utils.config import Settings
 
 REASONS = {
+    "mcp_detour": "连续几次本地排查后仍未确认目标应用就绪。回到用户原任务，复查应用状态。若需额外改装环境，先说明阻塞点并征得同意。",
+    "mcp_unavailable": "MCP 服务有响应，目标应用未连通。核对应用是否启动、插件是否启用，复查状态。未经授权不要改装插件。",
     "tests_failed": "测试摘要仍有失败。定位失败用例，修正后重跑，检查是否掩盖了非零退出码。",
     "tests_empty": "没有实际运行测试。检查用例路径、筛选条件和测试发现配置。",
     "write_mismatch": "写入后回读与预期不一致。先重新读取目标，核对并发修改及差异。",
@@ -27,7 +29,7 @@ REASONS = {
     "error": "上次调用失败，核对输入或换用其他候选。",
 }
 
-FAILURES = frozenset(REASONS) - {"error", "omitted"}
+FAILURES = frozenset(REASONS) - {"error", "omitted", "mcp_detour"}
 
 
 def parse_checks(checks, size):
@@ -131,9 +133,13 @@ def operation_recovered(event, observations):
     """相同路径的新操作证据可消除旧操作错误，不能消除任务目标或交付不符。"""
     if event.get("check") == "observed" and event.get("criterion"):
         observations.add(event["criterion"])
-    return {"write_mismatch": "write", "tests_failed": "test", "tests_empty": "test", "no_image": "image"}.get(
-        negative(event)
-    ) in observations
+    return {
+        "write_mismatch": "write",
+        "tests_failed": "test",
+        "tests_empty": "test",
+        "no_image": "image",
+        "mcp_unavailable": "mcp_status",
+    }.get(negative(event)) in observations
 
 
 def evidence(event):

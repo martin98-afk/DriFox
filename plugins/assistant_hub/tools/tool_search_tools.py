@@ -242,6 +242,26 @@ def _search_sources(ctx, schemas, denied, in_team, discover):
     return local, _dynamic_index(tuple(rows)), get, items
 
 
+def _surface_alternative(ranked, relevance, learning, size, get, resolve, skip):
+    """单步检索保留首选与分页顺序，只调整一个备选位置。"""
+    def eligible(name):
+        return name not in skip and getattr(get(name), "danger", None) == "safe" and resolve(("tool", name))
+
+    chosen = learning.advice.unfamiliar(ranked, relevance, eligible, learning.rotation)
+    if not chosen:
+        return
+    visible = []
+    for key in ranked[:64]:
+        if key[1] not in skip and resolve(key):
+            visible.append(key)
+            if len(visible) == size:
+                break
+    if len(visible) == size and chosen not in visible and visible[0] in learning.advice.weights[0]:
+        ranked.remove(chosen)
+        ranked.insert(ranked.index(visible[-1]), chosen)
+        learning.advice.alternative = chosen
+
+
 def _ranked_page(ctx, schemas, steps, denied, in_team, discover, skip, page, size, checks):
     local, dynamic, get, items = _search_sources(ctx, schemas, denied, in_team, discover)
 
@@ -263,7 +283,12 @@ def _ranked_page(ctx, schemas, steps, denied, in_team, discover, skip, page, siz
     rankings = []
     for i, step in enumerate(steps):
         weights = learning.advice.weights[i] if learning else None
-        rankings.append((i + 1, iter(local.rank(step, dynamic, strict=not discover, feedback=weights))))
+        explore = bool(learning and discover and weights and size >= 2 and len(steps) == 1 and not learning.advice.recipe)
+        relevance = {} if explore else None
+        ranked = local.rank(step, dynamic, strict=not discover, feedback=weights, relevance=relevance)
+        if explore:
+            _surface_alternative(ranked, relevance, learning, size, get, resolve, skip)
+        rankings.append((i + 1, iter(ranked)))
     start = (page - 1) * size
     results = []
     seen = set()
@@ -273,6 +298,8 @@ def _ranked_page(ctx, schemas, steps, denied, in_team, discover, skip, page, siz
             return results, more, ()
         try:
             learning.offer(results)
+            if discover:
+                learning.mark_suggestions(learning.advice)
             return results, more, learning.advice
         except Exception as exc:
             logger.debug(f"[tool_search] 跳过候选记录 {type(exc).__name__}")
@@ -335,6 +362,11 @@ def _discover_result(matches, more, page, steps, advice=None):
             mark = ""
             if reuse and (kind, name) in recipe:
                 mark = f"★{recipe.index((kind, name)) + 1} " if len(steps) == 1 else "★ "
+            if advice and (i - 1, (kind, name)) in advice.choices and not mark:
+                sample = advice.choices[i - 1, (kind, name)][1]
+                desc = ("人工优先 · " if sample["_mode"] == "prefer" else "多次通过验收 · ") + desc
+            if advice and advice.alternative == (kind, name):
+                desc = "同类经验较少 · " + desc
             lines.append(f"{mark}[{labels[kind]}] {target} {desc}".rstrip())
     if more:
         lines.append(f"下一页 page={page + 1}")

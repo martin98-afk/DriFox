@@ -308,6 +308,23 @@ def _mw_attr(widget, name, default=None):
     except Exception:
         return default
 
+
+@contextlib.contextmanager
+def _defer_placeholder_layout(host):
+    """占位摘除、新卡显示和归还高度之间不排版，避免阅读锚点追逐中间位置。"""
+    layout = _mw_attr(host, "chat_layout")
+    if not isinstance(layout, QVBoxLayout) or not layout.isEnabled():
+        yield
+        return
+    layout.setEnabled(False)
+    try:
+        yield
+    finally:
+        layout.setEnabled(True)
+        layout.invalidate()
+        layout.activate()
+
+
 def _mw_team_current_session_id(widget) -> str:
     """widget 当前 UI 绑定会话 id（空串=无）。"""
     return str(_mw_attr(widget, "_current_session_id", "") or "")
@@ -3084,6 +3101,17 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
     def eventFilter(self, obj, event):
         """处理窗口大小变化"""
+        # 从其他应用切回时，聊天页可能从未隐藏，不会经过 showEvent。
+        if (
+            event.type() == QEvent.WindowActivate
+            and obj is self.__dict__.get("chat_container")
+            and self.__dict__.get("_session_initialized")
+            and not self.__dict__.get("_reshow_token")
+            and self.isVisible()
+            and self._is_tab_active()
+            and (self._is_streaming or not self._is_view_at_bottom(tolerance=0))
+        ):
+            self._calibrate_scroll_on_reshow()
         reading = self.__dict__.get("_viewport_reading_anchor")
         if reading and obj is reading[0]:
             if event.type() in (QEvent.Move, QEvent.Resize):
@@ -13160,7 +13188,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             window_id=str(self.__dict__.get("_window_id") or ""),
         )
 
-    def _display_current_session(self, *, history_first_paint: bool = False, prepared_history=None):
+    def _display_current_session(
+        self, *, history_first_paint: bool = False, prepared_history=None, previous_frame=None
+    ):
         self._pending_history_load = None
         self._loading_session_id = ""
         # 驻留恢复标记只在本次切换内有效：清掉上一轮遗留（随后由
@@ -13276,6 +13306,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 # 校准，不等下一次高度事件（后台静默时可能永远不来）。
                 self._reset_bottom_follow()
                 self._calibrate_scroll_on_reshow()
+            if previous_frame is not None:
+                self._history_first_paint_gate().transition_to_ready(previous_frame)
             self._update_node_preview()
             self._refresh_context_usage_indicator()
             self._push_workbench_updates()
@@ -13336,7 +13368,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             # 阅读点在远处：整段先占位，首批网页预算留给真正要显示的内容。
             self._visible_batch_start = self._visible_batch_end
         if history_first_paint:
-            self._begin_history_first_paint(session.session_id)
+            self._begin_history_first_paint(session.session_id, previous_frame)
         self._load_message_batch(initial=True)
         self._restore_session_reading_position(position)
         # 🐛 修复（工作台刷新不及时）：会话显示完成的统一出口，按新 session_id
@@ -14562,11 +14594,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 # 下一拍重新取视口，只恢复用户届时还看得见的占位。
                 self._scroll_sync_timer.start(16)
                 break
-            self._render_message_to_card(
-                self._message_batch[batch_idx : batch_idx + 1],
-                batch_offset=batch_idx,
-                anchor_layout_index=anchor,
-            )
+            with _defer_placeholder_layout(self):
+                self._render_message_to_card(
+                    self._message_batch[batch_idx : batch_idx + 1],
+                    batch_offset=batch_idx,
+                    anchor_layout_index=anchor,
+                )
             restored += 1
         if restored:
             # 懒队列和同步建卡混合时按实况对账，每轮只遍历一次全表。
@@ -14579,11 +14612,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         for batch_idx, anchor in pending_restore:
             if batch_idx >= len(self._message_batch) or not self._message_batch[batch_idx]:
                 continue
-            self._render_message_to_card(
-                self._message_batch[batch_idx : batch_idx + 1],
-                batch_offset=batch_idx,
-                anchor_layout_index=anchor,
-            )
+            with _defer_placeholder_layout(self):
+                self._render_message_to_card(
+                    self._message_batch[batch_idx : batch_idx + 1],
+                    batch_offset=batch_idx,
+                    anchor_layout_index=anchor,
+                )
             restored = True
         if restored:
             self._recount_rendered_cards()
@@ -18783,10 +18817,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._pending_history_load = None
         self._loading_session_id = session_id
         self._target_session_record = None
-        # [首屏一次显示] 用户已点开别的会话：上一轮等待（遮罩）立即作废。
-        # 冷打开读链是异步的（_kick_load_history_messages），若等它回包后的
-        # _display_current_session 才取消，旧遮罩会多挂一段且可能揭示错会话。
-        self._cancel_history_first_paint()
+        # 异步读盘期间仍在显示原会话，保留其首屏保护，避免连点时露出半成品。
+        # 只有最后一个有效请求能进入 _apply_loaded_history，在换绑前撤罩。
 
         # [统一会话] 切会话（历史面板 / 团队成员直选）不收流：旧会话转后台继续流，
         # 与 _switch_to_session_by_id 同语义——只复位窗口级流式展示状态。
@@ -18881,6 +18913,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         session_id, title = restored.session_id, restored.name
         messages = restored.messages
 
+        previous_frame = self._capture_session_frame(session_id)
+        self._cancel_history_first_paint()
         # 使用辅助函数初始化
         init_after_loading_session(self, restored, session_id, title, self.backend)
 
@@ -18916,7 +18950,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if _wt_svc is not None:
             _wt_svc.on_session_loaded(self, session_record)
 
-        self._display_current_session(history_first_paint=True, prepared_history=prepared_history)
+        self._display_current_session(
+            history_first_paint=True,
+            prepared_history=prepared_history,
+            previous_frame=previous_frame,
+        )
         target_message_id = self.__dict__.pop("_pending_history_message_id", "")
         if target_message_id:
             QTimer.singleShot(0, lambda mid=target_message_id: self._jump_to_history_message(mid))
@@ -19562,11 +19600,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         anchor = self.chat_layout.indexOf(ph)
         if anchor < 0:
             return False
-        self._render_message_to_card(
-            message_batch[batch_idx : batch_idx + 1],
-            batch_offset=batch_idx,
-            anchor_layout_index=anchor,
-        )
+        with _defer_placeholder_layout(self):
+            self._render_message_to_card(
+                message_batch[batch_idx : batch_idx + 1],
+                batch_offset=batch_idx,
+                anchor_layout_index=anchor,
+            )
         return bool(self._batch_cards[batch_idx])
 
     def _materialize_placeholder_batches_for_rebuild(self) -> int:
@@ -21762,7 +21801,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         elif dy < 0:
             self._history_wheel_up = False
             if self._is_view_at_bottom():
+                # 已在下边界继续下滚时不会再发 valueChanged。
                 self._user_intentionally_away_from_bottom = False
+                self._forget_reading_offset()
                 self._release_viewport_hold()
 
     def _prepare_history_drag_range(self):
@@ -22189,6 +22230,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # [并发] 切会话不清排队（条目按 session_id 归属，旧会话后台流结束自动续发）；
         # 队列卡在 _display_current_session 更新 _current_session_id 后按新会话刷新
 
+        # 这条路径在显示前就摘除旧卡，快照只随本次同步调用传递。
+        previous_frame = self._capture_session_frame(session_id) if current_sid else None
         # 离开旧会话：运行中会话驻留卡片树（切回零重建），否则走原销毁链
         self._park_or_cache_current_session_cards()
 
@@ -22240,7 +22283,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             _wt_svc = self._worktree_service()
             if _wt_svc is not None:
                 _wt_svc.on_session_loaded(self, session_record)
-            self._display_current_session(history_first_paint=True)
+            self._display_current_session(history_first_paint=True, previous_frame=previous_frame)
             self._resume_session_stream_ui(session_id)
             self._release_inactive_session_messages()
             # 历史页刷新：切走后临时会话行仍在「最近」、选中态跟随新会话
@@ -22252,7 +22295,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 self.set_temp_scope(True)
                 self.backend.set_current_session(temp_session)
                 self._sync_team_markers_from_record({"session_id": session_id})
-                self._display_current_session(history_first_paint=True)
+                self._display_current_session(history_first_paint=True, previous_frame=previous_frame)
                 self._resume_session_stream_ui(session_id)
                 self._release_inactive_session_messages()
                 self._notify_history_data_changed()
@@ -22277,7 +22320,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     except Exception:  # noqa: BLE001
                         pass
                     self._sync_team_markers_from_record(_fb_rec)
-                    self._display_current_session(history_first_paint=True)
+                    self._display_current_session(history_first_paint=True, previous_frame=previous_frame)
                     self._resume_session_stream_ui(session_id)
                     self._release_inactive_session_messages()
                     return

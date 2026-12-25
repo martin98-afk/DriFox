@@ -1963,6 +1963,17 @@ class MCPClientManager:
             result = await session.call_tool(tool_name, arguments)
             output, images = self._split_tool_content(result)
 
+            # 有些状态接口将连接失败作为普通文本返回，即使 isError 为 false。
+            # 仅处理状态查询的明确失败前缀，不把日志、搜索结果或正文中的报错误判为调用失败。
+            if tool_name in ("get_addon_status", "get_connection_status", "get_status", "get_health", "health_check"):
+                if re.match(
+                    r"^\s*(?:error (?:checking|getting) (?:[\w -]{1,48} )?status:\s*)?"
+                    r"(?:could not connect to|failed to connect to|unable to connect to|connection refused)\b",
+                    output[:256], re.I,
+                ) and not images:
+                    if not mcp_recovery.auth_failure(output):
+                        return ToolResult(False, error=output, data={"mcp_target_unavailable": True})
+                    return failed(output)
             if result.isError:
                 return failed(output)
             return ToolResult(True, content=output, image_data=images or None)

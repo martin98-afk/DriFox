@@ -50,8 +50,7 @@ html:not(.chart-dark) .dfx-group-button[data-group-complete][data-group-icon-mon
 body.dfx-key-focus .dfx-group-button:focus .dfx-group-overview,
 body.dfx-key-focus .dfx-group-button:focus .dfx-group-label { text-decoration:underline; }
 /* 仅时间线模式显示短标题。明细挂在按钮 title 上。 */
-html:not(.chart-dark) .dfx-group-button .dfx-group-fail,
-html:not(.chart-dark) .dfx-group-items .tool-block[data-tool-success=false] .tool-status-badge {
+html:not(.chart-dark) .dfx-group-button .dfx-group-fail {
  color:color-mix(in srgb, var(--danger) 68%, var(--text));
 }
 .dfx-group-button .dfx-group-overview { display:block !important; color:var(--text-secondary); }
@@ -70,28 +69,10 @@ html:not(.chart-dark) .dfx-group-items .tool-block[data-tool-success=false] .too
 .dfx-group-items .tool-block__summary, .dfx-group-items .tool-block__header {
  position:relative; color:var(--text-secondary) !important;
 }
-.dfx-group-items .tool-result-icon { position:static !important; }
 .dfx-group-items .tool-result-icon img { opacity:.76; }
-.dfx-group-items .tool-block__summary .cm-collapsible__chevron { margin-left:26px !important; opacity:.72; }
-.dfx-group-items .tool-block__header, .dfx-group-items .tool-block:not(.cm-collapsible):not(.tool-block--no-collapse) {
- padding-right:52px !important;
-}
-/* 图标只表示工具种类。状态对齐右侧，折叠箭头留在最外侧。 */
-.dfx-group-items .tool-status-badge {
- top:8px !important; right:31px !important; width:14px !important; height:14px !important;
- background:transparent !important; box-shadow:none !important; pointer-events:none; color:var(--text-muted);
-}
-.dfx-group-items .tool-status-badge::after {
- content:''; display:block; width:4px; height:8px; margin:1px 0 0 5px;
- border:solid currentColor; border-width:0 1.5px 1.5px 0; transform:rotate(45deg);
-}
-.dfx-group-items .tool-block[data-tool-success=false] .tool-status-badge {
- color:var(--danger); border:1.4px solid currentColor; box-sizing:border-box;
-}
-.dfx-group-items .tool-block[data-tool-success=false] .tool-status-badge::after {
- content:'!'; width:auto; height:auto; margin:0; border:0; transform:none; text-align:center;
- font:600 10px/11px sans-serif;
-}
+.dfx-group-items .tool-block__summary .cm-collapsible__chevron { opacity:.72; }
+/* 仅运行中为转圈提示留位，执行结果沿用工具图标上的状态点。 */
+.dfx-group-items .tool-streaming-block[data-streaming=true] { padding-right:52px !important; }
 .dfx-group-items .tool-streaming-block[data-streaming=true] .tool-progress-title { color:var(--accent) !important; }
 .dfx-group-items .tool-streaming-block[data-streaming=true]::after {
  content:''; position:absolute; right:32px; top:9px; width:12px; height:12px; box-sizing:border-box;

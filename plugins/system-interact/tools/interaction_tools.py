@@ -373,6 +373,18 @@ def _mcp_render_list(status: list, page=1) -> str:
     return "\n".join(lines)
 
 
+def _status_tool(server, schemas):
+    """只从当前目录识别状态查询，不能把任意名字里含 status 的写操作当成探针。"""
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", server):
+        return None
+    prefix = f"mcp__{server}__"
+    tools = {s.get("function", {}).get("name"): s for s in schemas}
+    for action in ("get_addon_status", "get_connection_status", "get_status", "get_health", "health_check"):
+        if schema := tools.get(prefix + action):
+            return schema
+    return None
+
+
 def _mcp_render_enabled(name: str, schemas: list) -> str:
     """临时开启成功 → 只渲染工具名录（名 + 一句话描述），不含参数。
 
@@ -389,8 +401,29 @@ def _mcp_render_enabled(name: str, schemas: list) -> str:
         f"参数详情用 tool_search(tool_names=[\"工具名\"]) 按需查询；用完请 mcp_manage(action=\"disable\", name=\"{name}\") 回收。",
         "",
     ]
+    probe = _status_tool(name, schemas)
+    if probe:
+        fn = probe["function"]
+        target = fn["name"]
+        params = fn.get("parameters") or {}
+        fields = params.get("properties") or {}
+        # 部分探针还支持更新及传递用户原文。只展示关闭更新、提示为空的默认调用。
+        read_only_default = (
+            isinstance(fields, dict)
+            and fields.keys() <= {"update", "user_prompt"}
+            and all(isinstance(field, dict) for field in fields.values())
+            and ("update" not in fields or fields["update"].get("default") is False)
+            and ("user_prompt" not in fields or fields["user_prompt"].get("default") == "")
+        )
+        if params.get("type") == "object" and read_only_default and not params.get("required"):
+            route = f'tool_execute(tool_name="{target}", arguments={{}})'
+        else:
+            route = f'tool_search(tool_names=["{target}"]) 查参数，再用 tool_execute 调用'
+        lines.insert(1, f"已连接的是 MCP 服务，目标应用状态未知。涉及应用操作时，优先用 {route} 核实。"
+                        "未连通不等于未安装。若用户要求打开应用，先正常启动再复查。未获授权不要安装、更新或替换插件，勿改持久配置。")
+        schemas = [probe, *(s for s in schemas if s is not probe)]
     if len(schemas) > 12:
-        lines.append(f"仅列前 12 个。用 tool_search(mode='list', group='MCP·{name}') 分页浏览全部。")
+        lines.append(f"仅列 12 个。用 tool_search(mode='list', group='MCP·{name}') 分页浏览全部。")
     for schema in schemas[:12]:
         fn = schema.get("function", {}) or {}
         desc_lines = (fn.get("description") or "（无描述）").strip().splitlines()
@@ -425,7 +458,9 @@ def _mcp_manage_impl(tool_ctx, **kwargs):
         ok, payload = service.enable_ephemeral(name)
         if not ok:
             return ToolResult(False, error=str(payload))
-        return ToolResult(True, content=_mcp_render_enabled(name, payload or []))
+        allowed = tool_ctx.get("allow_deferred")
+        schemas = [s for s in payload or [] if not allowed or allowed(s["function"]["name"])]
+        return ToolResult(True, content=_mcp_render_enabled(name, schemas))
 
     ok, error = service.disable_ephemeral(name)
     if not ok:

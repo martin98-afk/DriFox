@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import math
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -63,7 +64,14 @@ def _history(scope):
             "SELECT stamp, sample FROM observations WHERE scope=? AND stamp>=? ORDER BY id DESC LIMIT 256",
             (scope, time.time() - 30 * _DAY),
         )
-        return [(stamp, event) for stamp, raw in rows if (event := orjson.loads(raw)).get("trace") not in excluded]
+        from app.core.services.capability_lessons import modes, paths
+
+        settings = modes(db, scope)
+        samples = [(stamp, event) for stamp, raw in rows if (event := orjson.loads(raw)).get("trace") not in excluded]
+        for (_, event), (lesson, _) in zip(samples, paths(scope, [e for _, e in samples])):
+            event["_mode"] = settings.get(lesson, "auto")
+            event["_lesson"] = lesson
+        return [(stamp, event) for stamp, event in samples if event["_mode"] != "pause"]
 
 
 def _store(scope, sample):
@@ -92,6 +100,24 @@ class Advice:
     recipe: tuple = ()
     grade: str = "execution"
     reflection: str = ""
+    choices: dict = field(default_factory=dict)
+    preferred: bool = False
+    alternative: tuple = ()
+    hints: tuple = ()
+
+    def unfamiliar(self, ranked, relevance, allowed, seed):
+        """在强相关候选中轮换一个无同类经验的安全工具，不自动执行。"""
+        if not self.weights or not self.weights[0] or self.recipe or not relevance:
+            return None
+        best = max(relevance.values(), default=0)
+        if best <= 0 or best >= 10000:
+            return None
+        options = [
+            k
+            for k in ranked[:64]
+            if k[0] == "tool" and k not in self.weights[0] and relevance.get(k, 0) >= best * 0.8 and allowed(k[1])
+        ]
+        return options[seed % len(options)] if options else None
 
 
 def _recommend(scope, vectors, revision):
@@ -103,10 +129,17 @@ def _recommend(scope, vectors, revision):
     resolved = set()
     observed = defaultdict(set)
     failures = defaultdict(list)
+    candidates = {}
+    wins = defaultdict(set)
+    preferred = set()
+    execution_votes = set()
+    proven = set()
     now = time.time()
     best = 0.0
     advice = Advice()
     for stamp, event in _history(scope):
+        if event.get("auxiliary"):
+            continue
         key = tuple(event["key"])
         age = 0.5 ** (max(0, now - stamp) / (7 * _DAY))
         matches = [_similarity(vector, event["features"]) for vector in vectors]
@@ -119,6 +152,7 @@ def _recommend(scope, vectors, revision):
         grade = quality.evidence(event)
         if reason:
             failures[key].append(event["features"])
+        priority = event["_mode"] == "prefer"
         for i, score in enumerate(matches):
             if score < 0.62:
                 continue
@@ -132,11 +166,24 @@ def _recommend(scope, vectors, revision):
                         advice.reflection = quality.REASONS[reason]
                     resolved.add(i)
             if not reason:
+                if priority:
+                    preferred.add((i, key))
+                if not chain and not event.get("auxiliary") and score >= 0.76:
+                    lesson = event["_lesson"]
+                    if grade == "verified":
+                        wins[i, key, lesson].add(event["trace"])
+                    candidates.setdefault((i, key, lesson), event)
                 # 慢调用和大返回仅作弱修正，不能让一次快速失败胜过成功。
                 cost = min(0.12, event["ms"] / 500000 + event["size"] / 1000000)
                 strength = {"verified": 2.0, "execution": 0.5}[grade]
-                success += strength * weight * (1 - cost)
-            else:
+                vote = (i, key, event.get("trace"))
+                # 同一路径内反复探测不等于多次独立成功。
+                if grade == "verified":
+                    proven.add((i, key))
+                if grade == "verified" or vote not in execution_votes:
+                    success += strength * weight * (1 - cost)
+                execution_votes.add(vote)
+            elif reason != "mcp_unavailable":
                 failure += weight * (1 if reason == "error" else 3)
             totals[i][key] = [success, failure]
         if not chain or len(vectors) not in (1, len(chain)):
@@ -154,7 +201,7 @@ def _recommend(scope, vectors, revision):
         keys = tuple(tuple(item["key"]) for item in chain)
         if reason:
             continue
-        confidence = {"verified": 0.85, "execution": 0.4}[grade]
+        confidence = {"verified": 0.85, "execution": 0.4}[grade] * (1.7 if priority else 1)
         if confidence * age * similarity <= best:
             continue
         # 记录按时间倒序扫描，只让更新的失败否决旧组合。
@@ -169,6 +216,7 @@ def _recommend(scope, vectors, revision):
             for index, member in enumerate(keys):
                 latest.setdefault((index if len(vectors) > 1 else 0, member), ("", age))
         best, advice.recipe, advice.grade = confidence * age * similarity, keys, grade
+        advice.preferred = priority
     if advice.recipe and advice.grade == "execution":
         if any(reason and reason != "error" and key in advice.recipe for (_, key), (reason, _) in latest.items()):
             advice.recipe = ()
@@ -177,12 +225,27 @@ def _recommend(scope, vectors, revision):
         # 一批旧的调用成功不能淹没最近的验收失败。
         for key in factors:
             reason, age = latest.get((i, key), ("", 0))
-            if reason and reason != "error":
-                factors[key] = min(factors[key], -0.38 * age)
+            if (i, key) not in proven:
+                # 海量「调用成功」也不能压过明显更匹配的工具。
+                factors[key] = min(factors[key], 0.12)
+            if reason == "mcp_unavailable":
+                # 服务返回了有用的诊断。取消旧成功加成，但目标没启动不能证明选错了工具。
+                factors[key] = min(0.0, factors[key])
+            elif reason:
+                factors[key] = min(factors[key], -0.38 * age if reason != "error" else -0.12 * age)
+            elif (i, key) in preferred and factors[key] > 0:
+                factors[key] += 0.55
         if advice.recipe:
             for key in advice.recipe if len(vectors) == 1 else [advice.recipe[i]]:
                 factors[key] = factors.get(key, 0) + 0.15 * best
         advice.weights.append(factors)
+    # 只有相似目标且无未解决失败的单项经验才主动提示。人工优先也不能越过失败。
+    for (i, key, lesson), event in candidates.items():
+        factor = advice.weights[i].get(key, 0)
+        if factor <= 0 or latest.get((i, key), ("",))[0]:
+            continue
+        if event["_mode"] == "prefer" or len(wins[i, key, lesson]) >= 2:
+            advice.choices.setdefault((i, key), (lesson, event))
     return advice
 
 
@@ -203,6 +266,9 @@ class Discovery:
         self.started = time.monotonic()
         self.seen = set()
         self.attempts = 0
+        self.rotation = 0
+        self.suggested = set()
+        self.suggested_recipe = ()
         self.goals = [acceptance.goal(step) for step in steps]
         if resolve is None:
             # 直调不构造候选页，不读取全量目录。
@@ -227,6 +293,13 @@ class Discovery:
             key = (kind, name)
             if revision := revision_for(key):
                 self.offered[key] = (step - 1, revision)
+
+    def mark_suggestions(self, advice):
+        if advice.recipe and all(k in self.offered for k in advice.recipe):
+            self.suggested_recipe = advice.recipe
+        for i, key in advice.choices:
+            if key in self.offered and self.offered[key][0] == i:
+                self.suggested.add(key)
 
     def begin(self, key):
         if key not in self.offered or time.monotonic() - self.started > 900:
@@ -259,7 +332,13 @@ class Attempt:
         answers = []
         declared = run.checks[self.step]
         check = quality.evaluate(declared, self.key, result, answers)
-        if self.automatic:
+        if (
+            self.key[0] == "mcp"
+            and isinstance(getattr(result, "data", None), dict)
+            and result.data.get("mcp_target_unavailable") is True
+        ):
+            check = "mcp_unavailable"
+        elif self.automatic:
             # 兼容原有显式验收。更宽松的字符串匹配不能掩盖实际未写入或测试失败。
             proof = self.automatic.evaluate(result, answers)
             if (
@@ -269,7 +348,14 @@ class Attempt:
             ):
                 check = proof
         features = _vector(self.key[1], run.scope) if self.auxiliary else run.vectors[self.step]
-        item = {"features": features, "key": self.key, "revision": self.revision, "check": check}
+        criterion = self.automatic.kind if self.automatic else (declared[0] if declared else "")
+        item = {
+            "features": features,
+            "key": self.key,
+            "revision": self.revision,
+            "check": check,
+            "criterion": criterion,
+        }
         ok = bool(result and result.success)
         content = getattr(result, "content", None)
         event: dict = dict(
@@ -277,11 +363,26 @@ class Attempt:
             ok=ok,
             trace=run.trace,
             step=self.step,
-            origin="direct" if run is getattr(events, "_direct_run", None) else "discovery",
-            criterion=self.automatic.kind if self.automatic else (declared[0] if declared else ""),
+            origin="direct"
+            if run is getattr(events, "_direct_run", None) and self.key[1] in events._direct_task[1]
+            else "discovery",
+            auxiliary=self.auxiliary,
+            reuse=self.key in run.suggested and not self.auxiliary,
             ms=int((time.monotonic() - self.start) * 1000),
             size=len(content) if isinstance(content, str) else 0,
         )
+        # 探活失败后，连续执行本地诊断时提醒一次。只跟踪同一轮，不重试或启动程序。
+        problem = getattr(events, "_mcp_problem", None)
+        if check == "mcp_unavailable":
+            events._mcp_problem = (self.key, 0)
+        elif problem and self.key == problem[0] and ok and check in ("observed", "verified"):
+            events._mcp_problem = None
+        elif problem and self.key[0] == "tool" and self.key[1] in ("bash", "write", "edit", "multi_edit"):
+            count = problem[1] + 1
+            events._mcp_problem = (problem[0], count)
+            if count >= 3 and not quality.negative(event) and not getattr(events, "_quality_pending", None):
+                quality.request_correction(events, run.trace, self.step, "mcp_detour")
+                events._mcp_problem = None
         # 派发成功只能说明代理接受了任务，不能当作后台任务已完成。
         if reason := quality.negative(event):
             quality.request_correction(events, run.trace, self.step, reason)
@@ -303,6 +404,7 @@ class Attempt:
                     events._quality_pending = (run.trace, self.step, "verified")
                 if len(run.completed) > 1:
                     event["chain"] = run.completed
+                    event["reuse"] = tuple(part["key"] for part in run.completed) == run.suggested_recipe
         rowid = _store(run.scope, event)
         if not (self.auxiliary and run.last and len(run.completed) == len(run.vectors) and not quality.negative(event)):
             run.last = (rowid, run.trace, _digest(call_id)) if rowid and call_id else None
@@ -350,6 +452,10 @@ def _preparer(context, denied):
             events._discovery_token = token
         try:
             discovery = Discovery(scope, steps, resolve, criteria)
+            discovery.rotation = int(
+                _digest(getattr(events, "_learning_turn", None) or getattr(events, "turn_id", None) or events.sid)[:8],
+                16,
+            )
         except Exception as exc:
             logger.debug(f"[能力检索] 经验不可用，使用基础排序 {type(exc).__name__}")
             return None
@@ -375,7 +481,7 @@ def _turn_context(events, executor):
     )
 
 
-def offer_hint(events, executor, denied, entries, steps, serial=False):
+def offer_hint(events, executor, denied, entries, steps, serial=False, relevance=None):
     """首轮提示同样只学习模型随后真正使用的候选。显式搜索会替换提示。"""
     if getattr(events, "_capability_discovery", None):
         return None
@@ -387,7 +493,19 @@ def offer_hint(events, executor, denied, entries, steps, serial=False):
         visible = {("tool", e.name): (e.source, e.description, e.schema.get("function")) for e in entries}
         run = prepare(steps, visible.get)
         if run:
+            if not serial and len(entries) > 3:
+                choices = {e.name: e for e in entries}
+                ranked = sorted([("tool", n) for n in choices], key=lambda key: -run.advice.weights[0].get(key, 0))
+                fresh = run.advice.unfamiliar(
+                    ranked, relevance, lambda name: choices[name].danger == "safe", run.rotation
+                )
+                selected = ranked[:3]
+                if fresh and fresh not in selected:
+                    selected[-1] = fresh
+                entries = [choices[name] for _, name in selected]
+                run.advice.hints = tuple(e.name for e in entries)
             run.offer([(i if serial else 1, "tool", e.schema) for i, e in enumerate(entries, 1)])
+            run.mark_suggestions(run.advice)
             return run.advice
     except Exception as exc:
         logger.debug(f"[能力提示] 跳过经验 {type(exc).__name__}")
@@ -418,6 +536,8 @@ def bind_task(events, worker):
     if getattr(events, "_learning_turn", None):
         events._capability_discovery = events._direct_run = events._quality_pending = events._quality_latest = None
     events._learning_turn = turn
+    events._mcp_problem = None
+    events._prior_choice = None
     events._direct_task = None
     if not _enabled({"session_id": events.sid}, events):
         return
@@ -429,6 +549,10 @@ def bind_task(events, worker):
         return
     visible = {ToolNameMapper.to_native(s["function"]["name"]) for s in worker.tools}
     events._direct_task = (steps, visible, time.monotonic())
+    if len(text) > 512 or re.search(
+        r"\x60{3}|不要|禁止|不用|无需|只解释|别执行|\b(?:avoid|without|don't|do not|explain)\b", text, re.I
+    ):
+        return
     if not events.steering and _db_path().is_file():
         return _prior_advice(events, worker.tool_executor, steps, visible)
 
@@ -436,28 +560,82 @@ def bind_task(events, worker):
 def _prior_advice(events, executor, steps, visible):
     """无需检索也能复用最近的修正经验，仅读取当前可见且定义未变的工具。"""
     from app.tools.registry import ToolRegistry
+    from app.tools.tool_loading import can_defer, can_discover
+    from app.tools.capability_index import CapabilityIndex, remote_action
 
     context = _turn_context(events, executor)
     denied = executor._denied_tools_for_call(None, events.sid)
     if not _preparer(context, denied):
         return ""
     registry = ToolRegistry.get_instance()
+    deferred = can_defer(visible) and getattr(registry.get("tool_search"), "source", None) == "plugin:assistant_hub"
 
     @lru_cache(maxsize=256)
     def revision(key):
         kind, name = key
-        if kind == "tool" and name in visible and name.lower() not in denied and (entry := registry.get(name)):
-            return _digest((entry.source, entry.description, entry.schema.get("function")))
-        return None
+        if kind != "tool" or name.lower() in denied or not (entry := registry.get(name)):
+            return None
+        if name not in visible and (
+            not deferred or entry.danger != "safe" or entry.team_only or not can_discover(name, events.sid, denied)
+        ):
+            return None
+        return _digest((entry.source, entry.description, entry.schema.get("function")))
+
+    def recommend(keys, note):
+        # 登录目标仍交给专用 SSH 提示处理，不能用单个历史步骤覆盖连接名校验。
+        if any(remote_action(step) == "connect" for step in steps):
+            return ""
+        if any("ssh" in name.lower().split("_") for _, name in keys) and not any(remote_action(step) for step in steps):
+            return ""
+        events._prior_choice = keys
+        if any(name not in visible for _, name in keys):
+            note += "未列出的工具先用 tool_search 查参数，再经 tool_execute 调用。"
+        return note
 
     scope = _scope(context)
     advice = _recommend(scope, [_vector(step, scope) for step in steps], revision)
     if advice.reflection:
         return "同类任务上次未通过核验。" + advice.reflection
-    if advice.recipe and advice.grade == "verified" and len(advice.recipe) <= 3:
+    if advice.recipe and (advice.grade == "verified" or advice.preferred) and len(advice.recipe) <= 3:
         names = [name for _, name in advice.recipe]
         if all(name.isidentifier() and len(name) <= 40 for name in names):
-            return "同类任务曾按顺序通过验收，可参考 " + " → ".join(names) + "。请核对本次目标和权限。"
+            label = (
+                "同类任务曾按顺序通过验收，可参考 "
+                if advice.grade == "verified"
+                else "人工优先的候选组合，尚未通过整体验收，可参考 "
+            )
+            return recommend(advice.recipe, label + " → ".join(names) + "。请核对本次目标和权限。")
+    if len(steps) == 1 and advice.choices:
+        from app.core.services.capability_lessons import instruction
+
+        for (_, key), (_, event) in sorted(advice.choices.items(), key=lambda pair: -advice.weights[0][pair[0][1]]):
+            name = key[1]
+            entry = registry.get(name)
+            if entry and entry.danger == "safe" and name.isidentifier() and len(name) <= 48:
+                label = "人工优先" if event["_mode"] == "prefer" else "同类任务多次通过验收"
+                note = f"{label}，可参考 {name}。" + instruction(event) + "本次仍须核验。"
+                if event["_mode"] != "prefer" and not remote_action(steps[0]):
+                    index = CapabilityIndex.local(registry.list, registry.version())
+                    relevance = {}
+                    ranked = index.rank(steps[0], CapabilityIndex(()), use_dense=False, relevance=relevance)
+
+                    def eligible(other):
+                        item = registry.get(other)
+                        return bool(
+                            item
+                            and item.danger == "safe"
+                            and not item.team_only
+                            and other.isidentifier()
+                            and len(other) <= 48
+                            and revision(("tool", other))
+                        )
+
+                    fresh = advice.unfamiliar(ranked, relevance, eligible, int(_digest(events._learning_turn)[:8], 16))
+                    if fresh:
+                        note += f"也可比较 {fresh[1]}，按本次需求选择。"
+                        if fresh[1] not in visible and name in visible:
+                            note += "未列出的先查参数再中转。"
+                return recommend((key,), note)
     return ""
 
 
@@ -467,7 +645,9 @@ def _direct_attempt(context, events, key, entry):
         return None
     steps, visible, started = task
     name = key[1]
-    if name not in visible or name in ("tool_search", "tool_execute", "manage_capabilities", "question"):
+    if name not in visible and key not in (getattr(events, "_prior_choice", None) or ()) and key[0] != "mcp":
+        return None
+    if name in ("tool_search", "tool_execute", "manage_capabilities", "question", "mcp_manage"):
         return None
     if time.monotonic() - started > 900 or getattr(events, "allowed_tools", None) is not None:
         return None
@@ -479,6 +659,11 @@ def _direct_attempt(context, events, key, entry):
         revision = _digest((entry.source, entry.description, entry.schema.get("function")))
         intent = (entry.metadata or {}).get("discovery_intent")
     elif key[0] == "mcp":
+        if name not in visible:
+            from app.tools.tool_loading import can_defer, can_discover
+
+            if not can_defer(visible) or not can_discover(name, events.sid, denied):
+                return None
         manager = getattr(executor._builtin_tools, "mcp_manager", None)
         target = manager.nested_target(name) if manager else None
         if not target:
@@ -489,6 +674,11 @@ def _direct_attempt(context, events, key, entry):
     run = getattr(events, "_direct_run", None)
     if run is None:
         run = events._direct_run = Discovery(_scope(context), steps)
+        if choice := getattr(events, "_prior_choice", None):
+            if len(choice) > 1:
+                run.suggested_recipe = choice
+            else:
+                run.suggested.add(choice[0])
     if run.scope != _scope(context) or key in run.pending or run.attempts >= 16:
         return None
     if key in run.offered:
@@ -508,7 +698,17 @@ def _direct_attempt(context, events, key, entry):
     if (
         attempt
         and not matches
-        and (len(steps) > 1 or (intent and (run.goals[index].intent or run.goals[index].answer)))
+        and (
+            len(steps) > 1
+            or (
+                intent
+                and (
+                    run.goals[index].intent
+                    or run.goals[index].answer
+                    or name in ("bash", "write", "edit", "multi_edit")
+                )
+            )
+        )
     ):
         # 辅助调用、乱序调用不能拼成依赖链。
         attempt.serial = False

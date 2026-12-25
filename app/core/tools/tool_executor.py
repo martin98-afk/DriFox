@@ -1338,7 +1338,7 @@ class ToolExecutor:
         }
 
         is_search = plugin_name == "assistant_hub" and getattr(reg, "name", "") == "tool_search"
-        if is_search:
+        if is_search or (plugin_name == "system-interact" and getattr(reg, "name", "") == "mcp_manage"):
             from app.tools.tool_loading import can_discover
 
             child = bool((hook_context or {}).get("is_subagent_call"))

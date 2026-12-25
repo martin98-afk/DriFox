@@ -90,6 +90,8 @@ class Condition:
                 return "tests_empty"
         if not result or not result.success:
             return "error"
+        if self.kind == "mcp_status":
+            return _connection_status(getattr(result, "content", None))
         if self.kind == "answer":
             return evaluate(("answer", "/" + self.expected, None), ("tool", ""), result, answers)
         if self.kind == "test":
@@ -123,6 +125,23 @@ class Condition:
             return "partial" if data.get("truncated") else "unchecked"
         # 达成操作契约比返回 success 更强，但未覆盖用户目标时不能宣称已完成。
         return "verified" if self.targeted else "observed"
+
+
+def _connection_status(text):
+    """只核对明确的目标连接状态，不能用状态正常证明主任务完成。"""
+    import orjson
+
+    if not isinstance(text, str) or len(text) > 8192:
+        return "unchecked"
+    if text.strip().lower() in ("connected", "ready", "healthy"):
+        return "observed"
+    try:
+        status = orjson.loads(text)
+    except ValueError:
+        return "unchecked"
+    if isinstance(status, dict) and type(status.get("connected")) is bool:
+        return "observed" if status["connected"] else "mcp_unavailable"
+    return "unchecked"
 
 
 def infer(target, key, args, source, workdir):
@@ -161,4 +180,12 @@ def infer(target, key, args, source, workdir):
         return Condition("script")
     if target.answer:
         return Condition("answer", target.answer)
+    if key[0] == "mcp" and name.split("__", 2)[-1] in (
+        "get_addon_status",
+        "get_connection_status",
+        "get_status",
+        "get_health",
+        "health_check",
+    ):
+        return Condition("mcp_status")
     return None

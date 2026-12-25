@@ -93,6 +93,8 @@ class ScrollFollowMixin:
         # 加载中同样尊重真实上滚。布局补偿由程序滚动深度和输入标记区分。
         if self._is_view_at_bottom() and not self.__dict__.get("_history_wheel_up"):
             self._user_intentionally_away_from_bottom = False
+            if self.__dict__.get("_viewport_reading_anchor"):
+                self._forget_reading_offset()
             # 用户真滚到（含保位垫高的）底端 → 释放收缩保位，回到真实底。
             # 仅限用户本人输入 / 非程序滚动：程序置底路径由 _do_scroll_to_bottom
             # 自行释放，避免每次贴底都重算。
@@ -137,7 +139,8 @@ class ScrollFollowMixin:
         # 用「距底距离」猜测收缩发生在哪一侧。输入钩子先于 setValue 调用，
         # 因此此处读取的是本次滚动已经落地的位置。
         if (
-            self._programmatic_scroll_depth <= 0
+            self._user_intentionally_away_from_bottom
+            and self._programmatic_scroll_depth <= 0
             and self._has_recent_user_scroll_input()
             and not self.__dict__.get("_thumb_dragging")
         ):
@@ -521,7 +524,9 @@ class ScrollFollowMixin:
                 self._bottom_anchor_deadline,
                 time.monotonic() + sticky_ms / 1000.0,
             )
-        self._scroll_bottom_timer.start()
+        # 合并到已经排队的这一拍。连续高度回报不能反复重置 50ms 倒计时。
+        if not self._scroll_bottom_timer.isActive():
+            self._scroll_bottom_timer.start()
 
     def _calibrate_scroll_on_reshow(self):
         """切回标签页时的滚动校准（由 ``showEvent`` 延迟一拍调用）。
@@ -715,6 +720,10 @@ class ScrollFollowMixin:
         self.__dict__.pop("_thumb_release_position", None)
         if self.__dict__.get("_jump_token") is not None:
             self._unlock_scroll_after_jump()
+        # 用户接管视口后立即让开，滚动时不在新消息上叠着旧画面。
+        gate = self.__dict__.get("_history_first_paint_controller")
+        if gate is not None:
+            gate.cancel()
         self._user_scroll_input_until = time.monotonic() + hold_ms / 1000.0
 
     def _has_recent_user_scroll_input(self) -> bool:

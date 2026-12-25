@@ -3,15 +3,16 @@
 
 状态机本体在 ``app/widgets/history_first_paint.py``（只认宿主采集的状态），
 本 Mixin 只做宿主胶水：给遮罩找父控件、采集「屏内落地度 + 首屏几何 + 贴底」、
-揭示时补一次贴底。仅在历史重建路径（``_display_current_session`` 非缓存分支）
-启用；缓存恢复 / 空会话 / 实时输出 / 上翻历史一律不经过这里。
+揭示时补一次贴底。仅历史重建等待首屏，驻留恢复直接过渡。
 """
+
 from __future__ import annotations
 
 from loguru import logger
+from PyQt5.QtGui import QPixmap
 
 from app.widgets.conversation.constants import STREAM_BOTTOM_EVENT_DRIVEN
-from app.widgets.history_first_paint import HistoryFirstPaintGate
+from app.widgets.history_first_paint import HistoryFirstPaintGate, capture_chat_frame
 
 
 def _message_card_cls():
@@ -29,11 +30,6 @@ def _message_card_cls():
 
 class HistoryFirstPaintMixin:
     # ── 历史会话首屏一次揭示（2026-11-28）──────────────────────────
-    # 状态机本体在 app/widgets/history_first_paint.py（只认宿主采集的状态），
-    # 本类只负责三件事：给遮罩找父控件、采集「屏内落地度 + 首屏几何 + 贴底」、
-    # 揭示时补一次贴底。仅在历史重建路径（_display_current_session 非缓存分支）
-    # 启用；缓存恢复 / 空会话 / 实时输出 / 上翻历史一律不经过这里。
-
     def _history_first_paint_gate(self) -> HistoryFirstPaintGate:
         """惰性装配首屏揭示状态机（无属性依赖，可安全用于 __new__ 测试桩）。"""
         gate = self.__dict__.get("_history_first_paint_controller")
@@ -54,10 +50,24 @@ class HistoryFirstPaintMixin:
         except (AttributeError, RuntimeError):
             return None
 
-    def _begin_history_first_paint(self, session_id) -> None:
+    def _capture_session_frame(self, target_id: str) -> QPixmap | None:
+        """在旧卡片摘除前取一帧。连续切换时不把未排好的中间会话带到下一屏。"""
+        if self.__dict__.get("_displayed_session_id") in (None, target_id):
+            return None
+        try:
+            if self._history_first_paint_gate().is_waiting:
+                return None
+            viewport = self._history_first_paint_cover_parent()
+            if viewport is not None:
+                return capture_chat_frame(viewport)
+        except Exception as exc:
+            logger.debug(f"[first-paint] 跳过旧会话快照: {exc}")
+        return None
+
+    def _begin_history_first_paint(self, session_id, previous_frame: QPixmap | None = None) -> None:
         """历史重建开始：上罩并等待首屏就绪。失败一律静默（不得影响会话显示）。"""
         try:
-            self._history_first_paint_gate().begin(session_id)
+            self._history_first_paint_gate().begin(session_id, previous_frame)
         except Exception as exc:  # noqa: BLE001 — 观感增强失败不得影响加载主链
             logger.debug(f"[first-paint] 开始等待失败: {exc}")
 
@@ -223,7 +233,8 @@ class HistoryFirstPaintMixin:
             "settled_bottom_viewport": fills_bottom,
             "unrendered_cards": unrendered_cards,
             "at_bottom": at_bottom,
-            "away": away,
+            # 恢复阅读位置也会设置 away。用户主动滚动会解除定位锁，届时才应立即撤罩。
+            "away": away and pinned is None,
             # 屏内几何：揭示后用户看到的就是这几张卡，它们的屏幕位置不变才算稳定
             "visible_geometry": (viewport_height, tuple(signature)),
             # 整屏内容高度：屏外卡片落高会改它；揭示时它必须已静止（否则顶走可见内容）

@@ -108,6 +108,7 @@ def suggest(worker, events):
     executor = worker.tool_executor
     denied = executor._denied_tools_for_call(None, events.sid)
     names = []
+    relevance = {}
     matched = []
     unique_steps = []
     if first and (axes or coding or action == "connect"):
@@ -130,7 +131,11 @@ def suggest(worker, events):
         else:
             matches = {local.keys[i] for i, similarity in local.intents_index.similar(axes) if similarity >= 0.70}
             if matches:
-                names = [key[1] for key in local.rank(short, CapabilityIndex(()), use_dense=False) if key in matches]
+                names = [
+                    key[1]
+                    for key in local.rank(short, CapabilityIndex(()), use_dense=False, relevance=relevance)
+                    if key in matches
+                ]
     if action != "connect":
         names = [n for n in dict.fromkeys([*names, *extra]) if n not in tools]
     candidates = {}
@@ -153,7 +158,7 @@ def suggest(worker, events):
         if action != "connect" and "ssh" in name.lower().split("_") and not action:
             continue
         candidates[name] = entry
-        if len(candidates) == 3:
+        if len(candidates) == (12 if relevance and len(parts) == 1 else 3):
             break
 
     if action == "connect":
@@ -195,10 +200,20 @@ def suggest(worker, events):
     # 只有每一步都有唯一可见的对应工具时才学习顺序，避免把备选或残缺链条当成组合。
     serial = len(parts) > 1 and len(parts) == len(unique_steps) and list(candidates) == unique_steps
     advice = offer_hint(
-        events, executor, denied, list(candidates.values()), parts if serial else [text[:512]], serial=serial
+        events,
+        executor,
+        denied,
+        list(candidates.values()),
+        parts if serial else [text[:512]],
+        serial=serial,
+        relevance=relevance,
     )
-    if advice and not serial:
+    if advice and advice.hints:
+        candidates = advice.hints
+    elif advice and not serial:
         candidates = sorted(candidates, key=lambda n: -advice.weights[0].get(("tool", n), 0))
+    else:
+        candidates = list(candidates)[:3]
     return (
         (advice.reflection if advice else "")
         + "本轮可用的专用工具候选："

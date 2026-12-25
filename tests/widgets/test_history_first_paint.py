@@ -313,6 +313,74 @@ def test_begin_twice_keeps_single_wait(qtbot, clock):
     assert gate.cover_visible()
 
 
+def test_previous_frame_fades_without_blocking_ready_chat(qtbot, monkeypatch):
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtGui import QColor
+    from PyQt5.QtWidgets import QWidget
+
+    monkeypatch.setattr(hfp.Animations, "motion_enabled", lambda: True)
+    host = _Host()
+    gate = _make_gate(qtbot, host)
+    viewport = host.parent_widget
+    content = QWidget(viewport)
+    content.setGeometry(viewport.rect())
+    content.setStyleSheet("background: #cf4220")
+    assert hfp.capture_chat_frame(viewport) is None
+    viewport.show()
+    frame = hfp.capture_chat_frame(viewport)
+    assert frame is not None
+    content.setStyleSheet("background: #236bc2")
+    gate.begin("s1", frame)
+    center = viewport.rect().center()
+    assert viewport.grab().toImage().pixelColor(20, 20) == QColor("#cf4220")
+    assert viewport.childAt(center) is gate._cover
+    host.state = {**_state(), "settled_bottom_viewport": True}
+    gate._tick()
+    gate._tick()
+    assert host.reveals == [True] and not gate.is_waiting
+    assert gate._fading.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+    assert viewport.childAt(center) is content
+    qtbot.waitUntil(lambda: gate._fading is None)
+    assert viewport.grab().toImage().pixelColor(20, 20) == QColor("#236bc2")
+
+
+def test_ready_transition_can_be_interrupted_by_switch_or_scroll(qtbot, monkeypatch):
+    monkeypatch.setattr(hfp.Animations, "motion_enabled", lambda: True)
+    host = _Host()
+    gate = _make_gate(qtbot, host)
+    host.parent_widget.show()
+    frame = hfp.capture_chat_frame(host.parent_widget)
+    gate.transition_to_ready(frame)
+    old = gate._fading
+    assert old.isVisible() and not gate.is_waiting and not host.reveals
+    gate.begin("next", frame)
+    assert old.isHidden() and gate._fading is None
+    host.state = _state(session_id="next", pending=2, unrendered=2)
+    qtbot.waitUntil(lambda: gate._cover._frame is None)
+    assert gate.is_waiting and gate.cover_visible()
+
+    win = mw.OpenAIChatToolWindow.__new__(mw.OpenAIChatToolWindow)
+    win._history_first_paint_controller = gate
+    win._mark_user_scroll_input()
+    assert not gate.cover_visible() and not gate.is_waiting and not host.reveals
+    gate.transition_to_ready(frame)
+    win._mark_user_scroll_input()
+    assert gate._fading is None
+
+
+def test_reduced_motion_skips_snapshot_and_fade(qtbot, monkeypatch):
+    monkeypatch.setattr(hfp.Animations, "motion_enabled", lambda: False)
+    host = _Host()
+    gate = _make_gate(qtbot, host)
+    host.parent_widget.show()
+    assert hfp.capture_chat_frame(host.parent_widget) is None
+    gate.begin("s1")
+    assert gate.cover_visible()
+    gate.reveal(animate=True)
+    assert host.reveals == [True]
+    assert gate._fading is None and not gate.cover_visible()
+
+
 def test_disabled_switch_keeps_legacy_behaviour(qtbot, clock):
     host = _Host()
     gate = _make_gate(qtbot, host)
@@ -489,6 +557,25 @@ def test_state_returns_none_when_geometry_unavailable():
     win = _collector_host([_FakeCard(y=0, height=100, settled=True)], value=0, viewport_height=0)
     with mock.patch.object(mw, "MessageCard", _FakeCard):
         assert win._history_first_paint_state() is None
+
+
+def test_restoring_reading_position_waits_for_stable_cards(qtbot, clock):
+    card = _FakeCard(y=140, height=180, settled=True)
+    win = _collector_host([card], away=True, at_bottom=False)
+    win._jump_reading_card = card
+    win._jump_reading_offset = 40
+    win._is_widget_alive = lambda w: w is card
+    win.chat_scroll_area._bar.maximum.return_value = 1200
+    host = _Host()
+    gate = _make_gate(qtbot, host)
+    with mock.patch.object(mw, "MessageCard", _FakeCard):
+        host.state = win._history_first_paint_state()
+    gate.begin("s1")
+    _tick(gate, clock, host)
+    assert gate.is_waiting
+    for _ in range(_quiet_ticks()):
+        _tick(gate, clock, host)
+    assert host.reveals == [False]
 
 
 def test_state_reports_away_and_session():

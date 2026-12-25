@@ -23,12 +23,13 @@ from typing import Optional
 import weakref
 from pathlib import Path
 
-from PyQt5.QtCore import QByteArray, QEasingCurve, QEvent, QFile, QPropertyAnimation, QSize, Qt
+from PyQt5.QtCore import QByteArray, QEvent, QFile, QPropertyAnimation, QSize, Qt
 from PyQt5.QtGui import QIcon, QPainter, QPixmap
 from PyQt5.QtSvg import QSvgRenderer
 from PyQt5.QtWidgets import QGraphicsOpacityEffect, QPushButton
 
 from app.utils.design_tokens import Animations, Colors
+from app.utils.motion import retarget
 from app.utils.theme_manager import theme_manager
 
 # qrc 编译产物：**导入即注册资源**。主程序链路只 import 了深色 icons_rc，
@@ -306,14 +307,18 @@ class ScrollToBottomButton(QPushButton):
             self.setGraphicsEffect(self._fade_effect)
         if self._fade_anim is None:
             self._fade_anim = QPropertyAnimation(self._fade_effect, b"opacity", self)
-            self._fade_anim.setEasingCurve(QEasingCurve(Animations.EASE_OUT))
-            self._fade_anim.finished.connect(self._on_fade_done)
-        anim = self._fade_anim
         start = self._fade_effect.opacity()
-        anim.setDuration(max(1, round(duration * abs(target - start))))
-        anim.setStartValue(start)
-        anim.setEndValue(target)
-        anim.start()
+        if not retarget(
+            self._fade_anim,
+            start,
+            target,
+            duration=round(duration * abs(target - start)),
+            curve=Animations.EASE_ENTER if target else Animations.EASE_EXIT,
+            epsilon=1 / 255,
+            on_finished=self._on_fade_done,
+        ):
+            self._fade_effect.setOpacity(target)
+            self._on_fade_done()
 
     def _on_fade_done(self):
         # 淡出完成才真正隐藏；若动画期间宿主又请求显示（_fade_target 反向），跳过

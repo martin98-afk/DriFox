@@ -318,6 +318,37 @@ def test_first_paint_short_session(ui_app, qtbot):
     assert bar.value() > previous + 100
 
 
+def test_session_switch_transitions_only_the_chat_viewport(ui_app, qtbot, monkeypatch):
+    """历史列表与活动条两种入口均应在卡片摘除前保留上一屏，连切只揭示最后一屏。"""
+    from app.utils.design_tokens import Animations
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    mw = ui_app["chat_window"]
+    ui_app["tm"].showNormal()
+    qtbot.waitUntil(lambda: not mw._initialization_in_progress, timeout=30000)
+    first = _seed_history(mw, _make_messages(6, False), "switch-first")
+    second = _seed_history(mw, _make_messages(12, True), "switch-second")
+    mw._switch_to_session_by_id(first)
+    gate = mw._history_first_paint_gate()
+    qtbot.waitUntil(lambda: not gate.is_waiting and gate._fading is None, timeout=5000)
+    viewport = mw.chat_scroll_area.viewport()
+    assert viewport.isVisible()
+    mw._load_session_from_record({"session_id": second})
+    qtbot.waitUntil(lambda: gate.session_id == second and gate.is_waiting)
+    assert gate._cover.parentWidget() is viewport
+    assert gate._cover._frame is not None
+    qtbot.waitUntil(lambda: not gate.is_waiting and gate._fading is None, timeout=5000)
+
+    mw._switch_to_session_by_id(first)
+    assert gate._cover._frame is not None
+    mw._load_session_from_record({"session_id": second})
+    qtbot.waitUntil(lambda: gate.session_id == second and gate.is_waiting)
+    assert gate._cover._frame is None
+    qtbot.waitUntil(lambda: not gate.is_waiting and gate._fading is None, timeout=5000)
+    assert mw._displayed_session_id == second
+    assert mw._is_view_at_bottom()
+
+
 @pytest.mark.parametrize("newer_is_cached", [False, True])
 def test_cold_history_switch_keeps_last_selection(ui_app, qtbot, monkeypatch, newer_is_cached):
     from threading import Event, get_ident

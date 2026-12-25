@@ -4,14 +4,17 @@ import re
 import sqlite3
 import time
 from contextlib import closing
+from collections import defaultdict
 
 import orjson
 
 from app.core.services import capability_learning as learning
 from app.core.services import capability_quality as quality
+from app.core.services import capability_lessons as lessons
 
 _PAGE_SIZE = 8
 _CRITERIA = {
+    "mcp_status": "目标应用状态",
     "test": "测试摘要",
     "write": "文件回读",
     "image": "图像数据",
@@ -53,12 +56,175 @@ def _summary(stamp, scope, event, trace, excluded):
     )
 
 
+def _timeline(group):
+    """单次路径按实际执行顺序展示。改选和复核只从同一步的有序证据推导。"""
+    failed = {}
+    rows = []
+    for stamp, scope, event in reversed(group):
+        reason = quality.negative(event)
+        step = event.get("step")
+        prior = failed.get(step)
+        name = event["key"][1]
+        if prior and step is not None:
+            action = "换用" if prior != name else "重试"
+        else:
+            action = "采用推荐" if event.get("reuse") else "调用"
+        if reason:
+            failed[step] = name
+        elif prior:
+            failed.pop(step, None)
+        state = _summary(stamp, scope, event, event["trace"], set())
+        rows.append(
+            {
+                "action": action,
+                "name": name,
+                "result": state["status"],
+                "failed": bool(reason),
+                "criterion": state["criterion"],
+                "delivered": bool(event.get("delivered")),
+            }
+        )
+    return rows
+
+
+def _outcome(entries):
+    """同一经验每组最多计一次交付，执行成败与通过验收分开统计。"""
+    traces = {}
+    recovered = defaultdict(set)
+    issue = ""
+    proof = None
+    for _, _, event, _, _ in entries:
+        trace = event["trace"]
+        traces.setdefault(trace, event)
+        if proof is not None or issue:
+            continue
+        if quality.operation_recovered(event, recovered[trace, event.get("step"), tuple(event["key"])]):
+            continue
+        if reason := quality.negative(event):
+            issue = reason
+        elif quality.evidence(event) == "verified":
+            proof = event
+    return traces, issue, proof
+
+
+def _card(entries, mode):
+    stamp, scope, _, lesson, items = entries[0]
+    traces, issue, proof = _outcome(entries)
+    verified = sum(quality.evidence(e) == "verified" for e in traces.values())
+    reused = sum(bool(e.get("reuse")) for e in traces.values())
+    failures = sum(bool(quality.negative(e)) for _, _, e, _, _ in entries)
+    status = "待修正" if issue else "已验证" if proof else "待验证"
+    rules = list(dict.fromkeys(lessons.instruction(item) for item in items))
+    if mode == "pause":
+        effect = "已暂停。新调用仍会记录，历史经验不参与推荐。"
+    elif issue == "mcp_unavailable":
+        effect = "先确认应用就绪，保留状态检查工具的正常排序。"
+    elif issue:
+        effect = "最近有未解决的异常，先降权并提示修正。"
+    elif mode == "prefer":
+        effect = "目标相似时优先参考，仍需核验本次结果。"
+    elif proof and (verified >= 2 or len(items) > 1):
+        effect = "可在相似任务开始时主动提示这条经验。"
+    elif proof:
+        effect = "已提高检索权重，等待更多任务验证。"
+    elif len(items) > 1:
+        effect = "可作为候选组合，尚未验证整条流程。"
+    else:
+        effect = "仅作为检索线索，尚未确认任务完成。"
+    return dict(
+        effect=effect,
+        id=lesson,
+        title=" → ".join(lessons.title(scope, item) for item in items),
+        tools=[item["key"][1] for item in items],
+        mode=mode,
+        stage=status,
+        advice=quality.REASONS[issue] if issue else "".join(rules[:2]),
+        verified=verified,
+        attempts=len(traces),
+        reused=reused,
+        failures=failures,
+        calls=len(entries),
+        success=sum(bool(e["ok"]) for _, _, e, _, _ in entries),
+        date=time.strftime("%m-%d %H:%M", time.localtime(stamp)),
+        scope=scope[:8],
+    )
+
+
+def _project(db, req, cutoff, excluded, page):
+    view = req["view"]
+    target = req.get("lesson")
+    by_scope = defaultdict(list)
+    for stamp, scope, sample in db.execute(
+        "SELECT stamp,scope,sample FROM observations WHERE stamp>=? ORDER BY id DESC LIMIT ?", (cutoff, learning._LIMIT)
+    ):
+        event = orjson.loads(sample)
+        if not event.get("trace") or not event.get("key"):
+            continue
+        by_scope[scope].append((stamp, event))
+    settings = lessons.modes(db)
+    all_rows = []
+    for scope, rows in by_scope.items():
+        routes = lessons.paths(scope, [ev for _, ev in rows])
+        for (stamp, event), (lesson, items) in zip(rows, routes):
+            all_rows.append((stamp, scope, event, lesson, items))
+    all_rows.sort(key=lambda row: row[0], reverse=True)
+    by_lesson = defaultdict(list)
+    by_trace = defaultdict(list)
+    for row in all_rows:
+        stamp, scope, event, lesson, items = row
+        if event["trace"] not in excluded:
+            by_lesson[lesson].append(row)
+        by_trace[event["trace"]].append((stamp, scope, event))
+    if "mode" in req:
+        if view != "results" or target not in by_lesson or req["mode"] not in ("auto", "prefer", "pause"):
+            return {"error": "经验已变化，请刷新后重试"}
+        lessons.set_mode(db, by_lesson[target][0][1], target, req["mode"])
+        settings[target] = req["mode"]
+    if view == "results":
+        groups = [lesson for lesson, group in by_lesson.items() if any(not row[2].get("auxiliary") for row in group)]
+    else:
+        relevant = {
+            event["trace"]
+            for _, _, event, key, _ in all_rows
+            if (not target or key == target) and (not req.get("group") or event["trace"] == req["group"])
+        }
+        if view == "process":
+            groups = [trace for trace in by_trace if trace in relevant and trace not in excluded]
+        else:
+            groups = [row for row in all_rows if row[2]["trace"] in relevant]
+    total = len(groups)
+    page = min(page, max(1, (total + _PAGE_SIZE - 1) // _PAGE_SIZE))
+    rows = []
+    for key in groups[(page - 1) * _PAGE_SIZE : page * _PAGE_SIZE]:
+        if view == "results":
+            rows.append(_card(by_lesson[key], settings.get(key, "auto")))
+        elif view == "process":
+            path = by_trace[key]
+            stamp, scope, event = path[0]
+            rows.append(
+                dict(
+                    time=time.strftime("%m-%d %H:%M", time.localtime(stamp)),
+                    title=lessons.title(scope, event),
+                    steps=_timeline(path),
+                    trace=key,
+                )
+            )
+        else:
+            stamp, scope, event, _, _ = key
+            rows.append(_summary(stamp, scope, event, event["trace"], excluded))
+    return {"rows": rows, "page": page, "more": page * _PAGE_SIZE < total, "total": total}
+
+
 def records(raw: str) -> dict:
     """仅由能力管理页面主动打开。列表和写入响应都不返回任务特征或对话。"""
     try:
         req = orjson.loads(raw)
         if not isinstance(req, dict):
             return {"error": "无效请求"}
+        if req.get("view", "records") not in ("results", "process", "records") or (
+            "mode" in req and ("trace" in req or req.get("view") != "results")
+        ):
+            return {"error": "无效操作"}
         page = req.get("page", 1)
         if type(page) is not int or not 1 <= page <= learning._LIMIT:
             return {"error": "无效页码"}
@@ -86,7 +252,11 @@ def records(raw: str) -> dict:
                 db.execute("DELETE FROM excluded_traces WHERE stamp<? OR trace=?", (cutoff, trace))
                 if req["exclude"]:
                     db.execute("INSERT INTO excluded_traces VALUES(?,?)", (trace, now))
+            if "mode" in req:
+                db.execute("BEGIN IMMEDIATE")
             excluded = learning.excluded_traces(db)
+            if req.get("view") in ("results", "process") or req.get("lesson") or req.get("group"):
+                return _project(db, req, cutoff, excluded, page)
             total = db.execute("SELECT COUNT(*) FROM observations WHERE stamp>=?", (cutoff,)).fetchone()[0]
             page = min(page, max(1, (total + _PAGE_SIZE - 1) // _PAGE_SIZE))
             rows = []

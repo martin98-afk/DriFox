@@ -975,7 +975,7 @@ def _format_natural_preview(tool_name: str, tool_args: dict) -> str:
 
 
 def _render_tool_status_badge(success: bool | None) -> str:
-    """生成可读的工具状态。普通布局贴工具图标，时间线布局对齐到状态列。"""
+    """在工具图标右上角显示执行结果状态点，运行中或未知时不显示。"""
     if success is None:
         return ""
     label = "已完成" if success else "失败"

@@ -513,7 +513,7 @@ def test_long_reply_keeps_alignment_and_tail_after_tab_release(ui_app, qtbot):
 
 @pytest.mark.ui
 def test_timeline_summary_and_statuses(ui_app, qtbot, compact_output_plugin):
-    """混合执行结果使用独立的状态列，短标题仍可查看原始摘要。"""
+    """成功和失败状态点贴在各自工具图标右上角，短标题仍可查看原始摘要。"""
     from tests.ui.test_history_first_paint import _reset_to_empty_session
 
     mw = ui_app["chat_window"]
@@ -535,4 +535,12 @@ def test_timeline_summary_and_statuses(ui_app, qtbot, compact_output_plugin):
         "已完成",
         "失败",
     ]
+    assert js("""
+        Array.from(document.querySelectorAll('.dfx-group-items .tool-result-icon > .tool-status-badge'), badge => {
+            const icon = badge.parentElement.getBoundingClientRect();
+            const dot = badge.getBoundingClientRect();
+            return dot.width === 7 && dot.height === 7 &&
+                Math.abs(dot.right - icon.right - 2) < 1 && Math.abs(dot.top - icon.top + 2) < 1;
+        })
+    """) == [True, True]
     card.finish_streaming()

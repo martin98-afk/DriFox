@@ -121,6 +121,8 @@ class TurnEvents:
                 prior = bind_task(self, worker)
             except Exception as exc:
                 log.debug("跳过当轮直调学习 %s", type(exc).__name__)
+        if prior and getattr(self, "_prior_choice", None) and not self.steering:
+            self._hint_sent = True
         if not self.steering and not getattr(self, "_hint_sent", False) and getattr(worker, "tools", None):
             try:
                 from app.core.services.capability_hint import suggest
@@ -133,6 +135,8 @@ class TurnEvents:
                 log.debug("跳过当轮工具提示 %s", type(exc).__name__)
         if prior and not self.steering and not getattr(self, "_quality_pending", None):
             self.steering.extend(context_messages("capability-quality", prior))
+        elif prior:
+            self._prior_choice = None
         if getattr(self, "_quality_pending", None):
             from app.core.services.capability_quality import take_correction
 

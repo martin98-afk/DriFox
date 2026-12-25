@@ -31,15 +31,28 @@ html,body,#root,#root>.section,#root>.section>.section-body,.caps{height:100%;mi
 /* Servo：flex 行内 45° 旋转的 .ca-arrow 会被算成超长溢出，滚轮能滚出一大块空白；裁掉溢出 */
 .caps .ca-tile{border-radius:0;border-bottom:1px solid var(--border);overflow:hidden}
 .ca-tile:last-child{border-bottom:0}
-.ca-tile .ca-note,.ca-loading .ca-note{margin-top:2px}
+.ca-tile .ca-note{margin-top:2px}
 .ca-number,.ca-mode{flex:none;color:var(--text-secondary);font-size:.9em;font-variant-numeric:tabular-nums}
 .ca-arrow{width:7px;height:7px;flex:none;border:solid var(--text-secondary);border-width:1.5px 1.5px 0 0;transform:rotate(45deg);margin-right:4px}
-.ca-loading{border-radius:9px;background:var(--sunken);padding:14px;margin-bottom:8px}
-.ca-loading .switch{flex-shrink:0}
-.ca-loading:has(+.ca-ai){margin-bottom:0;border-radius:9px 9px 0 0}
-.ca-ai{border-top:1px solid var(--border);border-radius:0 0 9px 9px}
-.ca-ai .ca-btn{margin-top:7px}
-.ca-history{padding:9px 12px 14px}
+.ca-loading{background:var(--sunken);border-radius:9px;margin-bottom:6px;flex-wrap:wrap}
+.ca-quick{display:flex;align-items:center;justify-content:center;gap:14px;flex:1 1 130px;white-space:nowrap}
+.ca-quick+.ca-quick{border-left:1px solid var(--border)}
+.ca-quick .switch{flex-shrink:0}
+.ca-top>.ca-search[hidden],.ca-top>.ca-btn[hidden]{display:none}
+.ca-top>.ca-btn{margin-left:auto}
+.ca-history{padding:4px 2px 12px}
+.ca-history[aria-busy=true]{opacity:.75;pointer-events:none}
+.ca-history>.ca-line{justify-content:space-between}
+.ca-lesson{margin:10px 0;padding:13px;border:1px solid var(--border);border-radius:10px;overflow-wrap:anywhere}
+.ca-lesson .ca-status-inline[data-tone=warn]{color:var(--warn)}
+.ca-lesson .ca-route{font: .9em/1.5 ui-monospace,Consolas,monospace;color:var(--text-secondary);margin-top:3px}
+.ca-lesson-rule{margin:8px 0 5px}
+.ca-lesson-controls{margin:12px 0 7px;justify-content:space-between}
+.ca-history .ca-segments{max-width:100%;flex-wrap:wrap}
+.ca-step{display:flex;align-items:flex-start;gap:10px;margin:12px 0}
+.ca-step-number{background:var(--selected);color:var(--accent);border-radius:50%;width:21px;text-align:center;line-height:21px;font-size:.86em}
+.ca-step[data-failed=true] .ca-step-number{color:var(--warn);background:var(--sunken)}
+.ca-record{padding:10px 0}
 .ca-history>.ca-line{padding:8px 0}
 .ca-record{border-bottom:1px solid var(--border)}
 .ca-record[data-excluded=true] .ca-grow{color:var(--text-secondary)}

@@ -248,7 +248,7 @@ class CapabilityIndex:
                 yield word
 
     def rank(
-        self, query: str, other: CapabilityIndex, *, strict=False, feedback=None, use_dense=True
+        self, query: str, other: CapabilityIndex, *, strict=False, feedback=None, use_dense=True, relevance=None
     ) -> list[tuple[str, str]]:
         """合并两个索引段。相同分值保持目录顺序，避免分页时同分项漂移。"""
         segments = (self, other)
@@ -352,6 +352,8 @@ class CapabilityIndex:
             scale = max(scores.values(), default=1.0)
             for key in self.routes.get(intent, ()):
                 scores[key] = scores.get(key, 0.0) + scale * 2
+        if relevance is not None:
+            relevance.update(scores)
         if feedback:
             scale = max(scores.values(), default=1.0)
             for key, adjustment in feedback.items():
@@ -368,4 +370,6 @@ class CapabilityIndex:
                 for packed in segment.postings.get(prefix + exact, ()):
                     key = segment.keys[packed >> 8]
                     scores[key] = scores.get(key, 0.0) + boost
+                    if relevance is not None:
+                        relevance[key] = scores[key]
         return sorted(scores, key=scores.__getitem__, reverse=True)

@@ -555,7 +555,6 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
                 "ready": can_defer(names),
                 "managed": bool(self.cfg.ai_capability_management.value),
                 "managerAvailable": pm.is_item_enabled("capability-manager", "tools", "manage_capabilities"),
-                "last": (self.cfg.ai_capability_state.value or {}).get("last", ""),
             }
         groups = []
         for plugin in sorted(pm.list_plugins(), key=lambda p: (not p.is_system, p.name)):

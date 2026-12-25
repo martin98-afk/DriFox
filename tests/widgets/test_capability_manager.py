@@ -313,3 +313,12 @@ def test_hide_runtime_plugins_without_tools(tmp_path, monkeypatch):
     result = page.CapabilityPage._components(panel, "tools")
     assert [g["id"] for g in result["groups"]] == ["real"]
     assert result["groups"][0]["items"][0]["checked"] is False
+
+
+def test_overview_keeps_learning_off_the_two_switches():
+    script = (ROOT / "capability-manager/ui/view.js").read_text(encoding="utf-8")
+    quick = script.split("function loadingBar(info){", 1)[1].split("function openLearning()", 1)[0]
+    assert quick.index("control('AI 接管','ai_capability_management'") < quick.index("control('按需调用','tool_loading'")
+    assert all(token not in quick for token in ("ca-note", "readHistory", "info.last", "学习记录"))
+    assert "button('',openLearning,'ca-tile')" in script
+    assert "results:'学习成果',process:'学习过程',records:'执行记录'" in script

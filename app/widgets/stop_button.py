@@ -4,7 +4,7 @@
 import math
 from typing import Optional
 
-from PyQt5.QtCore import QEasingCurve, QPointF, Qt, QVariantAnimation, pyqtSignal
+from PyQt5.QtCore import QPointF, Qt, QVariantAnimation, pyqtSignal
 from PyQt5.QtGui import (
     QColor,
     QIcon,
@@ -18,7 +18,7 @@ from PyQt5.QtWidgets import QWidget
 from app.utils.app_icon import AppIcon
 from app.utils.design_tokens import Animations, Colors, opaque_surface_color, qcolor_from_token, readable_text_on
 
-from app.utils.motion import LoopTimer
+from app.utils.motion import LoopTimer, retarget
 from app.widgets.composer_buttons import HoverMotion
 
 
@@ -62,8 +62,6 @@ class SendStopButton(QWidget):
         self._hover = HoverMotion(self)
         self._activation = 1.0
         self._fade = QVariantAnimation(self)
-        self._fade.setDuration(Animations.FAST_MS)
-        self._fade.setEasingCurve(QEasingCurve(Animations.EASE_OUT))
         self._fade.valueChanged.connect(self._set_activation)
 
         # 动画状态 — 两个独立连续累计的相位（弧度），保证 sin() 回绕点连续
@@ -123,13 +121,14 @@ class SendStopButton(QWidget):
         if self._send_enabled == enabled and (self._activation == target or self._fade.state() == self._fade.Running):
             return
         self._send_enabled = enabled
-        self._fade.stop()
-        if self.isVisible() and Animations.motion_enabled() and not self.is_stop_mode():
-            self._fade.setStartValue(self._activation)
-            self._fade.setEndValue(target)
-            self._fade.start()
-        else:
+        duration = Animations.FAST_MS if self.isVisible() and not self.is_stop_mode() else 0
+        if not retarget(self._fade, self._activation, target, duration=duration, epsilon=1 / 255):
             self._set_activation(target)
+
+    def hideEvent(self, event):
+        self._fade.stop()
+        self._activation = float(self.is_stop_mode() or self._send_enabled)
+        super().hideEvent(event)
 
     def _set_activation(self, value: float):
         self._activation = value
@@ -182,7 +181,6 @@ class SendStopButton(QWidget):
 
         w, h = self.width(), self.height()
         center_x, center_y = w / 2, h / 2
-        start_color, end_color = self._get_bg_colors()
         bg_path = QPainterPath()
         # 保持点击范围，悬停时圆面上浮并让出一圈高光。
         active = self.is_stop_mode() or self._send_enabled
@@ -201,6 +199,7 @@ class SendStopButton(QWidget):
                 return
             painter.setOpacity(self._activation)
 
+        start_color, end_color = self._get_bg_colors()
         grad = QLinearGradient(QPointF(0, 0), QPointF(w, h))
         grad.setColorAt(0.0, start_color)
         grad.setColorAt(1.0, end_color)
