@@ -339,6 +339,33 @@
             }
         },
         {
+            "name": "system-bot",
+            "description": "独立智能体与群聊，支持流式回复、团队协作、记忆、技能和定时任务。",
+            "version": "1.0.0",
+            "author": "DriFox Contributors",
+            "license": "GPL-3.0-or-later",
+            "categories": [
+                "ui"
+            ],
+            "source": {
+                "type": "git-subdir",
+                "url": "https://github.com/martin98-afk/DriFox",
+                "path": "plugins/system-bot",
+                "ref": "master"
+            },
+            "components": {
+                "ui": true
+            },
+            "display_name": {
+                "zh": "Bot 智能体",
+                "en": "Bot"
+            },
+            "icon": {
+                "light": "icon.svg",
+                "dark": "icon_dark.svg"
+            }
+        },
+        {
             "name": "system-browser",
             "description": "全页 Web 浏览器，支持多标签、元素选择、对话草稿、AI 自动化和手动接管。",
             "version": "1.13.0",
