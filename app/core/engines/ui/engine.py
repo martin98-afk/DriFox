@@ -542,10 +542,13 @@ class UIEngine(BaseEngine):
             if cached is not None and cached["key"] == key:
                 self._tools_snapshot = cached
                 return cached
-            from app.tools.tool_loading import conversation_tools
+            from app.tools.tool_loading import conversation_tools, pinned_names
+            from app.utils.config import Settings
 
-            tools = conversation_tools(self._aggregate_tools(session_id))
-            snap = {"key": key, "tools": tools, "hash": _tools_schema_hash(tools)}
+            cfg = Settings.get_instance()
+            tools = conversation_tools(self._aggregate_tools(session_id), settings=cfg)
+            pins = pinned_names(cfg) if cfg.tool_loading.value == "auto" else None
+            snap = {"key": key, "tools": tools, "hash": _tools_schema_hash(tools), "pins": pins}
             self._tools_snapshot = snap
             logger.info(
                 f"[ToolsSchema] 快照建立 snap={snap['hash']} tools={len(tools)} "
@@ -553,7 +556,16 @@ class UIEngine(BaseEngine):
             )
             return snap
 
-    def get_session_tools_schema(self, session_id: str = "") -> List[Dict]:
+    def _model_tools_snapshot(self, session_id: str, llm_config: Optional[Dict]) -> Dict[str, Any]:
+        from app.tools.tool_loading import fit_tool_budget
+
+        snap = self._get_tools_snapshot(session_id)
+        tools = fit_tool_budget(snap["tools"], llm_config or {}, snap.get("pins"))
+        if tools is snap["tools"]:
+            return snap
+        return {**snap, "tools": tools, "hash": _tools_schema_hash(tools)}
+
+    def get_session_tools_schema(self, session_id: str = "", llm_config: Optional[Dict] = None) -> List[Dict]:
         """本轮发送用工具 schema（会话内冻结）。
 
         冻结动机：tools 是请求前缀最外层，任何变动都会击穿服务端 prompt cache。
@@ -563,7 +575,7 @@ class UIEngine(BaseEngine):
         角色裁剪（agent.permission/tools → denied）只读静态配置，同一 key 下
         结果确定，不会让同一会话的快照内容漂移。
         """
-        snap = self._get_tools_snapshot(session_id)
+        snap = self._model_tools_snapshot(session_id, llm_config)
         return copy.deepcopy(snap["tools"])
 
     # ========== 消息发送 ==========
@@ -676,7 +688,7 @@ class UIEngine(BaseEngine):
             window_workdir=_window_workdir,
             agent_manager=self._get_agent_manager(),
             tool_executor=self._tool_executor,
-            tools_provider=self.get_session_tools_schema,
+            tools_provider=lambda sid: self.get_session_tools_schema(sid, llm_config),
             hook_event=hook_event,
             delivery_id=delivery_id,
             hook_injected=hook_injected,
@@ -928,7 +940,7 @@ class UIEngine(BaseEngine):
         # 快照本身冻结，故不再需要 TTL：指纹不变即内容不变。
         import time as _time
 
-        _tools_snap = self._get_tools_snapshot(str(getattr(session, "session_id", "") or ""))
+        _tools_snap = self._model_tools_snapshot(str(getattr(session, "session_id", "") or ""), llm_config)
         available_tools = _tools_snap["tools"]
         _cache = self._tools_schema_cache
         _token_key = (_tools_snap["hash"], model, ratio)
@@ -1073,7 +1085,7 @@ class UIEngine(BaseEngine):
         # 计算普通上下文和压缩上下文的 token 分解（供圆环绘制压缩段）
         compaction = dict(getattr(session, "compaction_state", {}) or {})
         if project_request:
-            compaction = dict(_ui_view.compaction_state)
+            compaction = dict(_ui_view.compaction_state or empty_compaction_state())
             checkpoint = _ui_view.compaction_cache
         elif checkpoint.get("prefix_digest"):
             compaction = empty_compaction_state()

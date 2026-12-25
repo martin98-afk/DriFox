@@ -189,7 +189,9 @@ def _replacement(messages: list[dict], cache: dict) -> list[dict]:
         prefix.append(summary)
     return prefix + [messages[i] for i in cache["task"]] + messages[cutoff:]
 
-def _fit_tools(messages: list[dict], budget: int, reserve: int, start: int = 0) -> tuple[list[dict], dict[int, int]]:
+def _fit_tools(
+    messages: list[dict], budget: int, reserve: int, target: int, start: int = 0
+) -> tuple[list[dict], dict[int, int]]:
     """超限时按组内文本大小公平分配空间。短结果先定稿，长结果共享余量。"""
     used = count_messages_tokens(messages)
     if used <= budget:
@@ -211,7 +213,10 @@ def _fit_tools(messages: list[dict], budget: int, reserve: int, start: int = 0) 
     fixed = used - sum(sizes.values())
     if not sizes or fixed >= budget:
         return messages, {}
-    room = (budget - fixed) * (100 - reserve) // 100
+    # 超限时尽量一次降到自动压缩线下，避免下一条短结果立刻触发历史摘要。
+    # 必要消息已接近压缩线时，仍使用有效窗口，给工具正文保留空间。
+    limit = target if fixed < target * (100 - reserve) // 100 else budget
+    room = (limit - fixed) * (100 - reserve) // 100
     result = list(messages)
     caps = {}
     for left, index in zip(range(len(sizes), 0, -1), sorted(sizes, key=sizes.__getitem__), strict=True):
@@ -284,6 +289,9 @@ class CodexCompactTier:
                 return TierOutcome(active, checkpoint=old)
             return TierOutcome(list(raw), checkpoint={}) if old.get("active") else TierOutcome.skip()
         used = count_messages_tokens(active) if active is not raw else view.used_tokens
+        # 编辑或分支使旧限额失效时，首次请求优先展示改后的原文，不能沿用旧摘要。
+        if compatible and old.get("clips") and replay is raw and not valid and used <= view.budget:
+            return TierOutcome(list(raw), note="工具内容已更改，重置限额", checkpoint={})
         target = view.target_tokens
         reserve = min(90, max(0, config.get_int("codex_compact_reserve_percent", 25)))
         keep = max(0, min(target - 1, target * (100 - reserve) // 100))
@@ -297,13 +305,13 @@ class CodexCompactTier:
         if start < len(active) and count_messages_tokens(active[:start]) < keep:
             outcome = TierOutcome(active, checkpoint=old if valid else {})
             messages = active
-            result, caps = _fit_tools(active, view.budget, reserve, start)
+            result, caps = _fit_tools(active, view.budget, reserve, target, start)
         else:
             outcome = self._compact(view, raw, policy, valid, active, used, target, keep, config)
             if outcome.checkpoint is old and used <= view.budget and (not old.get("clips") or replay is not raw):
                 return outcome
             messages = outcome.messages if outcome.applied and outcome.messages is not None else active
-            result, caps = _fit_tools(messages, view.budget, reserve)
+            result, caps = _fit_tools(messages, view.budget, reserve, target)
         if caps:
             # 输出中工具只来自未摘要的尾部，以原文索引保存限额，绝不把工具正文写进检查点。
             cutoff = int((outcome.checkpoint or {}).get("cutoff_index", 0))

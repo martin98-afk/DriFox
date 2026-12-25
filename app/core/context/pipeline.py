@@ -127,6 +127,7 @@ class ContextPipeline:
 
     def run(self, view: ContextView, chain: list[ContextTier] | None = None) -> ContextView:
         target_reached = False
+        previous_checkpoint = view.compaction_cache
         if chain is None:
             chain = self._chain(view.stage)
         last_history = max((i for i, t in enumerate(chain) if getattr(t, "manages_history", False)), default=-1)
@@ -224,7 +225,8 @@ class ContextPipeline:
             else:
                 view.clear_failure(tier.id)
         view.history_pending = False
-        if view.compaction_cache.get("active") and view.stats:
+        # 重放旧检查点不要改写首次压缩的审计信息，否则续轮会误判投影变化、丢弃 API 计量。
+        if view.compaction_cache is not previous_checkpoint and view.compaction_cache.get("active") and view.stats:
             # 仅保存可读审计信息，不保存消息正文。这样消息卡片可以解释本次
             # 压缩由哪些 tier 完成，同时不会把原始工具输出重复写入会话。
             checkpoint = dict(view.compaction_cache)

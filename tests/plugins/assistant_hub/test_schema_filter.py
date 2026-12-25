@@ -81,6 +81,14 @@ def test_none_empty(monkeypatch):
 
 def test_readonly_only_safe(monkeypatch):
     _patch_manager(monkeypatch, "readonly")
+    # 危险等级来自注册表，不能依赖先前测试是否触发过插件懒加载。
+    registry = _RealRegistry()
+    monkeypatch.setattr(_RealRegistry, "get_instance", lambda: registry)
+    monkeypatch.setattr("app.tools._ensure_plugin_tools_loaded", lambda: None)
+    for schema in _schemas():
+        name = schema["function"]["name"]
+        danger = "dangerous" if name in {"write", "edit", "bash"} else "safe"
+        registry.register(name, schema, source="plugin:test", danger=danger)
     out = m.filter_tools_schema(_schemas(), {"session_id": "s1"})
     names = [s["function"]["name"] for s in out]
     assert set(names) == {"read", "grep", "recall_experience"}

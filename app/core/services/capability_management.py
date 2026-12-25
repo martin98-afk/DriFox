@@ -62,6 +62,10 @@ def _review(cfg, state, denied, session_id, executor):
         key = f"{kind}:{name}"
         if sid != session_id or name in denied or (kind == "skill" and "skill" in denied) or state.get(key) == "manual":
             continue
+        if ok is None:
+            # 只统计最近一次实际收藏变更以后的证据。
+            counts.pop(key, None)
+            continue
         row = counts.setdefault(key, {"kind": kind, "name": name, "success": 0, "failed": 0})
         row["success" if ok else "failed"] += 1
     suggestions = []
@@ -162,7 +166,7 @@ def _apply(cfg, req, denied, session_id="", executor=None):
     elif kind == "tool" and action in ("enable", "disable"):
         message = _toggle_tool(cfg, state, name, action == "enable")
     elif kind in ("tool", "skill") and action in ("pin", "unpin"):
-        message = _favorite(cfg, state, kind, name, action == "pin")
+        message = _favorite(cfg, state, kind, name, action == "pin", session_id, executor)
     else:
         raise ValueError("工具和技能用 pin/unpin，工具和钩子用 enable/disable，保存钩子用 save。")
     state["last"] = message
@@ -170,7 +174,7 @@ def _apply(cfg, req, denied, session_id="", executor=None):
     return message
 
 
-def _favorite(cfg, state, kind, name, pin):
+def _favorite(cfg, state, kind, name, pin, session_id, executor):
     from app.tools.registry import ToolRegistry
     from app.utils.utils import get_local_skills
 
@@ -206,6 +210,9 @@ def _favorite(cfg, state, kind, name, pin):
     else:
         raise ValueError("只能移除 AI 自己添加的常用项。")
     cfg.set(item, values, save=True)
+    history = getattr(executor, "_capability_history", None)
+    if history is not None and session_id:
+        history.append((session_id, kind, name, None))
     return f"已将「{name}」{'加入' if pin else '移出'}{label}，新对话生效。"
 
 

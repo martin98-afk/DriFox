@@ -466,3 +466,17 @@ def test_takeover_collects_only_opted_in_executor_results(monkeypatch):
     assert result.success and "lookup" in result.content and "private" not in result.content
     cfg.ai_capability_management.value = False
     assert not capability_management.manage({"action": "review"}, session_id="sess-1", executor=executor).success
+
+
+def test_team_tool_rechecks_membership_at_dispatch(monkeypatch):
+    from unittest.mock import Mock
+
+    tool = Mock(return_value="ok")
+    _register("only_member", _schema("only_member"), tool, team_only=True)
+    executor = _new_executor()
+    monkeypatch.setattr(executor, "_check_team_member", lambda sid: False)
+    assert not executor.execute("only_member", {}).success
+    tool.assert_not_called()
+    monkeypatch.setattr(executor, "_check_team_member", lambda sid: sid == "sess-1")
+    assert executor.execute("only_member", {}).success
+    tool.assert_called_once()

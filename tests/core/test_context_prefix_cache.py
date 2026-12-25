@@ -20,7 +20,11 @@ from app.plugins.registries.context_policy_registry import ContextPolicyRegistry
 def pipeline(tmp_path, monkeypatch):
     monkeypatch.setattr(tool_result_persister, "get_app_data_dir", lambda: tmp_path)
     registry = ContextPolicyRegistry()
-    for tier in ("tool_normalize", "tool_offload", "tool_shape", "tool_prune"):
+    from app.plugins.registries.context_policy_registry import PipelineLayout
+
+    # 长结果整条落盘是可选步骤，本组用例显式启用。
+    registry._layout = PipelineLayout(order=("tool_normalize", "tool_offload", "tool_result_shape", "codex_tool_output"))
+    for tier in ("tool_normalize", "tool_offload", "tool_shape", "codex_tool_output"):
         module = import_module(f"plugins.system-context.context_tiers.{tier}")
         module.register(registry)
     return ContextPipeline(registry)
@@ -88,7 +92,10 @@ def test_budget_check_counts_tools_and_leaves_payload_intact(monkeypatch):
     from app.core.context import budget
 
     warnings = []
-    monkeypatch.setattr(budget.logger, "warning", warnings.append)
+    # 独立于插件能力审计的日志，仍验证预算模块自身的全部警告。
+    from unittest.mock import Mock
+
+    monkeypatch.setattr(budget, "logger", Mock(warning=warnings.append))
     config = {"context_limit": 4096, "max_output_tokens": 2048}
     msgs = [{"role": "system", "content": "system"}, {"role": "user", "content": "hello"}]
     tools = [{"type": "function", "function": {"name": "log", "description": "example " * 5000}}]

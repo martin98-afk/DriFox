@@ -1095,6 +1095,8 @@ class ToolExecutor:
             return ToolResult(False, error="审批期间工具已变更，请重新调用")
         executor = None
         if _reg is not None and _reg.impl is not None:
+            if _reg.team_only and not self._check_team_member(local_session_id):
+                return ToolResult(False, error="当前会话未加入团队，无法使用团队专用工具。")
             executor = self._execute_registered_tool(_reg, args, local_session_id, hook_context, local_call_id)
 
         if executor:

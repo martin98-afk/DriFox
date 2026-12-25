@@ -231,10 +231,9 @@ def test_system_plugin_tiers_are_prefix_safe():
 
     _make_context_tier_loader().scan_roots()
     reg = ContextPolicyRegistry.get_instance()
-    # 扩展策略可在生效链中替换内置裁剪层，内置实现仍须在注册表中可用。
-    assert {"tool_prune", "tool_offload"} <= reg.tiers().keys()
+    assert {"codex_tool_output", "tool_offload"} <= reg.tiers().keys()
     for tier in reg.tiers().values():
-        if tier.id in ("tool_prune", "tool_offload"):
+        if tier.id in ("codex_tool_output", "tool_offload"):
             assert tier.cache_impact != "invalidate", f"系统插件的 tier '{tier.id}' 会破坏前缀"
         assert hasattr(tier, "order") and hasattr(tier, "stages")
 
@@ -246,70 +245,41 @@ def test_view_token_cache_invalidated_on_replace():
     assert v.used_tokens != first
 
 
-class TestToolPruneErrorKeep:
-    """tool_prune 错误保护（keep-wrong-turns）：报错结果阈值 ×4 放宽。
+@pytest.mark.parametrize("success", [True, False, None])
+def test_tool_output_limit_preserves_status_and_original(monkeypatch, tmp_path, success):
+    """单条结果按窗口限额保留首尾，错误和成功均可回读原文，入库后不重复裁剪。"""
+    from importlib import import_module
 
-    Manus 原则：错误尝试是 agent 最不该丢的上下文。报错结果（success=False）
-    截断阈值按 error_keep_multiplier 放大；无 success 字段保守按普通结果处理。
-    """
+    tier = import_module("plugins.system-context.context_tiers.codex_tool_output")
+    monkeypatch.setattr(tier, "caps_for", lambda *args, **kwargs: None)
+    monkeypatch.setattr(tier, "tool_registry_api", lambda *args, **kwargs: None)
+    monkeypatch.setattr(tier, "prune_skip_tools", lambda: set())
+    content = "start " + "日志" * 8000 + " end"
+    msg = {"role": "tool", "name": "bash", "content": content, "tool_call_id": "abc"}
+    if success is not None:
+        msg["success"] = success
+    view = ContextView(messages=[msg], stage=STAGE_INGEST, hard_limit=8192, artifact_root=tmp_path)
+    limiter = tier.CodexToolOutputTier()
+    assert limiter.should_apply(view)
+    item = limiter.apply(view).messages[0]
+    assert item.get("success") is success and msg["content"] == content
+    assert item["content"].startswith("start ") and item["content"].endswith(" end")
+    assert len(item["content"]) < len(content)
+    path, = tmp_path.rglob("*.txt")
+    assert str(path) in item["content"] and path.read_text(encoding="utf-8") == content
+    assert not limiter.should_apply(ContextView(messages=[item], stage=STAGE_INGEST))
 
-    @pytest.fixture(autouse=True)
-    def _stable_cfg(self, monkeypatch):
-        # 屏蔽本机用户配置，保证阈值走默认：base=8192（llm_config={}）、倍数=4
-        monkeypatch.setattr(
-            "app.plugins.managers.plugin_config_store.PluginConfigStore.get",
-            lambda self, plugin, key: None,
-        )
 
-    @staticmethod
-    def _tier():
-        from app.plugins.loaders.runtime_component_loader import _make_context_tier_loader
-        from app.plugins.registries.context_policy_registry import ContextPolicyRegistry
+@pytest.mark.parametrize("success", [True, False])
+def test_short_tool_output_kept_in_full(monkeypatch, success):
+    from importlib import import_module
 
-        _make_context_tier_loader().scan_roots()
-        return ContextPolicyRegistry.get_instance().tiers()["tool_prune"]
+    tier = import_module("plugins.system-context.context_tiers.codex_tool_output")
+    monkeypatch.setattr(tier, "caps_for", lambda *args, **kwargs: None)
+    msg = {"role": "tool", "name": "bash", "content": "e" * 9000, "success": success}
+    view = ContextView(messages=[msg], stage=STAGE_INGEST, hard_limit=128000)
+    assert not tier.CodexToolOutputTier().apply(view).applied
 
-    @staticmethod
-    def _view(msgs):
-        return ContextView(messages=msgs, budget=200000, target_tokens=100000, llm_config={}, stage=STAGE_SEND)
-
-    def test_error_result_spared_within_multiplier(self):
-        """报错结果 9K 字符（>8192 基础阈值、<×4=32768）→ 不截断"""
-        tier = self._tier()
-        view = self._view([{"role": "tool", "name": "bash", "content": "e" * 9000, "success": False}])
-        assert not tier.should_apply(view)
-        outcome = tier.apply(view)
-        assert outcome.messages[0]["content"] == "e" * 9000
-
-    def test_normal_result_still_pruned(self):
-        """成功结果同长度 → 照常截断（保护只作用于报错结果）"""
-        tier = self._tier()
-        view = self._view([{"role": "tool", "name": "bash", "content": "o" * 9000, "success": True}])
-        assert tier.should_apply(view)
-        outcome = tier.apply(view)
-        assert len(outcome.messages[0]["content"]) < 9000
-
-    def test_huge_error_still_capped(self):
-        """超大报错结果（40K > ×4=32768）→ 仍截断，防失控"""
-        tier = self._tier()
-        view = self._view([{"role": "tool", "name": "bash", "content": "e" * 40000, "success": False}])
-        assert tier.should_apply(view)
-        outcome = tier.apply(view)
-        assert len(outcome.messages[0]["content"]) < 40000
-
-    def test_error_prune_idempotent(self):
-        """截断后的报错结果重复投影字节恒定（cache_impact=none 的前提）"""
-        tier = self._tier()
-        msgs = [{"role": "tool", "name": "bash", "content": "e" * 40000, "success": False}]
-        first = tier.apply(self._view(msgs)).messages
-        second = tier.apply(self._view(first)).messages
-        assert first[0]["content"] == second[0]["content"]
-
-    def test_missing_success_field_treated_as_normal(self):
-        """无 success 字段（外部导入的会话）保守按普通结果截断"""
-        tier = self._tier()
-        view = self._view([{"role": "tool", "name": "bash", "content": "o" * 9000}])
-        assert tier.should_apply(view)
 
 def test_empty_stage_chain_with_loaded_plugin_is_silent(registry, monkeypatch):
     """插件已加载、只是该 stage 无适用 tier（P0-1 后 send/ui 常态）→ 不得告警"""

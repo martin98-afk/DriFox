@@ -114,3 +114,36 @@ def test_large_catalog_keeps_the_same_initial_snapshot():
         return project_tools(schemas, _config(), servers=[f"server{i:06d}" for i in range(count)])
 
     assert snapshot(100) == snapshot(10000)
+
+
+def test_budget_uses_frozen_settings_and_recovers_on_a_larger_model(monkeypatch):
+    from app.core.engines.ui.engine import UIEngine
+    from app.core.infra.token_estimator import count_tools_tokens
+
+    cfg = _config(pins=["calendar"])
+    monkeypatch.setattr("app.utils.config.Settings.get_instance", lambda: cfg)
+    engine = UIEngine.__new__(UIEngine)
+    engine._tools_snapshot_key = lambda sid: (sid,)
+    engine._current_agent = "build"
+    schemas = _schemas("read", "tool_search", "tool_execute", "calendar", "bash", "skill", "websearch")
+    schemas[4]["function"]["description"] = " command" * 5000
+    engine._aggregate_tools = Mock(return_value=schemas)
+    small = {"context_limit": 8192, "最大输出": 2048}
+    large = {"context_limit": 128000}
+    reduced = engine.get_session_tools_schema("one", small)
+    names = [s["function"]["name"] for s in reduced]
+    assert names == ["read", "tool_search", "tool_execute", "calendar", "skill", "websearch"]
+    assert "bash" in reduced[1]["function"]["description"]
+    assert count_tools_tokens(reduced) < 2048
+    cfg.tool_loading.value = "full"
+    assert engine.get_session_tools_schema("one", large) == schemas
+    assert engine.get_session_tools_schema("one", small) == reduced
+    engine._aggregate_tools.assert_called_once()
+    assert engine.get_session_tools_schema("two", small) == schemas
+
+
+def test_budget_does_not_drop_tools_if_discovery_is_unavailable():
+    from app.tools.tool_loading import fit_tool_budget
+
+    schemas = _schemas("read", "tool_search", "bash")
+    assert fit_tool_budget(schemas, {"context_limit": 500}, set()) == schemas

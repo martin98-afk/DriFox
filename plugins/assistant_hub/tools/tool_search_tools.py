@@ -22,8 +22,10 @@ from app.plugins.sdk import normalize_tool_name, tool_registry_api
 
 GROUP_TOOL_SEARCH = "工具搜索"
 
-# 输出字符上限（对齐 CodeBuddy 默认 30k，DriFox schema 体量取 20k 足够）
-_MAX_OUTPUT_CHARS = 20000
+# 搜索页优先展示一个定义。大参数树按 JSON Pointer 下钻，避免重复注入完整枚举。
+_MAX_OUTPUT_CHARS = 6000
+_DETAIL_CHARS = 3500
+_BRANCH_SIZE = 12
 _SELF_NAME = "tool_search"
 
 # mode=list 名录：单条描述截断长度 / 总数超阈值降级为分组概览
@@ -54,13 +56,13 @@ def _as_str_list(v) -> list:
             except Exception:
                 return [v]
         return [v] if isinstance(v, str) else [str(x) for x in v]
-    return [str(x) for x in v if str(x).strip()]
+    return [str(x).strip() for x in v if str(x).strip()] if isinstance(v, list) else []
 
 
 def _clamp_top_k(v) -> int:
     try:
         k = int(v)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 5
     return max(1, min(20, k))
 
@@ -109,14 +111,55 @@ def _denied_hit(name: str, denied: frozenset) -> bool:
     return native in denied or ("mcp" in denied and native.startswith("mcp__"))
 
 
-def _search_registry(queries: list, denied: frozenset = frozenset()) -> list:
+def _visible(entry, denied, in_team):
+    return (
+        entry.name not in (_SELF_NAME, "tool_execute")
+        and (in_team or not getattr(entry, "team_only", False))
+        and not _denied_hit(entry.name, denied)
+    )
+
+
+def _exact_local(api, names, denied, in_team):
+    """原生名直接走注册表，只有缺失或别名才遍历一次，禁止模糊替换。"""
+    found = {}
+    if not api:
+        return found
+    get = api["get"] if "get" in api else None
+    missing = {}
+    for name in names:
+        if _denied_hit(name, denied) or name.startswith("mcp__"):
+            continue
+        try:
+            entry = get(name) if get else None
+        except (KeyError, StopIteration):
+            entry = None
+        if entry is None:
+            missing[name.casefold()] = name
+        elif _visible(entry, denied, in_team):
+            found[name] = entry.schema
+    if missing:
+        aliases = {}
+        for entry in api["list"]():
+            if not _visible(entry, denied, in_team):
+                continue
+            if not get and entry.name in names:
+                found[entry.name] = entry.schema
+            for alias in (entry.name, *(entry.aliases or [])):
+                if key := missing.get(alias.casefold()):
+                    if key in aliases and aliases[key] is not entry.schema:
+                        aliases[key] = None
+                    else:
+                        aliases[key] = entry.schema
+        found.update({key: hit for key, hit in aliases.items() if hit is not None and key not in found})
+    return found
+
+
+def _search_registry(queries: list, denied: frozenset = frozenset(), in_team=False) -> list:
     """搜索 registry 工具，返回 [(score, schema)] 按 score 降序。"""
     scored = []
     _api = _tool_api("read")
     for r in (_api["list"]() if _api else []):
-        if r.name in (_SELF_NAME, "tool_execute"):
-            continue
-        if _denied_hit(r.name, denied):
+        if not _visible(r, denied, in_team):
             continue
         fields = [
             ("name", r.name),
@@ -237,13 +280,13 @@ def _mcp_server_of(name: str) -> str:
     return name.split("__", 2)[1] if name.startswith("mcp__") else "mcp"
 
 
-def _list_impl(services: dict, denied: frozenset = frozenset(), group="", page=1) -> str:
+def _list_impl(services: dict, denied: frozenset = frozenset(), group="", page=1, in_team=False) -> str:
     """mode=list：列出全部可用工具名录（分组 + 名称 + 一句话描述，不含参数）。"""
     _api = _tool_api("read")
     entries = [
         r
         for r in (_api["list"]() if _api else [])
-        if r.name not in (_SELF_NAME, "tool_execute") and not _denied_hit(r.name, denied)
+        if _visible(r, denied, in_team)
     ]
     mcp_schemas = [] if "mcp" in denied else [s for s in _mcp_schemas(services) if _fname(s) and not _denied_hit(_fname(s), denied)]
     if group:
@@ -288,10 +331,61 @@ def _list_impl(services: dict, denied: frozenset = frozenset(), group="", page=1
     return "\n".join(lines)
 
 
+def _parameter_page(schema, path, page):
+    """根为工具定义。大节点列子路径，叶子返回完整 JSON，超长字符串分段。"""
+    fn = schema["function"]
+    node = {key: fn[key] for key in ("description", "parameters") if key in fn}
+    if path and not path.startswith("/"):
+        raise ValueError("schema_path 必须是以 / 开头的 JSON Pointer。")
+    try:
+        for part in path.split("/")[1:]:
+            key = part.replace("~1", "/").replace("~0", "~")
+            if isinstance(node, list) and key.isdecimal():
+                node = node[int(key)]
+            elif isinstance(node, dict):
+                node = node[key]
+            else:
+                raise KeyError(key)
+    except (IndexError, KeyError, ValueError):
+        raise ValueError("参数路径不存在，请用 tool_names 单查根定义。") from None
+
+    text = json.dumps(node, ensure_ascii=False, separators=(",", ":"))
+    lines = [f"## {_fname(schema)}", _brief_desc(schema["function"].get("description")), f"定义路径 {path or '根'}"]
+    if len(text) <= _DETAIL_CHARS:
+        lines.extend(["```json", text, "```"])
+    elif isinstance(node, (dict, list)):
+        from itertools import islice
+
+        start = (page - 1) * _BRANCH_SIZE
+        if start >= len(node):
+            raise ValueError("参数页码超出范围。")
+        items = node.items() if isinstance(node, dict) else enumerate(node)
+        lines.append("以下为摘要。保留 tool_names，用 schema_path 读取所需项，换路径从第 1 页开始。")
+        for key, value in islice(items, start, start + _BRANCH_SIZE):
+            pointer = path + "/" + str(key).replace("~", "~0").replace("/", "~1")
+            if isinstance(value, (dict, list)):
+                kind = value.get("type", "对象") if isinstance(value, dict) else "数组"
+                summary = f"{kind}，{len(value)} 项"
+            else:
+                summary = json.dumps(value, ensure_ascii=False)
+            lines.append(f"- {pointer}  {summary[:100]}" + ("…" if len(summary) > 100 else ""))
+        if start + _BRANCH_SIZE < len(node):
+            lines.append(f"下一页 page={page + 1}")
+    else:
+        start = (page - 1) * _DETAIL_CHARS
+        if start >= len(text):
+            raise ValueError("参数页码超出范围。")
+        lines.extend(["长值片段", text[start : start + _DETAIL_CHARS]])
+        if start + _DETAIL_CHARS < len(text):
+            lines.append(f"下一页 page={page + 1}")
+    return "\n".join(lines)
+
+
 def _search_impl(tool_ctx=None, **kw):
     # schema 层已按角色裁过：搜索/名录/精确三条路径同口径过滤，
     # 避免「搜到但调不动」的误导（MCP 以 "mcp" 代表全体）。
     denied = frozenset((tool_ctx or {}).get("denied_tools") or ())
+    in_team = bool((tool_ctx or {}).get("team_window_id"))
     mode = str(kw.get("mode") or "search").strip().lower()
     try:
         page = max(1, int(kw.get("page") or 1))
@@ -300,7 +394,7 @@ def _search_impl(tool_ctx=None, **kw):
     if mode == "list":
         group = str(kw.get("group") or "")
         services = (tool_ctx or {}).get("services") or {}
-        listing = _list_impl(services, denied, group, page)
+        listing = _list_impl(services, denied, group, page, in_team)
         hint = "" if group or page > 1 else _offline_hint(services, [], denied)
         return ToolResult(True, content=listing + ("\n\n" + hint if hint else ""))
     queries = _as_str_list(kw.get("queries"))
@@ -315,50 +409,36 @@ def _search_impl(tool_ctx=None, **kw):
             ),
         )
     services = (tool_ctx or {}).get("services") or {}
-    mcp_schemas = [] if "mcp" in denied else [s for s in _mcp_schemas(services) if not _denied_hit(_fname(s), denied)]
+    path = kw.get("schema_path") or ""
+    if path and (not isinstance(path, str) or len(tool_names) != 1 or queries):
+        return ToolResult(False, error="schema_path 仅用于单个 tool_names 精确查询。")
+    names = list(dict.fromkeys(n.strip() for n in tool_names if n.strip()))
+    if len(names) > 20:
+        return ToolResult(False, error="每次最多查询 20 个名称，请分批查询。")
+    mcp_schemas = []
+    if "mcp" not in denied and (queries or any(n.startswith("mcp__") for n in names)):
+        mcp_schemas = [s for s in _mcp_schemas(services) if not _denied_hit(_fname(s), denied)]
     results: list = []
     candidates: list = []
-
-    # 精确查找优先（registry → 别名 → MCP）
-    if tool_names:
-        registry = _tool_api("read")
-        entries = registry["list"]() if registry is not None else []
-        by_name = {r.name: r.schema for r in entries if r.name != _SELF_NAME and not _denied_hit(r.name, denied)}
-        mcp_by_name = {_fname(s): s for s in mcp_schemas}
-        for raw in tool_names:
-            name = raw.strip()
-            if not name:
-                continue
-            if _denied_hit(name, denied):
-                continue
-            hit = by_name.get(name)
+    if names:
+        found = _exact_local(_tool_api("read"), names, denied, in_team)
+        found.update({_fname(s): s for s in mcp_schemas if _fname(s) in names})
+        seen = set()
+        for name in names:
+            hit = found.get(name)
             if hit is None:
-                for target in entries:
-                    if target.name in by_name and name.lower() in [a.lower() for a in (target.aliases or [])]:
-                        hit = target.schema
-                        break
-            if hit is None:
-                hit = mcp_by_name.get(name)
-            if hit is not None:
-                if _fname(hit) not in {_fname(x) for x in results}:
-                    results.append(hit)
-                continue
-            # 精确未命中 → 单条搜索兜底
-            fallback = sorted(
-                _search_registry([name], denied) + _search_mcp(mcp_schemas, [name]),
-                key=lambda item: -item[0],
-            )[:1]
-            if fallback and _fname(fallback[0][1]) not in {_fname(x) for x in results}:
-                results.append(fallback[0][1])
-            else:
-                candidates.append(name)
+                if not _denied_hit(name, denied):
+                    candidates.append(name)
+            elif _fname(hit) not in seen:
+                results.append(hit)
+                seen.add(_fname(hit))
 
     detail_count = len(results)
     more = False
     # 关键词搜索
     if queries:
         scored = sorted(
-            _search_registry(queries, denied) + _search_mcp(mcp_schemas, queries),
+            _search_registry(queries, denied, in_team) + _search_mcp(mcp_schemas, queries),
             key=lambda item: -item[0],
         )
         have = {_fname(x) for x in results}
@@ -375,15 +455,14 @@ def _search_impl(tool_ctx=None, **kw):
         if matched:
             detail_count += 1
 
-    hint = _offline_hint(services, queries + tool_names, denied)
+    hint = _offline_hint(services, queries + tool_names, denied) if queries or candidates else ""
     if not results:
         return ToolResult(
             True,
-            content="没有找到匹配的工具。可换中英文关键词或用 tool_names 精确查找。"
-            + hint,
+            content="没有找到匹配的工具。可用 queries 换中英文关键词或用 tool_names 精确查找。" + hint,
         )
 
-    header = "已列工具直接调用，其余用 tool_execute。只列名称的候选可用 tool_names 获取完整参数。"
+    header = "已列工具直接调用，其余用 tool_execute。用 tool_names 单查定义，大型定义按路径展开。"
     sections = [header, hint] if hint else [header]
     used = len(header) + len(hint)
     deferred = []
@@ -392,10 +471,14 @@ def _search_impl(tool_ctx=None, **kw):
         name = fn["name"]
         brief = f"## {name}\n{_brief_desc(fn.get('description', ''))}"
         entry = "\n".join(_format_entry(schema)) if index < detail_count else brief
-        if not tool_names and len(entry) > 3500:
+        exact_single = len(names) == 1 and not queries and len(results) == 1
+        if exact_single and (path or len(entry) > _DETAIL_CHARS):
+            try:
+                entry = _parameter_page(schema, path, page)
+            except ValueError as exc:
+                return ToolResult(False, error=str(exc))
+        elif len(entry) > _DETAIL_CHARS:
             entry = brief
-        # 精确单查必须能取回超大定义；多项按完整条目装入，不切断参数 JSON。
-        exact_single = len(tool_names) == 1 and not queries and len(results) == 1
         if not exact_single and used + len(entry) + 2 > _MAX_OUTPUT_CHARS:
             deferred.append(name)
             continue
@@ -476,7 +559,8 @@ _SCHEMA = {
                     "description": "精确名，含别名或 MCP 全名",
                 },
                 "group": {"type": "string", "description": "list 只看指定分组"},
-                "page": {"type": "integer", "minimum": 1, "description": "关键词或目录页码"},
+                "schema_path": {"type": "string", "description": "精确单查时按返回路径展开，如 /parameters/properties"},
+                "page": {"type": "integer", "minimum": 1, "description": "关键词、目录或参数页码"},
                 "top_k": {"type": "integer", "description": "候选数，默认 5"},
             },
         },
@@ -496,7 +580,6 @@ def register(registry):
         group=GROUP_TOOL_SEARCH,
         description="搜索可用工具并返回完整 schema（含被档位裁剪的与 MCP 工具）",
         aliases=["工具搜索", "搜索工具", "tool search"],
-        metadata={"no_prune": True},
     )
     registry.register(
         "tool_execute",

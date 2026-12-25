@@ -314,3 +314,23 @@ def test_limits_preserve_manual_favorites_and_bound_ai_prompts(env):
     assert not invoke(env, "enable", "hook", "note0").success
     assert len(invoke(env, "list", "hook").content) < 1600
     assert "0" * 1200 in invoke(env, "list", "hook", "note0").content
+
+
+def test_review_does_not_reuse_evidence_after_unpin(env):
+    cfg, _, _ = env
+    executor = SimpleNamespace()
+
+    def apply(action):
+        return service._apply(cfg, {"kind": "skill", "action": action, "name": "docs"}, (), "main", executor)
+
+    def use_twice():
+        for _ in range(2):
+            service.record_use(executor, "main", "skill", {"name": "docs"}, True)
+
+    use_twice()
+    assert json.loads(apply("review"))["建议"]
+    apply("pin")
+    apply("unpin")
+    assert not json.loads(apply("review"))["建议"]
+    use_twice()
+    assert json.loads(apply("review"))["建议"]

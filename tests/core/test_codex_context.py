@@ -25,7 +25,7 @@ def settings(monkeypatch):
 
     def caps_for(capability, *, plugin, surface):
         assert capability == "plugin.config.read"
-        assert plugin == "codex-context"
+        assert plugin == "system-context"
         assert surface == "tool"
         return lambda: values.copy()
 
@@ -36,7 +36,7 @@ def settings(monkeypatch):
         "context_tiers.codex_normalize",
         "context_tiers.codex_tool_output",
     ]:
-        module = import_module(f"plugins.codex-context.{name}")
+        module = import_module(f"plugins.system-context.{name}")
         if hasattr(module, "caps_for"):
             monkeypatch.setattr(module, "caps_for", caps_for)
         if hasattr(module, "tool_registry_api"):
@@ -54,24 +54,20 @@ def _isolated_codex_config(root, tmp_path, monkeypatch, sdk):
     from app.plugins.managers.plugin_config_store import PluginConfigStore
     from app.plugins.registries.plugin_config_registry import PluginConfigRegistry
 
-    manifest = orjson.loads((root / "codex-context/.drifox-plugin/plugin.json").read_bytes())
+    manifest = orjson.loads((root / "system-context/.drifox-plugin/plugin.json").read_bytes())
     schema = parse_config_schema(manifest["name"], manifest["config_schema"])
-    assert schema and len(schema.fields) == 10
-    system = orjson.loads((root / "system-context/.drifox-plugin/plugin.json").read_bytes())
-    assert not any(
-        f["key"].startswith("codex_") or f["key"] == "context_pipeline" for f in system["config_schema"]["fields"]
-    )
+    assert schema and {"codex_effective_percent", "codex_model_summary"} <= {field.key for field in schema.fields}
     schemas = PluginConfigRegistry()
     schemas.register(schema)
     monkeypatch.setattr(PluginConfigRegistry, "get_instance", staticmethod(lambda: schemas))
     monkeypatch.setattr(PluginConfigStore, "_path", lambda self, name: tmp_path / name / "config.json")
     store = PluginConfigStore()
-    assert store.set_values("codex-context", {"codex_effective_percent": "80", "codex_model_summary": False})
+    assert store.set_values("system-context", {"codex_effective_percent": "80", "codex_model_summary": False})
     registry = CapabilityRegistry()
     tool_core.register(registry)
 
     def caps_for(capability, *, plugin, surface):
-        assert (plugin, surface, capability) == ("codex-context", "tool", "plugin.config.read")
+        assert (plugin, surface, capability) == ("system-context", "tool", "plugin.config.read")
         pool = registry.build_pool(surface=surface, host=None, plugin=plugin, declared=set(manifest["capabilities"]))
         return pool[capability]
 
@@ -85,7 +81,7 @@ def test_runtime_combines_enabled_plugins_and_restores_builtin(monkeypatch, tmp_
     from app.plugins.loaders import runtime_component_loader as runtime
 
     root = Path(__file__).resolve().parents[2] / "plugins"
-    plugins = ["system-context", "codex-context"]
+    plugins = ["system-context"]
     registry = ContextPolicyRegistry()
     enabled = set(plugins)
     disabled_items = set()
@@ -114,38 +110,37 @@ def test_runtime_combines_enabled_plugins_and_restores_builtin(monkeypatch, tmp_
     def chain(stage):
         return [tier.id for tier in registry.resolve_chain(stage)]
 
-    builtin = ["tool_normalize", "tool_offload", "tool_result_shape", "tool_prune"]
+    base = ["tool_normalize", "tool_result_shape"]
     assert registry.projects_requests()
-    assert chain("ingest") == ["tool_normalize", "tool_offload", "codex_tool_output"]
+    assert chain("ingest") == [*base, "codex_tool_output"]
     assert chain("send") == chain("ui") == ["codex_compact", "codex_normalize"]
     raw = [user("old"), reply(" foo" * 8000), user("new")]
     view = ContextPipeline(registry).project_for_send(raw, CONFIG)
     assert view.budget == 8192 * 80 // 100
     assert view.compaction_cache["active"] and not view.summary_request
-    assert store.set_values("codex-context", {"codex_model_summary": True})
+    assert store.set_values("system-context", {"codex_model_summary": True})
     assert ContextPipeline(registry).project_for_send(raw, CONFIG).summary_request
     assert not ContextPipeline(registry).project_for_ui(raw, CONFIG).summary_request
 
     disabled_items.add("codex_tool_output")
     tiers.scan_roots([root])
-    assert registry.projects_requests() and chain("ingest") == builtin
+    assert registry.projects_requests() and chain("ingest") == base
     disabled_items.clear()
     disabled_items.add("codex_normalize")
     tiers.scan_roots([root])
-    assert not registry.projects_requests() and chain("ingest") == builtin
+    assert not registry.projects_requests() and chain("ingest") == [*base, "codex_tool_output"]
     assert chain("send") == chain("ui") == []
     disabled_items.clear()
     tiers.scan_roots([root])
     assert registry.projects_requests()
-    enabled.remove("codex-context")
-    for loader in loaders:
-        loader.scan_roots([root])
-        assert registry.get_budget_resolver().id == "builtin"
-        assert chain("ingest") == builtin and not chain("send")
+    disabled_items.add("codex")
+    budgets.scan_roots([root])
+    assert registry.get_budget_resolver().id == "builtin"
+    assert chain("ingest") == [*base, "codex_tool_output"] and not chain("send")
 
 
 def test_no_config_capability_uses_local_excerpt(monkeypatch):
-    compact = import_module("plugins.codex-context.context_tiers.codex_compact")
+    compact = import_module("plugins.system-context.context_tiers.codex_compact")
     monkeypatch.setattr(compact, "caps_for", lambda *args, **kwargs: None)
     raw = [user("old"), reply(" foo" * 8000), user("new")]
     view = ContextPipeline().project_for_send(raw, CONFIG)
@@ -451,7 +446,7 @@ def test_clipped_group_remains_stable_after_compaction_and_reload():
 
 
 def test_capability_pool_no_prune_tools_are_exempt(monkeypatch):
-    compact=import_module("plugins.codex-context.context_tiers.codex_compact")
+    compact=import_module("plugins.system-context.context_tiers.codex_compact")
     monkeypatch.setattr(compact,"tool_registry_api",lambda *a,**k:{"is_no_prune":lambda name:name=="secure"})
     from app.core.context.config import prune_skip_tools
     monkeypatch.setattr(compact,"prune_skip_tools",lambda:prune_skip_tools())

@@ -131,14 +131,14 @@ class TestSnapshotPruneProjection:
 
     def test_short_tool_result_no_prune(self):
         """短工具结果：pruned_tokens=0，投影=原始"""
-        session = _FakeSession([
-            {"role": "tool", "tool_call_id": "c1", "name": "bash", "content": "ok", "success": True},
-        ])
+        # 规范化层会过滤孤立结果，验证短结果时必须提供配对调用。
+        session = _session_with_long_tool()
+        session.messages[2]["content"] = "ok"
         engine = _engine(session)
         snap = engine.get_context_usage_snapshot(session=session, llm_config={"model": "gpt-4o", "max_tokens": 8000})
         assert snap["pruned_tokens"] == 0
         tool_entry = [b for b in snap["breakdown"] if b["key"] == "tool"]
-        assert tool_entry[0]["tokens"] == per_message_tokens(session.messages[0], "gpt-4o")
+        assert tool_entry[0]["tokens"] == per_message_tokens(session.messages[2], "gpt-4o")
 
     def test_empty_session_safe(self):
         """无会话：安全返回且含 pruned_tokens 键"""
