@@ -1,11 +1,6 @@
-## 未发布
+## [v0.8.0] - 2026-12-25 (重新发布 #2)
 
-- 桌面端继续使用 PyQt5，移除 PyQt-Fluent-Widgets 依赖。窗口内弹框保留遮罩、投影、拖动与淡入淡出，修复非原点窗口中的遮罩偏移。
-- 插件请从 `app.plugins.sdk` 导入 `MaskDialogBase`、`InfoBar`、`AppIcon` 等控件和图标。已有主题设置与云同步字段保持兼容。
-
-## [v0.8.0] - 2026-12-25 (重新发布 #1)
-
-自 v0.8.0b3 以来的变更 | 提交数：154 · 文件变更：552 · +60862/-16154 | 贡献者：dingma, drifox-bot, mading, martin98-afk
+自 v0.8.0b3 以来的变更（累计） | 提交数：199 · 文件变更：1139 · +115040/-29164 | 贡献者：dingma, drifox-bot, mading, martin98-afk
 
 ### ✨ 新功能 (New Features)
 - **fox-runtime 运行时** (`fox-runtime/`): 新增独立运行时包——会话引擎与事件处理、审批（approval）、能力租约（capabilities）、证据（evidence）、hooks、host、plugins、上下文审计与 transcript，以及 Drifox 工具适配器（`adapters/drifox_tools.py`）。
@@ -70,6 +65,31 @@
 
 ### 🔧 其他 (Chores & Build) · 重新发布 #1 追加
 - **插件市场清单自动同步** (`marketplace.json` · `b02a1231d`): 由 GitHub Actions 根据 `plugin.json` 自动重新生成，收录新增的 `codex-oauth` 插件条目。
+
+### ✨ 新功能 (New Features) · 重新发布 #2 追加
+- **原生 UI 控件层与插件 SDK** (`app/ui/` · `app/plugins/sdk.py` · `8ece837b8` · `ed8e38fd2`): 新增 `app/ui` 原生 PyQt5 控件包（卡片与设置卡、开关、滑块、下拉框、菜单、`AppIcon`、`InfoBar`、`MaskDialogBase`/`FormDialog` 遮罩弹框等），宿主设置页与弹框迁移至原生组件；SDK 向插件开放原生 PyQt5 设置卡、菜单、控件与遮罩表单，保留遮罩、投影、拖动与淡入淡出效果并修复非原点窗口遮罩偏移，附原生 UI 测试。
+- **能力索引、发现与学习闭环** (`app/core/services/capability_*.py` · `app/tools/capability_*.py` · `9aa5d7714` · `9715e8876` · `c322633b2` · `dbb7e729b` · `1a781021c` · `f2a58fb77`): 新增统一能力索引与语义检索（`capability_index`/`capability_embeddings`/`capability_semantics`）及按需能力提示（`capability_hint`）；引入能力学习、经验沉淀（lessons）、用户验收与质量评分反馈机制（`capability_learning`/`capability_quality`/`capability_experience`/`capability_acceptance`）；能力注册支持版本化（`capability_version`）与更细粒度索引。
+- **工具按需加载与偏好固定** (`app/tools/tool_loading.py` · `app/core/context/pipeline.py` · `b007f4232` · `1e0338dd5` · `1719b52a3` · `2a4eb8467`): 新增工具加载模式 `auto`/`full` 与工具 pin/unpin 偏好（作用于新会话），提供 `fit_tool_budget` 按上下文预算裁剪按需快照且优先保留固定项与搜索入口；`tool_search` 支持按参数分页和查询工具定义；为 `subagent`/`web`/`background_task`/`worktree` 等工具补充 `discovery_intent` 元数据以提升检索命中率；明确 `programmatic` 调用上限报错提示。
+- **MCP 连接反馈与发现状态管理** (`app/tools/mcp_tools.py` · `app/widgets/mcp_confirm_bar.py` · `app/widgets/cards/settings/mcp_setting_card.py` · `b6e0e6895` · `5bfdb81d1` · `49d85100a`): MCP 连接失败返回结构化原因与可执行操作建议，并在确认栏与状态 UI 中展示失败提示；按需工具发现索引仅收录已成功建立连接的服务元数据，避免注入不可用工具；能力管理器页与设置页联动显示工具/服务器加载状态与重查机制。
+- **消息卡片底部交互、媒体预览与反馈** (`app/widgets/message_footer.py` · `app/widgets/card_viewers.py` · `c903c25cd` · `5bfdb81d1` · `e5694b0e3`): 新增 `message_footer.py`（`FooterActions` 与带 hover 动效的 `_FooterButton`），管理流式期间底栏操作按钮显隐与样式；消息/任务右键菜单支持直接评分反馈并为子菜单提供层级组织，媒体画廊支持 GIF 与视频预览播放。
+- **下拉菜单智能方向定位与分支菜单对齐** (`app/widgets/cards/settings/web_pages/base.py` · `app/widgets/project_tray.py` · `2ce470afc` · `2c325510f`): 根据可视剩余空间自动选择上/下展开方向，避免设置页与模型选择器下拉列表超出窗口边界；修正项目托盘分支菜单定位对齐。
+- **system-bot 技能分配与附件处理** (`plugins/system-bot/` · `4aeef4454` · `6a4035c90` · `dbdc68274`): 系统 Bot 增加技能分配与管理面板接口（`ui/skills.py` 等），增强消息轮次（`turn.py`）与前端面板的附件上传和处理交互。
+- **worktree 分支菜单与会话交接增强** (`3b559ab67` · `1b69ea7c5` · `37b84e16d` · `0b13ac620`): worktree 分支菜单支持搜索并直接切换本地分支（无需新建 worktree），并列展示本地分支与已有 worktree；按 session ID 准确识别临时会话标签并复用已有会话管理器；`system-handoff` 与 `system-timer` 更新交接写入/注入及自动压缩钩子交互。
+
+### 🐛 问题修复 (Bug Fixes) · 重新发布 #2 追加
+- **消息展开闪帧与开合稳定性** (`app/widgets/render/block_render.py` · `app/widgets/bottom_input_area.py` · `55e84abcd` · `b09f4235f`): 修复消息内容展开时的闪烁帧，优化长历史渲染、输入区高度提交（`height_commit_batch`）与历史会话分区开合逻辑，同步补记性能账本。
+- **滚动条可见性与首页页头一致性** (`app/widgets/bottom_input_area.py` · `app/widgets/welcome_footer.py` · `6a04a9e49` · `d957ce18e`): 调宽输入区滚动条提高可见度，确保样式刷新后滚动条行为与策略正确；更新首页底部 `_HOME_HEADER` 布局数值保持首页排版一致。
+
+### ♻️ 代码重构 (Refactoring) · 重新发布 #2 追加
+- **宿主 UI 移除 PyQt-Fluent-Widgets 依赖** (`ed8e38fd2` · `defa8c18c` · `83e26829a` · `8652b97e4`): 桌面端继续使用 PyQt5 但移除 `PyQt-Fluent-Widgets` 依赖（`pyproject.toml` 改用 `PyQt5-Frameless-Window`，同步移除 `darkdetect` 等冗余传递依赖），删除兼容层 `app/core/infra/qfluentwidgets_compat.py`；插件统一从 `app.plugins.sdk` 导入 `MaskDialogBase`、`InfoBar`、`AppIcon` 等控件与图标，已有主题设置与云同步字段保持兼容；重构浮动卡片、内联面板、回复面板样式与批量高度提交逻辑，测试全面切换至 `app.ui` 组件。
+- **上下文管线与子代理运行面板重构** (`app/core/context/pipeline.py` · `plugins/system-subagent/ui/run_panel.py` · `1e0338dd5` · `bc2d618aa` · `16d0be6e2` · `9460f31f5`): 拆分上下文管线的工具 schema 快照（`get_session_tools_schema`）与 Codex 压缩层级限额重置逻辑；子代理运行面板引入 `_ViewState` 状态记忆与恢复并新增详情折叠按钮；清理会话运行时废弃动作与合并/缓存旧路径，补充本地回环 URL 判断与工具发现文档。
+
+### 🎨 样式改进 (Style) · 重新发布 #2 追加
+- **能力管理器布局与溢出治理** (`plugins/capability-manager/ui/view.css` · `plugins/capability-manager/ui/view.js` · `ca5d03b0f` · `b8ec99faa`): 改进能力管理器长列表/详情布局、文本和按钮溢出处理与响应式排版，优化工具状态反馈色彩与加载态交互细节。
+
+### 🔧 其他 (Chores & Build) · 重新发布 #2 追加
+- **测试与文档同步** (`tests/` · `README.md` · `docs/plugins/` · `a36332c62` · `e0672019c` · `2c325510f`): 新增/扩充能力管理、冷启动与 lessons、工具加载偏好、MCP 连接重试与凭据状态、历史搜索项目过滤与异步定位、原生 UI 与滚动条等回归测试；同步更新 README、插件开发文档（`ui-slots.md`/`subagents.md`/`coding-tools.md`/`mcp.md`）与 `CONTRIBUTING.md`。
+- **插件市场清单自动同步** (`marketplace.json` · `dd0bdde17` · `8d4b7a91d`): 由 GitHub Actions 根据各插件 `plugin.json` 自动重新生成市场索引。
 
 ## [v0.8.0b3] - 2026-12-21
 
