@@ -11781,7 +11781,7 @@
           empty.append(avatar(item?.role ? item : state.bots.find((b) => b.role === "Administrator"), 72), el("h1", item?.name || "Bot"), el("p", selected2?.kind === "room" ? "发送任务，让管理员分工给执行成员。也可以 @成员名 或 @all。" : "发送消息，开始与机器人协作。"));
           rows.append(empty);
         }
-        if (lines.length) rows.time(el("div", new Date(lines[0].at).toLocaleString(), "bt-time-sep"));
+        if (lines.length) rows.time(el("div", new Date(lines[0].at).toLocaleString("zh-CN", {year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",hour12:false}), "bt-time-sep"));
         for (const line of [...lines, ...questions.map((question) => ({ question, at: question.at })), ...views.map((view) => ({ view, at: view.at })), ...asides.map((aside) => ({ aside, at: aside.at }))].sort((a, b) => Date.parse(a.at) - Date.parse(b.at))) {
           if (line.activityOnly || rows.reuse(line)) continue;
           if (line.aside) {

@@ -36,7 +36,7 @@ def test_web_tab(bot, qtbot, monkeypatch):
     manifest, warnings = validate_manifest(json.loads((ROOT / ".drifox-plugin/plugin.json").read_bytes()))
     assert not warnings
     plugin = PluginInfo("system-bot", manifest, ROOT, "system")
-    assert set(plugin.icon_config) == {"light", "dark"}
+    assert set(plugin.icon_config or {}) == {"light", "dark"}
     monkeypatch.setitem(PluginManager.get_instance()._plugins, plugin.name, plugin)
     from app.widgets.tab_manager_window import CHAT_TAB_ID, TabManagerWindow
 
@@ -69,6 +69,7 @@ def test_web_tab(bot, qtbot, monkeypatch):
         panel = tm._tab_panel
         qtbot.waitUntil(lambda: panel.active_titlebar_list_id == "system-bot")
         chat = reg.get_floating_card_widget("system-bot")
+        assert chat is not None
         qtbot.waitUntil(chat.isVisible)
         sidebar = panel._titlebar_list_widgets["system-bot"]
         assert sidebar.c is chat.c
@@ -244,7 +245,7 @@ def test_group_replies(bot, qtbot, monkeypatch, mode):
     c = bot.controller()
     members = [c.current, bot.store.new_bot("B")]
     c.data["bots"] = members
-    group = dict(
+    group: dict = dict(
         id="g",
         name="G",
         log=[],
@@ -449,7 +450,16 @@ def test_long_chat_scroll_and_stream(bot, qtbot, monkeypatch):
         pt = QPointF(420, 265)
         QApplication.sendEvent(
             chat.view._view,
-            QWheelEvent(pt, pt, QPoint(0, step), QPoint(), Qt.NoButton, Qt.NoModifier, Qt.ScrollUpdate, False),
+            QWheelEvent(
+                pt,
+                pt,
+                QPoint(0, step),
+                QPoint(),
+                Qt.MouseButton.NoButton,
+                Qt.KeyboardModifier.NoModifier,
+                Qt.ScrollPhase.ScrollUpdate,
+                False,
+            ),
         )
 
     def bottom():
@@ -999,8 +1009,13 @@ def test_settings_dropdown_inside_webview(bot, qtbot):
     qtbot.waitUntil(lambda: bool(js("return !root.querySelector('dialog[data-entering]')")))
     pt = QPointF(*js("const rect=field.getBoundingClientRect();return [rect.left+22,rect.top+rect.height/2]"))
     servo = chat.view._view
-    for event, buttons in [(QEvent.MouseButtonPress, Qt.LeftButton), (QEvent.MouseButtonRelease, Qt.NoButton)]:
-        QApplication.sendEvent(servo, QMouseEvent(event, pt, Qt.LeftButton, buttons, Qt.NoModifier))
+    for event, buttons in [
+        (QEvent.Type.MouseButtonPress, Qt.MouseButton.LeftButton),
+        (QEvent.Type.MouseButtonRelease, Qt.MouseButton.NoButton),
+    ]:
+        QApplication.sendEvent(
+            servo, QMouseEvent(event, pt, Qt.MouseButton.LeftButton, buttons, Qt.KeyboardModifier.NoModifier)
+        )
     qtbot.waitUntil(lambda: bool(servo._dialogs) or bool(js("return !!root.getElementById('dri-select-menu')")))
     assert not servo._dialogs
     qtbot.waitUntil(
