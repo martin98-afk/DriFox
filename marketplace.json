@@ -180,8 +180,8 @@
         },
         {
             "name": "fox-startup",
-            "description": "小狐狸从 DriFox 图标跃出，以原图标的侧脸追随星光、眨眼、动耳，再卷尾跳回图标。可在外观设置中切换，下次启动生效。",
-            "version": "1.5.0",
+            "description": "小狐狸从 DriFox 图标连跳到镜头前，侧脸追随星光、眨眼、动耳，收颈卷尾跃回图标。可在外观设置中切换，下次启动生效。",
+            "version": "1.6.0",
             "author": "DriFox Contributors",
             "license": "GPL-3.0-or-later",
             "categories": [],
