@@ -111,9 +111,10 @@ def hook(event: str, context: dict, threshold: float = 0.7) -> str:
         return ""
     # 设置页是阈值的单一配置入口。保留 hook query 值作为旧配置的最后兜底。
     try:
-        from app.plugins.managers.plugin_config_store import PluginConfigStore
+        from app.plugins.sdk import caps_for
 
-        configured = PluginConfigStore().get("system-handoff", "handoff_threshold_percent", None)
+        read_config = caps_for("plugin.config.read")
+        configured = read_config("handoff_threshold_percent", None) if read_config else None
         if configured not in (None, ""):
             threshold = max(0.50, min(0.99, float(configured) / 100.0))
     except Exception:

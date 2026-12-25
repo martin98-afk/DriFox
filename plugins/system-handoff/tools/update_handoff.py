@@ -3,7 +3,7 @@
 
 写交接文档到 `<project_root>/.drifox/handoff/<session_id>.md`（无工作目录回退
 `<app_data_dir>/handoff/`），`switch=true` 时把「停流 → 新建会话 → 发继续指令」
-三步登记到主程序的动作队列——工具跑在 worker 线程，同步停流会杀掉自己所在的
+作为一个动作登记到主程序的会话队列——工具跑在 worker 线程，同步停流会杀掉自己所在的
 worker，只有入队才是安全时序。
 
 只依赖 tool_ctx（workdir / session_id）与能力池，不 import 主程序内部模块。
@@ -61,6 +61,7 @@ def _continue_prompt(source_title: str, body: str = "") -> str:
     if not title:
         return _CONTINUE_PROMPT
     return f"继续完成「{title}」会话的交接任务。\n" + _CONTINUE_PROMPT
+
 
 _UPDATE_HANDOFF_SCHEMA = {
     "type": "function",
@@ -146,11 +147,11 @@ def _cap(tool_ctx: Dict, cap_id: str):
     pool = (tool_ctx or {}).get("capabilities")
     if pool is not None:
         try:
-            if cap_id in pool:
-                return pool[cap_id]
+            return pool[cap_id] if cap_id in pool else None
         except Exception:
-            pass
+            return None
     return caps_for(cap_id)
+
 
 def _source_session_title(tool_ctx: Dict) -> str:
     """当前（源）会话的标题，拿不到返回空串"""
@@ -163,72 +164,22 @@ def _source_session_title(tool_ctx: Dict) -> str:
         return ""
 
 
-def _pending_path(tool_ctx: Dict) -> Optional[Path]:
-    """待注入交接的落盘位置（<app_data>/plugin_data/system-handoff/pending.json）
-
-    不再走 state.kv：SessionStart hook 在窗口创建期解析不到 host（backend 的
-    tool_executor 还没建），窗口级 KV 取不到 → 交接注入静默失败。文件通道与
-    host 无关，注入端用同一个 storage.data_dir 能力拼路径。
-    """
-    env_dir = ((tool_ctx or {}).get("env") or {}).get("app_data_dir")
-    if not env_dir:
-        return None
-    return Path(env_dir) / "plugin_data" / "system-handoff" / "pending.json"
-
-
 def _arm_handoff(tool_ctx: Dict, path: Path, body: str) -> str:
-    """登记待注入内容（落盘）+ 入队三连（停流 → 新建 → 发继续指令）
-
-    Returns:
-        空串=三步全部入队成功；否则为失败原因（调用方据此不请求 end_turn，
-        否则本轮静默结束而会话没切走，用户只看到对话停住）。
-    """
-    pending = {
-        "path": str(path),
-        "content": body,
-        "source_session_id": str((tool_ctx or {}).get("session_id") or ""),
-        "ts": time.time(),
-    }
-    pending_file = _pending_path(tool_ctx)
-    if pending_file is not None:
-        try:
-            pending_file.parent.mkdir(parents=True, exist_ok=True)
-            with open(pending_file, "w", encoding="utf-8", newline="\n") as f:
-                json.dump(pending, f, ensure_ascii=False)
-        except Exception:
-            pass
-
-    # handoff_active 只做防重入（auto_compact_trigger 消费），与注入通道无关
-    kv = _cap(tool_ctx, "state.kv")
-    if kv:
-        try:
-            kv["set"]("handoff_active", {"ts": pending["ts"]})
-        except Exception:
-            pass
-
-    source_title = _source_session_title(tool_ctx)
-    steps = (
-        ("session.interrupt", {}),
-        # 新会话直接沿用源会话主题：标题生成守卫会跳过带 _hook_event 的
-        # SessionSend 消息（交接轮不算首问），不让宿主显式落标题的话新会话
-        # 会一直停在占位名，直到用户下一句话把它改写成跑题标题。
-        ("session.new", {"title": _handoff_title(source_title, body)}),
-        # 自动继续是用户可见的一条新消息，带上原会话标题方便回溯
-        ("session.send", {"text": _continue_prompt(source_title, body)}),
-    )
-    for cap_id, kwargs in steps:
-        fn = _cap(tool_ctx, cap_id)
-        if fn is None:
-            return f"{cap_id} 不可用（能力池缺失或未授权）"
-        try:
-            accepted = fn(**kwargs)
-        except Exception as e:  # noqa: BLE001
-            return f"{cap_id} 调用异常: {e}"
-        # enqueue 返回 False = 被拒（window_id 为空 / 正在 drain / 去重），静默吞掉
-        # 会让工具谎报「随后开新会话继续」，实际什么都不会发生
-        if accepted is False:
-            return f"{cap_id} 未入队（window_id 缺失或被去重）"
-    return ""
+    """一次入队，正文只随目标会话启动上下文传递，不写全局待领取文件。"""
+    submit = _cap(tool_ctx, "session.handoff")
+    if not callable(submit):
+        return "session.handoff 不可用（能力池缺失或未授权）"
+    title = _source_session_title(tool_ctx)
+    try:
+        accepted = submit(
+            source_session_id=str(tool_ctx["session_id"]),
+            title=_handoff_title(title, body),
+            content=body,
+            text=_continue_prompt(title, body),
+        )
+    except Exception as exc:
+        return f"session.handoff 调用异常: {exc}"
+    return "" if accepted else "session.handoff 未入队"
 
 
 def _update_handoff_impl(content: str = "", switch: bool = True, tool_ctx: Optional[Dict] = None) -> ToolResult:
@@ -301,8 +252,7 @@ def _update_handoff_impl(content: str = "", switch: bool = True, tool_ctx: Optio
 
     return ToolResult(
         True,
-        content=f"交接文档已更新：{path}（{len(text)} 字）"
-        + ("；本轮立即收尾，随后开新会话继续" if switch else ""),
+        content=f"交接文档已更新：{path}（{len(text)} 字）" + ("；本轮立即收尾，随后开新会话继续" if switch else ""),
         # end_turn：插件通用契约，写完交接当轮就收尾，不让模型继续调工具
         end_turn=bool(switch),
         data={"handoff_path": str(path)} if switch else None,
