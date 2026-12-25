@@ -415,7 +415,9 @@ def test_panel_collapsed_strip_gallery_slots_and_overflow(panel):
     assert summary is not None and summary.isHidden() and summary.text() == ""
     assert panel._thumb_strip.findChildren(_panel_mod._ClampedTextLabel) == [], "折叠态不显示说明文字"
     assert all(isinstance(w, _panel_mod._BorderedThumbLabel) for w in thumbs)
-    assert all(w._normal_color.alpha() > 0 for w in thumbs), "折叠大图应有明显边框"
+    for thumb in thumbs:
+        assert 0 < thumb._normal_color.alpha() < 255
+        assert thumb._hover_color == _panel_mod.parse_color(_panel_mod.Colors.BORDER_ACCENT)
     assert all(w._radius == int(_panel_mod.BorderRadius.MD.rstrip("px")) for w in thumbs)
 
 def test_missing_image_thumb_shows_kind_fallback(panel):
@@ -611,7 +613,7 @@ def test_row_height_no_overlap_after_width_shrink(qapp, monkeypatch):
 
 
 def test_collapsed_single_image_uses_full_size_after_layout(qapp):
-    """首次挂载宽度未就绪：单图也要在宽度确定后变成完整 112 方格，不留隐形上下空档"""
+    """首次挂载宽度未就绪：单图也要在宽度确定后变成完整方格，不留隐形上下空档"""
     from PyQt5.QtWidgets import QVBoxLayout, QWidget
 
     host = QWidget()
@@ -957,13 +959,13 @@ def test_kind_meta_label_is_human_readable(qapp):
     assert _panel_mod._KIND_LABEL["file"] == "文件"
 
 def test_gallery_container_is_theme_styled(panel):
-    """卡片层级：alpha250 + 派生边框对合成底 ≥1.5（review #6 裁定）"""
+    """折叠时只有缩略图有边框，展开清单保留可辨识的底色和边框。"""
     from PyQt5.QtGui import QColor
 
     panel.update_artifacts(_img_items(2) + [{"path": "/tmp/report.md", "kind": "text"}])
     css = panel._thumb_strip.styleSheet()
-    assert "border-radius" in css, "画廊容器应有圆角"
-    assert ", 250)" in css, "内容容器 alpha 必须为 250（alpha110 会红）"
+    assert "background: transparent" in css
+    assert "border: none" in css
     assert "artifactSummary" in css or panel._summary_label.styleSheet(), "摘要行应有主题样式"
 
     derived = _panel_mod._derived_card_border()
@@ -974,7 +976,8 @@ def test_gallery_container_is_theme_styled(panel):
     panel.show()
     panel._on_collapse_clicked()  # 展开
     list_css = panel._list_wrap.styleSheet()
-    assert "border-radius" in list_css, "展开列表应包进同款圆角卡片"
+    assert "border-radius" in list_css, "展开列表保留圆角"
+    assert f"border: 1px solid {derived}" in list_css
     assert "artifactListCard" in list_css
     assert ", 250)" in list_css
 

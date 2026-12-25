@@ -42,7 +42,7 @@ class _FileChangeRow(QFrame):
         self.setCursor(Qt.PointingHandCursor)
         self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         row = QHBoxLayout(self)
-        row.setContentsMargins(8, 3, 6, 3)
+        row.setContentsMargins(8, 5, 6, 5)
         row.setSpacing(6)
         directory_text = str(display.parent) if display.parent != Path(".") else ""
         self._directory = ElidedLabel(directory_text, self, elide_mode=Qt.ElideRight)
@@ -123,12 +123,12 @@ class FileChangesPanel(QFrame):
         self.undo_view = None
         self.setObjectName("changesBody")
         body_layout = QVBoxLayout(self)
-        body_layout.setContentsMargins(10, 3, 10, 8)
+        body_layout.setContentsMargins(6, 0, 10, 6)
         body_layout.setSpacing(4)
         self.files = QGridLayout()
         self.files.setColumnStretch(0, 1)
         self.files.setHorizontalSpacing(8)
-        self.files.setVerticalSpacing(4)
+        self.files.setVerticalSpacing(1)
         body_layout.addLayout(self.files)
         self.more = QPushButton(self)
         self.more.setObjectName("moreFiles")
@@ -175,8 +175,7 @@ class FileChangesPanel(QFrame):
         self._added_color, self._removed_color = ("#217348", "#ac4046") if is_light_theme() else ("#83c9a0", "#eb9699")
         self.summaryChanged.emit()
         self.setStyleSheet(f"""
-            QFrame#changesBody {{ background: {Colors.CARD_BG_DIM}; border: none;
-                                  border-radius: {BorderRadius.MD}; }}
+            QFrame#changesBody {{ background: transparent; border: none; }}
             QLabel {{ color: {Colors.TEXT_PRIMARY}; background: transparent;
                       {get_font_family_css()} {font_size_css(12)}; }}
             QLabel#directory {{ color: {Colors.TEXT_SECONDARY}; {font_size_css(11)}; }}

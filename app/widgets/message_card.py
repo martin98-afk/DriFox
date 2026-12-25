@@ -121,6 +121,7 @@ from app.widgets.flow_layout import FlowLayout
 from app.widgets.height_commit_batch import SELF_WRITE_GUARD_S as _SELF_WRITE_GUARD_S
 from app.widgets.height_commit_batch import write_viewer_height
 from app.widgets.inline_disclosure import InlinePanelSection
+from app.widgets.message_footer import FooterActions
 from app.widgets.modules.identity_header import _qcolor
 from app.widgets.modules.message_bubble import MessageBubble, ensure_bubble_contrast
 from app.widgets.render_helpers import (
@@ -904,7 +905,7 @@ class MessageCard(SimpleCardWidget):
                 "avatar": "AI",
                 "title": "Drifox",
                 "subtitle": "Assistant",
-                "bg": Colors.ASSISTANT_CARD_BG,
+                "bg": "transparent",
                 "border": "none",
                 "accent": Colors.ASSISTANT_CARD_ACCENT,
                 "text": Colors.ASSISTANT_CARD_TEXT,
@@ -943,9 +944,8 @@ class MessageCard(SimpleCardWidget):
                 new_a = max(0, min(255, int(a * _win_opacity)))
                 theme["bg"] = f"rgba({r}, {g}, {b}, {new_a})"
 
-        # 气泡可读性保障（双策略）：assistant 贴背景极简（低饱和微偏移），
-        # user 保留主题色相、明度过近时拉开。welcome 不参与。
-        if role in ("user", "assistant"):
+        # 开放式回复随聊天区底色显示，只有用户气泡需要拉开对比度。
+        if role == "user":
             theme["bg"] = ensure_bubble_contrast(theme["bg"], Colors.CONTENT_BG, role)
 
         if error:
@@ -988,6 +988,7 @@ class MessageCard(SimpleCardWidget):
         self._apply_card_style()
         if self._footer_bar is not None:
             self._apply_footer_style()
+            self._assistant_action_btns.refresh_style()
         if self._error_card is not None:
             self._error_card.refresh_theme()
         # 更新头像
@@ -1073,23 +1074,15 @@ class MessageCard(SimpleCardWidget):
                 self._welcome_indicator_ctl.indicator.update()
             except RuntimeError:
                 self._welcome_indicator_ctl = None
-        # 插件内嵌面板：条目 QSS 在构造期固化，需随主题重放
-        for _pid, _panel in list(self._inline_panels.items()):
+        # 自定义面板可不实现 refresh_style。可见面板按主题版本刷新，隐藏面板显示时补刷。
+        for panel_id, panel in list(self._inline_panels.items()):
             try:
-                _panel.refresh_style()
-            except (RuntimeError, AttributeError):
-                self._inline_panels.pop(_pid, None)
-        # 插件注册的内嵌面板（如子智能体运行区）：QSS 同样在构造期固化。
-        # [PERF] 可见性分流：卡片滚出视口 / 在非当前标签页时只置脏，回到
-        # 可见时由 showEvent → ensure_theme_fresh 补刷。
-        for _panel in list(self._inline_panels.values()):
-            try:
-                if _panel.isVisible():
-                    ensure_theme_fresh(_panel)
+                if panel.isVisible():
+                    ensure_theme_fresh(panel)
                 else:
-                    mark_theme_dirty(_panel)
+                    mark_theme_dirty(panel)
             except RuntimeError:
-                continue
+                self._inline_panels.pop(panel_id, None)
 
     # ── 卡片背景色覆盖（替代 qfluentwidgets CardWidget 的固定白色覆盖层）──
     # 背景色完全由 _apply_card_style() 通过 CSS 控制，无需动态解析
@@ -1175,6 +1168,10 @@ class MessageCard(SimpleCardWidget):
         if label is None:
             label = QLabel(self._footer_bar)
             label.setTextFormat(Qt.PlainText)
+            if index == 1:
+                label.setAlignment(Qt.AlignCenter)
+                label.setMinimumWidth(label.fontMetrics().horizontalAdvance("00s"))
+                install_hover_tooltip(label)
             pos = sum(w is not None for pair in self._footer_left_items[:index] for w in pair)
             self._footer_meta.insertWidget(pos, label)
             self._footer_left_items[index] = (None, label)
@@ -1184,24 +1181,42 @@ class MessageCard(SimpleCardWidget):
         set_style_sheet_if_changed(
             self._footer_bar,
             "QWidget#messageFooter { background: transparent; }"
-            f"QLabel {{ {get_font_family_css()} font-size: {scale_font_size(9)}px; "
-            f"color: {self._theme['muted']}; background: transparent; border: none; padding: 0; }}"
-            f"QLabel#footerModel:hover {{ color: {self._theme['text']}; }}",
+            f"QLabel {{ {get_font_family_css()} font-size: {scale_font_size(10)}px; "
+            f"color: {Colors.TEXT_SECONDARY}; background: transparent; border: none; padding: 0; }}"
+            f"QLabel#footerModel {{ color: {Colors.TEXT_PRIMARY}; font-weight: 500; }}"
+            f"QLabel#footerModel:hover {{ color: {Colors.TEXT_ACCENT}; }}"
+            f"QFrame#footerDivider {{ background: {Colors.BORDER}; border: none; }}",
         )
 
     def _build_footer_bar(self, main: QVBoxLayout):
-        """助手页脚左侧展示模型与性能数据，右侧展示文件差异与常显操作组。"""
+        """左侧操作与生成提示共用位置，右侧按需追加模型、耗时、插件统计。"""
         bar = QWidget(self)
         self._footer_bar = bar
         bar.setObjectName("messageFooter")
-        bar.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        policy = QSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        policy.setRetainSizeWhenHidden(True)
+        bar.setSizePolicy(policy)
         self._apply_footer_style()
         layout = QHBoxLayout(bar)
-        layout.setContentsMargins(8, 0, 6, 0)
+        layout.setContentsMargins(15, 0, 14, 6)
         layout.setSpacing(0)
+        actions = self._assistant_action_btns = FooterActions(bar)
+        layout.addWidget(actions, 0, Qt.AlignVCenter)
+        copy_btn = actions.add_button(get_icon("复制"), "复制")
+        copy_btn.clicked.connect(lambda: self._copy_footer_text(copy_btn))
+        branch_btn = actions.add_button(get_icon("分支"), "从此条分支新对话")
+        branch_btn.clicked.connect(lambda: self._emit_branch_requested())
+
+        layout.addSpacing(9)
+        self._footer_divider = QFrame(bar)
+        self._footer_divider.setObjectName("footerDivider")
+        self._footer_divider.setFixedSize(1, scale_font_size(11))
+        layout.addWidget(self._footer_divider, 0, Qt.AlignVCenter)
+        layout.addSpacing(14)
         meta = QHBoxLayout()
-        meta.setSpacing(4)
+        meta.setSpacing(7)
         layout.addLayout(meta)
+        layout.addStretch(1)
 
         self._footer_meta = meta
         self._footer_left_items = [(None, None), (None, None)]
@@ -1217,20 +1232,6 @@ class MessageCard(SimpleCardWidget):
         for info in footer_stats:
             self._footer_stat_labels[info.stat_id] = None
             self._footer_left_items.append((None, None))
-
-        layout.addStretch()
-        layout.addSpacing(8)
-        hover_btns = QWidget(bar)
-        self._assistant_action_btns = hover_btns
-        hb = QHBoxLayout(hover_btns)
-        hb.setContentsMargins(0, 0, 0, 0)
-        hb.setSpacing(1)
-        branch_btn = self._make_footer_button(get_icon("分支"), "从此条分支新对话")
-        branch_btn.clicked.connect(lambda: self._emit_branch_requested())
-        hb.addWidget(branch_btn)
-        copy_btn = self._make_footer_button(get_icon("复制"), "复制")
-        copy_btn.clicked.connect(lambda: self._copy_footer_text(copy_btn))
-        hb.addWidget(copy_btn)
 
         footer_actions = []
         try:
@@ -1254,24 +1255,22 @@ class MessageCard(SimpleCardWidget):
                 except Exception:
                     is_light = False
                 path = info.icon_light_path if (is_light and info.icon_light_path) else info.icon_path
-                b = self._make_footer_button(QIcon(str(path)) if path else QIcon(), info.tooltip)
+                b = actions.add_button(QIcon(str(path)) if path else QIcon(), info.tooltip)
                 b.clicked.connect(lambda _c=False, _info=info: self._on_footer_plugin_action(_info))
-                hb.addWidget(b)
             except Exception as e:
                 logger.warning(f"[MessageCard] 页脚插件按钮 {getattr(info, 'action_id', '?')} 构建失败: {e}")
-        layout.addWidget(hover_btns, 0, Qt.AlignVCenter)
+        bar.setMinimumHeight(actions.sizeHint().height() + 6)
+        self._refresh_footer_separators()
         main.addWidget(bar)
 
-    def _make_footer_button(self, icon, tooltip):
-        button = LiteIconButton(icon, self._assistant_action_btns)
-        glyph = scale_icon_size(11)
-        side = max(20, glyph + 6)
-        button.setFixedSize(side, side)
-        button.setIconSize(QSize(glyph, glyph))
-        if tooltip:
-            button.setToolTip(tooltip)
-            install_hover_tooltip(button, delay_ms=200)
-        return button
+    def _set_footer_streaming(self, active, *, animate=True):
+        if self._footer_bar is not None and not sip.isdeleted(self._assistant_action_btns):
+            self._assistant_action_btns.set_streaming(active, animate=animate)
+
+    def _set_footer_elapsed(self, elapsed):
+        label = self._footer_elapsed_label
+        label.setText(_format_elapsed(elapsed))
+        label.setToolTip(f"回复耗时 {elapsed:.2f} 秒")
 
     def _copy_footer_text(self, button):
         """页脚复制按钮：复制全文，图标短暂切换为勾号后自动恢复（不弹 InfoBar）。"""
@@ -1321,12 +1320,13 @@ class MessageCard(SimpleCardWidget):
             return
         # 耗时
         if elapsed is not None:
+            self._set_footer_streaming(False)
             self._elapsed_timer.stop()
             self._elapsed_start_time = None
             if self._footer_bar is not None:
                 try:
                     self._footer_elapsed_label = self._ensure_footer_value(1)
-                    self._footer_elapsed_label.setText(_format_elapsed(elapsed))
+                    self._set_footer_elapsed(elapsed)
                     self._footer_elapsed_label.setVisible(True)
                 except RuntimeError:
                     # 🛡️ 防御：footer label 可能已被 C++ 侧销毁（deleteLater 排队中），
@@ -1398,6 +1398,9 @@ class MessageCard(SimpleCardWidget):
             except RuntimeError:
                 # 延迟回调可能遇到已由 Qt 销毁的 label。
                 continue
+
+        if self._footer_bar is not None and not sip.isdeleted(self._footer_divider):
+            self._footer_divider.setVisible(seen_visible)
 
     def _resolve_footer_host(self):
         """沿父链查找宿主窗口（带 _window_id 的祖先），插件回调 context 用"""
@@ -1683,8 +1686,10 @@ class MessageCard(SimpleCardWidget):
                         if getattr(label, "_stat_color", None) != color:
                             label._stat_color = color
                             label.setStyleSheet(f"color: {color};" if color else "")
-                        if tip:
-                            install_hover_tooltip(label, str(tip))
+                        if label.toolTip() != (tip or ""):
+                            label.setToolTip(str(tip or ""))
+                            if tip:
+                                install_hover_tooltip(label)
                 if label is None:
                     continue
                 if not text:
@@ -1722,7 +1727,7 @@ class MessageCard(SimpleCardWidget):
 
     def start_elapsed_tracking(self):
         """开始实时计时（流式输出时调用）"""
-        if self.role != "assistant":
+        if self.role != "assistant" or self._footer_bar is None:
             return
         self._footer_elapsed_label = self._ensure_footer_value(1)
         self._elapsed_start_time = time.time()
@@ -1737,7 +1742,7 @@ class MessageCard(SimpleCardWidget):
         self._stream_gen_s = 0.0
         self._stream_last_text_t = None
         self._stream_first_text_t = None
-        self._footer_elapsed_label.setText(f"{_format_elapsed(0)}")
+        self._set_footer_elapsed(0)
         # 等待期耗时显示在气泡内等待行，footer 计时待首个 chunk 到达后再显示
         self._footer_elapsed_label.setVisible(False)
         self._refresh_footer_stats(streaming=True)
@@ -1752,9 +1757,10 @@ class MessageCard(SimpleCardWidget):
         指示器（重建卡已有正文）。``started_at`` 是该轮响应开始时刻（wall
         clock），缺省以当前时刻起算。
         """
-        if self.role != "assistant":
+        if self.role != "assistant" or self._footer_bar is None:
             return
         try:
+            self._set_footer_streaming(True)
             if self._footer_elapsed_label is None:
                 self._footer_elapsed_label = self._ensure_footer_value(1)
             if self._elapsed_start_time is None:
@@ -1764,7 +1770,7 @@ class MessageCard(SimpleCardWidget):
             elapsed = max(0.0, time.time() - self._elapsed_start_time)
             label = self._footer_elapsed_label
             if not getattr(self, "_waiting_active", False):
-                label.setText(f"{_format_elapsed(elapsed)}")
+                self._set_footer_elapsed(elapsed)
                 label.setVisible(True)
             # 立刻刷一拍：tps 等 footer_stat 切回当拍就恢复，不等 1s 节拍
             self._refresh_footer_stats(streaming=True, elapsed=elapsed)
@@ -1786,7 +1792,7 @@ class MessageCard(SimpleCardWidget):
         if self._waiting_active and self._waiting_indicator is not None:
             self._waiting_indicator.set_elapsed(elapsed)
         else:
-            self._footer_elapsed_label.setText(f"{_format_elapsed(elapsed)}")
+            self._set_footer_elapsed(elapsed)
         # 插件信息项流式跟随（live 估算数据在 context 里，口径由 provider 定）
         self._refresh_footer_stats(streaming=True, elapsed=elapsed)
 
@@ -1803,12 +1809,17 @@ class MessageCard(SimpleCardWidget):
         ind.show()
         self._viewer_container.hide()
         self._waiting_active = True
+        if self._footer_bar is not None:
+            self._footer_bar.hide()
+            self._set_footer_streaming(True)
 
     def _dismiss_waiting_indicator(self):
         """首个 chunk 到达 / 流式结束：撤下等待指示器，恢复正文容器与页脚计时。"""
         if not getattr(self, "_waiting_active", False):
             return
         self._waiting_active = False
+        if self._footer_bar is not None:
+            self._footer_bar.show()
         ind = self._waiting_indicator
         if ind is not None:
             try:
@@ -2762,9 +2773,10 @@ class MessageCard(SimpleCardWidget):
                 # 只包 _viewer_container（正文/工具区都在 WebEngine 内），
                 # 身份行与 footer 留在气泡外。
                 self._assistant_bubble = MessageBubble("left", self)
+                self._assistant_bubble.setContentsMargins(8, 6, 8, 2)
                 _b_lay = QVBoxLayout(self._assistant_bubble)
                 _b_lay.setContentsMargins(0, 0, 0, 0)
-                _b_lay.setSpacing(0)
+                _b_lay.setSpacing(3)
                 self._viewer_container.setParent(self._assistant_bubble)
                 _b_lay.addWidget(self._viewer_container)
                 main.addWidget(self._assistant_bubble)
@@ -2781,10 +2793,10 @@ class MessageCard(SimpleCardWidget):
         if self.role == "welcome":
             self._build_welcome_mode_tabs(main)
 
-        # ===== 助手卡片底部元信息栏（分割线下方） =====
+        # 回复下方的模型、耗时和操作栏
         if self.role == "assistant" and self._show_footer:
+            main.setSpacing(1)
             self._build_footer_bar(main)
-        # 卡片背景/圆角：user 简洁气泡 12px 圆角无边框，其余 10px
         self._apply_card_style()
 
 
@@ -2888,6 +2900,7 @@ class MessageCard(SimpleCardWidget):
         if self._streaming:
             return
         self._streaming = True
+        self._set_footer_streaming(True)
         if self._resize_preview_mode:
             self.set_resize_preview_mode(False)
         if self.role == "assistant" and getattr(self, "_stream_text_parts", None) is None:
@@ -2933,7 +2946,7 @@ class MessageCard(SimpleCardWidget):
                 bubble.set_border_color(Colors.BORDER)
             return
         if self.role in ("assistant", "welcome") and not self.error:
-            # 半透明气泡只覆盖回答正文，身份行和页脚保留外层背景。
+            # 常规回复直接铺在会话背景上，保留原容器承载工具、内嵌面板和恢复提示。
             self.setStyleSheet(
                 """
                 CardWidget {
@@ -2944,8 +2957,8 @@ class MessageCard(SimpleCardWidget):
             )
             bubble = getattr(self, "_assistant_bubble", None)
             if bubble is not None:
-                bubble.set_bubble_color(bg or self._base_bg)
-                bubble.set_border_color(Colors.BORDER if border in (None, "none") else border)
+                bubble.set_bubble_color("transparent")
+                bubble.set_border_color("transparent" if border in (None, "none") else border)
             return
         self.setStyleSheet(
             f"""
@@ -2965,6 +2978,7 @@ class MessageCard(SimpleCardWidget):
 
     def stop_streaming_anim(self):
         self._streaming = False
+        self._set_footer_streaming(False)
         # 标记本轮已走过流式（含用户中断/出错中断）：viewer 创建或虚拟滚动
         # 回收重建时据此保持工具区展开，不再被判为"历史"而折叠。
         self._streaming_finished = True
@@ -3261,6 +3275,7 @@ class MessageCard(SimpleCardWidget):
         """
         self.error = is_error
         if is_error:
+            self._set_footer_streaming(False, animate=False)
             self._dismiss_waiting_indicator()
             self._retrying = False
             self._anim_timer.stop()
@@ -4459,7 +4474,7 @@ class MessageCard(SimpleCardWidget):
             pass
 
     def enterEvent(self, event):
-        # 仅 user 气泡走 hover 浮现；assistant 操作按钮常显（见 _assistant_action_btns 构建处）
+        # 用户气泡悬停显示操作，助手操作由生成状态控制。
         if self.role == "user":
             self._ensure_user_actions()
             self._set_actions_visible(self._user_action_btns, True)
@@ -7123,6 +7138,7 @@ class MessageCard(SimpleCardWidget):
             pass
         if history:
             self._streaming = False
+            self._set_footer_streaming(False, animate=False)
         else:
             self.stop_streaming_anim()
         # [B4] 轮次落定清零流式采样缓冲（与 _refresh_footer_stats elapsed 分支/
@@ -7212,6 +7228,8 @@ class MessageCard(SimpleCardWidget):
             for job in self._thumbnail_jobs:
                 job.cancel()
             self._thumbnail_jobs.clear()
+        if self._footer_bar is not None and self._assistant_action_btns.streaming:
+            self._set_footer_streaming(False, animate=False)
         self._footer_provider_cost_ema.clear()
         self._footer_provider_slow_streak.clear()
         self._footer_provider_blocked.clear()

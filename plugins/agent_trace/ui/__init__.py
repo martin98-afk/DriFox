@@ -123,7 +123,6 @@ def _footer_avg_throughput(ctx) -> dict | None:
             tps = tokens / gen_s
             return {
                 "text": f"{_fmt_tps(tps)} tok/s",
-                "color": _tps_color(tps),
                 "tooltip": "当前这条回复的实时吞吐量（估算 token ÷ 累计出字秒数，已排除工具执行空档）",
             }
 
@@ -134,7 +133,6 @@ def _footer_avg_throughput(ctx) -> dict | None:
         tps = total_tokens / total_gen_s
         return {
             "text": f"{_fmt_tps(tps)} tok/s",
-            "color": _tps_color(tps),
             "tooltip": f"本会话 {rounds} 次调用平均吞吐量（Σ输出 token ÷ Σ生成秒）",
         }
     except Exception as e:  # noqa: BLE001 — 页脚回调异常不能影响消息渲染
@@ -258,23 +256,6 @@ def _aggregate_records(ctx):
 def _fmt_tps(tps: float) -> str:
     """吞吐量文本格式化：≥1000 显示 K 位，其余取整。"""
     return f"{tps / 1000:.1f}K" if tps >= 1000 else str(round(tps))
-
-
-# 页脚吞吐量配色阈值（tok/s）：慢 = 红，一般 = 黄，其余 = 绿
-_TPS_SLOW = 30
-_TPS_OK = 60
-_COLOR_SLOW = "#f85149"
-_COLOR_OK = "#d29922"
-_COLOR_FAST = "#2ea043"
-
-
-def _tps_color(tps: float) -> str:
-    """吞吐量配色：<30 红 / <60 黄 / 其余绿（红绿语义对齐差异徽章的 +/-）。"""
-    if tps < _TPS_SLOW:
-        return _COLOR_SLOW
-    if tps < _TPS_OK:
-        return _COLOR_OK
-    return _COLOR_FAST
 
 
 # 页脚与轨迹卡共享的窗口采集器 hub（模块级单例；

@@ -58,11 +58,11 @@ from app.plugins.sdk import (
 MAX_VISIBLE_ITEMS = 20
 # 折叠态画廊（方向 C，用户拍板 2026-11-20）：无文字，只排大图方格（cover 裁切），
 # 块数按宽度计算，溢出收进「+N」。
-_COLLAPSED_THUMB = 112
-_COLLAPSED_GAP = 8
-_COLLAPSED_PAD_X = 8
-_COLLAPSED_PAD_Y = 8
-_COLLAPSED_BORDER = 1
+_COLLAPSED_THUMB = 84
+_COLLAPSED_GAP = 10
+_COLLAPSED_PAD_X = 14
+_COLLAPSED_PAD_Y = 4
+_COLLAPSED_BORDER = 0
 # 折叠态可见块上限（病态超宽兜底；slots 先算再用它截断）
 _COLLAPSED_MAX_THUMBS = 12
 # 摘要行（「另有 N 个文件」）高度
@@ -197,29 +197,19 @@ def _contrast_ratio(fg: QColor, bg: QColor) -> float:
 
 
 def _panel_card_surface() -> QColor:
-    """成果栏卡片的等价不透明底色：CARD_BG(250) over 气泡 over 聊天区
-
-    层级与 message_card 一致：CONTENT_BG ← chatFrame(CARD_BG a150) ←
-    ASSISTANT_CARD_BG(a150) ← 本面板(CARD_BG a250)。
-    """
-
+    """展开清单半透明底色叠加在聊天区上的实际颜色。"""
     Colors.refresh()
     card_fg = Colors.CARD_BG
     if "{alpha}" in card_fg:
         card_fg = card_fg.format(alpha=255)
     chat = opaque_surface_color(card_fg, 150, Colors.CONTENT_BG)
-    bubble = opaque_surface_color(Colors.ASSISTANT_CARD_BG, 150, chat.name())
-    return opaque_surface_color(card_fg, 250, bubble.name())
+    return opaque_surface_color(card_fg, 250, chat.name())
 
 
 def _derived_card_border() -> str:
     """卡片边框：Colors.BORDER 对卡片合成底 <1.5 时按主题明暗逐档校正。
 
-    为什么不用阴影：分层窗口 bounding rect 失真、每控件一个 effect 性能差
-    （command_card.py / main_widget.py 均有同款结论）。为什么不靠 alpha 拉
-    对比度：review 穷举 4 主题 alpha110~250，卡/气泡对比最高仅 1.13——
-    CARD_BG 与 ASSISTANT_CARD_BG 原始色差太小（lumia 两者几乎同白），
-    alpha 不是杠杆；层级改用 1px 边框 + 圆角维持 1.5 可辨识度。
+    展开清单与聊天区使用同一底色，通过边框区分层次。
     """
     Colors.refresh()
     card = _panel_card_surface()
@@ -325,7 +315,7 @@ class _BorderedThumbLabel(QLabel):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._radius = int(BorderRadius.MD.rstrip("px"))
-        self._normal_color = parse_color(_with_alpha(Colors.TEXT_PRIMARY, 120))
+        self._normal_color = parse_color(_with_alpha(Colors.TEXT_PRIMARY, 45))
         self._hover_color = parse_color(Colors.BORDER_ACCENT)
         self._border_color = QColor(self._normal_color)
         self._hovered = False
@@ -550,7 +540,7 @@ class InlineArtifactPanel(QWidget):
         self._collapse_btn = self._header.disclosure
         layout.addWidget(self._header)
 
-        # 折叠态画廊：浅底圆角容器 = 缩略图行 +（可选）非图片摘要行。
+        # 折叠态画廊：透明容器 = 缩略图行 +（可选）非图片摘要行。
         # 只有折叠 + 有图片成果时可见，展开后让位给完整清单。
         self._thumb_strip = QFrame(self)
         self._thumb_strip.setObjectName("artifactStripCard")
@@ -575,7 +565,7 @@ class InlineArtifactPanel(QWidget):
         self._thumb_strip.installEventFilter(self)
         layout.addWidget(self._thumb_strip)
 
-        # 列表容器：同款浅底圆角卡片；不用 QScrollArea（sizeHint 缓存失真，见模块注释），全量展示
+        # 列表容器：浅底圆角卡片；不用 QScrollArea（sizeHint 缓存失真，见模块注释），全量展示
         self._list_wrap = QFrame(self)
         self._list_wrap.setObjectName("artifactListCard")
         self._list_layout = QGridLayout(self._list_wrap)
@@ -1019,7 +1009,7 @@ class InlineArtifactPanel(QWidget):
         return max(0, strip_w - 2 * _COLLAPSED_PAD_X - 2 * _COLLAPSED_BORDER)
 
     def _strip_block_side(self) -> int:
-        """单格边长：常规 112；极窄栏缩到内容可用宽（单图不消失）"""
+        """单格边长在极窄栏缩到内容可用宽，确保单图可见。"""
         return max(24, min(_COLLAPSED_THUMB, self._strip_content_width()))
 
     def _dpr(self) -> float:
@@ -1560,18 +1550,13 @@ class InlineArtifactPanel(QWidget):
                 label.set_text_color(Colors.TEXT_SECONDARY)
 
     def _style_strip(self) -> None:
-        """画廊 / 展开列表两张卡片的主题化样式（B 项：alpha250 + 派生边框）
-
-        边框通过 ``_derived_card_border`` 保证对卡片合成底 ≥1.5；
-        层级只用「底 + 1px 边框 + 圆角」，不用 DropShadow（原因见 helper 注释）。
-        """
-
+        """折叠时只有单张图片带边框，展开后的文件列表保留独立底色。"""
         border = _derived_card_border()
         card_css = (
             f"background: {Colors.CARD_BG.format(alpha=250)};"
             f" border: 1px solid {border}; border-radius: {BorderRadius.MD};"
         )
-        self._thumb_strip.setStyleSheet(f"QFrame#artifactStripCard {{ {card_css} }}")
+        self._thumb_strip.setStyleSheet("QFrame#artifactStripCard { background: transparent; border: none; }")
         self._list_wrap.setStyleSheet(f"QFrame#artifactListCard {{ {card_css} }}")
         self._summary_label.setStyleSheet(
             f"QLabel#artifactSummary {{ color: {Colors.TEXT_MUTED}; background: transparent;"
@@ -1585,7 +1570,7 @@ class InlineArtifactPanel(QWidget):
                     f" border: none; border-radius: {BorderRadius.MD}; }}"
                 )
                 if isinstance(lab, _BorderedThumbLabel):
-                    lab.set_border_colors(_with_alpha(Colors.TEXT_PRIMARY, 120), Colors.BORDER_ACCENT)
+                    lab.set_border_colors(_with_alpha(Colors.TEXT_PRIMARY, 45), Colors.BORDER_ACCENT)
             elif name == "artifactOverflow":
                 lab.setStyleSheet(
                     f"QLabel#artifactOverflow {{ color: {Colors.TEXT_SECONDARY};"

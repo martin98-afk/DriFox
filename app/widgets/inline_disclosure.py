@@ -52,17 +52,18 @@ class InlinePanelHeader(QFrame):
 
     clicked = pyqtSignal()
 
-    def __init__(self, title, icon, parent=None, *, summary_beside_title=False):
+    def __init__(self, title, icon, parent=None, *, summary_beside_title=True):
         super().__init__(parent)
         self.setObjectName("inlinePanelHeader")
         self.setCursor(Qt.PointingHandCursor)
         self._icon = icon
         self._title = title
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(10, 5, 6, 5)
+        layout.setContentsMargins(10, 4, 10, 4)
         layout.setSpacing(8)
         self._icon_label = QLabel(self)
-        self._icon_label.setFixedSize(16, 16)
+        self._icon_label.setFixedSize(24, 24)
+        self._icon_label.setAlignment(Qt.AlignCenter)
         layout.addWidget(self._icon_label)
         self._title_label = QLabel(title, self)
         self._title_label.setObjectName("sectionTitle")
@@ -87,10 +88,10 @@ class InlinePanelHeader(QFrame):
 
     def set_extra(self, text, *, description=None):
         self._extra_label.setText(text)
-        if description is not None:
-            self._extra_label.setToolTip(description)
-            self._extra_label.setAccessibleName(description)
-            self.disclosure.setAccessibleDescription(description)
+        summary = text if description is None else description
+        self._extra_label.setToolTip(summary)
+        self._extra_label.setAccessibleName(summary)
+        self.disclosure.setAccessibleDescription(summary)
 
     def set_expanded(self, expanded):
         tip = ("折叠" if expanded else "展开") + self._title
@@ -108,15 +109,24 @@ class InlinePanelHeader(QFrame):
     def refresh_style(self):
         Colors.refresh()
         self._icon_label.setVisible(bool(self._icon))
+        accent = qcolor_from_token(Colors.TEXT_ACCENT)
         if self._icon:
-            self._icon_label.setPixmap(get_icon(self._icon).pixmap(16, 16))
-        rule = qcolor_from_token(Colors.TEXT_SECONDARY)
+            pixmap = get_icon(self._icon).pixmap(16, 16)
+            if not pixmap.isNull():
+                painter = QPainter(pixmap)
+                painter.setCompositionMode(QPainter.CompositionMode_SourceIn)
+                painter.fillRect(pixmap.rect(), accent)
+                painter.end()
+            self._icon_label.setPixmap(pixmap)
+            self._icon_label.setStyleSheet(
+                f"background: rgba({accent.red()}, {accent.green()}, {accent.blue()}, 18);"
+                f" border: none; border-radius: {BorderRadius.SM};"
+            )
         self.setStyleSheet(f"""
-            QFrame#inlinePanelHeader {{ background: transparent; border: none;
-                border-top: 1px solid rgba({rule.red()}, {rule.green()}, {rule.blue()}, 40); }}
-            QFrame#inlinePanelHeader:hover {{ background: {Colors.HOVER_BG}; border-radius: {BorderRadius.SM}; }}
+            QFrame#inlinePanelHeader {{ background: transparent; border: none; }}
+            QFrame#inlinePanelHeader:hover {{ background: {Colors.HOVER_BG}; border-radius: {BorderRadius.MD}; }}
             QLabel {{ border: none; background: transparent; {get_font_family_css()} }}
-            QLabel#sectionTitle {{ color: {Colors.TEXT_PRIMARY}; {font_size_css(13)}; font-weight: 600; }}
+            QLabel#sectionTitle {{ color: {Colors.TEXT_PRIMARY}; {font_size_css(12)}; font-weight: 500; }}
             QLabel#sectionSummary {{ color: {Colors.TEXT_SECONDARY}; {font_size_css(11)}; }}
             QPushButton {{ color: {Colors.TEXT_SECONDARY}; {font_size_css(11)};
                 background: transparent; border: 1px solid transparent; border-radius: {BorderRadius.SM}; padding: 2px 6px; }}

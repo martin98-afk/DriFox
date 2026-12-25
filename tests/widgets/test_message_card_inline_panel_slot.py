@@ -75,6 +75,43 @@ def test_ensure_creates_and_mounts(card, registry):
     assert lay.indexOf(panel) >= 0
 
 
+def test_open_reply_preserves_panel_through_status_changes(card, registry):
+    registry.register_card_inline_panel("demo", "panel", _DemoPanel)
+    panel = card.ensure_inline_panel("panel")
+    bubble = card._assistant_bubble
+    assert bubble._color.alpha() == bubble._border_color.alpha() == 0
+
+    card._on_webengine_context_lost()
+    assert bubble._border_color.alpha() > 0
+    card._on_webengine_context_restored()
+    assert bubble._color.alpha() == bubble._border_color.alpha() == 0
+    assert bubble.layout().indexOf(panel) > bubble.layout().indexOf(card._viewer_container)
+
+
+def test_open_reply_keeps_custom_panels_on_theme_refresh(card, registry):
+    registry.register_card_inline_panel("demo", "plain", _DemoPanel)
+    panel = card.ensure_inline_panel("plain")
+    card.refresh_theme()
+    assert card.get_inline_panel("plain") is panel
+    assert card.ensure_inline_panel("plain") is panel
+    assert card._assistant_bubble._color.alpha() == 0
+
+
+def test_open_reply_header_keeps_summary_beside_title(qtbot):
+    from app.widgets.inline_disclosure import InlinePanelHeader
+
+    header = InlinePanelHeader("任务列表", "todo")
+    qtbot.addWidget(header)
+    header.set_extra("2/3 已完成")
+    header.resize(720, header.sizeHint().height())
+    header.show()
+    assert header._extra_label.x() == header._title_label.geometry().right() + 1 + header.layout().spacing()
+    assert header.disclosure.x() > header.width() - 50
+    assert header.disclosure.accessibleDescription() == "2/3 已完成"
+    header.set_extra("")
+    assert not header.disclosure.accessibleDescription()
+
+
 def test_ensure_is_idempotent(card, registry):
     registry.register_card_inline_panel("demo", "panel", _DemoPanel)
 
