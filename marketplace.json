@@ -97,7 +97,8 @@
             "author": "DriFox Contributors",
             "license": "GPL-3.0-or-later",
             "categories": [
-                "ui"
+                "ui",
+                "tool"
             ],
             "source": {
                 "type": "git-subdir",
@@ -106,7 +107,8 @@
                 "ref": "master"
             },
             "components": {
-                "ui": true
+                "ui": true,
+                "tools": true
             },
             "display_name": {
                 "zh": "能力管理"
