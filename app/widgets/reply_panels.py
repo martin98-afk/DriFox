@@ -1,12 +1,21 @@
 """回复末尾的标签与铺平视图。面板自身显隐表示有无数据，外层页面负责切换。"""
 
 from loguru import logger
-from PyQt5.QtCore import QRectF, Qt, pyqtSignal
+from PyQt5.QtCore import QEasingCurve, QRect, QRectF, Qt, QVariantAnimation, pyqtSignal
 from PyQt5.QtGui import QPainter, QPen
-from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QToolButton, QVBoxLayout
+from PyQt5.QtWidgets import (
+    QWIDGETSIZE_MAX,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QSizePolicy,
+    QToolButton,
+    QVBoxLayout,
+)
 
 from app.utils import app_state
-from app.utils.design_tokens import Colors, font_size_css, qcolor_from_token
+from app.utils.design_tokens import Animations, Colors, font_size_css, qcolor_from_token
 from app.utils.theme_style import ensure_theme_fresh
 from app.utils.utils import get_font_family_css, get_icon
 from app.widgets.inline_disclosure import DisclosureButton
@@ -119,6 +128,25 @@ class _Tab(QPushButton):
         """)
 
 
+class _PageLayout(QVBoxLayout):
+    """过渡只裁剪页面，不压缩插件内容。换页时上方页从底边推出。"""
+
+    bottom_aligned = False
+
+    def setGeometry(self, rect):
+        offset = max(0, self.sizeHint().height() - rect.height())
+        if offset:
+            rect = QRect(rect)
+            rect.setHeight(rect.height() + offset)
+        super().setGeometry(rect)
+        # QWidgetItem 会把负坐标裁到 0，先排好完整内容，再平移，避免多行被挤在一起。
+        if self.count():
+            widget = self.itemAt(0).widget()
+            y = rect.top() + self.contentsMargins().top() - (offset if self.bottom_aligned else 0)
+            if widget.y() != y:
+                widget.move(widget.x(), y)
+
+
 class ReplyPanels(QFrame):
     """按注册顺序合并同一回复的面板；后台刷新不覆盖用户手动选择。"""
 
@@ -142,6 +170,13 @@ class ReplyPanels(QFrame):
         self._hide_flat = state.get("hide_flat") is True
         self.flat = False
         self.syncing = False
+        self._shown = set()
+        self._heights = {}
+        self._openness = 0.0
+        self._motion = QVariantAnimation(self)
+        self._motion.setStartValue(0.0)
+        self._motion.setEndValue(1.0)
+        self._motion.valueChanged.connect(self._step)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
@@ -171,7 +206,7 @@ class ReplyPanels(QFrame):
         page = QFrame(self)
         page.setObjectName("replyPage")
         page.hide()
-        body = QVBoxLayout(page)
+        body = _PageLayout(page)
         body.setContentsMargins(0, 2, 0, 2)
         body.addWidget(panel)
         self.pages[key] = page
@@ -189,6 +224,7 @@ class ReplyPanels(QFrame):
         return self.pages[key].layout().itemAt(0).widget()
 
     def remove(self, key):
+        self._heights.pop(key, None)
         for widget in (self.tabs.pop(key), self.pages.pop(key)):
             widget.hide()
             widget.setParent(None)
@@ -210,7 +246,7 @@ class ReplyPanels(QFrame):
             app_state.set(_STATE_KEY, choice)
         except OSError as exc:
             logger.warning(f"无法保存回复面板状态: {exc}")
-        self.sync()
+        self.sync(animate=True)
         self.heightChanged.emit()
 
     def _flatten(self):
@@ -246,7 +282,86 @@ class ReplyPanels(QFrame):
         self._hide_flat = False
         self._commit_choice()
 
-    def sync(self):
+    def _settle(self):
+        self._motion.stop()
+        self._heights.clear()
+        for key, page in self.pages.items():
+            page.setVisible(key in self._shown)
+            page.layout().bottom_aligned = False
+            page.setMinimumHeight(0)
+            page.setMaximumHeight(QWIDGETSIZE_MAX)
+        self._openness = float(bool(self._shown))
+        self.fold.set_progress(self._openness)
+
+    def _transition(self, shown, animate):
+        previous, self._shown = self._shown, shown
+        # 流式刷新不重启动画，下一帧会重新测量内容高度。
+        if previous == shown and (not self._heights or (self.isVisible() and Animations.motion_enabled())):
+            return
+        if not animate or not self.isVisible() or not Animations.motion_enabled():
+            self._settle()
+            return
+
+        self._motion.stop()
+        self._heights.clear()
+        visible = [k for k in self._ordered if k in shown or not self.pages[k].isHidden()]
+        switching = len(previous) == len(shown) == 1 and previous != shown
+        distance = 0.0
+        for key in visible:
+            page = self.pages[key]
+            start = 0 if page.isHidden() else page.height()
+            self._heights[key] = float(start)
+            # 连点时正在裁剪的页沿用原方向，避免内容在同一高度突然换边。
+            if not start or start >= page.sizeHint().height():
+                page.layout().bottom_aligned = switching and key != visible[-1]
+            page.setFixedHeight(start)
+            page.show()
+            natural = page.sizeHint().height()
+            end = natural if key in shown else 0
+            distance = max(distance, abs(end - start) / max(1, start, natural))
+        if not distance:
+            self._settle()
+            return
+
+        # 多栏大幅移动时先缓入，收放单栏时立即响应。反向时按剩余距离缩短时长。
+        if switching or max(len(previous), len(shown)) > 1:
+            duration = Animations.SLOW_MS if len(shown) > 1 else Animations.ENTER_MS
+            curve = Animations.EASE_IN_OUT
+        elif shown:
+            duration, curve = Animations.ENTER_MS, Animations.EASE_ENTER
+        else:
+            duration, curve = Animations.EXIT_MS, Animations.EASE_EXIT
+        self._motion.setDuration(max(Animations.PRESS_MS, round(duration * distance)))
+        self._motion.setEasingCurve(QEasingCurve(curve))
+        self._progress = 0.0
+        self._motion.start()
+
+    def _step(self, progress):
+        if self.syncing or not self._heights:
+            return
+        self.syncing = True
+        try:
+            if progress >= 1.0:
+                self._settle()
+            else:
+                # 使用剩余进度插值，换行或数据更新改变终点时也从当前高度继续。
+                fraction = (progress - self._progress) / (1.0 - self._progress)
+                self._progress = progress
+                self._openness += (float(bool(self._shown)) - self._openness) * fraction
+                self.fold.set_progress(self._openness)
+                for key, height in self._heights.items():
+                    page = self.pages[key]
+                    target = page.sizeHint().height() if key in self._shown else 0
+                    height += (target - height) * fraction
+                    self._heights[key] = height
+                    page.setFixedHeight(round(height))
+            self.layout().invalidate()
+            self.updateGeometry()
+        finally:
+            self.syncing = False
+        self.heightChanged.emit()
+
+    def sync(self, *, animate=False):
         if self.syncing:
             return
         self.syncing = True
@@ -269,6 +384,7 @@ class ReplyPanels(QFrame):
             # 统计留在操作区旁，切换时不推移各栏。收起时只显示数量与状态点。
             current = data.get(self.active, {}) if not self.flat else {}
             self.summary.setText(current.get("extra", ""))
+            shown = set()
             for key, page in self.pages.items():
                 tab = self.tabs[key]
                 tab.setVisible(key in data)
@@ -282,11 +398,12 @@ class ReplyPanels(QFrame):
                     page.setProperty("separator", separator)
                     page.style().unpolish(page)
                     page.style().polish(page)
-                page.setVisible(selected)
+                if selected:
+                    shown.add(key)
+            self._transition(shown, animate)
             self._data = data
             self.setVisible(bool(data))
-            opened = self.flat or bool(self.active)
-            self.fold.set_progress(float(opened))
+            opened = bool(shown)
             self.fold.setAccessibleName("收起本轮面板" if opened else "展开本轮面板")
             self._fit()
             self.layout().invalidate()

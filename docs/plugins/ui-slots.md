@@ -125,6 +125,9 @@ def register_ui(registry):
        # inline_tab() 无内容时返回 None，否则返回含 title、count、icon、summary 的字典。
        # 可选 extra 提供额外统计，live 标识运行中，open 建议初始展开。内容变化后发出 heightChanged。
        # 合并后 set_tabbed(True) 隐藏自身标题并展开内容，宿主按注册顺序负责切页、铺平和收放。
+       # 列表行可复用 app.plugins.sdk.InlinePanelStyle。layout_row(layout, icon_width, detail=True)
+       # 对齐图标和多行文字。单行省略 detail，主副文字分别使用 text_css() 和 text_css(secondary=True)。
+       # 切换主题时重新应用 row_css(行对象名)、action_css(按钮选择器) 和 style_more(按钮, 是否展开)。
 
     # 服务实现反置（主程序只留门面，业务实现在插件里）
     registry.register_service(

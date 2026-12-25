@@ -10,7 +10,7 @@ from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolic
 from app.plugins.sdk import (
     Colors,
     scale_font_size,
-    get_font_family_css,
+    InlinePanelStyle as Style,
     qcolor_from_token,
 )
 
@@ -84,7 +84,7 @@ class _StateNode(QWidget):
 
     def __init__(self, parent, state="running"):
         super().__init__(parent)
-        self.setFixedSize(32, 32)
+        self.setFixedSize(Style.LEADING, Style.LEADING)
         self.state = state
         self._angle = 0
         self.setAccessibleName({"running": "执行中", "done": "已完成", "error": "失败或中止"}[state])
@@ -96,13 +96,14 @@ class _StateNode(QWidget):
     def paintEvent(self, a0):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
+        p.scale(self.width() / 32, self.height() / 32)
         ink = running_color()
         if self.state != "running":
             ink = qcolor_from_token(Colors.REALTIME_SUCCESS if self.state == "done" else Colors.REALTIME_ERROR)
         track = qcolor_from_token(ink.name())
         track.setAlpha(44)
         ring = QRectF(1, 1, 30, 30)
-        pen = QPen(track, 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+        pen = QPen(track, 1.9, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
         p.setPen(pen)
         p.drawEllipse(ring)
         pen.setColor(ink)
@@ -209,8 +210,7 @@ class AgentTaskRow(QFrame):
         self._header_widget.setCursor(Qt.PointingHandCursor)
         self._header_widget.clicked.connect(self._on_enter_session_clicked)
         self._header_layout = header = QHBoxLayout(self._header_widget)
-        header.setContentsMargins(14, 9, 10, 9)
-        header.setSpacing(10)
+        Style.layout_row(header, Style.LEADING, detail=True)
         header.addWidget(self._rotating_icon)
         text = QVBoxLayout()
         text.setSpacing(2)
@@ -241,7 +241,7 @@ class AgentTaskRow(QFrame):
         self.time_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         header.addWidget(self.time_label)
         self._stop_btn = _StopButton(self._header_widget)
-        self._stop_btn.setFixedSize(26, 26)
+        self._stop_btn.setFixedSize(24, 24)
         self._stop_btn.setFocusPolicy(Qt.StrongFocus)
         self._stop_btn.setCursor(Qt.PointingHandCursor)
         self._stop_btn.setAccessibleName(f"停止 {self.agent_name}")
@@ -425,18 +425,14 @@ class AgentTaskRow(QFrame):
         """响应主题切换，刷新所有标签颜色"""
         Colors.refresh()
         self.setStyleSheet(f"""
-            QFrame#AgentTaskHeader {{ background: transparent; border: 1px solid transparent; border-radius: 9px; }}
-            QFrame#AgentTaskHeader:hover {{ background: {Colors.HOVER_BG}; }}
-            QFrame#AgentTaskHeader:focus {{ border-color: {Colors.TEXT_ACCENT}; }}
-            QLabel {{ background: transparent; border: none; color: {Colors.TEXT_PRIMARY};
-                     {get_font_family_css()} font-size: {type_size(14)}px; }}
-            QLabel#agentName {{ font-weight: 600; }}
-            QLabel#agentDetailLabel, QLabel#agentStatusHint {{
-                color: {Colors.REALTIME_TEXT_SECONDARY}; font-size: {type_size(12)}px; }}
+            {Style.row_css("AgentTaskHeader")}
+            QLabel {{ {Style.text_css()} border: none; }}
+            QLabel#agentName {{ font-weight: 500; }}
+            QLabel#agentDetailLabel, QLabel#agentStatusHint, QLabel#agentDescLabel {{ {Style.text_css(secondary=True)} }}
             QLabel#agentStatusHint[warning="true"] {{ color: {Colors.SYNTAX_ERROR}; }}
             QLabel#agentDetailLabel[elapsed="true"] {{
                 font-family: "{QFontDatabase.systemFont(QFontDatabase.FixedFont).family()}"; }}
-            QPushButton {{ background: {Colors.HOVER_BG}; border: 1px solid transparent; border-radius: 7px; }}
+            {Style.action_css("QPushButton")}
             QPushButton:hover, QPushButton:focus {{ border-color: {Colors.SYNTAX_ERROR}; }}
         """)
         self._sync_metrics()

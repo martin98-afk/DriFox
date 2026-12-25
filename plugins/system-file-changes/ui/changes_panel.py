@@ -10,15 +10,13 @@ from PyQt5.QtWidgets import QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButto
 from qfluentwidgets import InfoBar
 
 from app.plugins.sdk import (
-    BorderRadius,
+    InlinePanelStyle as Style,
     Colors,
     ElidedLabel,
     is_light_theme,
     qcolor_from_token,
     TabManagerWindow,
     font_size_css,
-    get_font_family_css,
-    get_icon,
     pool_for,
 )
 from app.widgets.ui_helpers import generate_multi_file_diff_html, show_diff_viewer
@@ -37,7 +35,7 @@ class _FileGlyph(QWidget):
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
-        color = qcolor_from_token(Colors.TEXT_MUTED if is_light_theme() else "#a19b96")
+        color = qcolor_from_token(Colors.REALTIME_TEXT_SECONDARY)
         painter.setPen(QPen(color, 1.25, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
         for points in (
             [(2.5, 7), (2.5, 2), (3.5, 1), (9, 1), (13.5, 5.5), (13.5, 14), (12.5, 15), (10.5, 15)],
@@ -65,9 +63,7 @@ class _FileChangeRow(QFrame):
         self.setCursor(Qt.PointingHandCursor)
         self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         row = QHBoxLayout(self)
-        row.setContentsMargins(2, 3, 0, 3)
-        row.setSpacing(10)
-        self.setMinimumHeight(33)
+        Style.layout_row(row)
         row.addWidget(_FileGlyph(self))
         directory_text = str(display.parent) if display.parent != Path(".") else ""
         self._directory = ElidedLabel(directory_text, self, elide_mode=Qt.ElideRight)
@@ -105,6 +101,8 @@ class _FileChangeRow(QFrame):
         self._added.setObjectName("added")
         self._removed = QLabel(f"−{change['deletions']}", self)
         self._removed.setObjectName("removed")
+        for label, amount in ((self._added, change["additions"]), (self._removed, change["deletions"])):
+            label.setProperty("zero", amount == 0)
         self._chevron = QLabel("›", self)
         self._chevron.setObjectName("chevron")
         self._chevron.setFixedWidth(14)
@@ -148,7 +146,7 @@ class FileChangesPanel(QFrame):
         self.undo_view = None
         self.setObjectName("changesBody")
         body_layout = QVBoxLayout(self)
-        body_layout.setContentsMargins(13, 1, 13, 1)
+        body_layout.setContentsMargins(0, 0, 0, 0)
         body_layout.setSpacing(4)
         self.files = QGridLayout()
         self.files.setColumnStretch(0, 1)
@@ -160,13 +158,9 @@ class FileChangesPanel(QFrame):
         self.more.setCursor(Qt.PointingHandCursor)
         self.more.clicked.connect(self.toggle_files)
         self.footer = QGridLayout()
-        self.footer.setContentsMargins(0, 0, 0, 0)
+        self.footer.setContentsMargins(0, 0, 7, 0)
         self.footer.setSpacing(2)
         self.footer.setColumnStretch(0, 1)
-        line = QFrame(self)
-        line.setObjectName("changesRule")
-        line.setFixedHeight(1)
-        body_layout.addWidget(line)
         body_layout.addLayout(self.footer)
         self.footer.addWidget(self.more, 0, 0, Qt.AlignLeft)
         self._stacked_actions = None
@@ -203,32 +197,22 @@ class FileChangesPanel(QFrame):
     def refresh_style(self):
         light = is_light_theme()
         self._added_color, self._removed_color = ("#217348", "#ac4046") if light else ("#84d5a5", "#ee9290")
-        secondary = Colors.TEXT_SECONDARY if light else "#c0b9b1"
-        divider = Colors.BORDER if light else "rgba(255, 242, 221, 26)"
         self.summaryChanged.emit()
         self.setStyleSheet(f"""
             QFrame#changesBody {{ background: transparent; border: none; }}
-            QFrame#changesRule {{ border: none; background: {divider}; }}
-            QLabel {{ color: {Colors.TEXT_PRIMARY}; background: transparent;
-                      {get_font_family_css()} {font_size_css(14)}; }}
-            QLabel#directory {{ color: {Colors.TEXT_SECONDARY}; {font_size_css(13)}; }}
-            QLabel#added, QLabel#removed {{ {font_size_css(13)}; }}
+            {Style.row_css("fileChangeRow")}
+            QLabel {{ {Style.text_css()} border: none; }}
+            QLabel#directory, QLabel#chevron {{ {Style.text_css(secondary=True)} }}
+            QLabel#chevron {{ {font_size_css(16)}; }}
+            QLabel#added, QLabel#removed {{ {font_size_css(Style.DETAIL)}; }}
             QLabel#added {{ color: {self._added_color}; }}
             QLabel#removed {{ color: {self._removed_color}; }}
-            QLabel#chevron {{ color: {secondary}; {font_size_css(19)}; }}
-            QFrame#fileChangeRow {{ background: transparent; border: 1px solid transparent;
-                                    border-radius: {BorderRadius.SM}; }}
-            QFrame#fileChangeRow:hover {{ background: {Colors.HOVER_BG}; }}
-            QFrame#fileChangeRow:focus {{ border-color: {Colors.TEXT_ACCENT}; }}
-            QToolButton, QPushButton#moreFiles {{ color: {secondary}; border: 1px solid transparent;
-                border-radius: {BorderRadius.SM}; padding: 3px 5px; background: transparent; {font_size_css(13)}; }}
-            QPushButton#moreFiles {{ padding-left: 0; }}
-            QToolButton:hover, QPushButton#moreFiles:hover {{ background: {Colors.HOVER_BG}; color: {Colors.TEXT_PRIMARY}; }}
-            QToolButton:focus, QPushButton#moreFiles:focus {{ border-color: {Colors.TEXT_ACCENT}; }}
-            QToolButton:disabled {{ color: {Colors.TEXT_MUTED}; }}
+            {Style.action_css("QToolButton")}
+            QLabel#added[zero="true"], QLabel#removed[zero="true"] {{ color: {Colors.TEXT_MUTED}; }}
         """)
+        Style.style_more(self.more, self.expanded)
         for button, _, icon, _ in self._actions:
-            button.setIcon(get_icon(icon))
+            button.setIcon(Style.icon(icon))
             button.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
         # 依据当前主题与字体的实际按钮宽度切换，避免放大字体或窄分栏时撑宽气泡。
         self._label_width = sum(button.sizeHint().width() for button, *_ in self._actions) + 26
@@ -322,6 +306,7 @@ class FileChangesPanel(QFrame):
             row.activated.connect(self._open_row_diff)
             self.files.addWidget(row, index, 0, 1, 3)
         self.more.setVisible(len(self.rows) > 3)
+        Style.style_more(self.more, self.expanded)
         self.more.setText("收起" if self.expanded else f"展开其余 {len(self.rows) - 3} 个文件")
         self._fit_actions(self.width())
         self._notify_height()

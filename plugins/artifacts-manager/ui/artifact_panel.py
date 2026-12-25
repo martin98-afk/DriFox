@@ -48,8 +48,8 @@ from PyQt5.QtCore import QUrl
 from PyQt5.QtWidgets import QFrame, QGridLayout, QHBoxLayout, QLabel, QMenu, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 
 from app.plugins.sdk import (
-    Animations, BorderRadius, BoundedLRUCache, Colors, ElidedLabel, InlinePanelHeader,
-    font_size_css, get_font_family_css, get_icon, get_unified_font, is_light_theme,
+    Animations, BorderRadius, BoundedLRUCache, Colors, ElidedLabel, InlinePanelHeader, InlinePanelStyle as Style,
+    font_size_css, get_font_family_css, get_unified_font, is_light_theme,
     opaque_surface_color, parse_color, scale_font_size,
 )
 
@@ -573,6 +573,7 @@ class InlineArtifactPanel(QWidget):
         self._list_layout.setContentsMargins(8, 6, 8, 6)
         self._list_layout.setHorizontalSpacing(_LIST_COL_GAP)
         self._list_layout.setVerticalSpacing(_LIST_GAP)
+        self._compact_actions = False
         self._list_wrap.setVisible(False)
         layout.addWidget(self._list_wrap)
         # 面板按内容自然收缩，避免折叠状态在画廊下方留下整块空白。
@@ -600,12 +601,19 @@ class InlineArtifactPanel(QWidget):
         if tabbed:
             self.layout().addWidget(button, 0, Qt.AlignRight)
             button.setText("排序选项")
-            button.show()
+            button.setVisible(len(self._items) > 1)
         else:
             self._header.add_accessory(button)
             button.setText("选项")
             button.hide()
+        margins = (0, 0, 0, 0) if tabbed else (8, 6, 8, 6)
+        self._list_layout.setContentsMargins(*margins)
+        self._list_layout.setVerticalSpacing(1 if tabbed else _LIST_GAP)
         self._style_strip()
+        if self._items:
+            # 成果可能早于其他面板到达，合并时同步更新已有行。
+            self._rebuild_rows()
+            self._schedule_thumb_decode()
 
     def resizeEvent(self, event) -> None:  # noqa: N802 - Qt 命名
         super().resizeEvent(event)
@@ -619,7 +627,7 @@ class InlineArtifactPanel(QWidget):
                 self._emit_height_chain()
             return
         # 展开态：列数跨阈值才重排（不逐像素重建）
-        if self._items and self._effective_list_cols() != self._list_cols:
+        if self._items and self._needs_list_reflow():
             self._rebuild_rows()
             self._schedule_thumb_decode()
             self._emit_height_chain()
@@ -652,7 +660,7 @@ class InlineArtifactPanel(QWidget):
             self._animate_list(False)
         else:
             # 展开前按当前宽度对账列数：折叠期间宽度可能已变，行还没重排过
-            if self._items and self._effective_list_cols() != self._list_cols:
+            if self._items and self._needs_list_reflow():
                 self._rebuild_rows()
             # 展开：先取画廊占高作等高起点，再隐藏画廊、钳列表同高显示（标题不动）
             start = self._list_wrap.maximumHeight() if self._list_anim is not None else self._strip_visual_height()
@@ -944,6 +952,13 @@ class InlineArtifactPanel(QWidget):
             self._rebuild_thumb_strip()
         self._rebuild_rows()
 
+    def _needs_list_reflow(self):
+        cols = self._effective_list_cols()
+        return cols != self._list_cols or self._compact_actions != self._use_icon_actions(cols)
+
+    def _use_icon_actions(self, cols):
+        return cols > 1 or (self._tabbed and self.width() < 260 + 8 * scale_font_size(Style.DETAIL))
+
     def _rebuild_rows(self) -> None:
         """按当前宽度重排展开行：窄时单列，宽时多列网格；单条铺满整行"""
         self._clear_items()
@@ -951,23 +966,27 @@ class InlineArtifactPanel(QWidget):
         visible = display_items if self._show_all else display_items[:MAX_VISIBLE_ITEMS]
         cols = self._effective_list_cols(len(visible))
         self._list_cols = cols
+        self._compact_actions = self._use_icon_actions(cols)
+        if self._tabbed:
+            self._header._options_btn.setVisible(len(display_items) > 1)
         for c in range(_LIST_MAX_COLS):
             self._list_layout.setColumnStretch(c, 1 if c < cols else 0)
         for idx, item in enumerate(visible):
-            self._list_layout.addWidget(self._build_row(item, compact=cols > 1), idx // cols, idx % cols)
+            self._list_layout.addWidget(self._build_row(item, compact=self._compact_actions), idx // cols, idx % cols)
         overflow = len(display_items) - len(visible)
         if overflow > 0:
-            more = QLabel(f"… 还有 {overflow} 项，点击展开全部", self._list_wrap)
+            if self._tabbed:
+                more = QPushButton(f"展开其余 {overflow} 项成果", self._list_wrap)
+                Style.style_more(more, False)
+                more.clicked.connect(self._expand_all)
+            else:
+                more = QLabel(f"… 还有 {overflow} 项，点击展开全部", self._list_wrap)
+                more.setStyleSheet(f"QLabel {{ {Style.text_css(secondary=True)} border: none; padding: 4px 12px; }}")
+                more.mousePressEvent = lambda _ev: self._expand_all()
             more.setCursor(Qt.PointingHandCursor)
             more.setToolTip("展开全部成果条目")
-            more.setStyleSheet(
-                f"QLabel {{ color: {Colors.BORDER_ACCENT}; background: transparent;"
-                f" border: none; {get_font_family_css()} {font_size_css(12)};"
-                f" font-weight: 600; padding: 4px 8px; }}"
-            )
-            more.mousePressEvent = lambda _ev: self._expand_all()
             overflow_row = (len(visible) + cols - 1) // cols
-            self._list_layout.addWidget(more, overflow_row, 0, 1, cols)
+            self._list_layout.addWidget(more, overflow_row, 0, 1, cols, Qt.AlignLeft)
 
     def _expand_all(self) -> None:
         """「还有 N 项」点击：取消截断重排（单向，数据更新后保持全量）"""
@@ -1146,22 +1165,27 @@ class InlineArtifactPanel(QWidget):
         row.setObjectName("artifactItem")
         row.setProperty("artifactKind", item["kind"])
         desc_text = str(item.get("description") or "").strip()
-        if not desc_text:
-            row.setFixedHeight(_LIST_ROW_H)
         lay = QHBoxLayout(row)
-        lay.setContentsMargins(8, 6, 8, 6)
-        lay.setSpacing(10)
+        if self._tabbed:
+            Style.layout_row(lay, Style.LEADING, detail=bool(desc_text))
+        else:
+            lay.setContentsMargins(8, 6, 8, 6)
+            lay.setSpacing(10)
+            if not desc_text:
+                row.setFixedHeight(_LIST_ROW_H)
 
         kind = item["kind"]
         path = item["path"]
 
-        # 预览块：40×40（图片 cover 圆角 + 右下 IMG 角标）
+        # 合并后预览和状态图标共用左侧列，独立画廊仍用原图尺寸。
+        duration = ""
+        side = Style.LEADING if self._tabbed else _THUMB_W
         if kind == "image":
             thumb = QLabel(row)
             thumb.setObjectName("artifactRowThumb")
-            thumb.setFixedSize(_THUMB_W, _THUMB_H)
+            thumb.setFixedSize(side, side)
             thumb.setAlignment(Qt.AlignCenter)
-            pix = self._thumb_pixmaps.get(_thumb_key(path, _THUMB_W, _THUMB_H, self._dpr()))
+            pix = self._thumb_pixmaps.get(_thumb_key(path, side, side, self._dpr()))
             if pix is not None and not pix.isNull():
                 thumb.setPixmap(pix)
             else:
@@ -1169,13 +1193,18 @@ class InlineArtifactPanel(QWidget):
                 # 折叠态也入队但不调度（_decode_next_thumb 检查折叠态即停）；
                 # 展开切换时 _on_collapse_clicked 统一调度。此前版本折叠态
                 # 直接剔除队列，导致「先推数据后展开」的场景缩略图永不解码。
-                self._pending_thumbs.append((thumb, path, _THUMB_W, _THUMB_H))
+                self._pending_thumbs.append((thumb, path, side, side))
         elif kind == "video":
-            duration = ""
             meta = item.get("meta") or {}
             if meta.get("duration"):
                 duration = f"{meta['duration']}s"
-            thumb = _ThumbLabel(duration, row)
+            thumb = _ThumbLabel("" if self._tabbed else duration, row)
+            thumb.setFixedSize(side, side)
+        elif self._tabbed:
+            thumb = QLabel(row)
+            thumb.setObjectName("artifactFileIcon")
+            thumb.setFixedSize(side, side)
+            thumb.setAlignment(Qt.AlignCenter)
         else:
             thumb = _KindBadge(kind, row)
         lay.addWidget(thumb)
@@ -1186,19 +1215,22 @@ class InlineArtifactPanel(QWidget):
         text_col.setSpacing(2)
         name = ElidedLabel(item["name"], row)
         name.setToolTip("")
-        name.setStyleSheet(
-            f"QLabel {{ color: {Colors.TEXT_PRIMARY}; background: transparent;"
-            f" {get_font_family_css()} {font_size_css(12)}; font-weight: 600; }}"
-        )
-        text_col.addWidget(name)
+        name.setObjectName("artifactName")
+        name.setTextFormat(Qt.PlainText)
+        identity = QHBoxLayout()
+        identity.setSpacing(Style.GAP)
+        identity.addWidget(name)
+        text_col.addLayout(identity)
         if desc_text:
-            desc = _ClampedTextLabel(desc_text, row, max_lines=2, font_px=11)
+            desc = _ClampedTextLabel(desc_text, row, max_lines=2, font_px=Style.DETAIL)
             desc.setObjectName("artifactDescription")
-            desc.set_text_color(Colors.TEXT_SECONDARY)
+            desc.set_text_color(Colors.REALTIME_TEXT_SECONDARY)
             desc.heightChanged.connect(lambda r=row, d=desc: self._on_row_height_changed(r, d))
             text_col.addWidget(desc)
 
         meta_bits = [_KIND_LABEL.get(kind, "文件")]
+        if self._tabbed and duration:
+            meta_bits.append(duration)
         if item.get("width") and item.get("height"):
             meta_bits.append(f"{item['width']}×{item['height']}")
         size_text = _human_size(item.get("size"))
@@ -1206,40 +1238,30 @@ class InlineArtifactPanel(QWidget):
             meta_bits.append(size_text)
         meta = ElidedLabel(" · ".join(b for b in meta_bits if b), row)
         meta.setToolTip("")
-        meta.setStyleSheet(
-            f"QLabel {{ color: {Colors.TEXT_MUTED}; background: transparent;"
-            f" {get_font_family_css()} {font_size_css(10)}; }}"
-        )
-        text_col.addWidget(meta)
+        meta.setObjectName("artifactMeta")
+        if self._tabbed:
+            name.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
+            name.setMinimumWidth(60)
+            identity.addWidget(meta, 1)
+        else:
+            text_col.addWidget(meta)
         lay.addLayout(text_col, stretch=1)
 
         # 展开态操作区：单列用带文字按钮提升可发现性；多列空间紧，换图标按钮
         # 把宽度让给说明（内容完整优先）。
-        open_btn = QPushButton("打开", row)
-        open_btn.setObjectName("artifactActionButton")
-        open_btn.setCursor(Qt.PointingHandCursor)
-        open_btn.setToolTip("打开成果")
-        open_btn.clicked.connect(lambda _=False, p=path, k=kind: self._on_row_activate(p, k))
-        if compact:
-            open_btn.setText("")
-            open_btn.setIcon(get_icon("eye"))
-            open_btn.setFixedSize(28, 28)
-        else:
-            open_btn.setFixedSize(52, 28)
-        lay.addWidget(open_btn)
-
-        folder_btn = QPushButton("文件夹", row)
-        folder_btn.setObjectName("artifactActionButton")
-        folder_btn.setCursor(Qt.PointingHandCursor)
-        folder_btn.setToolTip("打开所在文件夹")
-        folder_btn.clicked.connect(lambda _=False, p=path: self._reveal_in_folder(p))
-        if compact:
-            folder_btn.setText("")
-            folder_btn.setIcon(get_icon("folder"))
-            folder_btn.setFixedSize(28, 28)
-        else:
-            folder_btn.setFixedSize(64, 28)
-        lay.addWidget(folder_btn)
+        for label, icon, tip, action in (
+            ("打开", "eye", "打开成果", lambda: self._on_row_activate(path, kind)),
+            ("文件夹", "folder", "打开所在文件夹", lambda: self._reveal_in_folder(path)),
+        ):
+            button = QPushButton("" if compact else label, row)
+            button.setObjectName("artifactActionButton")
+            button.setProperty("actionIcon", icon)
+            button.setAccessibleName(tip)
+            button.setCursor(Qt.PointingHandCursor)
+            button.setToolTip(tip)
+            button.setIconSize(QSize(14, 14))
+            button.clicked.connect(action)
+            lay.addWidget(button)
 
         tip = f"{path}\n（双击打开，左键拖拽可引用到其他应用，右键更多操作）"
         if desc_text:
@@ -1253,7 +1275,7 @@ class InlineArtifactPanel(QWidget):
         row.mouseMoveEvent = lambda ev, p=path, r=row: self._on_row_move(ev, p, r)
         row.setContextMenuPolicy(Qt.CustomContextMenu)
         self._style_row(row)
-        if desc_text:
+        if desc_text and not self._tabbed:
             # 固定为「名称 + 说明两行 + meta」的完整高度，宽度收缩导致说明
             # 1→2 行时不需要再向父布局要高度，避免瞬间重叠
             row.setFixedHeight(self._desc_row_height(row, desc))
@@ -1269,9 +1291,9 @@ class InlineArtifactPanel(QWidget):
         """带说明行的固定高度：按当前实际字号的说明行高度 + 名称/meta 度量"""
         metric_h = (
             12
-            + self._scaled_text_height(12)
+            + self._scaled_text_height(Style.TITLE)
             + desc._line_h * desc._max_lines
-            + self._scaled_text_height(10)
+            + self._scaled_text_height(Style.DETAIL)
             + 8
         )
         hint_h = 0
@@ -1282,7 +1304,9 @@ class InlineArtifactPanel(QWidget):
 
     def _on_row_height_changed(self, row: QWidget, desc: Optional[_ClampedTextLabel] = None) -> None:
         """说明折行/字体变化：固定行高随行高变化，并通知宿主高度链"""
-        if desc is not None:
+        if self._tabbed:
+            row.layout().invalidate()
+        elif desc is not None:
             row.setFixedHeight(self._desc_row_height(row, desc))
         elif row.layout() is not None:
             row.setFixedHeight(max(_LIST_ROW_H_WITH_DESC, row.layout().sizeHint().height()))
@@ -1452,30 +1476,18 @@ class InlineArtifactPanel(QWidget):
             cb.setText(path)
 
     def _style_row(self, row: QFrame) -> None:
-        kind = str(row.property("artifactKind") or "file")
-        accent = _kind_color(kind)
-        row.setStyleSheet(
-            f"QFrame#artifactItem {{ background: {_with_alpha(accent, 10)};"
-            f" border: 1px solid transparent; border-left: 2px solid {_with_alpha(accent, 125)};"
-            f" border-radius: {BorderRadius.SM}; }}"
-            f"QFrame#artifactItem:hover {{ background: {Colors.HOVER_BG};"
-            f" border-top-color: {_with_alpha(accent, 95)};"
-            f" border-right-color: {_with_alpha(accent, 95)};"
-            f" border-bottom-color: {_with_alpha(accent, 95)}; }}"
-            f" QPushButton#artifactActionButton {{ color: {Colors.TEXT_SECONDARY};"
-            f" background: transparent; border: 1px solid {_with_alpha(Colors.BORDER, 95)};"
-            f" border-radius: {BorderRadius.SM}; padding: 2px 7px;"
-            f" {get_font_family_css()} {font_size_css(11)}; font-weight: 600; }}"
-            f" QPushButton#artifactActionButton:hover {{ color: {accent};"
-            f" background: {_with_alpha(accent, 18)}; border-color: {_with_alpha(accent, 95)}; }}"
-        )
-        thumb = row.findChild(QLabel, "artifactRowThumb")
-        if thumb is not None:
-            thumb.setStyleSheet(
-                f"QLabel#artifactRowThumb {{ background: {_with_alpha(accent, 14)};"
-                f" border: 1px solid {_with_alpha(accent, 110)};"
-                f" border-radius: {BorderRadius.SM}; }}"
-            )
+        row.setStyleSheet(f"""
+            {Style.row_css("artifactItem")}
+            QLabel#artifactName {{ {Style.text_css()} font-weight: 500; border: none; }}
+            QLabel#artifactMeta {{ {Style.text_css(secondary=True)} border: none; }}
+            QLabel#artifactFileIcon, QLabel#artifactRowThumb {{ background: transparent; border: none; }}
+            {Style.action_css("QPushButton#artifactActionButton")}
+        """)
+        glyph = row.findChild(QLabel, "artifactFileIcon")
+        if glyph is not None:
+            glyph.setPixmap(Style.icon("upload-file", Style.ICON).pixmap(Style.ICON, Style.ICON))
+        for button in row.findChildren(QPushButton, "artifactActionButton"):
+            button.setIcon(Style.icon(button.property("actionIcon")))
 
     # ── 缩略图分帧解码 ──
 
@@ -1577,7 +1589,7 @@ class InlineArtifactPanel(QWidget):
             if label.objectName() == "artifactStripDescription":
                 label.set_text_color(Colors.TEXT_MUTED)
             else:
-                label.set_text_color(Colors.TEXT_SECONDARY)
+                label.set_text_color(Colors.REALTIME_TEXT_SECONDARY)
 
     def _style_strip(self) -> None:
         """折叠时只有单张图片带边框，展开后的文件列表保留独立底色。"""
@@ -1589,11 +1601,7 @@ class InlineArtifactPanel(QWidget):
         self._thumb_strip.setStyleSheet("QFrame#artifactStripCard { background: transparent; border: none; }")
         if self._tabbed:
             card_css = "background: transparent; border: none;"
-            self._header._options_btn.setStyleSheet(f"""
-                QPushButton {{ color: {Colors.REALTIME_TEXT_SECONDARY}; padding: 4px 12px;
-                    {font_size_css(12)}; background: transparent; border: none; border-radius: 6px; }}
-                QPushButton:hover, QPushButton:focus {{ background: {Colors.HOVER_BG}; }}
-            """)
+            self._header._options_btn.setStyleSheet(Style.action_css("QPushButton") + "QPushButton { padding-right: 12px; }")
         self._list_wrap.setStyleSheet(f"QFrame#artifactListCard {{ {card_css} }}")
         self._summary_label.setStyleSheet(
             f"QLabel#artifactSummary {{ color: {Colors.TEXT_MUTED}; background: transparent;"

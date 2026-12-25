@@ -118,6 +118,7 @@ _SYMBOLS: dict[str, tuple[str, str]] = {
     "add_tray_actions": ("app.widgets.project_tray", "add_tray_actions"),
     "position_tray_menu": ("app.widgets.project_tray", "position_tray_menu"),
     "WorkspaceSelector": ("app.widgets.workspace_selector", "WorkspaceSelector"),
+    "InlinePanelStyle": ("app.widgets.inline_panel_style", "InlinePanelStyle"),
     "InlinePanelHeader": ("app.widgets.inline_disclosure", "InlinePanelHeader"),
     "DisclosureButton": ("app.widgets.inline_disclosure", "DisclosureButton"),
     "DisclosureMotion": ("app.widgets.inline_disclosure", "DisclosureMotion"),

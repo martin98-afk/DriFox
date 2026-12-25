@@ -11,12 +11,16 @@ from tests.ui.test_history_first_paint import _reset_to_empty_session, _seed_his
 
 @pytest.mark.ui
 def test_reply_panels_and_session_composer(ui_app, qtbot, monkeypatch, ui_capture, tmp_path):
+    from PyQt5.QtWidgets import QLabel
+
     from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
 
     mw, tm = ui_app["chat_window"], ui_app["tm"]
     qtbot.waitUntil(lambda: not mw._initialization_in_progress, timeout=30000)
     from app.utils import app_state, theme_mode
+    from app.utils.design_tokens import Animations
 
+    monkeypatch.setattr(Animations, "motion_enabled", staticmethod(lambda: True))
     monkeypatch.setattr(app_state, "_state_file", lambda: tmp_path / "reply-state.json")
     monkeypatch.setattr(app_state, "_cache", {})
     prior_mode = theme_mode.current_mode()
@@ -109,19 +113,45 @@ def test_reply_panels_and_session_composer(ui_app, qtbot, monkeypatch, ui_captur
     todo._more.click()
     group.tabs["artifacts"].click()
     qtbot.waitUntil(lambda: output.isVisible() and output._list_wrap.isVisible() and not todo.isVisible())
-    assert output._header._options_btn.isVisible()
+    assert output._header._options_btn.isHidden()  # 仅一项时无需额外的排序行
     ui_capture(group, "actual-artifacts")
     group.tabs["file-changes"].click()
-    qtbot.waitUntil(lambda: files.isVisible() and not todo.isVisible())
+    qtbot.waitUntil(lambda: files.isVisible() and not group._heights)
     assert group.summary.isVisible() and "+1129" in group.summary.text()
     ui_capture(group, "actual-files")
     ui_capture(card, "actual-inline-files")
+
+    # 同一帧内四个页面一次提交，高度增长时回复底边和页脚不能跳。
+    def geometry():
+        return group.height(), card.mapTo(tm, QPoint(0, card.height())).y(), card.height() - card.sizeHint().height()
+
+    start_height, bottom_y, _ = geometry()
+    frames = []
+
+    def record_frame():
+        frames.append(geometry())
+
+    group.heightChanged.connect(record_frame)
     group.flatten.click()
-    qtbot.waitUntil(lambda: files.isVisible() and todo.isVisible() and panel.isVisible() and output.isVisible())
+    qtbot.waitUntil(lambda: not group._heights)
+    assert files.isVisible() and todo.isVisible() and panel.isVisible() and output.isVisible()
+    assert any(start_height < h < group.height() for h, _, _ in frames)
+    labels = [
+        todo._running_wrap.findChild(QLabel, "taskContent"),
+        todo._list_wrap.findChild(QLabel, "taskContent"),
+        output.findChild(QLabel, "artifactName"),
+        files.files.itemAtPosition(0, 0).widget()._name,
+        panel._rows["id"].agent_label,
+    ]
+    starts = [label.mapTo(group, QPoint()).x() for label in labels]
+    assert max(starts) - min(starts) <= 1, starts
+    assert len({label.font().pixelSize() for label in labels}) == 1
     ui_capture(group, "actual-flat")
     assert output.y() + group.pages["artifacts"].y() < group.pages["file-changes"].y()
     group.flatten.click()
     qtbot.waitUntil(lambda: files.isVisible() and not todo.isVisible() and not panel.isVisible())
+    group.heightChanged.disconnect(record_frame)
+    assert all(abs(bottom - bottom_y) <= 1 and abs(error) <= 1 for _, bottom, error in frames), frames
     group.fold.click()
     qtbot.waitUntil(lambda: not files.isVisible())
     assert not group.summary.isVisible()
@@ -131,7 +161,7 @@ def test_reply_panels_and_session_composer(ui_app, qtbot, monkeypatch, ui_captur
     panel.add_task("other", "review", "检查声音资源")
     assert group.active is None
     group.tabs["subagent_run"].click()
-    qtbot.waitUntil(panel.isVisible)
+    qtbot.waitUntil(lambda: panel.isVisible() and not group._heights)
     session = import_module("plugins.system-subagent.ui.session_card")
     facade = SimpleNamespace(
         thread_store=SimpleNamespace(find_turn=lambda *args: {"thread_id": "t"}), latest_task=lambda: {}
@@ -183,6 +213,10 @@ def test_reply_panels_and_session_composer(ui_app, qtbot, monkeypatch, ui_captur
         qtbot.waitUntil(lambda: group.isVisible() and not panel.isVisible())
         assert not group.summary.isVisible() and group.tabs["subagent_run"].marker.isVisible()
         ui_capture(tm, "actual-inline-light")
+        panel._rows["id"].set_description(desc)
+        group.flatten.click()
+        qtbot.waitUntil(lambda: group.flat and not group._heights)
+        ui_capture(group, "actual-flat-light")
     finally:
         tm.workbench_panel.close_card_tab("test-detail")
         tm.set_workbench_visible(False, animate=False)

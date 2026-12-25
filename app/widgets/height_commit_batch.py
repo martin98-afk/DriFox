@@ -190,7 +190,13 @@ class HeightCommitBatch:
                     layout = self._container.layout()
                     if layout is not None:
                         layout.activate()
+                        alignment = layout.alignment()
                         QApplication.sendEvent(self._sa, QEvent(QEvent.LayoutRequest))
+                        # 面板收回一屏时 rangeChanged 会把顶对齐切回底对齐。
+                        # 同帧按新对齐重排，避免页脚先随滚动条归零、下一帧才归位。
+                        if panel is not None and layout.alignment() != alignment:
+                            layout.invalidate()
+                            layout.activate()
                     if follow:
                         sb.setValue(sb.maximum())
                     elif anchor is not None:

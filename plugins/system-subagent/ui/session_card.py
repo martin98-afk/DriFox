@@ -265,7 +265,6 @@ class SubAgentSessionCard(BaseSettingsCard):
         # 操作区与消息滚动区平级，行数、滚动、切换动作均不会挪动底边。
         self._thread_controls = QFrame(self)
         self._thread_controls.setObjectName("threadComposer")
-        self._thread_controls.setMinimumHeight(104)
         self._thread_controls.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         composer = QVBoxLayout(self._thread_controls)
         composer.setContentsMargins(10, 7, 10, 9)
@@ -597,6 +596,7 @@ class SubAgentSessionCard(BaseSettingsCard):
         except RuntimeError as exc:
             logger.warning(f"[system-subagent] 读取子线程失败: {exc}")
             self._thread_id = ""
+        self._align_composer()
         self._thread_controls.setVisible(bool(self._thread_id))
         self._action.setCurrentIndex(0)
         self._message.clear()
@@ -893,7 +893,16 @@ class SubAgentSessionCard(BaseSettingsCard):
         if self._status_lbl.styleSheet() != style:
             self._status_lbl.setStyleSheet(style)
 
+    def _align_composer(self):
+        # 主输入卡上下各 8px 内边距，底部工具栏 44px。只跟随单行高度，避免草稿撑高右侧。
+        from app.plugins.capabilities.resolve import active_main_widget
+
+        editor = getattr(active_main_widget(), "input_area", None)
+        measure = getattr(editor, "single_line_height", None)
+        self._thread_controls.setMinimumHeight((measure() if callable(measure) else 44) + 16 + 44)
+
     def _style_session(self):
+        self._align_composer()
         self.title_label.setStyleSheet(f"color: {Colors.TEXT_PRIMARY}; font-weight: 600;")
         secondary = f"color: {Colors.REALTIME_TEXT_SECONDARY}; font-size: {scale_font_size(11)}px;"
         self._summary_bar.setStyleSheet(f"""

@@ -26,11 +26,11 @@ from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QProgressBar, QPushButton, QVBoxLayout, QWidget
 
 from app.plugins.sdk import (
-    BorderRadius,
     Colors,
     DisclosureMotion,
     ElidedLabel,
     InlinePanelHeader,
+    InlinePanelStyle as Style,
     LoopTimer,
     RotatingIcon,
     StatusDot,
@@ -63,7 +63,7 @@ class InlineTodoPanel(QWidget):
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(4)
+        layout.setSpacing(1)
 
         # ── 头部：图标 + 标题 + 统计 + 折叠按钮 ──
         self._header = InlinePanelHeader("任务列表", "todo", self)
@@ -97,7 +97,7 @@ class InlineTodoPanel(QWidget):
         self._list_wrap = QWidget(self)
         self._list_wrap.setStyleSheet("background: transparent;")
         self._list_layout = QVBoxLayout(self._list_wrap)
-        self._list_layout.setContentsMargins(0, 0, 2, 0)
+        self._list_layout.setContentsMargins(0, 0, 0, 0)
         self._list_layout.setSpacing(1)  # 行式条目：紧凑行距
         # 不加尾部 stretch：它会让贴底聊天布局把剩余视口高度分给任务列表。
         self._list_wrap.setVisible(False)  # 默认折叠
@@ -136,10 +136,10 @@ class InlineTodoPanel(QWidget):
             return
         rows = [lay.itemAt(i).widget() for lay in (self._running_layout, self._list_layout) for i in range(lay.count())]
         for i, row in enumerate(rows):
-            row.setMinimumHeight(32)
             row.setVisible(i < 3 or self._more.isChecked())
         self._more.setVisible(len(rows) > 3)
         if len(rows) > 3:
+            Style.style_more(self._more, self._more.isChecked())
             self._more.setText("收起任务" if self._more.isChecked() else f"展开其余 {len(rows) - 3} 项任务")
         self._list_wrap.setVisible(
             bool(self._list_layout.count()) and (self._more.isChecked() or self._running_layout.count() < 3)
@@ -281,8 +281,7 @@ class InlineTodoPanel(QWidget):
         frame.setObjectName("taskItem")
         frame.setProperty("pinned", pinned)
         layout = QHBoxLayout(frame)
-        layout.setContentsMargins(10, 3, 8, 3)
-        layout.setSpacing(8)
+        Style.layout_row(layout)
 
         if status == "in_progress":
             # 进行中：子智能体运行中同款旋转 SVG 图标（QPainter 原地旋转，无抖动）
@@ -314,8 +313,7 @@ class InlineTodoPanel(QWidget):
             dot = StatusDot(10, color=self._pri_dot_color(priority), hollow=True, parent=frame)
             dot.setObjectName("taskDot")
             dot.setToolTip(f"优先级：{self._PRI_LABELS.get(priority, '中')}")
-            layout.setContentsMargins(13, 3, 8, 3)
-            layout.setSpacing(11)
+            Style.layout_row(layout, 10)
             layout.addWidget(dot)
             layout.setAlignment(dot, Qt.AlignVCenter)
 
@@ -357,11 +355,7 @@ class InlineTodoPanel(QWidget):
                 Colors.TEXT_MUTED if self._tabbed else self._pri_dot_color(frame.property("priority") or "medium")
             )
 
-        frame.setStyleSheet(
-            "QFrame#taskItem { background: transparent; border: none;"
-            f" border-radius: {BorderRadius.SM}; }}"
-            f"QFrame#taskItem:hover {{ background: {Colors.HOVER_BG}; }}"
-        )
+        frame.setStyleSheet(Style.row_css("taskItem"))
 
         mark_label = frame.findChild(QLabel, "taskMark")
         if mark_label is not None:
@@ -372,20 +366,14 @@ class InlineTodoPanel(QWidget):
 
         content_label = frame.findChild(QLabel, "taskContent")
         if content_label is not None:
-            color = Colors.TEXT_PRIMARY if status == "in_progress" else Colors.TEXT_SECONDARY
             content_label.setStyleSheet(
-                f"color: {color}; background: transparent; font-weight: normal;"
-                f" {get_font_family_css()} {font_size_css(11)};"
+                Style.text_css() + (f"color: {Colors.TEXT_MUTED};" if status == "completed" else "")
             )
 
     def refresh_style(self) -> None:
         """主题刷新（宿主在主题切换时调用）"""
         self._header.refresh_style()
-        self._more.setStyleSheet(f"""
-            QPushButton {{ padding: 5px 12px; border: none; border-radius: 6px; background: transparent;
-                           color: {Colors.TEXT_SECONDARY}; {font_size_css(11)}; }}
-            QPushButton:hover, QPushButton:focus {{ background: {Colors.HOVER_BG}; }}
-        """)
+        Style.style_more(self._more, self._more.isChecked())
         self._running_wrap.setStyleSheet("QFrame#taskRunningWrap { background: transparent; border: none; }")
         self._progress.setStyleSheet(
             "QProgressBar#taskProgressBar {"

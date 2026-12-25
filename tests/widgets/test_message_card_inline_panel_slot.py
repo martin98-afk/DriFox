@@ -353,3 +353,68 @@ def test_reply_panel_choice_survives_reload_and_late_artifacts(registry, qtbot, 
     assert group.active == "artifacts"
     group.tabs["artifacts"].click()
     assert fresh_card()._reply_panels.active is None
+
+
+def test_reply_motion_resumes_from_current_frame(card, registry, qtbot, monkeypatch, tmp_path):
+    from PyQt5.QtWidgets import QWIDGETSIZE_MAX
+
+    from app.utils import app_state
+    from app.utils.design_tokens import Animations
+
+    monkeypatch.setattr(Animations, "motion_enabled", staticmethod(lambda: True))
+    monkeypatch.setattr(app_state, "_cache", {})
+    monkeypatch.setattr(app_state, "_state_file", lambda: tmp_path / "view.json")
+
+    class Report(_DemoPanel):
+        def inline_tab(self):
+            return dict(title="报告", count="1", icon="Search", summary="报告")
+
+    for key in ("alpha", "beta"):
+        registry.register_card_inline_panel("demo", key, Report, title="报告")
+        card.ensure_inline_panel(key)
+    card.resize(600, 540)
+    card.show()
+    group = card._reply_panels
+    qtbot.waitUntil(group.isVisible)
+    motion = group._motion
+    a, b = group.pages.values()
+
+    def advance(fraction):
+        motion.setCurrentTime(round(motion.duration() * fraction))
+        group.layout().activate()
+
+    group.tabs["alpha"].click()
+    advance(0.25)
+    assert 0 < a.height() < a.sizeHint().height()
+    midway = a.height(), group.fold._progress
+    assert 0 < midway[1] < 1
+    group.fold.click()
+    assert (a.height(), group.fold._progress) == midway
+    advance(0.25)
+    assert 0 < a.height() < midway[0]
+    group.fold.click()
+    advance(1)
+    qtbot.waitUntil(lambda: a.height() == a.sizeHint().height(), timeout=500)
+    assert a.isVisible() and a.maximumHeight() == QWIDGETSIZE_MAX and group.fold._progress == 1
+
+    group.tabs["beta"].click()
+    advance(0.25)
+    assert a.isVisible() and b.isVisible() and 0 < a.height() < a.sizeHint().height()
+    assert abs(a.height() + b.height() - a.sizeHint().height()) <= 1
+    assert group.panel("alpha").height() == group.panel("beta").height() == 40
+    assert group.panel("alpha").y() < 0
+    elapsed = motion.currentTime()
+    card.get_inline_panel("beta").set_demo_height(110)
+    assert motion.currentTime() == elapsed
+    advance(1)
+    assert a.isHidden() and b.isVisible() and b.maximumHeight() == QWIDGETSIZE_MAX
+
+    group.flatten.click()
+    advance(0.25)
+    assert 0 < a.height() < a.sizeHint().height()
+    card.remove_inline_panel("alpha")
+    advance(1)
+    assert not group.flat and group.active == "beta" and b.isVisible()
+    monkeypatch.setattr(Animations, "motion_enabled", staticmethod(lambda: False))
+    group.fold.click()
+    assert b.isHidden() and not group._heights and group.fold._progress == 0

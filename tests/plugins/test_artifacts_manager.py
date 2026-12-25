@@ -1076,3 +1076,27 @@ def test_card_gallery_height_handoff(qapp, monkeypatch):
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def test_joined_artifacts_restyle_existing_rows_and_adapt_to_width(panel, qapp):
+    """先到的成果加入共用面板后切换为轻量行，窄栏保留完整操作。"""
+    panel.resize(620, 340)
+    items = [{"path": "/tmp/game.html", "description": "检查资源路径" * 24}]
+    panel.update_artifacts(items)
+    panel.set_tabbed(True)
+    panel.show()
+    qapp.processEvents()
+    assert panel._header._options_btn.isHidden()
+    row = panel._list_layout.itemAt(0).widget()
+    assert row.findChild(_panel_mod.QLabel, "artifactFileIcon") is not None
+    assert [b.text() for b in row.findChildren(_panel_mod.QPushButton)] == ["打开", "文件夹"]
+    panel.resize(300, 340)
+    qapp.processEvents()
+    row = panel._list_layout.itemAt(0).widget()
+    buttons = row.findChildren(_panel_mod.QPushButton)
+    assert len(buttons) == 2 and all(not b.text() and not b.icon().isNull() for b in buttons)
+    assert all(b.geometry().right() < row.width() for b in buttons)
+    desc = row.findChild(_panel_mod._ClampedTextLabel, "artifactDescription")
+    assert len(desc._display_lines) == 2 and desc.geometry().bottom() < row.height()
+    panel.update_artifacts(items + [{"path": "/tmp/report.md"}])
+    assert panel._header._options_btn.isVisible()

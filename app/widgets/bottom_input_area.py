@@ -2096,6 +2096,10 @@ class SendableTextEdit(TextEdit):
             self._input_line_key = key
         return self._input_line_px
 
+    def single_line_height(self) -> int:
+        """单行输入区的自然高度，供并排的输入区对齐，不受当前草稿行数影响。"""
+        return max(44, self._input_line_height() + 2 * int(self.document().documentMargin()) + 14)
+
     def _adjust_height_to_content(self, *, initial=False):
         """根据内容自动调整高度
 
@@ -2149,8 +2153,7 @@ class SendableTextEdit(TextEdit):
         else:
             # 空文档按主字体排版，中文回退字体可能更高。用中英文混排行高
             # 作为下限，避免提示文字被裁切，或输入第一个汉字时才增高。
-            one_line = self._input_line_height() + 2 * int(doc.documentMargin())
-            content_height = max(int(doc.size().height()), one_line) + 14
+            content_height = max(int(doc.size().height()) + 14, self.single_line_height())
         new_height = max(44, min(300, content_height))
 
         if self.height() != new_height:
