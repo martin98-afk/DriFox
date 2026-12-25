@@ -174,7 +174,7 @@ def test_welcome_temporary_scope_round_trip(ui_app, qtbot, ui_capture):
         window.input_area.setPlainText("临时态来回切换保留草稿")
         menu = open_menu()
         actions = menu.findChildren(QPushButton)
-        assert [button.text() for button in actions] == ["临时会话", "新建项目", "管理项目"]
+        assert [button.text() for button in actions] == ["临时会话", "新建项目"]
         assert all(
             button.y() == menu.temporary_action.y() and button.width() >= button.sizeHint().width()
             for button in actions
@@ -237,18 +237,6 @@ def test_welcome_panel_triggers_toggle(ui_app, qtbot):
         # 页面可见时再点分支标签：沿用原事件过滤器关闭页面
         QTest.mouseClick(branch, Qt.LeftButton)
         qtbot.waitUntil(lambda: not page.isVisible())
-
-        # 历史列表已打开时，第一次点管理应展开项目；再次点击才关闭整张卡。
-        window._open_project_selector_panel()
-        service = window._history_service()
-        service.collapse_project_selector()
-        for expected in (True, False, True):
-            QTest.mouseClick(window._project_tray.handle, Qt.LeftButton)
-            menu = _visible_menu(window._project_tray)
-            action = next(button for button in menu.findChildren(QPushButton) if button.text() == "管理项目")
-            QTest.mouseClick(action, Qt.LeftButton)
-            qtbot.waitUntil(lambda: service.page.isVisible() == expected)
-            assert service.page._project_panel_open == expected
     finally:
         for name in reversed(loaded_here):
             registry.unload_plugin(name)

@@ -3763,7 +3763,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         )
         self._project_tray.projectSelected.connect(self._select_welcome_project)
         self._project_tray.temporarySelected.connect(self._select_welcome_temporary)
-        self._project_tray.manageRequested.connect(self._toggle_project_selector_panel)
         self._project_tray.createRequested.connect(self._on_project_open_folder_btn)
         self._composer_tray = ComposerTray(
             self._bottom_input_layout,

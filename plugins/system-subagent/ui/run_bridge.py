@@ -46,7 +46,7 @@ def _alive(widget: Any) -> bool:
     if widget is None:
         return False
     try:
-        import sip
+        from PyQt5 import sip
 
         return not sip.isdeleted(widget)
     except Exception:
@@ -540,6 +540,8 @@ class SubAgentRunBridge(QObject):
             return None
         row_key = str(rec.get("row_key") or self._row_key(task_id))
         try:
+            # 迁卡只传递同一运行任务的交互状态，历史消息各自独立。
+            rec["view_state"] = panel.restore_task_view(row_key, rec.get("view_state"))
             started_at = rec.get("started_at")
             elapsed_seconds = max(0, int(time.time() - started_at)) if started_at else 0
             if panel.has_task(row_key):

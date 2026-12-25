@@ -282,7 +282,6 @@ class _ProjectMenu(TrayMenu):
         for text, signal in (
             ("临时会话", tray.temporarySelected),
             ("新建项目", tray.createRequested),
-            ("管理项目", tray.manageRequested),
         ):
             action = QPushButton(text, panel)
             action.clicked.connect(self.close)
@@ -522,7 +521,6 @@ class ComposerTray(QFrame):
 class ProjectTray(QFrame):
     projectSelected = pyqtSignal(str)
     temporarySelected = pyqtSignal()
-    manageRequested = pyqtSignal()
     createRequested = pyqtSignal()
 
     def __init__(self, project, list_projects, parent, host=None):
