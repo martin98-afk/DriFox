@@ -492,7 +492,7 @@ def test_first_paint_welcome_recent_session(ui_app, qtbot):
     _run_case(ui_app, qtbot, rounds=6, long_text=False, name="welcome_recent", welcome=True)
 
 
-def test_detached_welcome_refreshes_recent_sessions_once_on_return(ui_app, qtbot, monkeypatch):
+def test_detached_welcome_returns_to_home_after_loading_history(ui_app, qtbot):
     mw = ui_app["chat_window"]
     _reset_to_empty_session(mw)
     welcome = mw._get_or_create_welcome_card()
@@ -500,21 +500,14 @@ def test_detached_welcome_refreshes_recent_sessions_once_on_return(ui_app, qtbot
     mw._load_session_from_record(mw.history_manager.get_session_by_session_id(sid))
     qtbot.waitUntil(lambda: mw._displayed_session_id == sid and welcome.isHidden())
 
-    title = "改名前"
-    calls = []
+    from app.widgets.message_card import _EmptyWelcomeViewer
 
-    def collect():
-        calls.append(title)
-        return [{"session_id": sid, "title": title}], []
-
-    monkeypatch.setattr(mw, "_collect_welcome_sessions", collect)
     mw._notify_history_data_changed(broadcast=False)
-    title = "改名后"
-    mw._notify_history_data_changed(broadcast=False)
-    assert calls == []
+    assert mw._get_or_create_welcome_card() is welcome
     _reset_to_empty_session(mw)
     shown = mw._get_or_create_welcome_card()
-    assert calls == ["改名后"] and shown._welcome_recent[0]["title"] == "改名后"
+    qtbot.waitUntil(lambda: isinstance(shown.viewer, _EmptyWelcomeViewer))
+    assert "detached-welcome" not in shown.viewer.text()
 
 
 def test_long_history_rail_latest_click_stays_on_question(ui_app, qtbot):

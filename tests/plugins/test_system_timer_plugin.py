@@ -40,10 +40,11 @@ class _FakeScheduler:
         self.cancelled = []
         self.tasks = []
 
-    def add_task(self, session_id, prompt, delay_seconds=None, interval_minutes=None, mode="queue"):
+    def add_task(self, session_id, prompt, delay_seconds=None, interval_minutes=None, mode="queue", window_id=""):
         task = {
             "id": "t0001",
             "session_id": session_id,
+            "window_id": window_id,
             "prompt": prompt,
             "type": "loop" if (interval_minutes or 0) > 0 else "once",
             "mode": mode,
@@ -86,10 +87,12 @@ class _FakeScheduler:
         repeat=False,
         cooldown_seconds=5,
         max_fires=100,
+        window_id="",
     ):
         task = {
             "id": "e0001",
             "session_id": session_id,
+            "window_id": window_id,
             "prompt": prompt,
             "type": "event",
             "trigger": "event",
@@ -138,7 +141,7 @@ def test_manifest_declares_session_send_and_components():
         (_ROOT / "plugins" / "system-timer" / ".drifox-plugin" / "plugin.json").read_text(encoding="utf-8")
     )
     assert manifest["api_version"] == 2
-    assert "session.send" in manifest["capabilities"]
+    assert {"session.send", "session.lifecycle", "team.read"} <= set(manifest["capabilities"])
     assert manifest["components"] == {"tools": True, "ui": True}
     assert manifest["type"] == "system"
 
@@ -316,7 +319,7 @@ def test_list_snapshot_no_internal_fields():
     sched.add_task("s1", "循环", interval_minutes=2)
     snaps = sched.list_tasks()
     assert len(snaps) == 2
-    allowed = {"id", "session_id", "prompt", "type", "mode", "next_fire_seconds", "trigger"}
+    allowed = {"id", "window_id", "session_id", "prompt", "type", "mode", "next_fire_seconds", "trigger"}
     for snap in snaps:
         assert set(snap.keys()) == allowed, f"快照字段泄漏：{set(snap.keys())}"
     loop = next(s for s in snaps if s["type"] == "loop")
@@ -459,3 +462,22 @@ def test_list_event_task_renders_event_fields(monkeypatch):
     assert res.success is True
     assert "事件 stream_finished" in res.content
     assert "成员 build" in res.content
+
+
+def test_session_plugins_only_import_public_sdk():
+    import ast
+
+    for name in ("system-timer", "system-handoff"):
+        root = _ROOT / "plugins" / name
+        for path in root.rglob("*.py"):
+            tree = ast.parse(path.read_text(encoding="utf-8-sig"))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    modules = [alias.name for alias in node.names]
+                elif isinstance(node, ast.ImportFrom) and not node.level:
+                    modules = [node.module or ""]
+                else:
+                    continue
+                for module in modules:
+                    if module.split(".")[0] == "app":
+                        assert module == "app.plugins.sdk", f"{path}:{node.lineno} 引用了内部模块 {module}"

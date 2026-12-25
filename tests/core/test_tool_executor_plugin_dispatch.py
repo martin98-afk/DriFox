@@ -146,6 +146,32 @@ class TestPluginDispatch:
         assert captured["project"] == "demo"
         assert captured.get("additional_workspaces", []) == ([] if temporary else ["/demo-extra"])
 
+    def test_background_session_does_not_inherit_foreground_team(self, monkeypatch):
+        from app.core.team.team_manager import TeamManager
+
+        manager = SimpleNamespace(is_team_member=lambda sid: sid == "foreground")
+        monkeypatch.setattr(TeamManager, "get_instance", lambda: manager)
+        ex = _new_executor(session_id="background")
+        ex._builtin_tools._team_window_id = "foreground"
+        ex._builtin_tools._team_agent_name = "leader"
+        ex._backend = SimpleNamespace(
+            _window_id="foreground",
+            hook_manager=None,
+            chat_engine=SimpleNamespace(_current_agent="leader"),
+            session_runner=lambda sid: SimpleNamespace(engine=SimpleNamespace(_current_agent="")),
+        )
+        captured = {}
+
+        def impl(tool_ctx, **kwargs):
+            captured.update(tool_ctx)
+            return "ok"
+
+        _register("check_identity", _schema("check_identity"), impl)
+        assert ex.execute("check_identity", {}).success
+        assert not captured["team_window_id"] and not captured["team_agent_name"]
+        assert not ex._check_team_member("background")
+        assert not ex._current_agent_name(session_id="background")
+
     def test_impl_receives_kwargs(self):
         """impl 收到 args 的 kwargs"""
         received = {}

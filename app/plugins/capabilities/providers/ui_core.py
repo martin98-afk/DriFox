@@ -3080,6 +3080,9 @@ def register(registry) -> None:
     reg.register("session.persist", _session_persist, surface="ui", owner="core:ui")
     reg.register("session.interrupt", _session_interrupt, surface="ui", owner="core:ui")
     reg.register("session.new", _session_new, surface="ui", owner="core:ui")
+    from app.plugins.capabilities.providers.session_lifecycle import session_lifecycle
+
+    reg.register("session.lifecycle", session_lifecycle, surface="ui", owner="core:ui")
     reg.register("session.send", _session_send, surface="ui", owner="core:ui")
     # 界面
     reg.register("input.read", _input_read, surface="ui", owner="core:ui")

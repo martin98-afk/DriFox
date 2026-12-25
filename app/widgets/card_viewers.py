@@ -1184,10 +1184,6 @@ class CodeWebViewer(ServoView):
         self._page.set_geometry_target(self)
         self._page.groupToggleRequested.connect(self.groupToggleRequested)
         self._page.contentReady.connect(self._on_js_ready)
-        if light:
-            from app.core.infra.ui_event_bus import EV_CARD_VISIBILITY_CHANGED, UIEventBus
-
-            UIEventBus.get_instance().subscribe(EV_CARD_VISIBILITY_CHANGED, self._on_welcome_panel_visibility)
         self._page.skeletonScriptFailed.connect(self._retry_skeleton_inline)
         self._page.toolBodyRequested.connect(self._serve_tool_body)
         self._page.saveFileRequested.connect(self.saveFileRequested)
@@ -2770,20 +2766,6 @@ class CodeWebViewer(ServoView):
         self._render_crash_count = 0
         self._webgl_ctx_lost_count = 0
 
-    def _on_welcome_panel_visibility(self, payload):
-        from app.widgets.cards.card_manager import GLOBAL_WINDOW_ID
-
-        if (payload.get("card_id"), payload.get("window_id")) == ("history-manager", GLOBAL_WINDOW_ID):
-            self._sync_welcome_history_panel()
-
-    def _sync_welcome_history_panel(self):
-        if not self._is_js_ready:
-            return
-        from app.widgets.cards.card_manager import GLOBAL_WINDOW_ID, CardManager
-
-        opened = CardManager.get_instance().is_card_visible("history-manager", GLOBAL_WINDOW_ID)
-        self.page().runJavaScript(f"document.body.classList.toggle('welcome-history-open', {str(opened).lower()});")
-
     def _on_js_ready(self):
         self._band_input = []
         self._band_release_guard()
@@ -2792,8 +2774,6 @@ class CodeWebViewer(ServoView):
         self._band_marker_seen = False
         self._paint_y = 0
         self._is_js_ready = True
-        if self._light_skeleton:
-            self._sync_welcome_history_panel()
         # 崩溃/上下文丢失自愈成功的唯一确认点（contentReady 已到）。
         self._mark_self_heal_success()
         # [render-watchdog] 骨架就绪后必有补渲，从这一刻起盯落地
@@ -3595,244 +3575,6 @@ class CodeWebViewer(ServoView):
                     color: var(--accent-text);
                 }}
 
-                /* 欢迎页：载入区域与引用按钮共用边框，各自处理点击。 */
-                #welcome-sessions-root {{
-                    max-width: 900px;
-                    margin: 0 auto;
-                }}
-                .welcome-sessions-intro, .welcome-sessions-head, .welcome-sessions-heading,
-                .welcome-sessions-tools, .welcome-seg {{
-                    display: flex;
-                    align-items: center;
-                }}
-                .welcome-sessions-intro {{
-                    justify-content: space-between;
-                    flex-wrap: wrap;
-                    gap: 12px;
-                    margin-bottom: 20px;
-                }}
-                .welcome-sessions-title {{
-                    font-size: {intro_font_size}px;
-                    font-weight: 500;
-                    line-height: 1.35;
-                    color: var(--text);
-                }}
-                .welcome-session-search {{
-                    width: 184px;
-                    max-width: 100%;
-                    box-sizing: border-box;
-                    padding: 6px 10px;
-                    border: 1px solid var(--border);
-                    border-radius: 6px;
-                    background: var(--panel-elevated);
-                    color: var(--text);
-                    font: inherit;
-                    font-size: {tag_font_size}px;
-                }}
-                .welcome-session-search::placeholder {{ color: var(--text-muted); }}
-                .welcome-sessions-head {{
-                    justify-content: space-between;
-                    gap: 8px 14px;
-                    flex-wrap: wrap;
-                    margin-bottom: 10px;
-                }}
-                .welcome-sessions-section-title {{
-                    font-size: {body_font_size}px;
-                    font-weight: 500;
-                    color: var(--text-secondary);
-                }}
-                .welcome-sessions-tools {{
-                    margin-left: auto;
-                    max-width: 100%;
-                    flex-wrap: wrap;
-                    justify-content: flex-end;
-                }}
-                .welcome-sort-input {{
-                    position: absolute;
-                    width: 1px;
-                    height: 1px;
-                    opacity: 0;
-                }}
-                .welcome-seg-item, .welcome-sessions-more.context-tag {{
-                    margin: 0;
-                    padding: 4px 0;
-                    border: 0;
-                    border-bottom: 1px solid transparent;
-                    border-radius: 0;
-                    background: transparent;
-                    color: var(--text-muted);
-                    font-size: {tag_font_size}px;
-                    font-weight: 400;
-                    white-space: nowrap;
-                    cursor: pointer;
-                }}
-                .welcome-seg {{ column-gap: 1em; }}
-                .welcome-sessions-heading .welcome-sessions-more {{
-                    display: inline-flex;
-                    align-items: center;
-                    margin-left: 0;
-                    padding: 4px 7px;
-                    border: 0;
-                    border-radius: 5px;
-                    font-family: inherit;
-                }}
-                /* 无分区标题时按钮就是行首元素，相邻选择器只在搜索态补间距。 */
-                .welcome-sessions-section-title + .welcome-sessions-more {{ margin-left: .8em; }}
-                .welcome-more-collapse {{ display: none; }}
-                .welcome-history-open .welcome-more-expand {{ display: none; }}
-                .welcome-history-open .welcome-more-collapse {{ display: inline; }}
-                .welcome-panel-icon {{ width: 1.1em; height: 1.1em; }}
-                .welcome-history-open .welcome-sessions-more.context-tag {{
-                    color: var(--accent-text);
-                    background: var(--panel-elevated);
-                    box-shadow: inset 0 0 0 1px var(--accent-border-weak);
-                }}
-                .welcome-seg-item:hover, .welcome-sessions-more.context-tag:hover {{ color: var(--text); }}
-                #welcome-sort-recent:checked ~ .welcome-sessions-head label[for="welcome-sort-recent"],
-                #welcome-sort-top:checked ~ .welcome-sessions-head label[for="welcome-sort-top"] {{
-                    color: var(--text);
-                    border-bottom-color: currentColor;
-                }}
-                #welcome-sort-recent:focus-visible ~ .welcome-sessions-head label[for="welcome-sort-recent"],
-                #welcome-sort-top:focus-visible ~ .welcome-sessions-head label[for="welcome-sort-top"],
-                #welcome-sessions-root .context-tag:focus-visible,
-                .welcome-session-search:not(.pointer-focus):focus-visible {{
-                    outline: 2px solid var(--accent);
-                    outline-offset: 1px;
-                }}
-                #welcome-sessions-root .welcome-session-card:focus.pointer-focus,
-                #welcome-sessions-root .welcome-hero:focus.pointer-focus {{
-                    outline: none;
-                }}
-                .welcome-session-list {{
-                    display: grid;
-                    grid-template-columns: repeat(2, minmax(0, 1fr));
-                    gap: 8px 10px;
-                }}
-                #welcome-sort-recent:checked ~ .welcome-session-list[data-sort="top"],
-                #welcome-sort-top:checked ~ .welcome-session-list[data-sort="recent"] {{ display: none; }}
-                .welcome-session-entry, .welcome-hero-entry {{
-                    display: flex;
-                    align-items: center;
-                    min-width: 0;
-                    padding-right: 8px;
-                }}
-                .welcome-session-entry {{
-                    border: 1px solid var(--border);
-                    border-radius: 8px;
-                    background: var(--panel-elevated);
-                }}
-                .welcome-session-entry:hover {{ border-color: var(--text-muted); }}
-                .welcome-session-card.context-tag, .welcome-hero.context-tag {{
-                    display: flex;
-                    align-items: center;
-                    align-self: stretch;
-                    flex: 1;
-                    min-width: 0;
-                    gap: 10px;
-                    margin: 0;
-                    padding: 11px 12px;
-                    border: 0;
-                    border-radius: 7px;
-                    background: transparent;
-                    color: var(--text);
-                    font-weight: 400;
-                }}
-                .welcome-session-icon {{
-                    display: grid;
-                    place-items: center;
-                    width: 29px;
-                    height: 29px;
-                    flex: none;
-                    border-radius: 7px;
-                    background: var(--panel-soft);
-                    color: var(--text-secondary);
-                }}
-                .welcome-session-glyph {{ width: 15px; height: 15px; }}
-                .welcome-session-body, .welcome-hero-info {{ flex: 1; min-width: 0; }}
-                .welcome-session-title, .welcome-hero-title, .welcome-session-meta {{
-                    display: block;
-                    overflow: hidden;
-                    white-space: nowrap;
-                    text-overflow: ellipsis;
-                }}
-                .welcome-session-title, .welcome-hero-title {{
-                    font-size: {body_font_size}px;
-                    line-height: 1.5;
-                    color: var(--text);
-                }}
-                .welcome-session-meta, .welcome-hero-meta, .welcome-hero-kicker {{
-                    font-size: {small_font_size}px;
-                    color: var(--text-muted);
-                    line-height: 1.5;
-                }}
-                .welcome-session-meta, .welcome-hero-meta {{ margin-top: 3px; }}
-                .welcome-session-quote.context-tag, .welcome-hero-quote.context-tag {{
-                    flex: none;
-                    margin: 0;
-                    padding: 5px 7px;
-                    border: 0;
-                    border-radius: 4px;
-                    background: transparent;
-                    color: var(--text-secondary);
-                    font: inherit;
-                    font-size: {tag_font_size}px;
-                    opacity: 0;
-                    transition: opacity 0.15s ease;
-                }}
-                .welcome-session-entry:hover .welcome-session-quote.context-tag,
-                .welcome-hero-entry:hover .welcome-hero-quote.context-tag,
-                .welcome-session-quote.context-tag:focus,
-                .welcome-hero-quote.context-tag:focus {{
-                    opacity: 1;
-                }}
-                .welcome-session-quote.context-tag:hover, .welcome-hero-quote.context-tag:hover {{
-                    background: var(--row-hover);
-                    color: var(--text);
-                }}
-                .welcome-hero-entry {{
-                    margin-top: 16px;
-                    border-left: 2px solid var(--accent-border-weak);
-                    background: var(--panel-soft);
-                }}
-                .welcome-hero-main, .welcome-hero-meta {{
-                    display: flex;
-                    align-items: center;
-                    min-width: 0;
-                }}
-                .welcome-hero-main {{ flex: 1; gap: 12px; }}
-                .welcome-hero-meta {{ gap: 5px; }}
-                .welcome-hero-meta-icon {{ display: inline-flex; }}
-                .welcome-hero-meta-glyph {{ width: 12px; height: 12px; }}
-                .welcome-hero-meta-lead {{
-                    max-width: 50%;
-                    white-space: nowrap;
-                    overflow: hidden;
-                    text-overflow: ellipsis;
-                }}
-                .welcome-hero-continue {{
-                    display: inline-block;
-                    padding: 5px 9px;
-                    border-radius: 5px;
-                    background: var(--accent);
-                    color: var(--accent-on);
-                    white-space: nowrap;
-                    font-size: {tag_font_size}px;
-                }}
-                .welcome-hero-continue-arrow {{ margin-left: 4px; }}
-                .welcome-session-empty {{
-                    grid-column: 1 / -1;
-                    padding: 14px 0;
-                    color: var(--text-muted);
-                    font-size: {tag_font_size}px;
-                }}
-                @media (max-width: 540px) {{
-                    .welcome-session-list {{ grid-template-columns: minmax(0, 1fr); }}
-                }}
-                @media (max-width: 360px) {{
-                    .welcome-session-search {{ width: 100%; }}
-                    .welcome-hero-main {{ flex-direction: column; align-items: stretch; gap: 6px; }}
-                }}
                 .welcome-empty {{
                     opacity: 0.55;
                     font-size: {tag_font_size}px;
@@ -8177,62 +7919,6 @@ class CodeWebViewer(ServoView):
                 }}
                 // SVG 图形节点也要能挂 .context-tag：<g class="context-tag"
                 // data-type="ask" data-content="..."> 与 <span> 走同一条点击链。
-                // 搜索框可以通过鼠标或键盘聚焦。文本输入框会匹配 :focus-visible，
-                // 用 .pointer-focus 区分鼠标来源。若不处理，鼠标点击
-                // 后会话卡/按钮会残留一圈焦点描边。键盘 Tab 聚焦路径不受影响。
-                document.addEventListener('mousedown', e => {{
-                    if (e.target.closest?.('.welcome-sessions-more')) e.preventDefault();
-                }}, true);
-                // 搜索框 / 会话卡 / 排序标签：pointerdown 打 .pointer-focus 标记，
-                // CSS 用 :not(.pointer-focus) 排除鼠标来源焦点。blur 清除后键盘
-                // Tab 仍出焦点环。输入框不能 preventDefault（会失去输入能力）。
-                document.addEventListener('pointerdown', e => {{
-                    const t = e.target;
-                    if (!t.closest) return;
-                    const s = t.closest('.welcome-session-search');
-                    if (s) s.classList.add('pointer-focus');
-                    const card = t.closest('.welcome-session-card, .welcome-hero');
-                    if (card) card.classList.add('pointer-focus');
-                }}, true);
-                document.addEventListener('blur', e => {{
-                    if (e.target.classList) e.target.classList.remove('pointer-focus');
-                }}, true);
-                document.addEventListener('keydown', e => {{
-                    if (e.isComposing) return;
-                    if (e.target.matches?.('.welcome-session-search')) {{
-                        const input = e.target;
-                        if (e.key === 'Escape' && input.value) {{
-                            e.preventDefault();
-                            input.value = '';
-                            input.dispatchEvent(new Event('input', {{bubbles:true}}));
-                        }}
-                        // 等待与当前输入对应的结果，避免在防抖期间打开上一次的首条。
-                        if (e.key === 'Enter' && input.value.trim() && input.value.trim() === input.defaultValue) {{
-                            e.preventDefault();
-                            const root = input.closest('#welcome-sessions-root');
-                            const sort = root.querySelector('#welcome-sort-top:checked') ? 'top' : 'recent';
-                            root.querySelector('[data-sort="' + sort + '"] .welcome-session-card')?.click();
-                        }}
-                        return;
-                    }}
-                    if (e.key !== 'Enter' && e.key !== ' ') return;
-                    const tag = e.target.closest?.('.context-tag');
-                    if (!tag || !tag.matches('.welcome-session-card, .welcome-hero')) return;
-                    e.preventDefault();
-                    tag.click();
-                }});
-                document.addEventListener('input', e => {{
-                    if (!e.target.matches('.welcome-session-search')) return;
-                    clearTimeout(window._welcomeSearchTimer);
-                    const query = e.target.value;
-                    // 欢迎内容垂直居中，搜索结果变少时保持输入框的原位置。
-                    const root = e.target.closest('#welcome-sessions-root');
-                    if (!query.trim()) root.style.minHeight = '';
-                    else if (!root.style.minHeight) root.style.minHeight = root.offsetHeight + 'px';
-                    window._welcomeSearchTimer = setTimeout(() => {{
-                        console.log('pywebview_action:context|||' + encodeURIComponent(query) + '|||welcome_search');
-                    }}, 240);
-                }});
                 document.addEventListener('click', e => {{
                     // 保留 summary 内链接和按钮的原生行为。带 name 的互斥组由浏览器处理。
                     const detailSummary = e.target.closest?.('summary');

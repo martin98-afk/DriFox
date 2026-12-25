@@ -272,9 +272,9 @@ def test_global_replace_cards_sync(qtbot, monkeypatch):
     assert tm._replace_active.get(GLOBAL_WINDOW_ID) == CHAT_TAB_ID
     assert tm.titleBar._active_id == CHAT_TAB_ID
 
-    # 子智能体会话显示 → 进 open（标题取内置映射）
+    # 子代理会话显示 → 进 open（标题取内置映射）
     tm._on_card_visibility_changed({"card_id": "sub_agent_session", "visible": True})
-    assert tm._replace_open.get(GLOBAL_WINDOW_ID, {}).get("sub_agent_session") == "子智能体会话"
+    assert tm._replace_open.get(GLOBAL_WINDOW_ID, {}).get("sub_agent_session") == "子代理会话"
 
 
 def test_chat_tab_keeps_open(qtbot, monkeypatch):
@@ -718,7 +718,7 @@ class TestTitlebarTabSlot:
             toggle = bar._sidebar_btn
             import sys
             if sys.platform == "darwin":
-                # mac：折叠钮固定在标题栏最左，侧栏顶部不再占一行
+                # mac：折叠钮固定在标题栏品牌右侧，侧栏顶部不再占一行
                 assert bar.isAncestorOf(toggle)
                 assert panel.layout().itemAt(0).widget() is row
             else:
@@ -734,7 +734,7 @@ class TestTitlebarTabSlot:
             if sys.platform == "darwin":
                 # mac：折叠钮在标题栏内、系统交通灯右侧
                 assert pos.y() < row.mapTo(tm, QPoint()).y()
-                assert pos.x() == bar.MAC_TRAFFIC_LIGHT_PAD
+                assert pos.x() == panel.width() - bar.layout().contentsMargins().right() - toggle.width()
             else:
                 # win/linux 展开态：品牌行独占首行，开关落在品牌行行尾
                 assert pos.y() + toggle.height() <= row.mapTo(tm, QPoint()).y() + 1
@@ -749,7 +749,7 @@ class TestTitlebarTabSlot:
             qtbot.waitUntil(lambda: panel.width() >= panel._auto_expand_width and not panel._animating)
             assert toggle.mapTo(tm, QPoint()) == pos
             assert tm.layout().contentsMargins().top() == 0
-            assert bar.geometry().right() == tm.width() - 1
+            assert bar.geometry().right() == (panel.width() if sys.platform == "darwin" else tm.width()) - 1
             row.setFixedWidth(185)
             qtbot.waitUntil(lambda: bar._tabs["tab_0"].isVisible() and bar._tabs["tab_6"].isHidden())
             assert bar._tabs[CHAT_TAB_ID]._label.isVisible()
@@ -760,9 +760,12 @@ class TestTitlebarTabSlot:
                 menu = QApplication.activePopupWidget()
                 assert isinstance(menu, QMenu)
                 try:
-                    assert menu.defaultAction().data() == CHAT_TAB_ID
-                    action = next(a for a in menu.actions() if a.data() == "tab_6")
-                    qtbot.mouseClick(menu, Qt.LeftButton, pos=menu.actionGeometry(action).center())
+                    from PyQt5.QtWidgets import QToolButton
+
+                    cells = {w.property("tabId"): w for w in menu.findChildren(QToolButton, "pageGridCell")}
+                    assert cells[CHAT_TAB_ID].property("current")
+                    assert cells[CHAT_TAB_ID].text() == "编码"
+                    qtbot.mouseClick(cells["tab_6"], Qt.LeftButton)
                 finally:
                     menu.close()
 
@@ -779,7 +782,7 @@ class TestTitlebarTabSlot:
             assert bar._tabs["tab_6"]._label.isHidden()
             visible = [btn for btn in bar._tabs.values() if btn.isVisible()]
             assert [btn.tab_id for btn in visible] == [CHAT_TAB_ID, "tab_0", "tab_6"]
-            assert visible[0]._fallback_icon == "message-square"
+            assert visible[0]._fallback_icon == "code"
             assert bar._page_menu_btn.isVisible()
             assert all(btn._icon_label.isVisible() and btn._label.isHidden() for btn in visible)
             if sys.platform != "darwin":
@@ -815,7 +818,7 @@ def test_overlay_limit_width_config_only(qtbot):
 
     # 无可见卡 → 不限宽
     assert tm._overlay_should_limit_width() is False
-    # 内容型可见（diff / 子智能体会话）→ 不限宽铺满
+    # 内容型可见（diff / 子代理会话）→ 不限宽铺满
     diff_card.setVisible(True)
     assert tm._overlay_should_limit_width() is False
     diff_card.hide()

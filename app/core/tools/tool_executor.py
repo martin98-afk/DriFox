@@ -285,11 +285,11 @@ class ToolExecutor:
         """获取文件操作记录器"""
         return self._file_recorder
 
-    def _check_team_member(self) -> bool:
-        """检查当前窗口是否是团队成员（委托给共用函数）"""
+    def _check_team_member(self, session_id: str = "") -> bool:
+        """有执行会话时只查询该会话的团队身份。"""
         from app.core.team.team_manager import check_team_member
 
-        return check_team_member(self._backend)
+        return check_team_member(session_id or self._backend)
 
     def _record_file_operation_before(self, tool_name: str, args: dict, session_id: str = None, call_id: str = None):
         """
@@ -963,8 +963,11 @@ class ToolExecutor:
                 # 默认角色：主智能体。调用方可通过 hook_context 覆盖
                 "current_role": _hook_ctx.get("current_role", "primary"),
                 "is_subagent_call": _hook_ctx.get("is_subagent_call", False),
-                # 团队上下文：当前窗口是否是团队成员
-                "is_team_member": _hook_ctx.get("is_team_member", self._check_team_member()),
+                "is_team_member": (
+                    _hook_ctx["is_team_member"]
+                    if "is_team_member" in _hook_ctx
+                    else self._check_team_member(local_session_id)
+                ),
             }
             file_path = args.get("path") or args.get("file")
             if file_path:
@@ -1172,8 +1175,10 @@ class ToolExecutor:
                 runner = runner_getter(session_id) if callable(runner_getter) else None
                 engine = getattr(runner, "engine", None)
                 name = str(getattr(engine, "_current_agent", "") or "")
-                if name:
+                if engine is not None:
                     return name
+                if callable(runner_getter):
+                    return ""
             return str(getattr(self._backend.chat_engine, "_current_agent", "") or "")
         except Exception:
             return ""
@@ -1274,7 +1279,7 @@ class ToolExecutor:
             sub_agent = _AuditedService(plugin_name, "subagent", sub_agent)
 
         # 团队身份（会话化）：成员身份 = session_id。优先按执行会话查 TeamManager；
-        # 未命中时回退旧窗口级 builtin_tools 上下文（兼容老路径/无会话调用）。
+        # 只有无会话调用才允许使用旧窗口级 builtin_tools 上下文。
         team_member_id = ""
         team_agent_name = ""
         try:
@@ -1287,7 +1292,7 @@ class ToolExecutor:
                 team_agent_name = tm.get_member_agent_name(sid_key) or ""
         except Exception:
             pass
-        if not team_member_id and bt is not None:
+        if not session_id and bt is not None:
             member_id = getattr(bt, "_team_window_id", "") or ""
             if member_id:
                 try:

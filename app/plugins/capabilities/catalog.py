@@ -124,6 +124,7 @@ CATALOG: Dict[str, CapabilitySpec] = {
             _UI,
         ),
         _spec("session.interrupt", _M, "停止当前流式输出（入队，本轮结束后执行）", _BOTH),
+        _spec("session.lifecycle", _M, "按会话查询所属窗口与忙闲状态，订阅前后台会话事件和移除通知", _UI),
         _spec("session.handoff", _M, "将当前工具会话的文档和继续指令一次性交给新会话", _TOOL),
         _spec("session.new", _M, "新建会话（入队，停流后执行）", _BOTH),
         _spec("session.send", _M, "发消息驱动一轮对话（入队；ephemeral 不写会话不渲染；可按 window_id 定向）", _BOTH),

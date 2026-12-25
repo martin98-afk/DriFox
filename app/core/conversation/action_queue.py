@@ -116,15 +116,18 @@ class WindowActionQueue:
                 return False
             queue = self._queues[wid]
             if action in _DEDUP and any(
-                self._owner(old) == sid and old["action"] in _DEDUP
+                self._owner(old) == sid
+                and old["action"] in _DEDUP
                 and (old["action"] == action or "handoff" in (old["action"], action))
                 for old in queue
             ):
                 return False
             if action in _DISCARD_SEND:
                 self._queues[wid] = queue = deque(
-                    old for old in queue
-                    if old["action"] != "send" or self._owner(old) != sid
+                    old
+                    for old in queue
+                    if old["action"] != "send"
+                    or self._owner(old) != sid
                     or (sid and not old["payload"].get("ephemeral"))
                 )
             queue.append(item)
@@ -139,9 +142,15 @@ class WindowActionQueue:
         return True
 
     def peek(self, window_id: str) -> List[dict]:
-        """查看待执行动作（只读副本）"""
+        """只读插件也能查看队列，交接文档只允许执行处理器读取。"""
+        result = []
         with self._lock:
-            return [{"action": x["action"], "payload": dict(x["payload"])} for x in self._queues.get(window_id, ())]
+            for item in self._queues.get(window_id, ()):
+                payload = dict(item["payload"])
+                if item["action"] == "handoff":
+                    payload = {"expected_session_id": self._owner(item)}
+                result.append({"action": item["action"], "payload": payload})
+        return result
 
     def clear(self, window_id: str) -> None:
         with self._lock:
@@ -161,6 +170,27 @@ class WindowActionQueue:
                 owners.add("")
             self._discard(window_id, owners)
 
+    def settle_handoff(self, window_id: str, sid: str, request_id: str, *, completed: bool) -> None:
+        """只放行对应轮次成功结束的交接，失败或停止时销毁该动作的正文。"""
+        if not sid or not request_id:
+            return
+        with self._lock:
+            queue = self._queues.get(window_id)
+            if not queue:
+                return
+            for item in queue:
+                if item["action"] != "handoff" or self._owner(item) != sid:
+                    continue
+                if item["payload"].get("source_request_id") != request_id:
+                    continue
+                if completed:
+                    item["payload"].pop("source_request_id")
+                else:
+                    queue.remove(item)
+                    if not queue:
+                        self._queues.pop(window_id, None)
+                return
+
     def rebase_expected_session(self, window_id: str, old_session_id: str, new_session_id: str) -> int:
         """旧式 new + send 仅改写同批次中的第一条继续指令。"""
         if not (window_id and old_session_id and new_session_id) or old_session_id == new_session_id:
@@ -172,7 +202,9 @@ class WindowActionQueue:
                     return 1
         return 0
 
-    def drain(self, window_id: str, handlers: Dict[str, Callable[[dict], None]], *, blocked: set[str] | None = None) -> int:
+    def drain(
+        self, window_id: str, handlers: Dict[str, Callable[[dict], None]], *, blocked: set[str] | None = None
+    ) -> int:
         """按序执行就绪动作。一个会话失败只撤销本会话的后续动作。"""
         wid = str(window_id or "").strip()
         blocked = blocked or set()
@@ -184,7 +216,10 @@ class WindowActionQueue:
                 queue = self._queues.get(wid)
                 if not queue:
                     return done
-                item = next((x for x in queue if self._owner(x) not in blocked), None)
+                item = next(
+                    (x for x in queue if self._owner(x) not in blocked and not x["payload"].get("source_request_id")),
+                    None,
+                )
                 if item is None:
                     return done
                 queue.remove(item)

@@ -8,6 +8,7 @@
   - 重对象（worker / 引擎实例 / 消息体）的创建与释放由 Service 通过
     release 钩子处理，本模块只做状态记账。
 """
+
 from __future__ import annotations
 
 from dataclasses import dataclass

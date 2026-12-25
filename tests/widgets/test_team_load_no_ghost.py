@@ -8,8 +8,7 @@
   避免被无关的语法错误阻塞，同时仍然能在 CI 修复 Py2 语法后持续生效。
 
 核心断言：
-1. `_create_fresh_window` 与 `_duplicate_window` 不再实例化 `ToolPopupDialog`，
-   而是统一路由到 `TabManagerWindow.add_window`（多窗口模式已下线）。
+1. 团队成员使用后台会话，新建和分支走唯一对话视图。
 2. 个人信息卡片与 LLM 设置卡片中用于切换至多窗口模式的开关回调已被移除，
    从源头消除状态不一致。
 """
@@ -50,20 +49,12 @@ def _method_body(src: str, method_name: str) -> str:
     return "\n".join(body)
 
 
-def test_create_fresh_window_routes_to_tab_manager():
-    """_create_fresh_window 必须加入 TabManagerWindow，禁止降级为独立弹窗。"""
+def test_team_members_use_detached_sessions():
     src = (REPO_ROOT / "app" / "main_widget.py").read_text(encoding="utf-8")
-    body = _method_body(src, "_create_fresh_window")
-    # ASCII 圆括号的 ToolPopupDialog( 仅出现在真正的实例化处（注释用全角括号，不会误判）
-    assert "ToolPopupDialog(" not in body, (
-        "幽灵窗口源未消除：_create_fresh_window 仍会创建独立 ToolPopupDialog"
-    )
-    assert "TabManagerWindow" in body, (
-        "_create_fresh_window 应路由到 TabManagerWindow"
-    )
-    assert "add_window" in body, (
-        "_create_fresh_window 应调用 TabManagerWindow.add_window"
-    )
+    body = _method_body(src, "_create_team_member_session")
+    assert "create_detached_session(" in body
+    assert "OpenAIChatToolWindow(" not in body and "ToolPopupDialog(" not in body
+    assert "def _create_fresh_window(" not in src
 
 
 def test_duplicate_window_routes_to_tab_manager():
@@ -74,7 +65,7 @@ def test_duplicate_window_routes_to_tab_manager():
         "幽灵窗口源未消除：_duplicate_window 仍会创建独立 ToolPopupDialog"
     )
     assert "TabManagerWindow" in body
-    assert "add_window" in body
+    assert "spawn_tab" in body
 
 
 def test_personal_account_row_tab_toggle_removed():

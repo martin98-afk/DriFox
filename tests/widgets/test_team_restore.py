@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import QEvent, Qt
 from PyQt5.QtWidgets import QApplication, QLabel
 
 
@@ -248,14 +248,14 @@ class TestHistoryCardTeamGroups:
 
         # 更新为 build + plan + review 三个成员
         card.update_group(_team_entry("run-9", ["build", "plan", "review"]))
-        QApplication.processEvents()  # 处理旧成员行 deleteLater
+        QApplication.sendPostedEvents(None, QEvent.DeferredDelete)
         texts_3 = [lbl.text() for lbl in card.findChildren(QLabel)]
         assert any("3人" in t for t in texts_3), "元信息应刷新为 3 位成员"
         assert "build" in texts_3 and "plan" in texts_3 and "review" in texts_3, "展开区应刷新为 3 个成员行"
 
         # 成员减少也应生效（清理后只剩 build）
         card.update_group(_team_entry("run-9", ["build"]))
-        QApplication.processEvents()  # 处理旧成员行 deleteLater
+        QApplication.sendPostedEvents(None, QEvent.DeferredDelete)
         texts_4 = [lbl.text() for lbl in card.findChildren(QLabel)]
         assert any("1人" in t for t in texts_4)
         assert "build" in texts_4 and "plan" not in texts_4 and "review" not in texts_4, "成员行应随成员减少刷新"
@@ -409,60 +409,43 @@ class TestTeamRestoreLogic:
         assert created[0]["project"] == "proj-x", "project 应透传旧会话记录"
 
     def test_save_current_session_passes_team_kwargs(self):
-        """F1 回归：_save_current_session_to_history 高频保存路径透传团队元数据。
-
-        团队窗口（_team_run_id 非空）每轮保存都写入 team_run_id/agent_name；
-        非团队窗口不传（update 保留现值 / save 落空值）。
-        """
+        """逐轮保存使用会话自身的团队元数据，普通会话不写入团队字段。"""
         _ensure_qapp()
+        from types import SimpleNamespace
         from unittest.mock import MagicMock
 
+        from app.core.team.team_manager import set_session_team_meta
         from app.main_widget import OpenAIChatToolWindow
 
         win = MagicMock()
-        win._team_run_id = "run-rid"
-        win._team_name = "dev-team"
-        win._team_agent_name = "build"
-        win._session_dirty = True
-        win._current_session_id = "sid-1"
+        win._team_run_id = "stale-run"
         win._current_project = "默认项目"
-        win.history_manager = MagicMock()
-        win.history_manager.find_index_by_session_id.return_value = 0
-        session = MagicMock()
-        session.messages = [{"role": "user", "content": "hi"}]
-        session.system_prompt = ""
-        session.topic_summary = "标题"
-        session.compaction_state = {}
-        session.compaction_cache = {}
-        win.session_manager.get_current_session.return_value = session
         win._get_current_worktree_path.return_value = ""
-        win._update_node_preview = MagicMock()
-
-        OpenAIChatToolWindow._save_current_session_to_history(win)
-
-        # update_session 必须收到团队三参数
-        _args, kwargs = win.history_manager.update_session.call_args
-        assert kwargs.get("team_run_id") == "run-rid"
-        assert kwargs.get("team_name") == "dev-team"
-        assert kwargs.get("agent_name") == "build"
-
-        # 非团队窗口：不传团队参数（update 保留现值）
-        win2 = MagicMock()
-        win2._team_run_id = ""
-        win2._session_dirty = True
-        win2._current_session_id = "sid-2"
-        win2._current_project = "默认项目"
-        win2.history_manager = MagicMock()
-        win2.history_manager.find_index_by_session_id.return_value = 0
-        win2.session_manager.get_current_session.return_value = session
-        win2._get_current_worktree_path.return_value = ""
-        win2._update_node_preview = MagicMock()
-
-        OpenAIChatToolWindow._save_current_session_to_history(win2)
-        _args2, kwargs2 = win2.history_manager.update_session.call_args
-        assert "team_run_id" not in kwargs2, "非团队窗口不应传 team_run_id"
-        assert "team_name" not in kwargs2
-        assert "agent_name" not in kwargs2
+        win._get_team_members_snapshot_json.return_value = "[]"
+        for name in ("_write_session_history", "_team_kwargs_for_session", "_session_has_history_to_save"):
+            setattr(win, name, getattr(OpenAIChatToolWindow, name).__get__(win))
+        win._api_usage_kwargs = OpenAIChatToolWindow._api_usage_kwargs
+        win._persistable_session_metadata = OpenAIChatToolWindow._persistable_session_metadata
+        for sid in ("team", "plain"):
+            session = SimpleNamespace(
+                session_id=sid, is_temp=False, metadata={}, messages=[{"role": "user", "content": "hi"}]
+            )
+            if sid == "team":
+                set_session_team_meta(session, run_id="run-rid", name="dev-team", agent="build")
+            win._current_session_id = sid
+            win._session_dirty = True
+            win.session_manager.get_current_session.return_value = session
+            OpenAIChatToolWindow._save_current_session_to_history(win)
+            args, kwargs = win.history_manager.update_session_by_id.call_args
+            assert args[0] == sid
+            assert not win._session_dirty
+            if sid == "team":
+                assert kwargs["team_run_id"] == "run-rid"
+                assert kwargs["team_name"] == "dev-team"
+                assert kwargs["agent_name"] == "build"
+                assert kwargs["team_members"] == "[]"
+            else:
+                assert not {"team_run_id", "team_name", "agent_name", "team_members"}.intersection(kwargs)
 
     def test_create_branched_session_passes_project(self):
         """F2/L4 回归：_create_branched_session 支持 project 透传并同步窗口/backend。
@@ -516,15 +499,8 @@ class TestTeamRestoreLogic:
             "空 project 应回落 _current_project"
         )
 
-    def test_create_branched_session_marks_dirty_for_team_window(self):
-        """Bug2：恢复窗口（团队窗口 _team_run_id 非空）注入历史消息后必须置脏。
-
-        根因：恢复窗口经 _create_branched_session 注入历史消息但 _session_dirty
-        仍为 False → 关闭时 _auto_save_current_session 的 `if not self._session_dirty:
-        return` 跳过保存 → 未触发成员窗口不落库，历史聚合 _merge_team_lightweight
-        漏掉该成员。修复 = 团队窗口注入后置脏。非团队窗口（复制窗口）不置脏，
-        保持"无变更不保存"原语义。
-        """
+    def test_create_branch_commits_messages_without_inheriting_team(self):
+        """有消息的分支立即提交变更，来源会话的团队身份不随分支复制。"""
         _ensure_qapp()
         from unittest.mock import MagicMock
 
@@ -557,17 +533,17 @@ class TestTeamRestoreLogic:
             win.backend.create_session.return_value.messages = []
             win.backend.create_session.return_value.session_id = "new-sid"
             win.backend.create_session.return_value.metadata = {}
+            win._commit_message_change = OpenAIChatToolWindow._commit_message_change.__get__(win)
+            win.history_manager.writes_message_log = True
             return win
 
-        # 团队恢复窗口：注入历史消息 → 置脏（关闭时落库，聚合不再漏成员）
-        team_win = _make_win("run-x")
-        OpenAIChatToolWindow._create_branched_session(team_win, [{"role": "user", "content": "hi"}], "分支")
-        assert team_win._session_dirty is True, f"团队恢复窗口必须置脏，实际 {team_win._session_dirty!r}"
-
-        # 非团队复制窗口：保持不置脏（无变更不保存原语义）
-        plain_win = _make_win("")
-        OpenAIChatToolWindow._create_branched_session(plain_win, [{"role": "user", "content": "hi"}], "分支")
-        assert plain_win._session_dirty is False, "非团队窗口不应置脏"
+        for run_id in ("run-x", ""):
+            win = _make_win(run_id)
+            OpenAIChatToolWindow._create_branched_session(win, [{"role": "user", "content": "hi"}], "分支")
+            win._restore_normal_session_context.assert_called_once_with()
+            assert "team" not in win.backend.create_session.return_value.metadata
+            assert win._session_dirty is True
+            win._save_current_session_to_history.assert_called_once_with()
 
     def test_restore_duplicate_role_members_with_snapshot(self):
         """同角色多成员（快照含多个同 agent 成员）恢复时各建独立成员会话。"""
@@ -859,7 +835,7 @@ class TestTeamRestoreLogic:
 
         win.history_manager.get_team_sessions_by_run_id.assert_not_called(), "空 run_id 不应查询会话"
         win._get_team_manager.assert_not_called(), "空 run_id 不应触发 TeamManager"
-        win._create_fresh_window.assert_not_called(), "空 run_id 不应创建窗口"
+        win._create_team_member_session.assert_not_called(), "空 run_id 不应创建成员会话"
 
 
 class TestTeamRestoreIndependence:
@@ -901,7 +877,6 @@ class TestTeamRestoreIndependence:
         tm.get_team_run_id.return_value = "existing-run"
         tm.start_team_run.return_value = "unused"
         win._get_team_manager.return_value = tm
-        win._create_fresh_window = MagicMock(return_value=MagicMock(_window_id="w1"))
         win._card_manager = MagicMock()
         # 旧 disband 方法已删除——若有人引用它会抛 AttributeError
         win._disband_current_team_for_restore = MagicMock()
@@ -1171,7 +1146,8 @@ class TestTeamMergedCard:
         win._load_session_from_record.assert_called_once()
         _args, _kwargs = win._load_session_from_record.call_args
         assert _args[0]["session_id"] == "s1", "应加载成员会话记录"
-        win._card_manager.hide_card.assert_called_once_with("history", "w1")
+        # 加载成员会话时保留历史面板，方便连续切换。
+        win._card_manager.hide_card.assert_not_called()
 
     def test_member_without_session_triggers_restore(self):
         """快照成员（无 session_id）点击 → 触发整队恢复并指定进入该成员。"""
@@ -1289,8 +1265,9 @@ class TestCommandShortcutDestroyedGuard:
         w.destroyed.connect(lambda *a: None if _is_sip_deleted(w) else OpenAIChatToolWindow._clear_command_shortcuts(w))
         w.close()
         w.deleteLater()
-        _ensure_qapp().processEvents()
-        # 不抛异常即通过
+        # processEvents 不保证派发 DeferredDelete，避免槽跨用例延迟执行。
+        QApplication.sendPostedEvents(w, QEvent.DeferredDelete)
+        assert _is_sip_deleted(w)
 
     def test_disconnect_command_shortcut_cleanup(self):
         """F2：_disconnect_command_shortcut_cleanup 断开 destroyed 连接并立即清理。"""

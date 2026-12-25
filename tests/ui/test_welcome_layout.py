@@ -329,3 +329,40 @@ def test_project_drafts_survive_switch_and_blocked_send(ui_app, qtbot, monkeypat
         warning.close()
     finally:
         window._on_project_selected(origin)
+
+
+@pytest.mark.ui
+def test_guide_precedes_home_and_plugin_round_trip(ui_app, qtbot, monkeypatch, ui_capture):
+    from app.widgets.message_card import _EmptyWelcomeViewer
+
+    window = ui_app["chat_window"]
+    qtbot.waitUntil(lambda: not window._initialization_in_progress, timeout=30000)
+    registry = UIPluginRegistry.get_instance()
+    owner = "test-welcome-home"
+    registry.register_welcome_tab(owner, "home-test", "助手示例", lambda ctx: "<p>助手示例</p>")
+    monkeypatch.setattr(window, "_first_run_enabled", True)
+    draft = window.input_area.toPlainText()
+    try:
+        window._create_new_session()
+        window._show_initial_welcome()
+        assert window._first_run_guide.isVisible()
+        assert not window.chat_scroll_area.isVisible()
+        window._first_run_guide.finished.emit()
+        qtbot.waitUntil(lambda: not window._first_run_guide.isVisible())
+        card = window._get_or_create_welcome_card()
+        qtbot.waitUntil(lambda: isinstance(card.viewer, _EmptyWelcomeViewer) and card.viewer.isVisible())
+        assert card._welcome_tab_host.isVisible()
+        ui_capture(ui_app["tm"], "home")
+        window.input_area.setPlainText("已有草稿")
+        button = card.viewer._flow.itemAt(0).widget()
+        qtbot.mouseClick(button, Qt.LeftButton)
+        text = window.input_area.toPlainText()
+        assert text.startswith("已有草稿\n请帮我梳理")
+        card.set_welcome_mode("home-test")
+        qtbot.waitUntil(lambda: getattr(card.viewer, "_is_js_ready", False))
+        card.set_welcome_mode("sessions")
+        qtbot.waitUntil(lambda: isinstance(card.viewer, _EmptyWelcomeViewer) and card.viewer.isVisible())
+        assert window.input_area.toPlainText() == text
+    finally:
+        registry.unload_plugin(owner)
+        window.input_area.setPlainText(draft)

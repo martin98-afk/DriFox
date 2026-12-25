@@ -3083,20 +3083,13 @@ class TabPanel(QWidget):
             self._system_plugin_buttons.append(row)
             if plugin_name in pinned:
                 seen_pinned_row = True
-        has_system = bool(system_infos)
-        self._system_plugin_section.setVisible(has_system)
-
         # ── 自定义插件区：只存条目数据，弹窗打开时再建控件 ──
         self._sidebar_items_snapshot = list(sidebar_items)
         self._custom_plugin_entries = [
             (kind, key, title, plugin_name, kind == "card") for kind, key, title, plugin_name, _priority in custom_infos
         ]
-        has_custom = bool(custom_infos)
-        self._custom_plugin_card.setVisible(has_custom)
         self._custom_plugin_badge.setText(str(len(custom_infos)))
-
-        # ── 分隔符可见性 ──
-        self._plugin_separator_2.setVisible(has_system or has_custom)
+        self._apply_plugin_bar_visibility()
 
         self._refresh_plugin_style()
 
@@ -4739,6 +4732,16 @@ class TabPanel(QWidget):
         page.setVisible(True)
         return page
 
+    def _apply_plugin_bar_visibility(self):
+        """独占列表只保留页签行。切回编码时按最新注册表恢复插件入口。"""
+        active = self._titlebar_list_infos.get(self._active_titlebar_list_id)
+        hidden = bool(active and (getattr(active, "metadata", None) or {}).get("hide_plugin_bar"))
+        system = not hidden and bool(self._system_plugin_buttons)
+        custom = not hidden and bool(self._custom_plugin_entries)
+        self._system_plugin_section.setVisible(system)
+        self._custom_plugin_card.setVisible(custom)
+        self._plugin_separator_2.setVisible(system or custom)
+
     def _apply_mode_visibility(self, rebuild: bool = True):
         """按「当前模式 + 折叠态」决定两个滚动区的可见性并重建对应布局
 
@@ -4749,6 +4752,7 @@ class TabPanel(QWidget):
             rebuild: 是否立即重建布局。构造期传 False —— 见 _setup_ui 末尾
                 的延后构建说明（宿主 TabManagerWindow 可能还没初始化完）。
         """
+        self._apply_plugin_bar_visibility()
         custom_list_active = self._active_titlebar_list_id is not None
         if custom_list_active:
             self._top_bar.setVisible(False)

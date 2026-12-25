@@ -362,6 +362,10 @@ def register(registry) -> None:
             if target_wid != wid or target_backend is None:
                 # 定时器只提供 window_id；判忙与 hook 注入都必须使用目标窗口 backend。
                 target_win = _resolve_window_by_id(target_wid)
+                if target_win is None and target_wid:
+                    from app.plugins.capabilities.providers.session_lifecycle import registered_windows
+
+                    target_win = registered_windows().get(target_wid)
                 if target_wid != wid and target_win is None:
                     return False
                 if target_wid != wid or target_backend is None:
@@ -437,10 +441,23 @@ def register(registry) -> None:
             sid = _active_tool_session_id(host)
             if not sid or sid != source_session_id or not content.strip() or not text.strip():
                 return False
-            wid = str(getattr(_backend(host), "_window_id", "") or "")
-            return get_action_queue().enqueue(
-                wid, "handoff", {"expected_session_id": sid, "title": title, "content": content, "text": text}
-            )
+            backend = _backend(host)
+            wid = str(getattr(backend, "_window_id", "") or "")
+            if backend is None:
+                return False
+            rid = backend.session_snapshot(sid).get("request_id")
+            if not rid:
+                return False
+            queue = get_action_queue()
+            accepted = queue.enqueue(wid, "handoff", {
+                "expected_session_id": sid, "source_request_id": rid,
+                "title": title, "content": content, "text": text,
+            })
+            if accepted and backend.session_snapshot(sid).get("request_id") != rid:
+                # 在校验与入队之间用户已停止本轮，不能留下悬空交接。
+                queue.settle_handoff(wid, sid, rid, completed=False)
+                return False
+            return accepted
 
         return submit
 
@@ -578,6 +595,14 @@ def register(registry) -> None:
         def _resolve_wid(window_id: str = "") -> str:
             return str(window_id or wid or "")
 
+        def _caller_session_id() -> str:
+            sid = _active_tool_session_id(host)
+            if sid:
+                return sid
+            session = getattr(backend, "get_current_session", lambda: None)()
+            sid = getattr(session, "session_id", None)
+            return sid if isinstance(sid, str) else ""
+
         def _builtin_tools():
             bt = getattr(host, "_builtin_tools", None)
             if bt is None:
@@ -626,9 +651,8 @@ def register(registry) -> None:
             }
             if leader_agent and keep_current_active and backend is not None:
                 # 在投递动作前锁定发起会话，防止后台开窗时用户已切换会话。
-                session = getattr(backend, "get_current_session", lambda: None)()
-                sid = getattr(session, "session_id", None)
-                if isinstance(sid, str) and sid:
+                sid = _caller_session_id()
+                if sid:
                     payload["origin_session"] = sid
             # 实时路径优先：主窗口注册了 team_spawn 实时处理器时，窗口在本轮
             # 对话进行中就开始创建（用户要求创建即生效，不等流结束）。
@@ -662,18 +686,16 @@ def register(registry) -> None:
             }
 
         def ensure_leader_watch(window_id: str = "", run_id: str = "", team_label: str = "", team_name: str = ""):
-            """入队 team_leader_watch：本轮结束后为 leader 窗口做 UI 分组 + 启动邮箱 watcher。
-
-            payload 携带 run_id/team_label/team_name——drain 侧据其设置窗口
-            三标记并调 refresh_capsule_for_window 把 leader 窗口移进团队框。
-            """
+            """按发起会话登记 leader 身份，窗口 ID 只用于投递。"""
             target = _resolve_wid(window_id)
-            if not target:
-                return {"ok": False, "error": "window_id 缺失"}
+            sid = _caller_session_id()
+            if not target or not sid or not run_id:
+                return {"ok": False, "error": "缺少窗口、发起会话或团队 ID"}
             ok = get_action_queue().enqueue(
                 target,
                 "team_leader_watch",
                 {
+                    "expected_session_id": sid,
                     "run_id": str(run_id or ""),
                     "team_label": str(team_label or ""),
                     "team_name": str(team_name or ""),
@@ -681,14 +703,13 @@ def register(registry) -> None:
             )
             if not ok:
                 return {"ok": False, "error": "入队被拒（窗口正忙），请重试"}
-            return {"ok": True, "note": "leader 窗口分组与邮箱监听将在本轮结束后完成"}
+            return {"ok": True, "note": "已登记 leader 会话与邮箱监听"}
 
         def sync_caller_context(agent_name: str = ""):
-            """回填调用窗口团队上下文（set_team_context），返回解析出的 window_id。
-
-            替代插件侧直碰 tool_ctx["builtin_tools"]（护栏禁止）；同时承担
-            create 场景的 window_id 解析降级链（bt._team_window_id → homepage._window_id）。
-            """
+            """执行中的工具按会话解析，只有旧版无会话调用使用窗口上下文。"""
+            sid = _active_tool_session_id(host)
+            if sid:
+                return {"ok": True, "window_id": sid, "session_id": sid}
             bt = _builtin_tools()
             if bt is None:
                 return {"ok": False, "error": "builtin_tools 不可用，窗口上下文未同步"}
@@ -712,7 +733,9 @@ def register(registry) -> None:
             return context
 
         def clear_caller_context():
-            """清空调用窗口团队上下文（leave 语义，对齐 backend 清空行为）。"""
+            """有会话时由定向 leave 动作清理，不重置共享工具宿主。"""
+            if _active_tool_session_id(host):
+                return {"ok": True}
             bt = _builtin_tools()
             if bt is None:
                 return {"ok": False, "error": "builtin_tools 不可用"}

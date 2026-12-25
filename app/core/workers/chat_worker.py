@@ -296,22 +296,10 @@ def _copy_messages_with_content(messages: List[Dict[str, Any]]) -> List[Dict[str
 
 
 def _check_team_member(backend, session_id: str = "") -> bool:
-    """检查当前会话/窗口是否是团队成员（优先按 session_id，回退旧窗口身份）"""
-    try:
-        sid = str(session_id or "")
-        if sid:
-            from app.core.team.team_manager import TeamManager
+    """有执行会话时只按该会话判断团队身份。"""
+    from app.core.team.team_manager import check_team_member
 
-            if TeamManager.get_instance().is_team_member(sid):
-                return True
-    except Exception:
-        pass
-    try:
-        from app.core.team.team_manager import check_team_member
-
-        return check_team_member(backend)
-    except Exception:
-        return False
+    return check_team_member(session_id or backend)
 
 
 def _check_team_leader(backend, session_id: str = "") -> bool:
@@ -325,8 +313,11 @@ def _check_team_leader(backend, session_id: str = "") -> bool:
 
         tm = TeamManager.get_instance()
         sid = str(session_id or "")
-        if sid and tm.is_team_member(sid):
-            return tm.get_leader_window_id() == sid
+        if sid:
+            if not tm.is_team_member(sid):
+                return False
+            run_id = tm.get_member_run_id(sid)
+            return tm.get_leader_window_id(run_id=run_id or None) == sid
         window_id = getattr(backend, "_window_id", None)
         if not window_id:
             return False
@@ -1993,6 +1984,10 @@ class OpenAIChatWorker(QThread):
                 if self._hook_message_for_other_session(item):
                     kept.append(item)  # 别的会话的插话：放回队列等它的 worker 消费
                 else:
+                    if not item.get("_delivery_session_id"):
+                        sid = str(getattr(self, "session_id", "") or "")
+                        if sid:
+                            item = {**item, "_delivery_session_id": sid}
                     recovered.append(item)
             elif item.get("_hook_event") == "TeamMail":
                 if self._hook_message_for_other_session(item):

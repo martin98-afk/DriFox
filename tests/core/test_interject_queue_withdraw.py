@@ -37,6 +37,7 @@ def _make_backend(hook_q):
         _hook_message_queue=hook_q,
         _interject_lock=threading.Lock(),
         _recovered_interjects=[],
+        forget_internal_delivery=lambda delivery_id: None,
     )
     for name in (
         "withdraw_interject",
@@ -147,6 +148,7 @@ def test_reclaim_pending_interjects_empty_queue_noop():
 
 def _make_worker_with_queue(q):
     worker = OpenAIChatWorker.__new__(OpenAIChatWorker)
+    worker.session_id = "test-session"
     worker.tool_executor = SimpleNamespace(_backend=_make_backend(q))
     worker._is_cancelled = True
     return worker

@@ -90,16 +90,9 @@ def test_session_lifecycle(flow, mode, monkeypatch):
             qt.wait(250)
             assert len(eng.sent) == 1, ([x[0] for x in eng.sent], svc.snapshot(a), eng.stop_calls)
         if mode == "archive":
-            if mw._archive_session_by_id(a):
-                qt.waitUntil(lambda: mw.history_manager.find_index_by_session_id(a) is None, timeout=5000)
-                if eng.is_streaming:
-                    eng.emit(
-                        "messages_updated",
-                        [{"role": "user", "content": "start"}, {"role": "assistant", "content": "late reply"}],
-                    )
-                    eng.emit("stream_finished", "late reply")
-                qt.wait(600)
-                assert mw.history_manager.find_index_by_session_id(a) is None, "归档记录回到主历史"
+            assert not mw._archive_session_by_id(a)
+            assert svc.snapshot(a)["running"]
+            assert mw.history_manager.find_index_by_session_id(a) is not None
         if mode == "stash":
             mw.input_area.clear()
             mw._on_send_clicked("B-test")
@@ -108,6 +101,9 @@ def test_session_lifecycle(flow, mode, monkeypatch):
             mw._on_stop_clicked()
             qt.wait(500)
             assert "A-only" not in mw.input_area.toPlainText(), mw.input_area.toPlainText()
+            mw._switch_to_session_by_id(a)
+            qt.waitUntil(lambda: mw.input_area.toPlainText().count("A-only") == 1, timeout=2500)
+            assert not be.take_recovered_interjects(a)
         if mode == "queued":
             mw._on_send_clicked("queued-B")
             qt.wait(200)
@@ -137,8 +133,13 @@ def test_session_lifecycle(flow, mode, monkeypatch):
             mw._switch_to_session_by_id(b)
             qt.wait(100)
             if mode == "temp_close":
-                if mw._close_temp_session(tsid):
-                    assert not svc.snapshot(tsid)["running"], svc.snapshot(tsid)
+                assert not mw._close_temp_session(tsid)
+                assert svc.snapshot(tsid)["running"]
+                engines[tsid].emit("stream_finished", "done")
+                qt.waitUntil(lambda: not be.session_removal_busy(tsid), timeout=2500)
+                assert mw._close_temp_session(tsid)
+                assert not be.owns_session(tsid) and not svc.runtime_alive(tsid)
+                assert mw._current_session_id == b
             else:
                 idx = tm._activity_strip.index_of(tsid)
                 assert idx >= 0
@@ -184,3 +185,86 @@ def test_session_lifecycle(flow, mode, monkeypatch):
         if eng.is_streaming:
             eng.emit("stream_finished", "ok")
         qt.wait(100)
+
+
+def test_handoff_tool_targets_only_created_session(flow, monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from app.core.conversation.action_queue import get_action_queue
+    from app.core.tools.execution_context import activate_tool_context, reset_tool_context
+    from app.plugins.capabilities.providers import tool_core
+    from tests.plugins.test_handoff_plugin_hooks import _load_hook
+    from tests.plugins.test_handoff_plugin_tool import _load_tool
+    from tests.ui.test_unified_session_flow import _seed_session
+
+    mw, be, engines, qt = [flow[k] for k in ("mw", "backend", "engines", "qtbot")]
+    a, b = "atomic-source", "other-session"
+    for sid in (a, b):
+        _seed_session(mw, sid, sid, [{"role": "user", "content": sid}])
+        flow["seeded"].add(sid)
+    mw._switch_to_session_by_id(a)
+    monkeypatch.setattr(mw, "_get_session_model_config", lambda sid: {"模型名称": "ui-test-model"})
+    assert be.send_message_to_engine("write handoff")
+    mw._switch_to_session_by_id(b)
+    hook = _load_hook("inject_handoff.py")
+    monkeypatch.setattr(hook, "_data_dir", lambda: tmp_path)
+    seen = []
+
+    def trigger(name, context, **kwargs):
+        if name != "SessionStart":
+            return []
+        output = hook.hook(name, context)
+        if output:
+            seen.append((context["session_id"], output))
+        return [SimpleNamespace(success=True, output=output, status_message="")]
+
+    monkeypatch.setattr(be, "_hook_manager", SimpleNamespace(trigger_event=trigger))
+    providers = {}
+    tool_core.register(SimpleNamespace(register=lambda name, fn, **kw: providers.update({name: fn})))
+    host = SimpleNamespace(_backend=be)
+    submit = providers["session.handoff"](host)
+    ctx = {
+        "session_id": a,
+        "tool_executor": host,
+        "workdir": str(tmp_path),
+        "capabilities": {"session.handoff": submit, "session.read": lambda: {"name": "title"}},
+    }
+    token = activate_tool_context(ctx)
+    try:
+        assert not submit(source_session_id=b, title="wrong", content="wrong", text="wrong")
+        result = _load_tool()._update_handoff_impl("only-in-new-session", switch=True, tool_ctx=ctx)
+        assert result.end_turn, result.content
+    finally:
+        reset_tool_context(token)
+    qt.wait(50)
+    assert not seen and mw._current_session_id == b
+    engines[a].emit("stream_finished", "complete")
+    qt.waitUntil(lambda: mw._current_session_id not in (a, b), timeout=3000)
+    target = mw._current_session_id
+    flow["history_sids"].add(target)
+    qt.waitUntil(lambda: bool(engines[target].sent))
+    assert len(seen) == 1 and seen[0][0] == target and "only-in-new-session" in seen[0][1]
+    assert len(engines[a].sent) == len(engines[target].sent) == 1
+    assert not get_action_queue().peek(mw._window_id)
+    engines[target].emit("stream_finished", "done")
+    qt.wait(100)
+
+
+def test_archive_releases_only_removed_session(flow):
+    from tests.ui.test_unified_session_flow import _seed_session
+
+    mw, be, svc, qt = [flow[k] for k in ("mw", "backend", "svc", "qtbot")]
+    a, b = "remove-idle-A", "keep-B"
+    for sid in (a, b):
+        _seed_session(mw, sid, sid, [{"role": "user", "content": sid}])
+        flow["seeded"].add(sid)
+        mw._switch_to_session_by_id(sid)
+    be.set_last_cache_stats({"cache": 1}, a)
+    mw._input_draft_texts[a] = "drop me"
+    mw._pending_message_queue = [{"id": "q", "session_id": a, "text": "never send"}]
+    assert mw._archive_session_by_id(a)
+    assert be.send_to_session(a, "too late") is None
+    qt.waitUntil(lambda: not mw.history_manager.is_archiving(a), timeout=5000)
+    assert not be.owns_session(a) and not svc.runtime_alive(a)
+    assert be.session_runner(a) is None and not be.get_last_cache_stats(a)
+    assert not mw._pending_entries_for(a) and a not in mw._input_draft_texts
+    assert be._ui_session_id == b and mw._current_session_id == b and be.owns_session(b)

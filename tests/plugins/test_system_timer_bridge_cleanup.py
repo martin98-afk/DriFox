@@ -90,8 +90,11 @@ def test_bridge_cleanup_disconnects_backend_signals(qapp, monkeypatch):
 
     # 1. 建桥：订阅生效，backend emit 穿透到 _on_event
     s._ensure_subscriptions()
-    assert "win_t" in s._bridges, "窗口在表时应建桥"
-    assert len(s._connections) == 5, "应订阅 backend 的 5 个对话流事件"
+    signals = (
+        backend.stream_finished, backend.stream_started, backend.messages_updated,
+        backend.error_occurred, backend.session_changed,
+    )
+    assert all(backend.receivers(sig) == 1 for sig in signals)
     backend.stream_finished.emit("r1")
     _drain(100)
     assert calls and calls[0] == "stream_finished", "订阅后 emit 应穿透到调度器"
@@ -101,8 +104,8 @@ def test_bridge_cleanup_disconnects_backend_signals(qapp, monkeypatch):
     s._ensure_subscriptions()
     _drain(100)
 
-    assert s._bridges == {}, "窗口消失后桥应被释放"
-    assert s._connections == [], "清桥必须同步清 _connections（悬挂连接根因）"
+    assert all(backend.receivers(sig) == 0 for sig in signals), "窗口移除应同步断开所有信号"
     backend.stream_finished.emit("r2")
     _drain(100)
     assert len(calls) == 1, "清桥后 emit 不得再穿透（悬挂连接未断开即回归）"
+    s.stop()

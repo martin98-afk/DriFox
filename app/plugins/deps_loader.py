@@ -578,9 +578,12 @@ def ensure_deps_on_path(plugin_dir: Path) -> List[str]:
         本次实际注入的路径列表（已在 sys.path 中的不重复注入）。
     """
     # 先占位宿主核心包：deps 进 sys.path 后，插件代码可能抢先 import 同名包
+    paths = deps_paths(plugin_dir)
+    if not paths:
+        return []
     _preload_host_core_before_injection()
     injected: List[str] = []
-    for p in reversed(deps_paths(plugin_dir)):
+    for p in reversed(paths):
         s = str(p)
         if s in sys.path:
             # 可能在更早的注入里排在前面：核心包副本目录要确保落到末尾

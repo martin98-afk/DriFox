@@ -1817,7 +1817,7 @@ class HistoryManager:
             return False
         with self._history_lock:
             removed_ids = {
-                s.get("session_id")
+                str(s["session_id"])
                 for s in self._history_sessions
                 if (s.get("project") or "默认项目") == project_name and s.get("session_id")
             }
@@ -2078,13 +2078,15 @@ class HistoryManager:
         finally:
             callback = self._archive_task_callbacks.pop(task_id, None)
             task_ids = self._archive_task_ids.pop(task_id, [])
-            with self._archive_task_lock:
-                self._archive_inflight_ids -= {sid for sid in task_ids if sid}
-            if callback is not None:
-                try:
+            try:
+                if callback is not None:
                     callback(ids)
-                except Exception:
-                    logger.exception("[HistoryManager] 归档完成回调异常")
+            except Exception:
+                logger.exception("[HistoryManager] 归档完成回调异常")
+            finally:
+                # 宿主完成解绑、销毁旧引擎之前，仍禁止旧会话发起新请求。
+                with self._archive_task_lock:
+                    self._archive_inflight_ids.difference_update(task_ids)
 
     def delete_history_by_id(self, session_id: str, *, missing_ok: bool = False) -> bool:
         """永久删除历史记录。等待已交给后台的旧快照，避免删除后被写回。"""

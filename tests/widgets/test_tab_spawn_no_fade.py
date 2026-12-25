@@ -63,7 +63,6 @@ class _AddWindowHarness:
         self._content_area = MagicMock()
         self._content_area.indexOf.return_value = -1
         self._tab_panel = MagicMock()
-        self._suppress_add_activate = 0
         self.tabCountChanged = MagicMock()
         self.seen: list = []
 

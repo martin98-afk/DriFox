@@ -1,27 +1,19 @@
-"""欢迎页会话搜索的相关性和排序。"""
+"""首页快捷操作只追加草稿，搜索归左侧会话树。"""
 
 from types import SimpleNamespace
-from unittest.mock import Mock
+
+from PyQt5.QtWidgets import QTextEdit
 
 
-def test_title_hits_survive_project_matches_in_both_orders():
+def test_home_action_preserves_selection_and_does_not_send(qtbot):
     from app.main_widget import OpenAIChatToolWindow
 
-    rows = [{"title": str(i), "message_count": 100, "project": "测试项目"} for i in range(12)]
-    rows.extend(
-        [
-            {"title": "预览", "preview": "项目", "message_count": 40},
-            {"title": "排查项目", "message_count": 12},
-            {"title": "项目里程碑", "message_count": 1},
-            {"title": "项目复盘", "message_count": 5},
-            {"title": "项目", "message_count": 2},
-            {"title": "项目", "team_run_id": "team", "message_count": 200},
-        ]
-    )
-    card = Mock()
-    window = SimpleNamespace(_window_id="w", _welcome_card_cache={"w": card}, _welcome_history_list=lambda: rows)
-    OpenAIChatToolWindow._search_welcome_sessions(window, " 项目 ")
-    recent, active = card.refresh_welcome_data.call_args.args
-    assert [row["title"] for row in recent[:5]] == ["项目", "项目里程碑", "项目复盘", "排查项目", "预览"]
-    assert [row["title"] for row in active[:5]] == ["项目", "项目复盘", "项目里程碑", "排查项目", "预览"]
-    assert len(recent) == len(active) == 7
+    editor = QTextEdit()
+    qtbot.addWidget(editor)
+    editor.setPlainText("原有草稿")
+    editor.selectAll()
+    window = SimpleNamespace(input_area=editor)
+    OpenAIChatToolWindow.handle_recommended_question(window, "请审查改动。", "draft")
+    assert editor.toPlainText() == "原有草稿\n请审查改动。"
+    editor.undo()
+    assert editor.toPlainText() == "原有草稿"

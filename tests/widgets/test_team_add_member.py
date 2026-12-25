@@ -872,60 +872,20 @@ def test_handle_team_new_task_advance_failure_warns(qapp):
 # ══════════════════════════════════════════════════════════
 
 
-def test_create_fresh_window_aborts_on_add_window_failure(qapp):
-    """E-T2：add_window 抛异常 → _create_fresh_window 回收已构造窗口并返回 None"""
-    import app.main_widget as mw
-
-    inst = _make_main_widget_instance()
-    # ⚠️ __new__ 绕过 __init__ → 未初始化实例访问属性会抛
-    # "super-class __init__() was never called"，需显式补 homepage
-    # 使执行流通过 _create_fresh_window 首行的 sip.isdeleted 检查
-    inst.homepage = MagicMock()
-    fake_win = MagicMock()
-    fake_win._window_id = "win-E2"
-    # 模拟 OpenAIChatToolWindow 构造成功（PyQt 类实例化不走纯 Python __new__，
-    # 需 patch 整个类并设 return_value 冒充构造返回值）
-    with patch.object(mw, "OpenAIChatToolWindow") as m_cls, patch.object(mw, "_abort_team_window") as m_abort:
-        m_cls.return_value = fake_win
-        # 模拟 add_window 抛异常（TabManagerWindow 为 _create_fresh_window 内延迟 import）
-        from app.widgets.tab_manager_window import TabManagerWindow
-
-        with patch.object(TabManagerWindow, "get_instance") as m_get_tm:
-            fake_tm_win = MagicMock()
-            fake_tm_win.add_window.side_effect = RuntimeError("add_window boom")
-            fake_tm_win.isVisible.return_value = True
-            m_get_tm.return_value = fake_tm_win
-            # homepage 需有效（sip.isdeleted 检查通过）
-            with patch.object(mw.sip, "isdeleted", return_value=False):
-                result = inst._create_fresh_window()
-    assert result is None, "注册失败应返回 None"
-    m_abort.assert_called_once_with(fake_win), "已构造窗口应调用 _abort_team_window 回收"
+def test_member_creation_failure_does_not_register_ghost(qapp):
+    inst, _, backend, team = _make_create_host()
+    backend.create_detached_session.return_value = None
+    assert inst._create_team_member_session("build", run_id="run-a") is None
+    team.join_team.assert_not_called()
+    inst.history_manager.save_session.assert_not_called()
 
 
-def test_abort_team_window_removes_from_tab_and_closes(qapp):
-    """E1/E2 公共兜底：_abort_team_window 优先 remove_window（Tab 完整清理），
-    未注册时兜底 close"""
-    import app.main_widget as mw
-
-    fake_win = MagicMock()
-    fake_win._window_id = "win-A1"
-    from app.widgets.tab_manager_window import TabManagerWindow
-
-    with patch.object(TabManagerWindow, "get_instance") as m_get_tm:
-        fake_tm_win = MagicMock()
-        m_get_tm.return_value = fake_tm_win
-        mw._abort_team_window(fake_win)
-    fake_tm_win.remove_window.assert_called_once_with(fake_win), "应走 Tab 管理器完整清理"
-    # 未注册（get_instance 返回 None）→ 兜底 close
-    fake_win2 = MagicMock()
-    with patch.object(TabManagerWindow, "get_instance", return_value=None):
-        mw._abort_team_window(fake_win2)
-    fake_win2.close.assert_called_once(), "未注册 Tab 时兜底 close"
-
-
-# ══════════════════════════════════════════════════════════
-# ⑨ 团队模型继承：构建继承构建者标签页模型 / 恢复还原成员最后使用的模型
-# ══════════════════════════════════════════════════════════
+def test_member_join_failure_releases_detached_session(qapp):
+    inst, session, backend, team = _make_create_host()
+    team.join_team.side_effect = RuntimeError("join failed")
+    assert inst._create_team_member_session("build", run_id="run-a") is None
+    backend.forget_session.assert_called_once_with(session.session_id)
+    inst.history_manager.save_session.assert_not_called()
 
 
 def _make_builder_with_model(inst):

@@ -183,12 +183,14 @@ cfg = caps.legacy("get_provider_config", "model.config")(
 | `session.history.write` | **high** | 改写持久化历史（置顶 / 移动项目 / 归档 / 恢复 / 删除 / 导入） |
 | `session.manage` | **high** | 切换 / 新建 / 关闭当前会话（加载历史会话、清空开新会话、关闭临时会话），其中 `select(session_id, message_id="")` 可在打开会话后按稳定消息 ID 定位 |
 | `session.interrupt` | medium | 停止当前流式输出（入队，本轮结束后执行） |
+| `session.lifecycle` | medium | UI 侧按会话查询所属窗口与忙闲状态，订阅前后台事件与永久移除通知 |
+| `session.handoff` | medium | 工具专用，按来源会话和当前请求登记一次交接 |
 | `session.new` | medium | 新建会话（入队，停流后执行） |
 | `session.send` | medium | 发消息驱动一轮对话，支持 queue 排队、skip 在目标会话忙或已有待处理请求时拒绝、hook 在目标会话流式中注入当前轮，ephemeral 不写会话且不渲染气泡，window_id 可定向到指定窗口 |
 
 > `session.list` 与 `session.history` 不是一回事：前者是**当前窗口内存里的活跃会话对象**（`host.session_manager.sessions`），后者是 `HistoryManager` 的**跨会话落库记录**（含归档、项目归属、团队 run_id）。取历史面板数据必须用 `session.history`。
 
-> `session.history.temp_sessions()` 返回当前窗口内存里的临时会话（不落盘、不属于任何项目），供历史列表「最近」分组显示；切走时宿主保留会话对象，点击仍走 `session.manage.select(session_id)` 切回；列表行「关闭」走 `session.manage.close_temp(session_id)`（当前会话流式中拒绝，否则丢弃并回到空白临时会话）。
+> `session.history.temp_sessions()` 返回当前窗口内存里的临时会话（不落盘、不属于任何项目），供历史列表「最近」分组显示；切走时宿主保留会话对象，点击仍走 `session.manage.select(session_id)` 切回；列表行「关闭」走 `session.manage.close_temp(session_id)`（前后台均须空闲才能关闭，只有关闭当前会话时才重置视图）。
 
 > `session.history.message_window(session_id, limit=..., before_index=...)` 返回带绝对索引和稳定 `message_id` 的有限窗口。传入 `message_around_id` 会按该 ID 居中读取；ID 内含位置与消息摘要，旧消息改写或删除后会返回 `found=false`，避免跳到相同内容的其他消息。
 
@@ -196,9 +198,13 @@ cfg = caps.legacy("get_provider_config", "model.config")(
 
 > `session.history.write` 的写动作**内部已含宿主联动通知**（历史页刷新 + 欢迎卡片失效 + 跨窗口广播）。插件调完不必再自己调窗口方法。
 
-> `session.interrupt` / `session.new` / `session.send` 从工具线程调用时先登记到按 `window_id` 隔离的动作队列，避免工具在自己的 worker 中同步停流。前台会话的动作等当前 worker 安全收尾后执行；定向到后台会话的发送由主线程转交给该会话 runner，不切换前台视图。缺少有效窗口 ID 时拒绝写入。
+> `window_id` 定位宿主，`expected_session_id` 指定动作所属会话。工具线程调用 `session.interrupt`、`session.new` 和 `session.send` 时先入队。去重、失败回滚和停止按会话隔离。旧式 `new` 仅改写同批已入队的第一条同源继续指令。
 >
-> 同一队列中 `session.new` 执行后，链上尚未执行且 `expected_session_id` 仍指向被替换源会话的动作（典型：交接三连 `interrupt → new → send` 的继续指令）自动重定基到新会话，按当前会话发送路径落到新会话。
+通过 SDK 的 caps_for("session.lifecycle", surface="ui")() 取得只读接口。api["status"](session_id, window_id) 返回所属窗口 ID 和忙闲状态，找不到目标时返回空字典。api["subscribe"](callback) 返回订阅句柄。首次和窗口变化时调用 handle["refresh"]()，停止时调用 handle["close"]()，卸载时宿主自动断开所有连接。回调参数依次是事件名、窗口 ID、会话 ID 和事件数据。收到 session_removed 时只清理对应会话。订阅不授予发送权限，发送仍需单独声明 session.send。
+
+> 交接工具调用 `session.handoff(source_session_id=..., title=..., content=..., text=...)`。来源必须与当前工具执行上下文一致。返回 True 表示已入队，当前请求成功结束后才创建目标并发送继续指令。停止或失败会丢弃动作。目标的 `SessionStart` 上下文携带 `handoff` 字典，包括 `source_session_id`、`target_session_id` 和 `content`。插件核对目标后注入正文，不再读取旧的共享 `pending.json`。
+>
+> 成功切换后插件收到一次 `session_bound`。归档、删除或丢弃临时会话后，`session_removed` 携带 `window_id` 和 `session_id`，插件可据此取消该会话的定时任务等资源。确认报错或切换前台不触发移除。
 >
 > `session.send` 的 `mode` 按目标会话执行。queue 默认进入该会话的请求队列。skip 在调用时目标会话正在运行或已有待处理请求时返回 False，并在动作执行前再次检查，避免并发入队后重复派发。hook 在目标会话流式中经 `_hook_message_queue` 静默注入当前轮，worker 后续消费且不建卡、不打断。目标会话空闲时 hook 降级为普通发送。忙状态读取目标 runner 和 ConversationService 的运行及排队快照。
 

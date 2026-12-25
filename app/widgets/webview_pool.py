@@ -231,6 +231,10 @@ class WebViewPool:
             viewer._pool_idle_since = time.time()
             # 复位为"干净实例"：清空文档与卡片相关状态，避免复用时残留旧内容
             viewer.reset_for_reuse()
+            # 入池后旧帧已无用途。立即释放共享映射，避免迟到的帧重新填满图像缓存。
+            # 复用时 CodeWebViewer.showEvent 会恢复视口并重新接收帧。
+            if kind == "chat" and hasattr(viewer, "setFramesPaused"):
+                viewer.setFramesPaused(True)
         except RuntimeError:
             self._note_failure()
             self._stats["rejected"] += 1

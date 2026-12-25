@@ -10,6 +10,7 @@
 
 本模块不依赖 Qt（纯逻辑可单测）；UI 桥接由宿主的回调/信号完成。
 """
+
 from __future__ import annotations
 
 import threading
@@ -154,6 +155,8 @@ class ConversationService:
             rt = self._runtimes.get(session_id)
             runner = rt.runner if rt is not None else None
             if rt is not None:
+                for subscription in tuple(rt.subscriptions):
+                    subscription.unsubscribe()
                 rt.run_active = False
                 rt.current_request_id = ""
                 rt.refresh_idle(self._clock())
@@ -216,6 +219,7 @@ class ConversationService:
         project: str = "",
         request_id: Optional[str] = None,
         allow_blank: bool = False,
+        require_runner: bool = False,
         **extra: Any,
     ) -> str:
         """提交一条用户消息；重复 request_id 幂等。返回 request_id。
@@ -232,9 +236,11 @@ class ConversationService:
         rid = request_id or uuid.uuid4().hex
         with self._lock:
             rt = self._ensure_runtime_locked(session_id, self._clock())
-            queue = self._queues.setdefault(session_id, deque())
             current = self._running.get(session_id)
-            if (current is not None and current.request_id == rid) or any(r.request_id == rid for r in queue):
+            if current is not None and current.request_id == rid:
+                return rid
+            queue = self._queues.setdefault(session_id, deque())
+            if any(r.request_id == rid for r in queue):
                 return rid
             queue.append(
                 PendingRequest(
@@ -245,7 +251,7 @@ class ConversationService:
                     project=project,
                     enqueued_at=self._clock(),
                     extra=extra,
-                    requires_runner=rt.runner is not None,
+                    requires_runner=require_runner or rt.runner is not None,
                 )
             )
             rt.queued = True
@@ -307,9 +313,7 @@ class ConversationService:
     def _notify_dropped(self, dropped: list[PendingRequest]) -> None:
         for req in dropped:
             try:
-                self.publish(
-                    req.session_id, ev.RUN_STOPPED, {"request_id": req.request_id, "dropped": True}
-                )
+                self.publish(req.session_id, ev.RUN_STOPPED, {"request_id": req.request_id, "dropped": True})
             except Exception:  # noqa: BLE001 - 单条终态发布失败不拦其余
                 logger.exception("[ConversationService] 丢弃排队请求终态发布失败")
 
@@ -616,9 +620,7 @@ class ConversationService:
                 rt = self._runtimes.get(session_id)
                 runner = rt.runner if rt is not None else None
                 # 锁外派发前复核：期间被 stop/forget 收掉的请求不得再打到（可能已清理的）runner
-                still_current = bool(
-                    rt is not None and rt.run_active and rt.current_request_id == req.request_id
-                )
+                still_current = bool(rt is not None and rt.run_active and rt.current_request_id == req.request_id)
             if not still_current:
                 continue
             start = getattr(runner, "start", None)
@@ -645,7 +647,8 @@ class ConversationService:
                 # 纯事件服务允许外部驱动。已经接受的引擎请求不能静默占用并行槽。
                 if req.requires_runner:
                     self.publish(
-                        session_id, ev.RUN_FINISHED,
+                        session_id,
+                        ev.RUN_FINISHED,
                         {"ok": False, "error": "会话引擎已释放", "request_id": req.request_id},
                     )
                 continue

@@ -497,10 +497,6 @@ class PluginManager:
             return
 
         self._app_data_dir = app_data_dir
-        # mcp SDK 首次导入串行化（见 services/mcp_sdk_bootstrap）：扫描结束后再放行
-        if mcp_sdk_available():
-            _start_mcp_warmup()
-
         # 0. 一次性迁移：system 单体插件拆分为 system-* 系列后的旧状态键改写
         self._migrate_split_system_states()
 
@@ -513,7 +509,7 @@ class PluginManager:
             # 安全模式同样要过前置门禁：约定上 system-* 之间不互相声明依赖，
             # 但一旦约定被打破，缺前置的插件不该在安全模式下静默加载。
             self._apply_plugin_deps_gate(self._plugins)
-            _mark_mcp_deps_ready()
+            self._prepare_mcp_imports()
             logger.info(f"[PluginManager] Safe mode loaded {len(self._plugins)} system plugins")
             self._initialized = True
             self._restore_enabled_from_settings()
@@ -531,7 +527,7 @@ class PluginManager:
         hit = self._try_load_from_discovery_cache()
         _probe(f"p3.cache_probe_end(hit={hit})")
         if hit:
-            _mark_mcp_deps_ready()
+            self._prepare_mcp_imports()
             self._initialized = True
             self._restore_enabled_from_settings()
             # perf: (#31) 命中路径不再同步算目录签名（67 插件 ≈134 stat，估
@@ -557,7 +553,7 @@ class PluginManager:
         for plugin in self._plugins.values():
             self._activate_discovery(plugin)
 
-        _mark_mcp_deps_ready()
+        self._prepare_mcp_imports()
         logger.info(f"[PluginManager] Loaded {len(self._plugins)} plugins: {', '.join(self._plugins.keys())}")
         self._initialized = True
 
@@ -576,6 +572,13 @@ class PluginManager:
         self._save_discovery_cache()
         # perf: 优化点（#5a）：同命中路径，预载后台化
         self._schedule_preload_plugin_tools()
+
+    def _prepare_mcp_imports(self, name: str | None = None) -> None:
+        """外部插件可能在导入时使用 mcp.server，须在首次加载及热加载前协调首导。"""
+        _mark_mcp_deps_ready()
+        plugins = self._plugins.values() if name is None else (self._plugins.get(name),)
+        if any(p and not p.is_system and not p.load_blocked for p in plugins) and mcp_sdk_available():
+            _start_mcp_warmup()
 
     def _schedule_preload_plugin_tools(self):
         """[#5a] 工具预载后台化调度：QTimer 2s 后主线程执行（照 _backfill_scan_signature 模式）。
@@ -1529,7 +1532,7 @@ class PluginManager:
         """启用路径：按 manifest 全组件加载（与 _unload_plugin_components 对称）。"""
         # 插件组件导入可能首导 mcp（如 bili-scroll 的 vendor 在导入期 import
         # mcp.server.fastmcp），必须等预热完成，见 services/mcp_sdk_bootstrap。
-        _mark_mcp_deps_ready()
+        self._prepare_mcp_imports(name)
         _wait_mcp_warmup()
 
         def _run() -> None:
@@ -1622,7 +1625,7 @@ class PluginManager:
     def _load_plugin_ui(self, name: str):
         """加载指定插件的 UI 组件"""
         # UI 导入同样可能首导 mcp（bili-scroll 的实现层在 ui 包里），先等预热完成
-        _mark_mcp_deps_ready()
+        self._prepare_mcp_imports(name)
         _wait_mcp_warmup()
         try:
             from app.plugins.registries.ui_plugin_registry import UIPluginRegistry

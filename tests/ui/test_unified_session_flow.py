@@ -589,7 +589,7 @@ def test_history_panel_switch_keeps_stream_and_row_has_project_icon(flow):
 
 def test_handoff_new_session_keeps_worktree_and_pending_queue(flow):
     """交接（handoff → _handle_action_new）：新会话继承当前工作树（不回主仓库），
-    且保留用户待发（排队）消息；普通新建仍回主仓库并清队列。"""
+    且保留用户待发（排队）消息；普通新建回主仓库且旧队列仍属于原会话。"""
     tm, mw, backend, svc, engines, qtbot = (
         flow["tm"], flow["mw"], flow["backend"], flow["svc"], flow["engines"], flow["qtbot"]
     )
@@ -603,9 +603,9 @@ def test_handoff_new_session_keeps_worktree_and_pending_queue(flow):
     old_svc = cls.__dict__.get("_worktree_service")
     cls._worktree_service = staticmethod(lambda: _FakeWtSvc())
     try:
-        queued = [{"id": "q1", "text": "排队消息"}]
-        mw._pending_message_queue = list(queued)
         old_sid = mw.session_manager.get_current_session().session_id
+        queued = [{"id": "q1", "text": "排队消息", "session_id": old_sid}]
+        mw._pending_message_queue = [dict(entry) for entry in queued]
         flow["history_sids"].add(old_sid)
 
         mw._handle_action_new({})
@@ -615,11 +615,13 @@ def test_handoff_new_session_keeps_worktree_and_pending_queue(flow):
         flow["history_sids"].add(new_sid)
         assert new_sid != old_sid
         assert calls == [], "交接新建不得调 on_session_loaded({}) 回主仓库（应留在原工作树）"
-        assert mw._pending_message_queue == queued, "交接新建不得清空待发消息队列"
+        queued[0]["session_id"] = new_sid
+        assert mw._pending_entries_for(new_sid) == queued
+        assert not mw._pending_entries_for(old_sid)
 
-        # 对照：普通新建仍回主仓库 + 清空待发队列
+        # 普通新建时待发消息留在原会话。
         calls.clear()
-        mw._pending_message_queue = list(queued)
+        mw._pending_message_queue = [dict(entry) for entry in queued]
         mw._create_new_session(close_history=True, force_in_place=True)
         qtbot.wait(60)
         flow["history_sids"].add(mw.session_manager.get_current_session().session_id)

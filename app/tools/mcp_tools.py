@@ -32,15 +32,6 @@ def __getattr__(name: str):
     """兼容插件显式导入旧版透出的 SDK 名称，访问时才加载传输模块。"""
     from importlib import import_module
 
-    # 首次导入串行化：避免与插件加载/后台预热线程并发首导 mcp 而死锁
-    # （见 app/core/services/mcp_sdk_bootstrap.py）
-    try:
-        from app.core.services.mcp_sdk_bootstrap import ensure_warmup
-
-        ensure_warmup()
-    except Exception:
-        pass
-
     modules = {
         "mcp_types": ("mcp", "types"),
         "ClientSession": ("mcp.client.session", "ClientSession"),
@@ -51,6 +42,15 @@ def __getattr__(name: str):
     }
     if name not in modules:
         raise AttributeError(name)
+    # 首次导入串行化：避免与插件加载/后台预热线程并发首导 mcp 而死锁
+    # （见 app/core/services/mcp_sdk_bootstrap.py）
+    try:
+        from app.core.services.mcp_sdk_bootstrap import ensure_warmup
+
+        ensure_warmup()
+    except Exception:
+        pass
+
     module, attr = modules[name]
     value = getattr(import_module(module), attr)
     globals()[name] = value

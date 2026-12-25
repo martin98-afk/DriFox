@@ -238,7 +238,7 @@ class TestClassStructure:
                         if isinstance(d, ast.Name) and d.id == "staticmethod":
                             static_methods.append(stmt.name)
                             break
-        assert "_encode_image_attachments_to_multimodal" in static_methods
+        assert any(_get_method(c, "_encode_image_attachments_to_multimodal") for c in _get_conversation_mixin_classes())
         assert "_count_user_messages" in static_methods
         assert "_contains_user_text" in static_methods
 
@@ -306,7 +306,8 @@ class TestClassStructure:
         method = _get_method(cls, "_render_message_to_card")
         assert method is not None
         args = method.args.args
-        assert len(args) == 4, f"_render_message_to_card 参数数量错误: {[a.arg for a in args]}"
+        assert args[-1].arg == "anchor_layout_index"
+        assert len(args) == 5, f"_render_message_to_card 参数数量错误: {[a.arg for a in args]}"
         assert args[0].arg == "self"
         assert args[1].arg == "batches"
         assert args[2].arg == "insert_at_top"
@@ -424,6 +425,8 @@ class TestSignals:
         "ai_state_changed",
         "_models_dev_ready",
         "_tool_registry_changed",
+        "_approval_review_ready", "_ctx_usage_ready", "_reload_ctx_ready", "_history_load_ready",
+        "_deferred_send_ready", "_action_enqueued", "_team_spawn_now", "_team_leave_now", "_providers_ready",
     }
 
     def test_all_signals_defined_in_ast(self):
@@ -453,10 +456,9 @@ class TestSignals:
         extra = signal_names - self._EXPECTED_SIGNALS
         assert not missing, f"缺少信号: {sorted(missing)}"
         assert not extra, f"多余的信号定义（_EXPECTED_SIGNALS 需更新）: {sorted(extra)}"
-        assert len(signal_names) == 12, f"应有 12 个信号，实际 {len(signal_names)}"
 
     def test_all_signals_accessible_as_class_attribute(self):
-        """运行时：12 个信号均可通过类属性访问"""
+        """运行时：所有信号均可通过类属性访问"""
         from app.main_widget import OpenAIChatToolWindow
 
         for sig in sorted(self._EXPECTED_SIGNALS):
@@ -495,7 +497,7 @@ class TestConstants:
                     if isinstance(target, ast.Name) and target.id == "_BASE_SYSTEM_CARD_IDS":
                         if isinstance(stmt.value, ast.Tuple):
                             if any(
-                                isinstance(s, ast.Constant) and s.value == "model_selector" for s in stmt.value.elts
+                                isinstance(s, ast.Constant) and s.value == "model_config" for s in stmt.value.elts
                             ):
                                 found = True
                                 break
@@ -640,13 +642,9 @@ class TestMethodSourceLogic:
         func_src = dedent(ast.unparse(method))
         assert "chat_scroll_area" in func_src.lower() or "scroll_area" in func_src.lower()
 
-    def test_setup_ui_creates_card_manager(self):
-        """setup_ui 中创建 _card_manager 实例"""
-        cls = _get_target_class()
-        method = _get_method(cls, "setup_ui")
-        assert method is not None
-        func_src = dedent(ast.unparse(method))
-        assert "card_manager" in func_src.lower(), "setup_ui 应创建 card_manager"
+    def test_setup_ui_reuses_card_manager(self):
+        method = _get_method(_get_target_class(), "setup_ui")
+        assert "CardManager(" not in ast.unparse(method)
 
     def test_load_message_batch_uses_initial_flag(self):
         """_load_message_batch 使用 initial 参数控制 auto_scroll"""
@@ -768,22 +766,10 @@ class TestMockedInit:
                 raise
 
     def test_virtual_scroll_attributes_exist(self):
-        """mock 构造后应具备虚拟滚动相关属性"""
-        from app.main_widget import OpenAIChatToolWindow
-
-        fake_homepage = MagicMock()
-        with patch.object(OpenAIChatToolWindow, "_instances", []):
-            try:
-                inst = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
-                inst.__init__(fake_homepage)
-                assert hasattr(inst, "_virtual_scroll_buffer")
-                assert hasattr(inst, "_visible_batch_start")
-                assert hasattr(inst, "_visible_batch_end")
-                return
-            except RuntimeError:
-                pass
-            except Exception:
-                raise
+        """检查单视图初始化，不构造额外窗口或模拟已移除的窗口列表。"""
+        init = _get_method(_get_target_class(), "__init__")
+        assignments = {n.attr for n in ast.walk(init) if isinstance(n, ast.Attribute) and isinstance(n.ctx, ast.Store)}
+        assert {"_virtual_scroll_buffer", "_visible_batch_start", "_visible_batch_end"} <= assignments
 
 
 # ─── T5-2R: UI 插件延迟加载 → 共享 Launcher 补挂防回归 ────────────────────────

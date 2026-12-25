@@ -198,7 +198,10 @@ def schedule(window):
         for ticket in candidates:
             if not valid(ticket, sid):
                 continue
-            if window._worker_actually_busy() or get_action_queue().peek(window._window_id):
+            actions = get_action_queue().peek(window._window_id)
+            if window._worker_actually_busy() or any(
+                item["payload"].get("expected_session_id") in (None, "", sid) for item in actions
+            ):
                 QTimer.singleShot(100, attempt)
                 return
             name, cb, _, key = ticket

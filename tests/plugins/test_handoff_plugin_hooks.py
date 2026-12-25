@@ -85,20 +85,27 @@ def _active_file(tmp_path: Path, key: str) -> Path:
     return tmp_path / "plugin_data" / "system-handoff" / "active" / f"{key}.json"
 
 
-def _ignore_saved_threshold(monkeypatch):
-    from app.plugins.managers.plugin_config_store import PluginConfigStore
+def test_threshold_uses_plugin_capability(monkeypatch, tmp_path):
+    mod = _load_hook("auto_compact_trigger.py")
+    sent = []
+    sdk, resolve = _caps_with_data_dir(tmp_path, sent)
 
-    monkeypatch.setattr(
-        PluginConfigStore,
-        "get",
-        lambda self, plugin_name, key, default=None: None,
-    )
+    def caps(name):
+        if name == "plugin.config.read":
+            return lambda key, default: 90 if key == "handoff_threshold_percent" else default
+        return resolve(name)
+
+    monkeypatch.setattr(sdk, "caps_for", caps)
+    ctx = {"token_count": 80, "token_limit": 100, "session_id": "s1", "window_id": "w1"}
+    assert not mod.hook("PostToolUse", ctx)
+    assert not sent
+    assert mod.hook("PostToolUse", dict(ctx, token_count=91))
+    assert len(sent) == 1
 
 
 def test_trigger_skips_when_active(monkeypatch, tmp_path):
     """同一会话已有新鲜标记 → 不重复触发（标记按会话键落文件，不再用窗口级 kv）"""
     mod = _load_hook("auto_compact_trigger.py")
-    _ignore_saved_threshold(monkeypatch)
     sent = []
     sdk, caps = _caps_with_data_dir(tmp_path, sent)
     monkeypatch.setattr(sdk, "caps_for", caps)
@@ -113,7 +120,6 @@ def test_trigger_skips_when_active(monkeypatch, tmp_path):
 def test_trigger_marker_is_per_session(monkeypatch, tmp_path):
     """标记按会话隔离：A 会话触发不抑制 B 会话"""
     mod = _load_hook("auto_compact_trigger.py")
-    _ignore_saved_threshold(monkeypatch)
     sent = []
     sdk, caps = _caps_with_data_dir(tmp_path, sent)
     monkeypatch.setattr(sdk, "caps_for", caps)
@@ -125,7 +131,6 @@ def test_trigger_marker_is_per_session(monkeypatch, tmp_path):
 
 def test_trigger_enqueues_when_over_threshold(monkeypatch, tmp_path):
     mod = _load_hook("auto_compact_trigger.py")
-    _ignore_saved_threshold(monkeypatch)
     sent = []
     sdk, caps = _caps_with_data_dir(tmp_path, sent)
     monkeypatch.setattr(sdk, "caps_for", caps)

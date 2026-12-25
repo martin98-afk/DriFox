@@ -1663,7 +1663,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
 
         # 顶栏内置「聊天」常驻 tab（full 卡片 tab 由显隐事件动态增删，
         # 插件常驻 tab 由 _sync_plugin_titlebar_tabs 挂载）
-        self.titleBar.add_tab(CHAT_TAB_ID, "编码", fallback_icon="message-square")
+        self.titleBar.add_tab(CHAT_TAB_ID, "编码", fallback_icon="code")
         self._sync_plugin_titlebar_tabs()
 
     def complete_construction(self) -> None:
@@ -6232,7 +6232,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             stack.updateGeometry()
             window.update()
         try:
-            window.windowTitleChanged.connect(self._sync_window_title)
+            window.windowTitleChanged.connect(self._sync_window_title, Qt.ConnectionType.UniqueConnection)
         except Exception:
             pass
         with self._suppress_fade_activation():
@@ -6242,50 +6242,6 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         except Exception:
             pass
         return idx
-
-    def refresh_capsule_for_window(self, window):
-        """主动刷新指定窗口的 Tab 胶囊（基于其 _team_agent_name）。
-
-        用途：窗口加入/离开团队时立即同步胶囊状态，不依赖 windowTitleChanged
-        信号触发（Qt 在标题未变时不发射该信号，导致新建空白窗口加入团队后胶囊不显示）。
-
-        同时同步团队分组（set_tab_team）：胶囊与分组框共同表达团队归属，
-        胶囊显示角色名，分组框圈出同团队多个窗口。
-
-        同时同步团队框 header 标题（set_team_label）：整个团队只展示一个
-        任务标题（run 内最早生成的真实标题，未生成时回退团队名），成员行
-        不再各自重复会话标题；离开团队时 set_tab_team 移除分组自然清理。
-        """
-        if getattr(self, "_activity_strip", None) is not None:
-            # 单窗口化：TabPanel 行 = 活动会话条（不按窗口索引），团队胶囊/分组不随窗口更新
-            return
-        idx = self._window_to_index.get(id(window), -1)
-        if idx < 0 or idx >= len(self._windows):
-            return
-        team_agent = getattr(window, "_team_agent_name", "") or ""
-        if team_agent:
-            self._tab_panel.update_tab_capsule(idx, team_agent)
-        else:
-            self._tab_panel.clear_tab_capsule(idx)
-        # 同步团队分组：分组 key 用团队运行标识（_team_run_id），同一模板多次
-        # 加载的多个团队（不同 run_id）不再混组；老窗口无 run_id 回落团队名。
-        # 非团队窗口传 "" 留在独立区。胶囊仍显示角色名（team_agent）。
-        team_id = self._resolve_tab_team_id(window)
-        self._tab_panel.set_tab_team(idx, team_id)
-        # 团队模式与单会话模式沿用相同的逻辑索引，便于离队时恢复。
-        # 退出团队时恢复标题显示（检查点 2：清胶囊与恢复行内容同时处理，勿漏）
-        self._tab_panel.set_tab_team_mode(idx, bool(team_id))
-        # 同步团队框 header 标题 + 项目 icon（数据源=团队级 project）
-        if team_id:
-            self._sync_team_header_title(window)
-            project = getattr(window, "_current_project", "") or ""
-            self._tab_panel.set_team_project(team_id, *self._team_project_icon_data(window, fallback=project))
-        else:
-            # 退出团队：恢复 Tab 项目 icon 并刷新内容（团队模式期间 _update_tab_icon
-            # 团队分支只刷 header、直接 return，TabItem 自身 icon 数据停留在加入团队
-            # 时的初值——review #11 问题 2：退出团队后 Tab 图标过时）
-            project = getattr(window, "_current_project", "") or ""
-            _update_tab_icon(idx, project)
 
     def _sync_team_title_to_view(self, window) -> None:
         """在激活成员页时把团队 run 标题投影到唯一可见的标题编辑器。"""
@@ -6300,19 +6256,6 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 editor.setText(title)
         except (RuntimeError, AttributeError):
             pass
-
-    def _sync_team_header_title(self, window) -> None:
-        """团队框 header 任务标题 + 成员行统一标题同步
-
-        整个团队只显示一个任务名：header 展示标题，成员行不重复（让位给
-        最后活动时间），但折叠态只有图标方块，tooltip 需要「角色 · 标题」。
-        """
-        team_id = self._resolve_tab_team_id(window)
-        if not team_id:
-            return
-        title = self._resolve_team_title(window)
-        self._tab_panel.set_team_label(team_id, title)
-        self._tab_panel.set_team_unified_title(team_id, title)
 
     def _detach_team_tray(self):
         """从旧输入区移出。关闭成员窗口前先交还给管理器，避免跟随父窗口销毁。"""

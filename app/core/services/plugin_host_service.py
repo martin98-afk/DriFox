@@ -33,6 +33,12 @@ from app.plugins.kernel import COMPONENT_ORDER
 # 细项开关必须重载该组件的注册才能落地。
 _READ_THROUGH_COMPONENTS = frozenset({"hooks", "team_templates"})
 
+
+def _has_enabled_mcp_server(servers: list[dict]) -> bool:
+    """与 MCPClientManager 批量连接时的名称和启用条件保持一致。"""
+    return any(s.get("name") and s.get("enabled", True) for s in servers)
+
+
 # ── watcher 抑制引用计数（并发批量装卸安全）────────────────────────
 # 历史问题：_suppress_watcher_until 是单一截止时间戳，enable/disable/install/
 # uninstall/config_sync 各自写 it = now + duration，前一个操作结束立即清零 →
@@ -580,6 +586,15 @@ class PluginHostService(QObject):
         与上方 gateway sync_platforms() 补启同构。"""
         try:
             self._discover_mcp_servers()
+            # 发现完成后才知道哪些连接已启用。将 SDK 首导放在连接前的后台间隙。
+            from app.core.services.mcp_sdk_bootstrap import start_warmup
+            from app.plugins.managers.plugin_manager import PluginManager
+            from app.utils.config import Settings
+
+            if Settings.get_instance().mcp_enabled.value and _has_enabled_mcp_server(
+                PluginManager.get_instance().get_mcp_servers()
+            ):
+                start_warmup()
         except Exception as e:
             logger.error(f"[PluginHost] MCP 自动发现失败: {e}")
 
@@ -3249,6 +3264,9 @@ class PluginHostService(QObject):
 
         from app.tools.mcp_tools import MCPClientManager
 
+        # 全部禁用时不为状态查询创建事件循环。已有管理器仍须同步配置和清理旧连接。
+        if MCPClientManager._instance is None and not _has_enabled_mcp_server(servers):
+            return
         mcp_manager = MCPClientManager.get_instance()
 
         if mcp_manager.is_connected:

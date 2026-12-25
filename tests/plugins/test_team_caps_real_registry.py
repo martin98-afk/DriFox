@@ -102,6 +102,28 @@ def test_team_facets_factory_style_readonly_facade(caps_env):
         assert isinstance(facade, caps_env["facade_cls"]), cap_id
 
 
+def test_background_team_actions_keep_caller_identity(caps_env):
+    from app.core.conversation.action_queue import get_action_queue
+    from app.core.tools.execution_context import activate_tool_context, reset_tool_context
+
+    backend = SimpleNamespace(_window_id="team-host", get_current_session=lambda: SimpleNamespace(session_id="front"))
+    host = SimpleNamespace(_backend=backend)
+    spawn = caps_env["build"](host=host)["team.spawn"]
+    queue = get_action_queue()
+    token = activate_tool_context({"tool_executor": host, "session_id": "origin"})
+    try:
+        assert spawn["sync_caller_context"]()["window_id"] == "origin"
+        assert spawn["clear_caller_context"]()["ok"]
+        assert spawn["spawn_members"](["leader"], "r", leader_agent="leader", keep_current_active=True)["submitted"]
+        assert spawn["ensure_leader_watch"](run_id="r")["ok"]
+        create, watch = queue.peek("team-host")
+        assert create["payload"]["origin_session"] == "origin"
+        assert watch["payload"]["expected_session_id"] == "origin"
+    finally:
+        reset_tool_context(token)
+        queue.clear("team-host")
+
+
 def test_action_queue_factory_exposes_only_peek(caps_env):
     pool = caps_env["build"](host=SimpleNamespace())
     v = pool["action.queue"]

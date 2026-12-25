@@ -361,13 +361,13 @@ _EMPTY_WELCOME_HTML = f'<div id="welcome-sessions-root"><div class="welcome-empt
 
 
 class _EmptyWelcomeViewer(QWidget):
-    """内置欢迎页空态：大图标 + 动态欢迎语 + 当前项目名。
+    """原生首页。插件页签仍使用独立的网页渲染通道。"""
 
-    旧实现把两行文字贴在左上角，而无历史会话时整块视口都留给它，观感就是
-    「一片空」。这里按克制路线重排：只保留一个图标、一行大字欢迎语和一行
-    「项目 · 状态」，项目名取当前窗口上下文动态渲染；仍是纯 Qt 实现，
-    不为空态创建 QWebEngineView。
-    """
+    _PROMPTS = (
+        ("folder", "梳理项目", "请帮我梳理当前项目的目录结构、核心模块和主要入口。"),
+        ("code", "审查改动", "请审查当前工作区的改动，指出潜在问题和缺少的测试。"),
+        ("play", "运行测试", "请运行与当前改动相关的测试，并总结结果和失败原因。"),
+    )
 
     def __init__(self, card):
         super().__init__(card)
@@ -379,12 +379,11 @@ class _EmptyWelcomeViewer(QWidget):
         outer.setSpacing(0)
         outer.addStretch(5)
 
-        self._icon = QLabel(self)
-        self._icon.setObjectName("welcomeEmptyIcon")
-        self._icon.setAlignment(Qt.AlignCenter)
-        self._icon.setFixedSize(72, 72)
+        from app.widgets.welcome_fox import WelcomeFox
+
+        self._icon = WelcomeFox(self)
         outer.addWidget(self._icon, 0, Qt.AlignHCenter)
-        outer.addSpacing(16)
+        outer.addSpacing(8)
 
         self._title = QLabel(self)
         self._title.setObjectName("welcomeEmptyTitle")
@@ -401,8 +400,31 @@ class _EmptyWelcomeViewer(QWidget):
         self._desc.setTextFormat(Qt.RichText)
         self._desc.setTextInteractionFlags(Qt.TextSelectableByMouse | Qt.TextSelectableByKeyboard)
         outer.addWidget(self._desc)
+        self._actions = QWidget(self)
+        self._flow = FlowLayout(self._actions, spacing=8, alignment=Qt.AlignHCenter, margins=(0, 16, 0, 0))
+        for _, label, prompt in self._PROMPTS:
+            button = QToolButton(self._actions)
+            button.setText(label)
+            button.setAccessibleDescription(prompt)
+            button.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+            button.setCursor(Qt.PointingHandCursor)
+            button.clicked.connect(lambda checked=False, text=prompt: card.contextActionRequested.emit(text, "draft"))
+            self._flow.addWidget(button)
+        outer.addWidget(self._actions)
         outer.addStretch(6)
         self.apply_style(card)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit_content()
+
+    def _fit_content(self):
+        height = self._flow.heightForWidth(max(1, self.width() - 48))
+        self._actions.setFixedHeight(height)
+        available = self.height() - height - self._title.sizeHint().height() - self._desc.sizeHint().height() - 48
+        size = min(128, max(0, available))
+        self._icon.setFixedSize(size, size)
+        self._icon.setVisible(size >= 48)
 
     def text(self) -> str:
         """空态纯文本（与旧 QLabel.text() 兼容，供测试/无障碍读取）。"""
@@ -414,10 +436,15 @@ class _EmptyWelcomeViewer(QWidget):
         muted = Colors.TEXT_MUTED
         self.setStyleSheet(f"""
             QWidget#welcomeEmptyRoot {{ background: transparent; {get_font_family_css()} }}
-            QLabel#welcomeEmptyIcon {{
+            QToolButton {{
+                color: {text};
                 background: transparent;
-                border: none;
+                border: 1px solid {Colors.BORDER};
+                border-radius: 9px;
+                padding: 8px 12px;
+                font-size: {scale_font_size(12)}px;
             }}
+            QToolButton:hover, QToolButton:focus {{ background: {Colors.HOVER_BG}; border-color: {muted}; }}
             QLabel#welcomeEmptyTitle {{
                 color: {text};
                 font-size: {scale_font_size(24)}px;
@@ -428,10 +455,9 @@ class _EmptyWelcomeViewer(QWidget):
                 font-size: {scale_font_size(13)}px;
             }}
         """)
-        try:
-            self._icon.setPixmap(get_icon("drifox").pixmap(68, 68))
-        except Exception:
-            self._icon.setText("🦊")
+        self._icon.sync_motion()
+        for i, (icon, _, _) in enumerate(self._PROMPTS):
+            self._flow.itemAt(i).widget().setIcon(get_icon(icon))
         project = ""
         try:
             project = str(card._get_welcome_window_context().get("project_name") or "").strip()
@@ -446,6 +472,7 @@ class _EmptyWelcomeViewer(QWidget):
             )
         self._desc.setText(f'{project_html}<span style="color:{muted}">{_EMPTY_WELCOME_TEXT}</span>')
         self._plain_desc = f"{project} · {_EMPTY_WELCOME_TEXT}" if project else _EMPTY_WELCOME_TEXT
+        self._fit_content()
 
 
 class _SentAttachmentStrip(QWidget):
@@ -808,12 +835,7 @@ class MessageCard(SimpleCardWidget):
         self._finished_streaming_ids: set = set()  # 防止 streaming 状态回退
         # 欢迎卡片模式数据（set_welcome_content 时填充；切换 mode 不重建 QWebEngineView）
         self._welcome_mode: str = ""
-        # 首次渲染时固定的问候语，软刷新（其他标签页会话变更广播）复用，
-        # 避免欢迎卡片内容无谓跳变（仅会话列表应静默更新）。
         self._welcome_greeting: str = ""
-        self._welcome_recent: list = []
-        self._welcome_top: list = []
-        self._welcome_search_query = ""
         # 欢迎 tab 条：宿主容器 + 按钮列表 + 滑动指示器控制器（见 _build_welcome_mode_tabs）
         self._welcome_tab_host: Optional[QWidget] = None
         self._welcome_tab_buttons: list = []
@@ -821,12 +843,6 @@ class MessageCard(SimpleCardWidget):
         self._welcome_indicator_ctl: Optional[TabIndicatorController] = None
         self._welcome_tabs_bar_layout: Optional["FlowLayout"] = None
         self._pending_welcome_md: Optional[str] = None  # viewer 懒渲染前的等待内容
-        self._welcome_idle_timer = None
-        if self.role == "welcome":
-            self._welcome_idle_timer = QTimer(self)
-            self._welcome_idle_timer.setSingleShot(True)
-            self._welcome_idle_timer.setInterval(1500)
-            self._welcome_idle_timer.timeout.connect(self._release_hidden_welcome_viewer)
         # 异步刷新事件回调引用（destroyed 退订时按 is 匹配）
         self._welcome_refresh_cb: Optional[Callable[[Dict[str, Any]], None]] = None
         # 窗口上下文提供者（多窗口隔离）：欢迎卡片渲染插件 tab 时调用，注入
@@ -1832,13 +1848,13 @@ class MessageCard(SimpleCardWidget):
         """
 
     # ========== 欢迎卡片 mode 切换（自绘胶囊 tabs）==========
-    # 内置项仅保留消息卡片核心（会话列表）。其余 tab 由插件通过
+    # 首页沿用 sessions 配置键，兼容已有设置。其余 tab 由插件通过
     # ``UIPluginRegistry.register_welcome_tab`` 动态注入（如 更新），
     # 卸载/禁用对应插件后该 tab 自动消失，无需主程序介入。
     # 标签文字统一剥离前导 emoji（见 _strip_label_emoji），与顶栏 / 工作台页签
     # 共用「纯文字胶囊」视觉语言；插件 label 字面量无需改动。
     _WELCOME_MODE_ITEMS = [
-        ("sessions", "会话"),
+        ("sessions", "首页"),
     ]
 
     #: 卡片内 tab 文字基准字号：比顶栏（13）略小，与卡片内分区标题（12）同档
@@ -1975,7 +1991,7 @@ class MessageCard(SimpleCardWidget):
             target = self._welcome_mode if self._welcome_mode in self._welcome_tab_ids else None
         for i, btn in enumerate(self._welcome_tab_buttons):
             btn.set_active(self._welcome_tab_ids[i] == target)
-        # 只有内置会话页时没有切换目标，插件增加页签后恢复整行。
+        # 只有内置首页时没有切换目标，插件增加页签后恢复整行。
         self._welcome_tab_host.setVisible(len(self._welcome_tab_ids) > 1)
         self._apply_welcome_tabs_font()
         self._sync_welcome_tab_host_height()
@@ -2096,12 +2112,7 @@ class MessageCard(SimpleCardWidget):
         # 必须在这里收敛，否则 tab 会停在旧项上。
         if sync_tab:
             self._sync_welcome_tab_active(mode, animate=False)
-        render_args = (mode, self._welcome_recent, self._welcome_top, self._get_welcome_window_context())
-        body_html = (
-            _render_welcome_body(*render_args, search_query=self._welcome_search_query)
-            if mode == "sessions" and self._welcome_search_query
-            else _render_welcome_body(*render_args)
-        )
+        body_html = _render_welcome_body(mode, [], [], self._get_welcome_window_context())
         self._render_welcome_with_body(body_html)
 
     # ── 欢迎 tab 异步刷新事件订阅（通用机制，零业务字面量）──────────────
@@ -2141,8 +2152,7 @@ class MessageCard(SimpleCardWidget):
     def _render_welcome_with_body(self, body_html: str):
         """统一的 body 渲染入口：拼接 greeting + 写入 viewer（markdown 路径）
 
-        软刷新（refresh_welcome_data）也经此入口，复用首次渲染的固定问候语，
-        避免其他标签页会话变更广播到本窗口时欢迎卡片问候语无谓跳变。
+        切换插件后返回首页时沿用原问候语。
         """
         welcome_md = body_html
         if self._welcome_mode == "sessions" and body_html == _EMPTY_WELCOME_HTML:
@@ -2163,123 +2173,22 @@ class MessageCard(SimpleCardWidget):
         """一次性设置欢迎卡片数据 + 初始 mode（被 create_welcome_card 调用）
 
         Args:
-            recent_sessions: 最近会话列表
-            top_by_count: 最活跃会话列表
+            recent_sessions: 旧调用兼容参数，首页不展示历史
+            top_by_count: 旧调用兼容参数，首页不展示历史
             mode: 初始欢迎模式（sessions / 插件注册 tab）
             context_provider: 窗口上下文提供者（无参回调 → dict）。多窗口隔离：
                 渲染插件 tab 时注入当前窗口的 project_root / project_name /
                 window_id，避免插件回读全局状态导致跨标签页内容串项目。
         """
         self._welcome_ctx_provider = context_provider
-        self._welcome_recent = list(recent_sessions or [])
-        self._welcome_top = list(top_by_count or [])
         self._welcome_mode = mode
         # 初始 mode 由 resolve_initial_welcome_mode 解析（可能是插件 tab），
         # 与已建好的按钮集合对齐高亮；mode 不在集合内时安装点已回落首项
         self._sync_welcome_tab_active(mode, animate=False)
         self._schedule_welcome_indicator_snap()
-        body_html = _render_welcome_body(
-            mode,
-            self._welcome_recent,
-            self._welcome_top,
-            self._get_welcome_window_context(),
-        )
+        body_html = _render_welcome_body(mode, [], [], self._get_welcome_window_context())
         self._welcome_greeting = get_random_greeting()
         self._render_welcome_with_body(body_html)
-
-    def refresh_welcome_data(self, recent_sessions: list, top_by_count: list, search_query: str = "") -> None:
-        """会话数据变更后的轻量刷新：更新列表数据并重渲染 body（保留卡片实例）。
-
-        与 set_welcome_content 的区别：set_welcome_content 只写
-        _pending_welcome_md（懒渲染消费），已渲染的卡片调用后 UI 不更新；
-        本方法在卡片已渲染时直接重渲染 DOM，避免调用方走「销毁缓存卡片 +
-        重建 QWebEngineView」路径（100-500ms 主线程占用 + 视觉闪烁）。
-
-        仅 sessions 类 body 展示会话列表，插件 tab 不依赖该数据，
-        跳过重渲染（插件 tab 的 render_func 也不应因会话变更被反复调用）。
-        """
-        old_recent, old_top = self._welcome_recent, self._welcome_top
-        new_recent = list(recent_sessions or [])
-        new_top = list(top_by_count or [])
-        new_query = str(search_query or "").strip()
-        # 数据无变化时跳过重渲染：其他标签页对话完成广播到本窗口时，
-        # 若新会话不在本窗口当前项目下（按项目过滤），recent/top 完全不变，
-        # 重渲染只是白白重建 DOM。
-        if new_recent == old_recent and new_top == old_top and new_query == self._welcome_search_query:
-            return
-        self._welcome_recent = new_recent
-        self._welcome_top = new_top
-        self._welcome_search_query = new_query
-        if self._welcome_mode != "sessions":
-            return
-        render_args = (
-            self._welcome_mode,
-            self._welcome_recent,
-            self._welcome_top,
-            self._get_welcome_window_context(),
-        )
-        body_html = (
-            _render_welcome_body(*render_args, search_query=self._welcome_search_query)
-            if self._welcome_search_query
-            else _render_welcome_body(*render_args)
-        )
-        # 增量替换优先：可见窗口只换 #welcome-sessions-root 的 innerHTML，
-        # 问候语/欢迎 tab 栏原地保留，零整页重排闪动；viewer 未就绪或窗口
-        # 不可见回退整页渲染（后台窗口由 viewer 门控 deferred，切回补渲）。
-        if not self._refresh_welcome_body_incremental(body_html):
-            self._render_welcome_with_body(body_html)
-
-    def _refresh_welcome_body_incremental(self, body_html: str) -> bool:
-        """增量替换欢迎卡片 sessions body DOM（不整页重渲染）。
-
-        背景：软刷新（refresh_welcome_data）旧实现走 set_content 整页替换
-        #content-placeholder 的 innerHTML，问候语/欢迎 tab 栏连带重建，重排
-        闪动可见（其他标签页会话结束广播到本窗口场景）。本方法只替换
-        #welcome-sessions-root（_render_sessions_body 包根输出）的 innerHTML，
-        greeting 与 tab 栏原地保留。
-
-        Returns:
-            True = 已增量替换，或窗口不可见无需立即替换（数据已更新到
-            _welcome_recent/_welcome_top，下次整页渲染自然生效）；
-            False = viewer 未就绪，调用方应回退整页渲染。
-        """
-        try:
-            viewer = getattr(self, "viewer", None)
-        except RuntimeError:
-            # stub（__new__ 绕过 __init__）实例：sip 未初始化，getattr 即抛错
-            return False
-        if viewer is None or not getattr(self, "_lazy_rendered", False):
-            return False
-        if isinstance(viewer, _EmptyWelcomeViewer):
-            return False
-        if not viewer.isVisible():
-            # 后台 tab：与 viewer 可见性门控同语义，切回时整页补渲拿新数据
-            return False
-        try:
-            page = viewer.page()
-            if page is None or not getattr(viewer, "_is_js_ready", False):
-                return False
-            payload = json.dumps(body_html).decode("utf-8")
-            # 分段控件是前端 radio 状态，innerHTML 全换会重置回「最近」；
-            # 替换前记住选中项，替换后按 id 恢复（新 body 不含该项时静默回落）。
-            page.runJavaScript(
-                "var _r=document.getElementById('welcome-sessions-root');"
-                "if(_r){"
-                "var _c=_r.querySelector('input[name=\"welcome-sort\"]:checked');"
-                "var _id=_c?_c.id:'';"
-                "var _s=_r.querySelector('.welcome-session-search');"
-                "var _q=_s?_s.value:'';"
-                "var _f=_s&&document.activeElement===_s;"
-                f"_r.innerHTML={payload};"
-                "if(_id){var _n=document.getElementById(_id);if(_n){_n.checked=true;}}"
-                "var _ns=_r.querySelector('.welcome-session-search');"
-                "if(_ns){_ns.value=_q;if(_f){_ns.focus();_ns.setSelectionRange(_q.length,_q.length);}}"
-                "}"
-            )
-            return True
-        except Exception as e:  # noqa: BLE001
-            logger.warning(f"[_refresh_welcome_body_incremental] failed: {e}")
-            return False
 
     def _refresh_welcome_plugin_incremental(self, mode: str) -> bool:
         """插件 tab 数据刷新：只替换 #welcome-plugin-root 的 innerHTML。
@@ -4558,32 +4467,7 @@ class MessageCard(SimpleCardWidget):
 
     def hideEvent(self, event):
         self._anim_timer.stop()
-        if (
-            self._welcome_idle_timer is not None
-            and self._viewer_async_height
-            and self.viewer is not None
-            and self._welcome_mode == "sessions"
-        ):
-            self._welcome_idle_timer.start()
         super().hideEvent(event)
-
-    def _release_hidden_welcome_viewer(self):
-        if self.isVisible() or self.viewer is None or self._welcome_mode != "sessions":
-            return
-        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-
-        if "sessions" in UIPluginRegistry.get_instance().get_welcome_tabs():
-            return  # 插件页面可能有只存在于 DOM 中的交互状态。
-        self.detach_viewer()
-        if self.viewer is None:
-            # 软刷新可能只更新过 DOM，必须用最新会话列表恢复。
-            body = _render_sessions_body(
-                self._welcome_recent,
-                self._welcome_top,
-                search_query=self._welcome_search_query,
-            )
-            self._render_welcome_with_body(body)
-            self._render_deferred = True
 
     def leaveEvent(self, event):
         if self.role == "user" and getattr(self, "_user_action_btns", None) is not None:
@@ -4668,8 +4552,6 @@ class MessageCard(SimpleCardWidget):
         另：主题切换期间本卡若不可见，内嵌插件面板只被置脏，这里补刷。
         """
         super().showEvent(event)
-        if self._welcome_idle_timer is not None:
-            self._welcome_idle_timer.stop()
         if self._retrying:
             self._anim_timer.start()
         # 修 #2：用户气泡 viewer 懒加载——若已暂存待显示文本且 viewer 尚未创建，补建
@@ -5248,7 +5130,7 @@ class MessageCard(SimpleCardWidget):
             if self._is_builtin_empty_welcome(rendered):
                 self.viewer.apply_style(self)
             else:
-                # 会话列表、插件 HTML 和直接设置的自定义正文交回完整网页渲染。
+                # 插件 HTML 和直接设置的自定义正文交回完整网页渲染。
                 # 旧标签留在布局内，等可见时由 ensure_rendered 一并替换。
                 self.viewer = None
                 self._lazy_rendered = False
@@ -7336,7 +7218,6 @@ class MessageCard(SimpleCardWidget):
         # 停止所有定时器。消息卡会在流式、折叠确认、缩放恢复和复用
         # 多条异步链上同时存活，漏停一条就可能把旧高度写进新卡片。
         timer_names = (
-            "_welcome_idle_timer",
             "_anim_timer",
             "_height_anim",
             "_elapsed_timer",
@@ -7469,8 +7350,8 @@ def create_welcome_card(
         parent: 父控件
         agent_name: 当前智能体名称
         agent_description: 智能体描述
-        recent_sessions: 最近的历史会话列表，每项包含 title, last_time, session_id, message_count
-        top_by_count: 消息最多的会话列表，每项包含 title, last_time, session_id, message_count
+        recent_sessions: 旧调用兼容参数
+        top_by_count: 旧调用兼容参数
         mode: 欢迎卡片模式（sessions / 插件注册 tab）
         context_provider: 窗口上下文提供者（无参回调 → dict）。多窗口隔离：
             渲染插件 tab 时注入当前窗口的 project_root / project_name /
@@ -7492,14 +7373,13 @@ def _render_welcome_body(
     recent_sessions: list,
     top_by_count: list,
     window_context: Optional[dict] = None,
-    search_query: str = "",
 ) -> str:
     """渲染欢迎卡片 body（不含标题和 tabs）；按 mode 分发
 
     Args:
         mode: 欢迎卡片模式（sessions / 插件注册 tab）
-        recent_sessions: 最近会话列表
-        top_by_count: 最活跃会话列表
+        recent_sessions: 旧调用兼容参数，首页不展示历史
+        top_by_count: 旧调用兼容参数，首页不展示历史
         window_context: 当前窗口的 UI 上下文（project_root / project_name /
             window_id / session_id 等）。多窗口隔离的关键：注入插件 render_func，
             保证每个窗口渲染自己项目的内容，避免插件回读全局状态串项目。
@@ -7515,7 +7395,7 @@ def _render_welcome_body(
     plugin_html = _render_plugin_tab_html(mode, window_context)
     if plugin_html is not None:
         return f'<div id="welcome-plugin-root">{plugin_html}</div>'
-    return _render_sessions_body(recent_sessions, top_by_count, window_context, search_query)
+    return _EMPTY_WELCOME_HTML
 
 
 def _render_plugin_tab_html(mode: str, window_context: Optional[dict] = None) -> Optional[str]:
@@ -7543,180 +7423,3 @@ def _render_plugin_tab_html(mode: str, window_context: Optional[dict] = None) ->
     except Exception as e:
         logger.warning(f"[_render_plugin_tab_html] 插件 tab 渲染失败 ({mode}): {e}")
         return None
-
-
-_SESSION_ROWS = 3  # 双列网格行数（每分类显示 3×2 = 6 张）
-_SESSION_COLS = 2
-
-
-
-def _render_sessions_body(
-    recent_sessions: list,
-    top_by_count: list,
-    window_context: Optional[dict] = None,
-    search_query: str = "",
-) -> str:
-    """渲染欢迎卡片会话页：「最近 / 最活跃」双列网格 + 底部上次会话 hero
-
-    设计口径（2026-12-04 用户截图）：
-    - 会话记录在上：单标题 + 右侧分段胶囊（最近 / 最活跃）+「查看全部」
-    - hero 在下：最近一次会话的标题、「用户消息预览 · 相对时间」元信息、
-      「继续对话」主按钮
-    - 一套两列网格，分段切换数据源（纯 CSS radio，无 Python 往返）
-
-    交互契约不变：卡片与「继续对话」复用 .context-tag 点击链
-    （data-type="session" + data-session-id），JS 拦截逻辑不动。
-    hero 会话从两个列表剔除，避免同一会话首屏出现两次。
-    """
-
-    history_glyph = '<span class="welcome-session-glyph" aria-hidden="true"></span>'
-    folder_glyph = '<span class="welcome-hero-meta-glyph welcome-folder" aria-hidden="true"></span>'
-    message_glyph = '<span class="welcome-hero-meta-glyph welcome-message" aria-hidden="true"></span>'
-
-    def _render_quote_button(s: dict, class_name: str = "welcome-session-quote") -> str:
-        title = str(s.get("title") or "未命名会话")
-        reference = json.dumps({"session_id": str(s.get("session_id") or ""), "title": title}).decode("utf-8")
-        return (
-            f'<button type="button" class="context-tag {class_name}" data-type="session_ref" '
-            f'data-content="{escape(urllib.parse.quote(reference, safe=""), quote=True)}" '
-            f'aria-label="引用会话：{escape(title, quote=True)}">'
-            "引用</button>"
-        )
-
-    def _render_item(s: dict) -> str:
-        """渲染会话卡片与引用按钮，两者分别加载与引用会话。"""
-        title = escape(s.get("title") or "未命名会话")
-        sid = escape(s.get("session_id") or "")
-        rel = escape(format_relative_time(s.get("last_time") or ""))
-        message_count = max(0, int(s.get("message_count") or 0))
-        meta = " · ".join(value for value in (rel, f"{message_count} 条消息" if message_count else "") if value)
-        card = (
-            f'<div class="context-tag welcome-session-card" role="button" tabindex="0" data-type="session" '
-            f'data-session-id="{sid}" data-action="session">'
-            f'<span class="welcome-session-icon">{history_glyph}</span>'
-            f'<span class="welcome-session-body">'
-            f'<span class="welcome-session-title">{title}</span>'
-            f'<span class="welcome-session-meta">{meta}</span>'
-            f"</span>"
-            f"</div>"
-        )
-        return f'<div class="welcome-session-entry">{card}{_render_quote_button(s)}</div>'
-
-    limit = _SESSION_ROWS * _SESSION_COLS
-    search_query = str(search_query or "").strip()
-    hero = recent_sessions[0] if recent_sessions and not search_query else None
-    hero_id = (hero or {}).get("session_id") or ""
-
-    def _without_hero(items: list) -> list:
-        return [s for s in (items or []) if (s.get("session_id") or "") != hero_id][:limit]
-
-    recent_items = _without_hero(recent_sessions)
-    top_items = _without_hero(top_by_count)
-
-    hero_html = ""
-    if hero is not None:
-        hero_title = escape(hero.get("title") or "未命名会话")
-        hero_rel = escape(format_relative_time(hero.get("last_time") or ""))
-        hero_message_count = max(0, int(hero.get("message_count") or 0))
-        # 元信息首位：用户最后一条消息预览（无预览的老会话回退项目名，避免空一段）
-        hero_preview = " ".join(str(hero.get("preview") or "").split())
-        if len(hero_preview) > 60:
-            hero_preview = hero_preview[:60] + "..."
-        lead_text = escape(hero_preview) or escape(str((window_context or {}).get("project_name") or ""))
-        meta = [
-            '<span class="welcome-hero-meta-icon">'
-            f'{message_glyph if hero_preview else folder_glyph}</span>'
-        ]
-        if lead_text:
-            meta.append(f'<span class="welcome-hero-meta-lead">{lead_text}</span>')
-            meta.append('<span class="welcome-hero-meta-sep">·</span>')
-        if hero_rel:
-            meta.append(f'<span class="welcome-hero-meta-time">{hero_rel}</span>')
-        if hero_message_count:
-            meta.append('<span class="welcome-hero-meta-sep">·</span>')
-            meta.append(f'<span class="welcome-hero-meta-count">{hero_message_count} 条消息</span>')
-        hero_card = (
-            '<div class="context-tag welcome-hero" role="button" tabindex="0" data-type="session" '
-            f'data-session-id="{escape(hero.get("session_id") or "")}" data-action="session">'
-            '<div class="welcome-hero-main">'
-            '<div class="welcome-hero-info">'
-            '<div class="welcome-hero-kicker">上次会话</div>'
-            f'<div class="welcome-hero-title">{hero_title}</div>'
-            f'<div class="welcome-hero-meta">{"".join(meta)}</div>'
-            "</div>"
-            '<div class="welcome-hero-actions">'
-            '<span class="welcome-hero-continue">'
-            '<span class="welcome-hero-continue-label">继续对话</span>'
-            '<span class="welcome-hero-continue-arrow">→</span>'
-            "</span>"
-            "</div>"
-            "</div>"
-            "</div>"
-        )
-        hero_html = (
-            '<div class="welcome-hero-entry">'
-            f'{hero_card}{_render_quote_button(hero, "welcome-hero-quote")}'
-            "</div>"
-        )
-
-    sessions_html = ""
-    if recent_items or top_items or search_query:
-        empty_hint = (
-            '<div class="welcome-session-empty">未找到匹配的会话</div>'
-            if search_query
-            else '<div class="welcome-session-empty">暂时没有更多会话</div>'
-        )
-        recent_rows = "".join(_render_item(s) for s in recent_items) or empty_hint
-        top_rows = "".join(_render_item(s) for s in top_items) or empty_hint
-        panel_icon = '<span class="welcome-panel-icon" aria-hidden="true"></span>'
-        # 默认态不设分区标题：整个区块只留「展开历史会话」动作按钮；
-        # 搜索态才补「搜索结果」，否则过滤后看不出当前处于搜索。
-        section_title = (
-            '<div class="welcome-sessions-section-title">搜索结果</div>'
-            if search_query
-            else ""
-        )
-        # 开启态文案由 body.welcome-history-open 切换（_sync_welcome_history_panel），
-        # 按钮行为本就是开合，固定「展开」会在面板已开时自相矛盾。
-        # title 属性去掉：WebEngine 原生 tooltip 黑底绿字不随主题，且文字已自说明。
-        sessions_more = (
-            '<button type="button" class="context-tag welcome-sessions-more" '
-            'data-type="workbench_history">'
-            f'{panel_icon}'
-            '<span class="welcome-more-expand">展开历史会话</span>'
-            '<span class="welcome-more-collapse">收起历史会话</span></button>'
-        )
-        sessions_html = (
-            '<div class="welcome-sessions">'
-            '<input class="welcome-sort-input" type="radio" name="welcome-sort" '
-            'id="welcome-sort-recent" aria-label="按最近活动排序" checked>'
-            '<input class="welcome-sort-input" type="radio" name="welcome-sort" '
-            'id="welcome-sort-top" aria-label="按活跃度排序">'
-            '<div class="welcome-sessions-head">'
-            '<div class="welcome-sessions-heading">'
-            f"{section_title}{sessions_more}</div>"
-            '<div class="welcome-sessions-tools">'
-            '<div class="welcome-seg" role="group" aria-label="会话排序">'
-            '<label class="welcome-seg-item" for="welcome-sort-recent">最近</label>'
-            '<label class="welcome-seg-item" for="welcome-sort-top">最活跃</label>'
-            "</div>"
-            "</div>"
-            "</div>"
-            f'<div class="welcome-session-list" data-sort="recent">{recent_rows}</div>'
-            f'<div class="welcome-session-list" data-sort="top">{top_rows}</div>'
-            "</div>"
-        )
-
-    # 包根元素：软刷新增量替换的稳定锚点（refresh_welcome_data →
-    # _refresh_welcome_body_incremental 只换本容器 innerHTML，不整页重建）
-    # 顺序：会话记录在上、hero 在下（2026-12-04 用户要求）
-    if not (hero_html or sessions_html):
-        return _EMPTY_WELCOME_HTML
-    intro = (
-        '<div class="welcome-sessions-intro">'
-        '<div class="welcome-sessions-title">欢迎回来</div>'
-        '<input class="welcome-session-search" type="search" aria-label="搜索会话标题、预览或项目名" '
-        f'placeholder="搜索会话" value="{escape(search_query, quote=True)}">'
-        '</div>'
-    )
-    return f'<div id="welcome-sessions-root">{intro}{sessions_html}{hero_html}</div>'

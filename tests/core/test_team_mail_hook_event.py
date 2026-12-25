@@ -194,7 +194,7 @@ class TestProcessTeamTaskHookEvent:
         assert kwargs.get("hook_event") is None
         assert kwargs.get("user_text") == "你好"
 
-    def test_background_member_mail_passes_engine_hook_event(self):
+    def test_background_member_mail_passes_engine_hook_event(self, monkeypatch):
         """会话化：后台成员走 send_to_session 时必须传引擎认的 _hook_event。
 
         send_to_session 的 **extra 原样进 engine.send_message，而引擎 pop 的是
@@ -222,7 +222,18 @@ class TestProcessTeamTaskHookEvent:
         win._get_team_manager = lambda: tm
         mail = {"id": "m1", "body": "请完成登录功能", "from_agent": "leader", "from_window": "w0"}
 
+        from PyQt5.QtCore import QTimer
+
+        win._team_processing_sessions = {"member-sid"}
+        win.backend.session_snapshot = lambda sid: {"queued": 1}
+        win._delayed_team_mail_lock_guard = OpenAIChatToolWindow._delayed_team_mail_lock_guard.__get__(win)
+        callbacks = []
+        monkeypatch.setattr(QTimer, "singleShot", lambda delay, callback: callbacks.append(callback))
         OpenAIChatToolWindow._process_team_task(win, mail, "member-sid")
+        assert len(callbacks) == 1
+        callbacks.pop()()
+        assert "member-sid" in win._team_mail_ctx
+        tm.mark_mail_pending.assert_not_called()
 
         assert captured["sid"] == "member-sid"
         assert captured["kwargs"].get("_hook_event") == "TeamMail", (
@@ -246,7 +257,6 @@ class TestActionQueueBackgroundSendHookEvent:
             return "rid-1"
 
         win = SimpleNamespace(
-            _handoff_session_rebase=None,
             backend=SimpleNamespace(send_to_session=_fake_send),
             _action_session_matches=lambda payload: False,
             _session_in_window=lambda sid: True,

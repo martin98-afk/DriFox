@@ -581,7 +581,12 @@ def _servo_diag_interval_ms() -> int:
 
 def _apply_servo_process_defaults(environment: QProcessEnvironment, platform: str | None = None) -> None:
     """应用已测平台的 Servo 偏好，保留调用者显式配置。"""
-    if (platform or sys.platform) == "darwin" and not environment.contains("DRIFOX_SERVO_PREFS"):
+    if (platform or sys.platform) != "darwin":
+        return
+    # 仅对子进程启用 libmalloc 的节省空间策略，减少长会话切换后的常驻内存。
+    if not environment.contains("MallocSpaceEfficient"):
+        environment.insert("MallocSpaceEfficient", "1")
+    if not environment.contains("DRIFOX_SERVO_PREFS"):
         environment.insert("DRIFOX_SERVO_PREFS", '{"layout_threads":2}')
 
 

@@ -14,14 +14,18 @@ import sys
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
 import orjson as json
 from loguru import logger
 from PyQt5.QtCore import QObject, QThreadPool, pyqtSignal, QTimer, Qt
 
 from app.core.conversation import events as ev
+
+if TYPE_CHECKING:
+    from app.core.conversation.chat_session import ChatSession
 
 # Auto-compact 防重复触发冷却（秒）
 _AUTO_COMPACT_COOLDOWN = 30.0
@@ -341,6 +345,22 @@ class ChatBackend(QObject):
 
         # 窗口标识（用于 per-window 隔离，如 hook 预设）
         self._window_id: str = window_id
+        # 线程安全队列：用于 tool_executor 中触发的 hook 输出传递
+        # _hook_message_queue: PostToolUse（异步触发，在 loop 顶部消费）
+        # _pre_tool_message_queue: PreToolUse（同步触发，在 tool 执行后立即消费）
+        # 预对话 hook（SessionStart/PreUserMessage/PostUserMessage 等）由 engine.py 直接注入
+        # chat_worker 内部 hook（PreAssistant/PostAssistant/Stop）由 worker 直接注入
+        # [⑤内存治理] maxsize 可配（env DRIFOX_HOOK_QUEUE_MAXSIZE，≥16）。普通
+        # hook 满时淘汰旧普通 hook 控制堆积，用户插话与可靠投递可以越过容量上限。
+        _q_maxsize = _resolve_hook_queue_maxsize()
+        self._hook_message_queue: "queue.Queue[Dict]" = queue.Queue(maxsize=_q_maxsize)
+        self._pre_tool_message_queue: "queue.Queue[Dict]" = queue.Queue(maxsize=_q_maxsize)
+
+        # 繁忙时插话消息的取消回收：worker 取消排空 hook 队列时，未消费的用户插话
+        # 收集到此（供停止后回填输入框，不丢失）；queue.Queue 无法删项，只能取回。
+        self._interject_lock = threading.Lock()
+        self._recovered_interjects: list = []
+
         # 统一服务事件桥的流所属会话（ConversationService.publish 的 session_id 来源）
         self._service_session = None
         # 统一会话服务（P2b）：绑定后的服务句柄 + 每会话 runner（session_id → SessionRunner）
@@ -711,22 +731,6 @@ class ChatBackend(QObject):
         self._hook_manager = HookManager(self._thread_pool)
         # UI 有效性标志：当 UI 窗口关闭时应设为 False，防止 hook 回调访问已销毁的 UI
         self._ui_valid = True
-
-        # 线程安全队列：用于 tool_executor 中触发的 hook 输出传递
-        # _hook_message_queue: PostToolUse（异步触发，在 loop 顶部消费）
-        # _pre_tool_message_queue: PreToolUse（同步触发，在 tool 执行后立即消费）
-        # 预对话 hook（SessionStart/PreUserMessage/PostUserMessage 等）由 engine.py 直接注入
-        # chat_worker 内部 hook（PreAssistant/PostAssistant/Stop）由 worker 直接注入
-        # [⑤内存治理] maxsize 可配（env DRIFOX_HOOK_QUEUE_MAXSIZE，≥16）。普通
-        # hook 满时淘汰旧普通 hook 控制堆积，用户插话与可靠投递可以越过容量上限。
-        _q_maxsize = _resolve_hook_queue_maxsize()
-        self._hook_message_queue: "queue.Queue[Dict]" = queue.Queue(maxsize=_q_maxsize)
-        self._pre_tool_message_queue: "queue.Queue[Dict]" = queue.Queue(maxsize=_q_maxsize)
-
-        # 繁忙时插话消息的取消回收：worker 取消排空 hook 队列时，未消费的用户插话
-        # 收集到此（供停止后回填输入框，不丢失）；queue.Queue 无法删项，只能取回。
-        self._interject_lock = threading.Lock()
-        self._recovered_interjects: list = []
 
         # Hook 完成回调 — 仅处理需要通过队列传递给 worker 的事件
         # 预对话事件（SessionStart, PreUserMessage, PostUserMessage 等）不经过此回调，
@@ -1400,6 +1404,21 @@ class ChatBackend(QObject):
         self._owned_session_ids.discard(sid)
         self._runner_partial_persist_at.pop(sid, None)
         self._last_cache_stats_by_session.pop(sid, None)
+        # 只清本会话尚未交给 worker 的定向消息，保留其余会话的顺序及 join 计数。
+        for q in (self._hook_message_queue, self._pre_tool_message_queue):
+            removed = []
+            with q.mutex:
+                for _ in range(len(q.queue)):
+                    item = q.queue.popleft()
+                    if isinstance(item, dict) and item.get("_delivery_session_id") == sid:
+                        removed.append(item)
+                    else:
+                        q.queue.append(item)
+                if removed:
+                    q.not_full.notify_all()
+            _ack_hook_messages(q, len(removed))
+            for item in removed:
+                self.forget_internal_delivery(item.get("_delivery_id", ""))
         with self._interject_lock:
             self._recovered_interjects = [
                 item for item in self._recovered_interjects if item.get("_delivery_session_id") != sid
@@ -1409,6 +1428,9 @@ class ChatBackend(QObject):
             for index, session in reversed(list(enumerate(manager.get_all_sessions()))):
                 if session.session_id == sid:
                     manager.delete_session(index)
+        from app.core.infra.ui_event_bus import UIEventBus
+
+        UIEventBus.get_instance().publish(ev.SESSION_REMOVED, session_id=sid, window_id=self._window_id)
 
     def session_removal_busy(self, session_id: str) -> bool:
         """生成、等待派发和最后一次快照写入期间禁止删除或归档。"""
@@ -2076,6 +2098,23 @@ class ChatBackend(QObject):
         except Exception as exc:  # noqa: BLE001 - host cleanup must not block event delivery
             logger.debug(f"[ChatBackend] 会话终态回调失败 {str(session_id)[:8]}: {exc}")
 
+    @contextmanager
+    def _reserve_session_send(self, sid: str):
+        """覆盖创建 runner 到服务登记请求的空窗，避免与移除交错。"""
+        history = self._history_manager
+        begin = getattr(history, "begin_session_send", None)
+        end = getattr(history, "end_session_send", None)
+        if not callable(begin) or not callable(end):
+            yield True
+            return
+        if not begin(sid):
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            end(sid)
+
     def send_to_session(
         self,
         session_id: str,
@@ -2091,15 +2130,15 @@ class ChatBackend(QObject):
         sid = str(session_id or "")
         if not sid:
             return None
-        history = self._history_manager
-        reserve = getattr(history, "begin_session_send", None)
-        if callable(reserve) and not reserve(sid):
-            return None
-        try:
+        with self._reserve_session_send(sid) as accepted:
+            if not accepted:
+                return None
             runner = self.ensure_session_runner(sid, session)
             if runner is None:
                 return None
             svc = self._service_instance()
+            if svc is None:
+                return None
             allow_blank = bool(
                 extra.pop("allow_blank", False)
                 or extra.get("_user_content") is not None
@@ -2112,11 +2151,9 @@ class ChatBackend(QObject):
                 project=project,
                 request_id=request_id,
                 allow_blank=allow_blank,
+                require_runner=True,
                 **extra,
             )
-        finally:
-            if callable(reserve):
-                history.end_session_send(sid)
 
     # 引擎回调 → 本对象同名 Qt 信号的转发表：{回调名: 透传给信号的参数个数}
     #
@@ -2205,6 +2242,8 @@ class ChatBackend(QObject):
         from app.core.conversation.service import ConversationService
 
         svc = self._service_instance()
+        if svc is None:
+            return
         explicit_sid = str(session_id or "")
         if name == "stream_started":
             session = self._session_by_id(explicit_sid) if explicit_sid else self.get_current_session()
@@ -3036,11 +3075,9 @@ class ChatBackend(QObject):
 
     def _send_to_bound_session(self, sid: str, runner, text: str, **kwargs) -> bool:
         """当前绑定会话发送：svc.send → 该会话 runner；返回是否已接受（运行或排队）。"""
-        history = self._history_manager
-        reserve = getattr(history, "begin_session_send", None)
-        if callable(reserve) and not reserve(sid):
-            return False
-        try:
+        with self._reserve_session_send(sid) as accepted:
+            if not accepted:
+                return False
             svc = self._service_instance()
             if svc is None:
                 return bool(runner.engine.send_message(text, **kwargs))
@@ -3059,7 +3096,7 @@ class ChatBackend(QObject):
                 project = str(getattr(self, "_current_project", "") or "")
             kwargs.setdefault("project", project)
             try:
-                svc.send(sid, text, request_id=request_id, allow_blank=blank, **kwargs)
+                svc.send(sid, text, request_id=request_id, allow_blank=blank, require_runner=True, **kwargs)
             except Exception:  # noqa: BLE001 - 异常交由 service 收口为 error/run_finished
                 logger.exception(f"[ChatBackend] 当前会话发送失败 {sid[:8]}")
                 return False
@@ -3068,9 +3105,6 @@ class ChatBackend(QObject):
                 return bool(is_pending(sid, request_id))
             snap = svc.snapshot(sid)
             return bool(snap.get("running") and snap.get("request_id") == request_id) or bool(snap.get("queued"))
-        finally:
-            if callable(reserve):
-                history.end_session_send(sid)
 
     # ========== ToolExecutor 代理方法 ==========
 
@@ -3247,9 +3281,6 @@ class ChatBackend(QObject):
         if sid:
             ctx["session_id"] = sid
 
-        # 插件自定义注入内容由各自 hook 从窗口级 state.kv 等通道自行读取，
-        # 主程序只提供 project_root / state 这类通用上下文。
-
         # 团队模式：让 SessionStart hook 也能按 #team_member matcher 精确触发
         # （与 chat_worker._trigger_worker_hook 注入的 is_team_member 字段对齐）。
         # 会话化后成员身份 = session_id；无 session 上下文时回退旧窗口身份。
@@ -3324,7 +3355,10 @@ class ChatBackend(QObject):
 
         # Trigger SessionStart hook — 同步执行，直接注入 session.messages
         if trigger_hook:
-            self.trigger_session_start_hook(session, handoff=handoff)
+            if handoff:
+                self.trigger_session_start_hook(session, handoff=handoff)
+            else:
+                self.trigger_session_start_hook(session)
 
         return session
 
@@ -3372,6 +3406,7 @@ class ChatBackend(QObject):
         if not self._hook_manager:
             return
         context = self._build_session_context("startup", session.session_id)
+        context["session_id"] = session.session_id
         if handoff:
             context["handoff"] = {**handoff, "target_session_id": session.session_id}
         # 🛡️ W1：UI 线程（新建/分支会话等 GUI 场景）→ trigger_async=True，

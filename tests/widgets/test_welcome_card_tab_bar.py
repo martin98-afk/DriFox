@@ -1,20 +1,5 @@
 # -*- coding: utf-8 -*-
-"""回归测试：欢迎卡片 tab 条（自绘胶囊 + emoji 剥离 + 无徽章会话卡）
-
-改造背景（2026-09-17 用户反馈「tab 移到下方、美化、去拖泥带水」）：
-1. tab 条原先用 qfluentwidgets ``SegmentedWidget``，自带蓝色下划指示条 +
-   硬编码 14px 字号，与顶栏 / 工作台页签的自绘胶囊（``CustomTabButton`` +
-   ``TabIndicatorController``）视觉不一致。
-2. tab 与头像挤在同一行右端，切换动线横跨整卡。
-3. 插件 label 自带彩色 emoji（🤖 / 📜 / 📅），与卡片内线性图标体系混排显脏。
-4. 会话卡左侧 30px 彩色 emoji 徽章、分区标题 emoji + 计数胶囊、消息数警示橙
-   均属视觉噪音，信息量为零。
-
-测试策略：
-- 纯 HTML 渲染函数（``_render_sessions_body``）直接断言输出结构。
-- ``_strip_label_emoji`` 是静态纯函数，直接断言。
-- tab 条构造走 offscreen 真实 widget（布局/几何断言）。
-"""
+"""欢迎首页、原生切换栏及插件页面切换。"""
 
 import os
 
@@ -83,110 +68,22 @@ class TestStripLabelEmoji:
         assert mc.MessageCard._strip_label_emoji("🎯") == "🎯"
 
 
-# ─── 2. 会话卡视觉（去 emoji 徽章 / 去计数胶囊 / 中性色 tag）─────────
-
-
-class TestSessionsBodyVisual:
-    def test_no_emoji_badges_or_section_icons(self):
-        html = mc._render_sessions_body(_SAMPLE, _SAMPLE)
-        for marker in ("📅", "🔥", "💬", "⚡"):
-            assert marker not in html, f"emoji 残留: {marker}"
-
-    def test_legacy_badge_classes_removed(self):
-        """旧版分区/徽章/tag 类名不得回流（新布局用 welcome-* 命名空间）"""
-        html = mc._render_sessions_body(_SAMPLE, _SAMPLE)
-        for legacy in (
-            "session-item-badge",
-            "session-item-tag",
-            "session-header-icon",
-            "session-header-count",
-        ):
-            assert legacy not in html, f"旧类名残留: {legacy}"
-
-    def test_segmented_sort_and_history_link(self):
-        """最近/最活跃分段 radio + 查看全部入口"""
-        html = mc._render_sessions_body(_SAMPLE, _SAMPLE)
-        assert 'id="welcome-sort-recent"' in html and "checked" in html
-        assert 'id="welcome-sort-top"' in html
-        assert "最近" in html and "最活跃" in html
-        assert 'data-type="workbench_history"' in html
-
-    def test_default_section_title_removed(self):
-        """2026-12-04：默认态去掉「会话记录」标题，只留「展开历史会话」动作"""
-        html = mc._render_sessions_body(_SAMPLE, _SAMPLE)
-        assert "会话记录" not in html
-        assert "展开历史会话" in html
-        assert "收起历史会话" in html
-        assert 'title="展开或收起左侧历史会话"' not in html, "原生黑底 tooltip 不再使用"
-        assert "最近会话" not in html and "最活跃会话" not in html
-
-    def test_hero_and_dedup(self):
-        """hero 展示最近一次会话，且该会话从下方列表剔除"""
-        html = mc._render_sessions_body(_SAMPLE, _SAMPLE)
-        assert "上次会话" in html
-        assert 'class="welcome-hero-title"' in html
-        # 整块 hero 即点击入口（与会话卡同一心智模型），右侧按钮只是视觉指引
-        assert 'class="context-tag welcome-hero"' in html
-        assert 'class="welcome-hero-continue"' in html
-        assert html.count('data-session-id="a1"') == 1, "hero 会话不应在列表重复出现"
-        assert html.count('data-session-id="b2"') == 2, "非 hero 会话应同时进最近/最活跃列表"
-
-    def test_hero_sits_below_sessions_grid(self):
-        """2026-12-04：会话记录在上、上次会话 hero 在下"""
-        html = mc._render_sessions_body(_SAMPLE, _SAMPLE)
-        assert html.index("welcome-sessions-head") < html.index("context-tag welcome-hero"), (
-            "hero 必须排在会话网格之后"
-        )
-
-    def test_hero_meta_uses_user_preview(self):
-        """hero 元信息首位是用户消息预览；无预览时回退项目名"""
-        with_preview = [dict(_SAMPLE[0], preview="帮我整理全局记忆"), _SAMPLE[1]]
-        html = mc._render_sessions_body(with_preview, with_preview, {"project_name": "dev"})
-        assert '<span class="welcome-hero-meta-lead">帮我整理全局记忆</span>' in html
-        assert "dev" not in html, "有预览时不再显示项目名"
-
-        fallback = mc._render_sessions_body(_SAMPLE, _SAMPLE, {"project_name": "dev"})
-        assert '<span class="welcome-hero-meta-lead">dev</span>' in fallback
-
-    def test_click_chain_preserved(self):
-        """视觉改造不能碰点击链（context-tag + data-session-id）"""
-        html = mc._render_sessions_body(_SAMPLE, _SAMPLE)
-        assert 'class="context-tag welcome-session-card"' in html
-        assert 'data-type="session"' in html
-        assert 'data-session-id="a1"' in html
-
-    def test_session_quote_buttons_are_separate_from_load_targets(self):
-        html = mc._render_sessions_body(_SAMPLE, _SAMPLE)
-        assert html.count('class="context-tag welcome-session-card"') == 2
-        assert html.count('class="context-tag welcome-session-quote"') == 2
-        assert 'data-type="session_ref"' in html
-        assert 'data-type="session"' in html
-
-    def test_search_query_renders_results_and_empty_state(self):
-        results = mc._render_sessions_body(_SAMPLE, _SAMPLE, search_query="PyQt")
-        assert 'class="welcome-session-search"' in results
-        assert 'value="PyQt"' in results
-        assert "搜索结果" in results
-        assert "上次会话" not in results
-
-        empty = mc._render_sessions_body([], [], search_query="no match")
-        assert 'class="welcome-session-search"' in empty
-        assert "未找到匹配的会话" in empty
-
-    def test_search_focus_ring_only_for_keyboard(self):
-        """搜索框蓝框只在键盘 Tab 聚焦时出现，鼠标点击不得残留（Qt WebEngine
-        对鼠标点击也命中 :focus-visible）。CSS 须有 .welcome-session-search:not(.pointer-focus):focus-visible
-        限定，JS 须有 pointerdown 打标记 + blur 清除。"""
-        from app.widgets import card_viewers as cv
-
-        with open(cv.__file__, encoding="utf-8") as fh:
-            text = fh.read()
-        assert ".welcome-session-search:not(.pointer-focus):focus-visible" in text, (
-            "搜索框 focus-visible 须排除鼠标来源焦点"
-        )
-        assert "welcome-session-search" in text and "pointerdown" in text, (
-            "须有 pointerdown 标记鼠标来源焦点"
-        )
+class TestWelcomeHome:
+    def test_history_does_not_replace_home(self, _qt_app):
+        card = _make_card(_qt_app)
+        try:
+            card.resize(800, 600)
+            card.show()
+            card.ensure_rendered()
+            _qt_app.processEvents()
+            assert isinstance(card.viewer, mc._EmptyWelcomeViewer)
+            assert card._welcome_tab_host.isHidden()
+            assert card._welcome_tab_buttons[0]._label.text() == "首页"
+            assert "PyQt5性能优化" not in card.viewer.text()
+            assert card.viewer._icon.isVisible()
+        finally:
+            card.close()
+            card.deleteLater()
 
     def test_css_dead_rules_removed(self):
         """废弃 CSS 规则同步删除，避免留死代码"""
@@ -248,6 +145,7 @@ class TestWelcomeTabBar:
 
     def test_tab_bar_sits_below_content(self, _qt_app):
         """tab 条必须在卡片底部（内容下方），且头部已无头像行"""
+        UIPluginRegistry.get_instance().register_welcome_tab("test", "report", "报告", lambda ctx: "")
         card = _make_card(_qt_app)
         try:
             card.resize(900, 700)
@@ -553,7 +451,7 @@ class TestWelcomeTabHoverResidue:
 def test_empty_welcome_restored_after_web_viewer(_qt_app):
     """切 tab 再切回：viewer 已是网页渲染时，空态必须回到轻量居中版。
 
-    回归用户反馈：首次进入是图标+欢迎语，切到「更新」等插件 tab 再切回「会话」，
+    回归用户反馈：首次进入是图标+欢迎语，切到「更新」等插件 tab 再切回「首页」，
     空态退化回 markdown 版「还没有会话」一行灰字。
     用假 viewer 模拟网页通道，避免 offscreen 环境创建 QWebEngineView。
     """

@@ -17,6 +17,7 @@ def test_handoff_file(tmp_path, monkeypatch):
     from tests.plugins.test_handoff_plugin_hooks import _load_hook
 
     spec = importlib.util.spec_from_file_location("probe_handoff", "plugins/system-handoff/tools/update_handoff.py")
+    assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     inject = _load_hook("inject_handoff.py")
@@ -75,3 +76,92 @@ def test_queue_order():
     service.send("old", "second")
     service.publish("active", events.RUN_FINISHED)
     assert service.snapshot("first")["running"], service.snapshot("old")
+
+
+def test_failed_action_preserves_other_sessions():
+    from app.core.conversation.action_queue import WindowActionQueue
+
+    q = WindowActionQueue()
+    q.enqueue("w", "new", {"expected_session_id": "a"})
+    for sid in ("a", "b"):
+        q.enqueue("w", "send", {"expected_session_id": sid})
+
+    def fail(_):
+        raise RuntimeError("failed")
+
+    delivered = []
+    q.drain("w", {"new": fail, "send": delivered.append})
+    assert delivered == [{"expected_session_id": "b"}]
+
+
+def test_empty_queue_reclaimed_and_seq_survives_until_removal():
+    from app.core.conversation import events
+    from app.core.conversation.service import ConversationService
+
+    service = ConversationService()
+    for i in range(100):
+        sid = str(i)
+        service.send(sid, "hello")
+        service.publish(sid, events.RUN_FINISHED)
+        assert sid not in service._queues
+        assert service.snapshot(sid)["seq"] > 0
+        service.forget_session(sid)
+        assert service.snapshot(sid)["seq"] == 0
+
+
+def test_duplicate_active_request_does_not_leave_empty_queue():
+    from app.core.conversation import events
+    from app.core.conversation.service import ConversationService
+
+    service = ConversationService()
+    rid = service.send("a", "once")
+    service.send("a", "again", request_id=rid)
+    service.publish("a", events.RUN_FINISHED, {"request_id": rid})
+    assert not service.snapshot("a")["running"] and "a" not in service._queues
+
+
+def test_removal_revokes_subscriptions_and_owned_messages(qapp):
+    from app.core.conversation.backend import ChatBackend
+    from app.core.conversation.service import ConversationService
+
+    service = ConversationService()
+    backend = ChatBackend(window_id="forget")
+    backend.bind_service(service)
+    sub = service.subscribe("a", lambda *_: None)
+    for q in (backend._hook_message_queue, backend._pre_tool_message_queue):
+        for sid in ("a", "b"):
+            q.put({"_delivery_session_id": sid})
+    backend.forget_session("a")
+    assert not sub.active and not service.runtime_alive("a")
+    for q in (backend._hook_message_queue, backend._pre_tool_message_queue):
+        assert q.get_nowait() == {"_delivery_session_id": "b"}
+        q.task_done()
+        assert q.unfinished_tasks == 0
+    backend.cleanup()
+
+
+def test_backend_submission_requires_live_runner():
+    from app.core.conversation.service import ConversationService
+
+    service = ConversationService()
+    service.send("missing", "must fail", require_runner=True)
+    assert not service.snapshot("missing")["running"]
+    row = service.activity("missing")
+    assert row and row.state.value == "error"
+
+
+def test_handoff_waits_for_matching_success_and_drops_cancelled_content():
+    from app.core.conversation.action_queue import WindowActionQueue
+
+    q = WindowActionQueue()
+    for sid in ("a", "b"):
+        q.enqueue("w", "handoff", {"expected_session_id": sid, "source_request_id": "id", "content": sid})
+    assert all("content" not in item["payload"] for item in q.peek("w"))
+    q.settle_handoff("w", "a", "old", completed=True)
+    delivered = []
+    assert not q.drain("w", {"handoff": delivered.append})
+    q.settle_handoff("w", "a", "id", completed=False)
+    q.settle_handoff("w", "b", "id", completed=True)
+    assert q.drain("w", {"handoff": delivered.append}) == 1
+    assert delivered == [{"expected_session_id": "b", "content": "b"}]
+    assert not q.peek("w")
