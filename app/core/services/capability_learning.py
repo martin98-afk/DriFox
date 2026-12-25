@@ -8,7 +8,7 @@ import os
 import sqlite3
 import threading
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 from contextlib import closing
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -155,7 +155,7 @@ def _recommend(scope, vectors, revision):
             # 新交付已覆盖整条路径，旧失败仍影响对应能力的排序，但无需再提示已解决的问题。
             resolved.update(range(len(vectors)))
             for index, member in enumerate(keys):
-                latest.setdefault((index if len(vectors)>1 else 0, member), ("", age))
+                latest.setdefault((index if len(vectors) > 1 else 0, member), ("", age))
         best, advice.recipe, advice.grade = confidence * age * similarity, keys, grade
     if advice.recipe and advice.grade == "execution":
         if any(reason and reason != "error" and key in advice.recipe for (_, key), (reason, _) in latest.items()):
@@ -181,11 +181,13 @@ class Discovery:
         self.scope = scope
         self.checks = checks or [None] * len(steps)
         self.trace = uuid4().hex
-        self.last = None
+        self.last: tuple[int, str, str] | None = None
         self.vectors = [_vector(step, scope) for step in steps]
         self.offered = {}
         self.completed = []
         self.pending = set()
+        self.retried = set()
+        self.answers = []
         self.started = time.monotonic()
 
         @lru_cache(maxsize=256)
@@ -232,7 +234,8 @@ class Attempt:
 
         run = self.discovery
         run.pending.discard(self.key)
-        check = quality.evaluate(run.checks[self.step], self.key, result)
+        answers = []
+        check = quality.evaluate(run.checks[self.step], self.key, result, answers)
         item = {"features": run.vectors[self.step], "key": self.key, "revision": self.revision, "check": check}
         ok = bool(result and result.success)
         content = getattr(result, "content", None)
@@ -246,12 +249,17 @@ class Attempt:
         # 派发成功只能说明代理接受了任务，不能当作后台任务已完成。
         if reason := quality.negative(event):
             quality.request_correction(events, run.trace, self.step, reason)
+            # 允许模型修正参数后复核一次。只恢复观察资格，宿主不重放调用。
+            if self.serial and run.checks[self.step] and self.key not in run.retried:
+                run.retried.add(self.key)
+                run.offered[self.key] = (self.step, self.revision)
         elif self.serial and self.key[0] != "agent" and self.step == len(run.completed):
             quality.clear_correction(events, run.trace, self.step)
+            run.answers.extend(answers)
             run.completed.append(item)
             if len(run.completed) == len(run.vectors):
                 event["complete"] = all(part["check"] == "verified" for part in run.completed)
-                if event["complete"]:
+                if event["complete"] or run.answers:
                     events._quality_pending = (run.trace, self.step, "verified")
                 if len(run.completed) > 1:
                     event["chain"] = run.completed
@@ -259,6 +267,7 @@ class Attempt:
         rowid = _store(run.scope, event)
         if rowid and call_id:
             run.last = (rowid, run.trace, _digest(call_id))
+        return rowid
 
 
 def _enabled(context, events):
@@ -343,6 +352,9 @@ def finish(ticket, result):
             return
         with _LOCK:
             if events._capability_discovery is attempt.discovery:
-                attempt.finish(result, events, context.get("call_id"))
+                rowid = attempt.finish(result, events, context.get("call_id"))
+                if rowid and attempt.key[0] in ("tool", "skill"):
+                    history = vars(context["tool_executor"]).setdefault("_quality_refs", deque(maxlen=128))
+                    history.append((events.sid, rowid, attempt.discovery.trace))
     except Exception as exc:
         logger.debug(f"[能力检索] 跳过执行记录 {type(exc).__name__}")

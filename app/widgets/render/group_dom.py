@@ -121,18 +121,18 @@ function stepFolds(now) {
             node.style.setProperty('--dfx-fold-height', height + 'px');
         }
     }
-    // 只在向 Qt 提交的节拍读取几何，避免每次写动画样式后强制整页排版。
-    if (finished && !foldFrames.size) {
-        reportGroupHeightAfterLayout();
-    } else if (now - lastFoldReportAt >= 50) {
+    // 整卡的滚动由 Qt 负责。正文逐帧移动时，外层若每 50ms 才跟一次，
+    // 折叠框下方的内容就会先移走再弹回。独立查看页仍按原频率复测。
+    const fullCard = document.documentElement.classList.contains('dfx-full-card');
+    if (fullCard || now - lastFoldReportAt >= 50) {
         lastFoldReportAt = now;
-        const height = document.documentElement.classList.contains('dfx-full-card')
-            ? document.body.offsetHeight : document.body.scrollHeight;
+        const height = fullCard ? document.body.offsetHeight : document.body.scrollHeight;
         if (height !== lastFoldHeight) {
             lastFoldHeight = height;
             reportHeight(true);
         }
     }
+    if (finished && !foldFrames.size) reportGroupHeightAfterLayout();
     if (foldFrames.size) foldFrame = requestAnimationFrame(stepFolds);
 }
 let lastFoldHeight = -1;
@@ -142,6 +142,7 @@ function startFold(node, from, to, opened, finish) {
     if (Math.abs(from - to) < 1 || Math.max(from, to) > 4000 ||
         matchMedia('(prefers-reduced-motion: reduce)').matches) {
         finish();
+        if (document.documentElement.classList.contains('dfx-full-card')) reportHeight(true);
         reportGroupHeightAfterLayout();
         return;
     }

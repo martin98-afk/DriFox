@@ -22,7 +22,7 @@ def _execute(lab, name, **kwargs):
 
 
 def _session(lab, *names):
-    messages = [{"role": "user", "_turn_id": "turn", "content": "任务"}]
+    messages: list[dict] = [{"role": "user", "_turn_id": "turn", "content": "任务"}]
     for name in names:
         call = {"id": "call-" + name, "type": "function", "function": {"name": name, "arguments": "{}"}}
         messages.extend(
@@ -41,6 +41,12 @@ def _deliver(lab, *names):
     session = _session(lab, *names)
     quality.deliver(lab.ctx["_session_events"], session.messages, "用户已经采纳")
     return session
+
+
+def _status(session):
+    status = quality.feedback(session, "turn")
+    assert status is not None
+    return status
 
 
 def _setup(lab):
@@ -62,12 +68,13 @@ def _trial(lab, checks=CHECKS):
 def test_three_independent_signals_and_explicit_undo(lab, checks, grade):
     _setup(lab)
     session = _trial(lab, checks)
-    status = quality.feedback(session, "turn")
+    status = _status(session)
     assert status["ok"] and status["complete"] is (checks == CHECKS) and not status["rating"]
     assert grade in lab.search(*QUERIES)
     trace = status["trace"]
     for _ in range(2):
-        assert quality.feedback(session, "turn", trace=trace, rating="accepted")["rating"] == "accepted"
+        saved = quality.feedback(session, "turn", trace=trace, rating="accepted")
+        assert saved and saved["rating"] == "accepted"
     assert "曾获用户采纳" in lab.search(*QUERIES)
     assert len(quality.learning._history(lab.ctx["_session_events"]._capability_discovery.scope)) == 2
     quality.feedback(session, "turn", trace=trace, rating="")
@@ -79,12 +86,13 @@ def test_three_independent_signals_and_explicit_undo(lab, checks, grade):
 @pytest.mark.parametrize("reason", ["missing", "incorrect", "unsuitable"])
 def test_rejection_overrides_verified_history_and_recovers_with_evidence(lab, reason):
     _setup(lab)
-    for i in range(4):
+    session = _trial(lab)
+    for i in range(3):
         lab.turn(str(i))
         session = _trial(lab)
-    status = quality.feedback(session, "turn")
+    status = _status(session)
     changed = quality.feedback(session, "turn", trace=status["trace"], rating=reason)
-    assert changed["complete"] and changed["ok"] and changed["rating"] == reason
+    assert changed and changed["complete"] and changed["ok"] and changed["rating"] == reason
     lab.turn("other")
     page = lab.search(*QUERIES, top_k=2)
     assert "★" not in page and quality.REASONS[reason] in page and "[工具] alternate" in page
@@ -113,7 +121,7 @@ def test_predeclared_checks_steer_real_executor_to_alternative(lab):
     events.before_request(worker, messages)
     assert len(messages) == 2 and "各步预设条件已通过" in messages[-1]["content"]
     session = _deliver(lab, "bad", "good", "report")
-    assert quality.feedback(session, "turn")["complete"]
+    assert _status(session)["complete"]
     lab.turn()
     page = lab.search(*QUERIES, top_k=2)
     assert "★ [工具] good" in page and "★ [工具] report" in page and "bad" not in page
@@ -124,7 +132,7 @@ def test_mismatch_and_absent_evidence_cannot_be_promoted_by_a_rating(lab):
     _setup(lab)
     for check, reason in [("contains:private-label", "mismatch"), ("exit_zero", "no_evidence")]:
         session = _trial(lab, [CHECKS[0], check])
-        status = quality.feedback(session, "turn")
+        status = _status(session)
         assert status["ok"] and not status["complete"] and status["check"] == reason
         quality.feedback(session, "turn", trace=status["trace"], rating="accepted")
         assert "★" not in lab.search(*QUERIES)
@@ -161,7 +169,7 @@ def test_refuse_stale_turn_cancelled_delivery_or_disabled_feedback(lab):
     assert quality.feedback(session, "turn") is None
     lab.turn()
     session = _trial(lab)
-    trace = quality.feedback(session, "turn")["trace"]
+    trace = _status(session)["trace"]
     assert quality.feedback(session, "another") is None
     assert quality.feedback(session, "turn", rating="accepted") is None
     session.is_temp = True
@@ -173,7 +181,7 @@ def test_refuse_stale_turn_cancelled_delivery_or_disabled_feedback(lab):
     lab.turn()
     session = _trial(lab)
     assert quality.feedback(session, "turn", trace=trace, rating="incorrect") is None
-    assert not quality.feedback(session, "turn")["rating"]
+    assert not _status(session)["rating"]
     lab.setting.value = False
     assert quality.feedback(session, "turn") is None
     lab.setting.value = True
@@ -189,10 +197,10 @@ def test_real_write_checks_bytes_even_if_write_reports_success(lab, tmp_path, mo
         lab.search("write", checks=["written"])
         if expected != "verified":
             monkeypatch.setattr(files._edit_engine, "_write", lambda *a: None)
-        result = _execute(lab, "write", path=name, content="内容\n",description="核对文件内容")
+        result = _execute(lab, "write", path=name, content="内容\n", description="核对文件内容")
         assert result.success, result.error
         session = _deliver(lab, "write")
-        assert quality.feedback(session, "turn")["check"] == expected
+        assert _status(session)["check"] == expected
     assert (tmp_path / "good.txt").read_bytes() == "内容\n".encode()
 
 
@@ -221,60 +229,118 @@ def test_message_menu_only_rates_linked_assistant_turn(lab, qapp):
         return {action.text(): action for action in ui.build_menu(context).actions()}
 
     choices = actions()
-    assert "各步预设条件已通过" in choices and "撤销评价" not in choices
+    assert "预设验收条件已通过" in choices and "撤销评价" not in choices
     choices["结果有误"].trigger()
     assert actions()["结果有误"].isChecked() and "★" not in lab.search(*QUERIES)
     actions()["已达目标，采纳"].trigger()
     assert "曾获用户采纳" in lab.search(*QUERIES)
     actions()["撤销评价"].trigger()
-    assert not quality.feedback(session, "turn")["rating"]
+    assert not _status(session)["rating"]
     card.role = "user"
     assert not ui.can_rate(context)
     card.deleteLater()
 
 
-def test_worker_repairs_and_delivers_without_persisting_steering(lab,monkeypatch,tmp_path,qapp):
+def test_worker_repairs_and_delivers_without_persisting_steering(lab, monkeypatch, tmp_path, qapp):
     """仅替换模型请求，走真实 worker 循环、注册表、调用、会话和交付。"""
     import json
     from app.core.workers.chat_worker import OpenAIChatWorker
 
-    lab.ex._workdir=str(tmp_path)
-    lab.add("incomplete",QUERIES[0], lambda: sdk.ToolResult(True,content="missing"))
-    lab.add("corrected",QUERIES[0])
-    session=ChatSession()
-    session.add_user_message(QUERIES[0],_turn_id="turn")
-    worker=OpenAIChatWorker(
-        messages=session.get_context_messages(),session_messages=session.get_context_messages(),
-        session_id=session.session_id, tool_executor=lab.ex,tools=lab.reg.schemas(),
-        llm_config={"模型名称":"gpt-4","context_limit":8192},
+    lab.ex._workdir = str(tmp_path)
+    lab.add("incomplete", QUERIES[0], lambda: sdk.ToolResult(True, content="missing"))
+    lab.add("corrected", QUERIES[0])
+    session = ChatSession()
+    session.add_user_message(QUERIES[0], _turn_id="turn")
+    worker = OpenAIChatWorker(
+        messages=session.get_context_messages(),
+        session_messages=session.get_context_messages(),
+        session_id=session.session_id,
+        tool_executor=lab.ex,
+        tools=lab.reg.schemas(),
+        llm_config={"模型名称": "gpt-4", "context_limit": 8192},
     )
-    errors=[]
-    requests=[]
-    def model(messages,**kwargs):
+    errors = []
+    requests = []
+
+    def model(messages, **kwargs):
         requests.append([m.get("content") for m in messages if "capability-quality" in str(m.get("content"))])
-        step=len(requests)
-        args={}
-        if step==1:
-            name="tool_search"
-            args={"mode":"discover","queries":[QUERIES[0]],"checks":CHECKS[:1]}
-        elif step==2:
-            name="incomplete"
-        elif step==3 and "验收未通过" in str(requests[-1]):
-            name="corrected"
+        step = len(requests)
+        args = {}
+        if step == 1:
+            name = "tool_search"
+            args = {"mode": "discover", "queries": [QUERIES[0]], "checks": CHECKS[:1]}
+        elif step == 2:
+            name = "incomplete"
+        elif step == 3 and "验收未通过" in str(requests[-1]):
+            name = "corrected"
         else:
             worker._response_chunks.append("结果")
-            worker._response_content_blocks.append({"type":"text","text":"结果"})
-            return False,False
-        worker._current_tool_calls[0]={"id":f"c{step}","type":"function","function":{"name":name,"arguments":json.dumps(args)}}
-        return True,False
-    monkeypatch.setattr(worker,"_make_api_call",model)
-    monkeypatch.setattr(worker,"_serialize_for_api",lambda msgs:SimpleNamespace(messages=list(msgs)))
-    monkeypatch.setattr(worker,"_trigger_worker_hook",lambda *a,**kw:None)
+            worker._response_content_blocks.append({"type": "text", "text": "结果"})
+            return False, False
+        worker._current_tool_calls["0"] = {
+            "id": f"c{step}",
+            "type": "function",
+            "function": {"name": name, "arguments": json.dumps(args)},
+        }
+        return True, False
+
+    monkeypatch.setattr(worker, "_make_api_call", model)
+    monkeypatch.setattr(worker, "_serialize_for_api", lambda msgs: SimpleNamespace(messages=list(msgs)))
+    monkeypatch.setattr(worker, "_trigger_worker_hook", lambda *a, **kw: None)
     worker.finished_with_messages.connect(session.set_messages)
     worker.error_occurred.connect(errors.append)
     worker.run()
     assert not errors
-    assert len(requests)==4, [(m.get("role"),str(m.get("content"))[:130]) for m in session.messages]
+    assert len(requests) == 4, [(m.get("role"), str(m.get("content"))[:130]) for m in session.messages]
     assert "各步预设条件已通过" in str(requests[-1])
     assert "capability-quality" not in str(session.messages)
-    assert quality.feedback(session,"turn")["complete"]
+    assert _status(session)["complete"]
+
+
+def test_review_does_not_pin_disputed_tool_and_respects_undo(lab):
+    from app.core.services.capability_management import _review
+
+    _setup(lab)
+    cfg = SimpleNamespace(pinned_tools=SimpleNamespace(value=[]), llm_enabled_skills=SimpleNamespace(value=[]))
+
+    def review():
+        return _review(cfg, {}, set(), "session-A", lab.ex)
+
+    _trial(lab)
+    session = _trial(lab)
+    assert "report" in review()
+    status = _status(session)
+    quality.feedback(session, "turn", trace=status["trace"], rating="missing")
+    assert "report" not in review() and "fetch" in review()
+    quality.feedback(session, "turn", trace=status["trace"], rating="")
+    assert "report" in review()
+    _trial(lab, [CHECKS[0], "contains:not-found"])
+    assert "report" not in review()
+
+
+def test_recheck_same_candidate_once_without_host_retry(lab):
+    results = iter(["incorrect", "corrected", "incorrect"])
+    lab.add("fetch", QUERIES[0], lambda: sdk.ToolResult(True, content=next(results)))
+    lab.search(QUERIES[0], checks=["contains:corrected"])
+    assert lab.call("fetch").content == "incorrect"
+    assert _execute(lab, "fetch").content == "corrected"
+    session = _deliver(lab, "fetch")
+    assert _status(session)["complete"]
+    assert lab.call("fetch").content == "incorrect"
+    assert len(quality.learning._history(lab.ctx["_session_events"]._capability_discovery.scope)) == 2
+
+
+def test_delivery_index_expires_with_its_observation(lab, monkeypatch):
+    from contextlib import closing
+    import sqlite3
+
+    monkeypatch.setattr(quality.learning, "_LIMIT", 4)
+    _setup(lab)
+    first = _trial(lab)
+    for i in range(6):
+        lab.turn(str(i))
+        _trial(lab)
+    assert quality.feedback(first, "turn") is None
+    with closing(sqlite3.connect(lab.path)) as db:
+        assert db.execute("SELECT COUNT(*) FROM deliveries").fetchone()[0] == 2
+        assert not db.execute("PRAGMA foreign_key_check").fetchall()

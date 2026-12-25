@@ -1,7 +1,7 @@
 """对本条助手回复关联的最后一次能力检索作出评价。"""
 
 from PyQt5.QtGui import QCursor
-from PyQt5.QtWidgets import QMenu, QToolTip
+from PyQt5.QtWidgets import QAction, QMenu, QToolTip
 
 from app.core.services.capability_quality import RATINGS, feedback
 
@@ -26,14 +26,22 @@ def build_menu(context):
         return None
 
     menu = QMenu(card)
-    menu.addAction("末次工具调用成功" if snapshot["ok"] else "末次工具调用失败").setEnabled(False)
+
+    def action(label):
+        item = QAction(label, menu)
+        menu.addAction(item)
+        return item
+
+    action("末次工具调用成功" if snapshot["ok"] else "末次工具调用失败").setEnabled(False)
     status = {
         "mismatch": "结果与预设条件不符",
         "no_evidence": "缺少验收证据",
         "error": "调用失败，无法验收",
         "verified": "部分步骤通过，任务未核实",
     }.get(snapshot["check"], "任务未核实")
-    menu.addAction("各步预设条件已通过" if snapshot["complete"] else status).setEnabled(False)
+    if snapshot["answer"] == "omitted":
+        status = "已取到字段，回复未包含所需原值"
+    action("预设验收条件已通过" if snapshot["complete"] else status).setEnabled(False)
     menu.addSeparator()
 
     def save(value):
@@ -44,13 +52,13 @@ def build_menu(context):
         QToolTip.showText(QCursor.pos(), "未保存评价，请重新打开原回复的菜单。", card)
 
     for value, label in RATINGS.items():
-        item = menu.addAction(label)
+        item = action(label)
         item.setCheckable(True)
         item.setChecked(value == snapshot["rating"])
         item.triggered.connect(lambda checked=False, choice=value: save(choice))
     if snapshot["rating"]:
         menu.addSeparator()
-        menu.addAction("撤销评价").triggered.connect(lambda: save(""))
+        action("撤销评价").triggered.connect(lambda: save(""))
     return menu
 
 

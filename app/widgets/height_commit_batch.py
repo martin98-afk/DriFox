@@ -173,6 +173,15 @@ class HeightCommitBatch:
                         # 不解除的话卡片 min=max=占位高度，与内容的差被布局压给
                         # 气泡 + 页脚（页脚模型胶囊拉伸成竖条的画面畸变）
                         write_viewer_height(card, height)
+                        if viewer.__dict__.get("_confirmed_toggle_height") == height:
+                            # 从正文到气泡再到卡片逐层更新尺寸，否则外层仍按上一帧的卡高排版。
+                            parent = viewer.parentWidget()
+                            while parent is not None and parent is not self._container:
+                                if (layout := parent.layout()) is not None:
+                                    layout.activate()
+                                parent = parent.parentWidget()
+                            if follow:
+                                viewer.align_fold_frame_to_bottom()
             finally:
                 # T9 away-set 死锁修复：follow 置底与锚定修正都是程序行为，必须包进
                 # 程序滚动豁免上下文，否则这些 setValue 参与 away 判定 → resize 恢复期

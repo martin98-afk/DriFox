@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import sqlite3
 import time
 from contextlib import closing
@@ -18,6 +19,7 @@ REASONS = {
     "incorrect": "用户指出结果有误，换用其他来源或方法，独立核对关键结果。",
     "missing": "用户指出交付不全，先确认遗漏项，补齐后逐项核对。",
     "unsuitable": "用户不采纳此前方案，尝试不同能力或组合，并核对当前要求。",
+    "omitted": "上次已取得所需字段，但回复中未找到原值。交付前对照工具结果核实关键值，避免遗漏或抄错。",
     "mismatch": "上次调用成功但验收未通过，检查输入及缺项，换候选后重新核验。",
     "no_evidence": "上次缺少可核验的输出，优先使用能提供直接证据的候选。",
     "error": "上次调用失败，核对输入或换用其他候选。",
@@ -40,6 +42,8 @@ def parse_checks(checks, size):
             parsed.append((value, None, None))
         elif value.startswith("contains:") and value[9:].strip():
             parsed.append(("contains", None, value[9:]))
+        elif value.startswith("answer:/") and value[8:].strip():
+            parsed.append(("answer",value[7:],None))
         elif value.startswith("json:/") and "=" in value:
             path, raw = value[5:].split("=", 1)
             try:
@@ -50,11 +54,18 @@ def parse_checks(checks, size):
                 raise ValueError('JSON 条件需使用标量，如 json:/status="ready"。') from None
             parsed.append(("json", path, expected))
         else:
-            raise ValueError("仅支持 contains:文本、json:/路径=值、exit_zero、written。")
+            raise ValueError("仅支持 contains:文本、json:/路径=值、answer:/路径、exit_zero、written。")
     return parsed
 
 
-def evaluate(check, key, result):
+def _included(response, value):
+    """核对原值。防止将 42 与 142、-42、42.5 或编号片段混为一谈。"""
+    if isinstance(value, (int,float)):
+        return re.search(r"(?<![\d.\-−])(?<!\d,)" + re.escape(str(value)) + r"(?!\d|[.,]\d)",response) is not None
+    return re.search(r"(?<![A-Za-z0-9_])" + re.escape(value) + r"(?![A-Za-z0-9_])",response) is not None
+
+
+def evaluate(check, key, result, answers):
     if not result or not result.success:
         return "error"
     if not check:
@@ -94,6 +105,12 @@ def evaluate(check, key, result):
                 obj = obj[int(field)]
             else:
                 return "mismatch"
+        if kind == "answer":
+            if type(obj) not in (str,int,float) or not str(obj).strip() or len(str(obj)) > 160:
+                return "no_evidence"
+            # 仅在本轮内存保留，决不放进持久化的 item 或纠错提示。
+            answers.append(obj)
+            return "verified"
         passed = type(obj) is type(expected) and obj == expected
     return "verified" if passed else "mismatch"
 
@@ -102,6 +119,8 @@ def negative(event):
     rating = event.get("rating")
     if rating in REASONS:
         return rating
+    if event.get("answer") == "omitted":
+        return "omitted"
     if event.get("check") in ("mismatch", "no_evidence"):
         return event["check"]
     return "" if event["ok"] else "error"
@@ -163,6 +182,10 @@ def deliver(events, messages, response):
             sample = orjson.loads(row[0])
             if sample.get("trace") != trace or sample.get("delivered"):
                 return
+            if run.answers and len(run.completed) == len(run.vectors) and "complete" in sample:
+                included = all(_included(response, value) for value in run.answers)
+                sample["answer"] = "included" if included else "omitted"
+                sample["complete"] = sample["complete"] and included
             sample.update(delivered=True, call=call_hash)
             db.execute("UPDATE observations SET sample=? WHERE id=?", (orjson.dumps(sample), rowid))
             db.execute(
@@ -207,11 +230,39 @@ def feedback(session, turn, *, trace=None, rating=None):
                     return None
                 sample["rating"] = rating
                 db.execute("UPDATE observations SET sample=? WHERE id=?", (orjson.dumps(sample), row[0]))
-            return {k: sample.get(k) for k in ("trace", "ok", "check", "rating")} | {
+            return {k: sample.get(k) for k in ("trace", "ok", "check", "rating","answer")} | {
                 "complete": bool(sample.get("complete"))
             }
     except sqlite3.Error, ValueError, KeyError:
         return None
+
+
+def disputed_for_review(executor, sid):
+    """会话内推荐常用项时，排除仍有质量争议的能力。撤销评价立即生效。"""
+    history = getattr(executor, "_quality_refs", None)
+    if not sid or not history:
+        return set()
+    refs = {rowid: trace for session, rowid, trace in history.copy() if session == sid}
+    if not refs or not learning._db_path().is_file():
+        return set()
+    latest = {}
+    try:
+        with closing(sqlite3.connect(learning._db_path(), timeout=0.1)) as db:
+            slots = ",".join("?" for _ in refs)
+            rows = db.execute(
+                f"SELECT id,sample FROM observations WHERE id IN ({slots}) AND stamp>=? ORDER BY id DESC",
+                (*refs, time.time() - 30 * learning._DAY),
+            )
+            for rowid, raw in rows:
+                sample = orjson.loads(raw)
+                if sample.get("trace") != refs[rowid]:
+                    continue
+                grade = evidence(sample)
+                if grade != "execution":
+                    latest.setdefault(":".join(sample["key"]), grade)
+    except sqlite3.Error, ValueError, KeyError:
+        return set()
+    return {key for key, grade in latest.items() if grade == "negative"}
 
 
 def request_correction(events, trace, step, reason):
@@ -240,6 +291,8 @@ def take_correction(events):
         if getattr(events, "_quality_confirmed", False):
             return ""
         events._quality_confirmed = True
+        if run.answers:
+            return "交付前核对用户要求和工具结果，答复中按原样给出用户要求且允许披露的字段值。不要代替用户确认采纳。"
         return "各步预设条件已通过。交付前对照用户原始要求检查遗漏，不要代替用户确认采纳。"
     sent = vars(events).setdefault("_quality_sent", set())
     issue = (step, reason)

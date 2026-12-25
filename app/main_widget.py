@@ -21878,6 +21878,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
     def _on_message_group_toggle(self):
         """在折叠改变布局前，以点击时的阅读位置决定是否继续贴底。"""
+        # 让手动开合的每一帧共用一次布局和滚动修正，避免先预抬滚动条再移动卡片。
+        batch = self._ensure_height_batch()
+        if batch is not None:
+            batch.begin()
         if not self._is_view_at_bottom():
             self._user_intentionally_away_from_bottom = True
             self._scroll_bottom_timer.stop()

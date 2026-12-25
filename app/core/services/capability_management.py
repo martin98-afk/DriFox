@@ -68,12 +68,15 @@ def _review(cfg, state, denied, session_id, executor):
             continue
         row = counts.setdefault(key, {"kind": kind, "name": name, "success": 0, "failed": 0})
         row["success" if ok else "failed"] += 1
+    from app.core.services.capability_quality import disputed_for_review
+
+    disputed = disputed_for_review(executor, session_id)
     suggestions = []
     for key, row in counts.items():
         pinned = row["name"] in pins[row["kind"]]
         if pinned and state.get(key) == "pinned" and row["failed"] >= 2 and row["failed"] > row["success"]:
             suggestions.append({**row, "consider": "unpin"})
-        elif not pinned and row["success"] >= 2 and not row["failed"]:
+        elif not pinned and key not in disputed and row["success"] >= 2 and not row["failed"]:
             suggestions.append({**row, "consider": "pin"})
     suggestions.sort(key=lambda r: r["success"] + r["failed"], reverse=True)
     return json.dumps(

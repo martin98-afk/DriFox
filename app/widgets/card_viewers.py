@@ -1534,6 +1534,19 @@ class CodeWebViewer(ServoView):
     _BAND_GUARD_MS = 400
     _BAND_MAX_RETRIES = 3
 
+    def align_fold_frame_to_bottom(self):
+        """贴底开合时，新尺寸的 Servo 帧到达前，让上一帧的底边跟住页脚。"""
+        # 分段长卡的像素位置由带标记的合成帧决定，不能把带底当正文底。
+        if not self._full_card_height or self._paint_y or self._band_pending is not None:
+            return
+        if self._surface_height() != self.height():
+            return
+        # 下一次 present 会用实际绘制带起点重新定位两种画面。
+        if self._surface_widget is not None:
+            self._surface_widget.move(0, self.height() - self._surface_widget.height())
+        elif not self._image.isNull():
+            self._image_y = self.height() - round(self._image.height() / self._image.devicePixelRatioF())
+
     def _sync_visible_band(self):
         if not self._is_js_ready or self._band_pending is not None or self.__dict__.get("_exporting_image"):
             return
@@ -4962,6 +4975,7 @@ class CodeWebViewer(ServoView):
                     // 直接提交终态，再等两帧布局稳定后统一上报，避免两套布局
                     // 同时追踪动画中间值。非流式卡片继续使用原有过渡。
                     if (window._streamingActive === true || document.body.classList.contains('streaming-dock')) {{
+                        if (document.documentElement.classList.contains('dfx-full-card')) reportHeight(true);
                         reportGroupHeightAfterLayout();
                         return;
                     }}
