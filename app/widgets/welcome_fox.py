@@ -52,6 +52,8 @@ _ART = b"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200">
 
 
 class WelcomeFox(QAbstractButton):
+    IDLE_MS = 33
+    INTERACTIVE_MS = 16
     FADE_OUT_MS = 160
     TURN_MS = 1840
     FADE_IN_MS = 220
@@ -64,6 +66,8 @@ class WelcomeFox(QAbstractButton):
         self.setFixedSize(128, 128)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self._svg = QSvgRenderer(_ART, self)
+        names = ("aura", "shadow", "star", "farEar", "ear", "face", "eye", "bubble")
+        self._bounds = {name: self._svg.boundsOnElement(name) for name in names}
         self._clock = QElapsedTimer()
         self._clock.start()
         self._spin = QElapsedTimer()
@@ -71,7 +75,7 @@ class WelcomeFox(QAbstractButton):
         self._last_tick = 0.0
         self._timer = QTimer(self)
         self._timer.setTimerType(Qt.TimerType.PreciseTimer)
-        self._timer.setInterval(16)
+        self._timer.setInterval(self.IDLE_MS)
         self._timer.timeout.connect(self._tick)
         cast(pyqtBoundSignal, self.clicked).connect(self._start_spin)
 
@@ -112,7 +116,7 @@ class WelcomeFox(QAbstractButton):
         if self.isVisible() and Animations.motion_enabled():
             if not self._timer.isActive():
                 self._last_tick = self._clock.nsecsElapsed() / 1e6
-                self._timer.start(16)
+                self._timer.start(self.IDLE_MS)
         else:
             self._timer.stop()
             self._hover = 0.0
@@ -129,6 +133,16 @@ class WelcomeFox(QAbstractButton):
         self._hover = 0.0
         super().hideEvent(a0)
 
+    def enterEvent(self, a0):
+        super().enterEvent(a0)
+        if self._timer.isActive() and not self._spin.isValid():
+            self._timer.setInterval(self.INTERACTIVE_MS)
+
+    def leaveEvent(self, a0):
+        super().leaveEvent(a0)
+        if self._timer.isActive() and not self._spin.isValid():
+            self._timer.setInterval(self.INTERACTIVE_MS)
+
     def _tick(self):
         now = self._clock.nsecsElapsed() / 1e6
         weight = 1 - exp(-(now - self._last_tick) / 105)
@@ -136,7 +150,11 @@ class WelcomeFox(QAbstractButton):
         self._hover += (float(self.underMouse()) - self._hover) * weight
         if self._spin.isValid() and self._spin.elapsed() >= self.SPIN_MS:
             self._spin.invalidate()
-            self._timer.setInterval(16)
+        # 呼吸相位按实际时间计算。只在悬停过渡和追尾时提高采样率。
+        if not self._spin.isValid():
+            interval = self.INTERACTIVE_MS if abs(float(self.underMouse()) - self._hover) > 0.01 else self.IDLE_MS
+            if self._timer.interval() != interval:
+                self._timer.setInterval(interval)
         self.update()
 
     def paintEvent(self, e):
@@ -165,7 +183,7 @@ class WelcomeFox(QAbstractButton):
         def layer(name, x=0, y=0, angle=0.0, sx=1.0, sy=1.0):
             p.save()
             pose(x, y, angle, sx, sy)
-            self._svg.render(p, name, self._svg.boundsOnElement(name))
+            self._svg.render(p, name, self._bounds[name])
             p.restore()
 
         layer("aura")

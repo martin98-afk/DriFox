@@ -265,3 +265,44 @@ def test_no_hardcoded_duration_regression(key):
     src = _read(key)
     bad = [m for m in re.findall(r"setDuration\(\s*(\d+)\s*\)", src) if m != "0"]
     assert not bad, f"{_SRC[key]} 仍有硬编码时长: {bad}"
+
+
+def test_loop_timer_suspends_and_resumes_only_when_requested(qtbot):
+    from PyQt5.QtWidgets import QWidget
+
+    from app.utils.motion import LoopTimer
+
+    host = QWidget()
+    qtbot.addWidget(host)
+    timer = LoopTimer(host, 50, lambda: None)
+    timer.start()
+    assert not timer.running
+    host.show()
+    assert timer.running
+    host.hide()
+    assert not timer.running
+    timer.stop()
+    host.show()
+    assert not timer.running
+
+
+def test_composer_hover_reverses_without_reset_frame(qtbot, monkeypatch):
+    from PyQt5.QtCore import QEvent
+
+    from app.utils.design_tokens import Animations
+    from app.widgets.composer_buttons import ComposerButton
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    button = ComposerButton(None)
+    qtbot.addWidget(button)
+    hover = button._hover
+    hover.eventFilter(button, QEvent(QEvent.Type.Enter))
+    hover.setCurrentTime(hover.duration() // 2)
+    mid = hover.progress
+    assert 0 < mid < 1
+    frames = []
+    hover.valueChanged.connect(frames.append)
+    hover.eventFilter(button, QEvent(QEvent.Type.Leave))
+    assert hover.progress == mid and all(frame == mid for frame in frames)
+    hover.eventFilter(button, QEvent(QEvent.Type.Hide))
+    assert hover.progress == 0 and not hover.state()

@@ -4,13 +4,16 @@
 from __future__ import annotations
 
 import json
+from bisect import bisect_right
 from typing import Any, cast
 
 from PyQt5.QtCore import QEvent, QTimer, pyqtSignal, Qt
 from PyQt5.QtGui import QKeyEvent
-from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton, QSizePolicy
+from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QLineEdit, QSizePolicy
 
 from app.utils.design_tokens import Colors, font_size_css
+from app.utils.utils import get_icon
+from app.widgets.composer_buttons import ComposerButton
 
 
 def searchable_message_text(message: dict[str, Any]) -> str:
@@ -34,21 +37,55 @@ def count_query_matches(text: str, query: str) -> int:
     return str(text or "").casefold().count(query.casefold()) if query else 0
 
 
-def collect_message_search_hits(batches: list, query: str) -> list[tuple[int, int, int]]:
-    """返回批次、消息下标及卡片正文内的匹配序号。每个工具结果独立计数。"""
-    if not query:
-        return []
-    hits = []
-    for batch_index, batch in enumerate(batches or []):
+class MessageSearchIndex:
+    """每条命中消息只存一个区间。按累计命中数二分定位，工具输出单独计数。"""
+
+    def __init__(self, query: str):
+        self._query = query.casefold()
+        self._ends: list[int] = []
+        self._ranges: list[tuple[int, int, int]] = []
+
+    def add_batch(self, batch_index: int, batch: list) -> None:
         offset = 0
-        for message_index, message in enumerate(batch or []):
-            count = count_query_matches(searchable_message_text(message), query)
+        for message_index, message in enumerate(batch or ()):
+            count = searchable_message_text(message).casefold().count(self._query)
+            if not count:
+                continue
             is_tool = message.get("role") == "tool"
-            start = 0 if is_tool else offset
-            hits.extend((batch_index, message_index, start + i) for i in range(count))
+            self._ranges.append((batch_index, message_index, 0 if is_tool else offset))
+            self._ends.append(len(self) + count)
             if not is_tool:
                 offset += count
-    return hits
+
+    def __len__(self) -> int:
+        return self._ends[-1] if self._ends else 0
+
+    def __getitem__(self, index: int) -> tuple[int, int, int]:
+        if index < 0:
+            index += len(self)
+        if not 0 <= index < len(self):
+            raise IndexError(index)
+        row = bisect_right(self._ends, index)
+        batch, message, offset = self._ranges[row]
+        return batch, message, offset + index - (self._ends[row - 1] if row else 0)
+
+    def __iter__(self):
+        for index in range(len(self)):
+            yield self[index]
+
+    def results(self):
+        # 常规短查询保留原列表接口，密集命中避免逐个创建三元组。
+        return list(self) if len(self) <= 256 else self
+
+
+def collect_message_search_hits(batches: list, query: str):
+    """同步入口，返回按显示顺序可索引的全部命中。"""
+    if not query:
+        return []
+    hits = MessageSearchIndex(query)
+    for index, batch in enumerate(batches or ()):
+        hits.add_batch(index, batch)
+    return hits.results()
 
 
 class MessageSearchBar(QFrame):
@@ -73,6 +110,8 @@ class MessageSearchBar(QFrame):
 
         self.input = QLineEdit(self)
         self.input.setPlaceholderText("搜索当前会话消息")
+        self.input.setAccessibleName("搜索当前会话消息")
+        self.input.addAction(get_icon("Search"), QLineEdit.LeadingPosition)
         self.input.setClearButtonEnabled(True)
         self.input.setObjectName("messageSearchInput")
         # 搜索命中要遍历全部消息并对每张卡片执行 runJavaScript，按 200ms 防抖
@@ -82,7 +121,13 @@ class MessageSearchBar(QFrame):
         self._search_debounce.setInterval(200)
         self._search_debounce.timeout.connect(self._emit_debounced_query)
         self.input.textChanged.connect(self._on_input_text_changed)
-        self.input.returnPressed.connect(self.nextRequested)
+        self._work_timer = QTimer(self)
+        self._work_timer.setSingleShot(True)
+        self._work_timer.timeout.connect(self._step)
+        self._work = None
+        self.submitting = False
+        self.direction = 1
+        self.input.returnPressed.connect(lambda: self._navigate(1))
         self.input.installEventFilter(self)
         layout.addWidget(self.input, 1)
 
@@ -91,29 +136,60 @@ class MessageSearchBar(QFrame):
         self.result_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(self.result_label)
 
-        self.previous_button = QPushButton("↑", self)
-        self.previous_button.setToolTip("上一个匹配（Shift+Enter）")
-        self.previous_button.setFixedSize(28, 28)
-        self.previous_button.clicked.connect(self.previousRequested)
-        layout.addWidget(self.previous_button)
+        def button(name, hint, action):
+            control = ComposerButton(self)
+            control.setToolTip(hint)
+            control.setAccessibleName(name)
+            control.clicked.connect(action)
+            layout.addWidget(control)
+            return control
 
-        self.next_button = QPushButton("↓", self)
-        self.next_button.setToolTip("下一个匹配（Enter）")
-        self.next_button.setFixedSize(28, 28)
-        self.next_button.clicked.connect(self.nextRequested)
-        layout.addWidget(self.next_button)
-
-        self.close_button = QPushButton("×", self)
-        self.close_button.setToolTip("关闭搜索（Esc）")
-        self.close_button.setFixedSize(28, 28)
-        self.close_button.clicked.connect(self._on_closed)
-        layout.addWidget(self.close_button)
-
+        self.previous_button = button("上一个匹配", "上一个匹配（Shift+Enter）", lambda: self._navigate(-1))
+        self.next_button = button("下一个匹配", "下一个匹配（Enter）", lambda: self._navigate(1))
+        self.close_button = button("关闭搜索", "关闭搜索（Esc）", self._on_closed)
         self.refresh_theme()
         self.hide()
 
+    def _cancel_work(self):
+        self._work_timer.stop()
+        self._work = None
+
+    def run_search(self, steps):
+        self._cancel_work()
+        self._work = steps
+        self._step()
+
+    def _step(self):
+        work = self._work
+        if work is None:
+            return
+        more = next(work, False)
+        if self._work is not work:
+            return
+        if more:
+            self.result_label.setText("查找中…")
+            self._work_timer.start(1)
+        else:
+            self._work = None
+
+    def _navigate(self, direction):
+        self.direction = direction
+        if self._search_debounce.isActive():
+            # 同步提交时由下方信号定位一次。跨帧搜索则在完成时使用最后一次方向。
+            self._search_debounce.stop()
+            self.submitting = True
+            try:
+                self._emit_debounced_query()
+            finally:
+                self.submitting = False
+        if self._work is None:
+            (self.nextRequested if direction > 0 else self.previousRequested).emit()
+
     def _on_input_text_changed(self, text: str):
-        if not text:
+        self._cancel_work()
+        self.direction = 1
+        self.result_label.clear()
+        if not text.strip():
             # 清空立即同步，避免高亮残留 200ms
             self._search_debounce.stop()
             self.queryChanged.emit("")
@@ -125,6 +201,7 @@ class MessageSearchBar(QFrame):
 
     def hideEvent(self, a0):
         self._search_debounce.stop()
+        self._cancel_work()
         super().hideEvent(a0)
 
     def eventFilter(self, a0, a1):
@@ -136,17 +213,30 @@ class MessageSearchBar(QFrame):
             if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and bool(
                 event.modifiers() & Qt.KeyboardModifier.ShiftModifier
             ):
-                self.previousRequested.emit()
+                self._navigate(-1)
                 return True
         return super().eventFilter(a0, a1)
 
     def _on_closed(self):
         self._search_debounce.stop()
+        self._cancel_work()
         self.closed.emit()
+
+    def reset_search(self):
+        self.hide()
+        self._search_debounce.stop()
+        self._cancel_work()
+        self.result_label.clear()
+        blocked = self.input.blockSignals(True)
+        try:
+            self.input.clear()
+        finally:
+            self.input.blockSignals(blocked)
 
     def show_search(self, query: str = "") -> None:
         self.show()
         self._search_debounce.stop()
+        self.result_label.clear()
         self.input.setText(query)
         self.input.setFocus()
         self.input.selectAll()
@@ -160,15 +250,17 @@ class MessageSearchBar(QFrame):
             self.result_label.setText(f"{count} 处命中")
 
     def refresh_theme(self) -> None:
+        self.close_button.setIcon(get_icon("关闭"))
+        self.next_button.setIcon(get_icon("展开"))
+        self.previous_button.setIcon(get_icon("折叠"))
         self.setStyleSheet(
             f"QFrame#messageSearchBar {{ background: {Colors.CARD_BG.format(alpha=245)}; "
             f"border: 1px solid {Colors.BORDER}; border-radius: 9px; }}"
             f"QLineEdit#messageSearchInput {{ color: {Colors.TEXT_PRIMARY}; "
             f"background: {Colors.CARD_BG_DIM}; border: 1px solid {Colors.BORDER}; "
-            f"border-radius: 6px; padding: 4px 8px; {font_size_css(13)} }}"
-            f"QLabel {{ color: {Colors.TEXT_SECONDARY}; {font_size_css(12)} }}"
-            "QPushButton { border: none; border-radius: 5px; padding: 0; }"
-            f"QPushButton:hover {{ background: {Colors.HOVER_BG}; }}"
+            f"border-radius: 8px; padding: 4px 6px; {font_size_css(13)} }}"
+            f"QLineEdit#messageSearchInput:focus {{ border-color: {Colors.TEXT_ACCENT}; }}"
+            f"QLabel {{ color: {Colors.TEXT_SECONDARY}; background: transparent; {font_size_css(12)} }}"
         )
 
 
@@ -244,23 +336,35 @@ _SEARCH_JS = r"""((q, index, toolId) => {
     }
 
     // 每个文本节点独立替换，避免 Range.extractContents 拆开链接、丢失事件监听器。
-    let count = 0, active = null, match = re.exec(text);
+    // 常见单字在长日志里可能出现数万次。仅构造一小段标记，仍逐项计数，
+    // 当前项跨越多个内联元素时，保留其所有片段。
+    let count = 0, painted = 0, active = null, match = re.exec(text);
+    const first = Math.max(0, index - 128);
     for (const {node, start, eligible} of parts) {
         const end = start + node.length;
         if (!match) break;
         if (match.index >= end) continue;
-        const fragment = document.createDocumentFragment();
+        let fragment = null;
         let pos = 0;
         while (match && match.index < end) {
             const from = Math.max(0, match.index - start);
             const to = Math.min(node.length, re.lastIndex - start);
+            const selected = eligible && count === index;
+            if (!selected && (painted >= 256 || count < first)) {
+                if (re.lastIndex > end) break;
+                if (eligible) count++;
+                match = re.exec(text);
+                continue;
+            }
+            if (!fragment) fragment = document.createDocumentFragment();
+            painted++;
             if (from > pos) fragment.append(node.data.slice(pos, from));
             const mark = document.createElement('mark');
             mark.className = 'dfx-find-hit';
             mark.textContent = node.data.slice(from, to);
-            mark.style.background = eligible && count === index ? '#ffad42' : '#ffe08a';
+            mark.style.background = selected ? '#ffad42' : '#ffe08a';
             mark.style.color = '#1f2937';
-            if (eligible && count === index) {
+            if (selected) {
                 mark.dataset.dfxFindActive = 'true';
                 if (!active) active = mark;
             }
@@ -270,6 +374,7 @@ _SEARCH_JS = r"""((q, index, toolId) => {
             if (eligible) count++;
             match = re.exec(text);
         }
+        if (!fragment) continue;
         if (pos < node.length) fragment.append(node.data.slice(pos));
         node.replaceWith(fragment);
     }

@@ -48,6 +48,14 @@ def _notify(host: Any) -> None:
 # ──────────────────── 历史会话（读） ────────────────────
 
 
+def _pinned_draft_id(host: Any) -> str:
+    manager = getattr(host, "session_manager", None)
+    session = manager.get_current_session() if manager else None
+    if getattr(session, "pin_on_first_save", False) is True and not getattr(session, "is_temp", False):
+        return str(session.session_id)
+    return ""
+
+
 def _session_history(host: Any):
     """历史会话只读面。
 
@@ -125,6 +133,7 @@ def _session_history(host: Any):
         "search_content": search_content,
         "team_sessions": team_sessions,
         "temp_sessions": temp_sessions,
+        "pinned_draft": lambda: _pinned_draft_id(host),
     }
 
 
@@ -143,6 +152,10 @@ def _session_history_write(host: Any):
         if ok:
             _notify(host)
         return ok
+
+    def rename(session_id: str, title: str) -> bool:
+        fn = getattr(host, "_rename_history_session_by_id", None)
+        return bool(callable(fn) and fn(session_id, title))
 
     def move_to_project(session_id: str, project: str) -> bool:
         """按 session_id 移动会话到项目（按 id 定位，避免 index 竞态）。"""
@@ -222,6 +235,7 @@ def _session_history_write(host: Any):
 
     return {
         "set_pinned": set_pinned,
+        "rename": rename,
         "move_to_project": move_to_project,
         "archive": archive,
         "restore": restore,
@@ -320,6 +334,35 @@ def _session_manage(host: Any):
             return False
         return True
 
+    def new_pinned(project: str = "") -> bool:
+        """复用正常新建流程，只给目标空白草稿打标，不预写空历史。"""
+        from app.widgets.ui_helpers import is_session_empty
+
+        manager = getattr(host, "session_manager", None)
+        if manager is None:
+            return False
+        if project and project != getattr(host, "_current_project", ""):
+            setter = getattr(host, "set_temp_scope", None)
+            if callable(setter):
+                setter(False)
+            if not _project_write(host)["switch"](project) or project != getattr(host, "_current_project", ""):
+                return False
+        elif not new():
+            return False
+        draft = manager.get_current_session()
+        if not draft or getattr(draft, "is_temp", False) or not is_session_empty(draft):
+            return False
+        draft.pin_on_first_save = True
+        _notify(host)
+        return True
+
+    def cancel_draft_pin(session_id: str) -> bool:
+        if not session_id or _pinned_draft_id(host) != session_id:
+            return False
+        host.session_manager.get_current_session().pin_on_first_save = False
+        _notify(host)
+        return True
+
     def new_temp() -> bool:
         # 先走正常新建（旧会话在 _create_new_session 内落盘），再把空白新会话切到临时态；
         # 不直接调 set_temp_scope(True) 否则旧会话会被提前标成临时而跳过落盘。
@@ -350,7 +393,14 @@ def _session_manage(host: Any):
         except Exception as e:
             logger.warning(f"[Capability] 关闭临时会话失败: {e}")
             return False
-    return {"select": select, "new": new, "new_temp": new_temp, "close_temp": close_temp}
+    return {
+        "select": select,
+        "new": new,
+        "new_pinned": new_pinned,
+        "cancel_draft_pin": cancel_draft_pin,
+        "new_temp": new_temp,
+        "close_temp": close_temp,
+    }
 
 
 # ──────────────────── 项目（读 / 写） ────────────────────

@@ -3954,7 +3954,7 @@ class MessageCard(SimpleCardWidget):
           - 不在 resize preview（此时高度只记 `_pending_viewer_height`）
           - 无未应用的 pending 高度
           - 不在流式高度追踪中（每拍都在改）
-          - `_last_applied_viewer_height` 已离开起步值 40
+          - 已离开起步值 40，或正文/手动折叠已确认短内容高度
           - viewer 当前高度与已应用高度一致（±2px 噪声死区）
 
         分流用 `_viewer_async_height` 显式标记（在 ensure_rendered 里按实际
@@ -3984,9 +3984,18 @@ class MessageCard(SimpleCardWidget):
             if tick is not None and tick.isActive():
                 return False
             applied = int(getattr(self, "_last_applied_viewer_height", 40) or 40)
-            if applied <= 40:
-                # 手动折叠后的正文可以比起步骨架更矮，落位后允许离屏回收。
-                if viewer.__dict__.get("_confirmed_toggle_height") != applied:
+            if applied <= 40 and viewer.__dict__.get("_confirmed_toggle_height") != applied:
+                # 一行正文可能刚好落在起步值 ±2px 的免重排范围。必须有本轮
+                # 正文与高度回报，不能仅凭 40px 骨架就回收仍在加载的卡片。
+                target = viewer.__dict__.get("_last_reported_target")
+                page = viewer.__dict__.get("_page")
+                if (
+                    self._streaming
+                    or self._layout_height_pinned
+                    or target is None
+                    or abs(target - applied) > 2
+                    or getattr(page, "_dom_text_len", -1) <= 0
+                ):
                     return False
             return abs(int(viewer.height()) - applied) <= 2
         except RuntimeError:
@@ -4172,7 +4181,14 @@ class MessageCard(SimpleCardWidget):
             self._stream_height_tick.isActive()
             and abs(getattr(self, "_target_viewer_height", 0) - value) > STREAM_HEIGHT_TRACK_EPSILON
         )
-        if self._streaming and hasattr(self.viewer, "page") and self.viewer.page() and not _tick_intermediate:
+        if (
+            self._streaming
+            and not _tick_intermediate
+            and not self.is_user_reading_inside()
+            and self.viewer is not None
+            and hasattr(self.viewer, "page")
+            and (page := self.viewer.page())
+        ):
             try:
                 # 🐛 修复：同步 auto-scroll 取代 setTimeout(0)，避免渲染间隙置顶闪烁
                 # 🐛 修复：auto-scroll 成功后复位 _userScrolledWithin，
@@ -4180,7 +4196,7 @@ class MessageCard(SimpleCardWidget):
                 # 🐛 修复 race condition：打 auto-scroll 时间戳，防止异步派发的
                 # scroll 事件在 _suppressScrollEvent=false 后被误判为用户主动滚动，
                 # 导致后续流式输出卡顶部。
-                self.viewer.page().runJavaScript(
+                page.runJavaScript(
                     "(function(){"
                     "  window._suppressScrollEvent = true;"
                     # 区域独立 II：高度回调由任何内容变化（含工具/思考区高度）触发，
@@ -4660,25 +4676,43 @@ class MessageCard(SimpleCardWidget):
         if self.role == "user" and hasattr(viewer, "text_edit"):
             edit = viewer.text_edit
             selections = []
+            total = 0
             if query:
-                cursor = QTextCursor(edit.document())
+                document = edit.document()
+                text = document.toPlainText()
                 fmt = QTextCharFormat()
                 fmt.setBackground(QColor("#ffe08a"))
                 fmt.setForeground(QColor("#1f2937"))
-                while True:
-                    cursor = edit.document().find(query, cursor)
-                    if cursor.isNull():
-                        break
+                # 只为当前命中附近创建选区。Qt 的位置按 UTF-16 计数，遇到 emoji
+                # 从上次落点增量换算，不能把 Python 字符下标直接交给 QTextCursor。
+                start = max(0, occurrence_index - 128) if scroll else 0
+                offset = last = 0
+                wide = document.characterCount() - 1 != len(text)
+                for total, match in enumerate(re.finditer(re.escape(query), text, re.IGNORECASE), 1):
+                    if not start < total <= start + 256:
+                        continue
+                    if wide:
+                        offset += len(text[last:match.start()].encode("utf-16-le")) // 2
+                        length = len(match.group().encode("utf-16-le")) // 2
+                        last = match.start()
+                    else:
+                        offset, length = match.start(), len(query)
+                    cursor = QTextCursor(document)
+                    cursor.setPosition(offset)
+                    cursor.setPosition(offset + length, QTextCursor.KeepAnchor)
                     selection = QTextEdit.ExtraSelection()
                     selection.cursor = cursor
                     selection.format = fmt
+                    if scroll and total == occurrence_index + 1:
+                        active_format = QTextCharFormat(fmt)
+                        active_format.setBackground(QColor("#ffad42"))
+                        selection.format = active_format
+                        cursor.clearSelection()
+                        edit.setTextCursor(cursor)
+                        edit.ensureCursorVisible()
                     selections.append(selection)
-                if selections and scroll:
-                    target = selections[min(max(0, occurrence_index), len(selections) - 1)]
-                    edit.setTextCursor(target.cursor)
-                    edit.ensureCursorVisible()
             edit.setExtraSelections(selections)
-            return len(selections)
+            return total
         if not hasattr(viewer, "page"):
             return 0
         from app.widgets.message_search import search_highlight_script

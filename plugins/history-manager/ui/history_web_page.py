@@ -19,14 +19,14 @@ from PyQt5.QtWidgets import QFileDialog, QMessageBox
 
 from app.plugins.sdk import caps_for, format_relative_time, get_message_preview
 
-from .run_state_overlay import RunStateOverlay
+from .run_state_overlay import RunStateOverlay, _motion_enabled
 from .webui import WebUIPage
 
 
 _FILTER_ALL = "__all__"
 _PLUGIN_NAME = "history-manager"
 _PREF_KEY = "preferences"
-_PREF_KEYS = {"pinned", "folded", "hidden", "aliases", "sort", "layout", "order", "collapsed"}
+_PREF_KEYS = {"pinned", "folded", "hidden", "aliases", "sort", "layout", "order", "collapsed", "pinSort", "pinOrder"}
 # 运行状态聚合优先级：等待回答 > 出错 > 输出中 > 思考中
 _STATE_PRIORITY = {"question": 4, "error": 3, "streaming": 2, "thinking": 1}
 # 相对时间按分钟桶缓存：一次刷新遍历全部行，同一分钟内的重复刷新不再逐行解析时间
@@ -77,7 +77,10 @@ def _apply_unread_transitions(page, states: dict[str, str], known: set[str] | No
             if sid != current_id and sid in known and sid not in unread:
                 unread.add(sid)
                 changed = True
-    if current_id and current_id in unread:
+    # 用户手动把当前会话标为未读时，等到重新打开它才清除。
+    if current_id != box.get("_manual_unread_current"):
+        box.pop("_manual_unread_current", None)
+    if current_id and current_id in unread and not box.get("_manual_unread_current"):
         unread.discard(current_id)
         changed = True
     if known:
@@ -101,11 +104,11 @@ def _mark_pushed_state(page) -> None:
     box.pop("_state_dirty", None)
 
 
-def _current_rev(page, projects: list[str], window_id: str, finder: bool, embedded: bool) -> int:
+def _current_rev(page, projects: list[str], window_id: str, finder: bool, embedded: bool, motion: bool) -> int:
     """页面可见数据版本号：元信息或 rows 变化时递增，供前端跳过重复 apply。"""
     box = page.__dict__
     meta_key = (
-        page._tab, page._filter, window_id, tuple(projects), finder, embedded,
+        page._tab, page._filter, window_id, tuple(projects), finder, embedded, motion,
         json.dumps(page._preferences, sort_keys=True, ensure_ascii=False, default=str),
     )
     rev = int(box.get("_ui_rev", 0))
@@ -845,7 +848,15 @@ class HistoryPage(WebUIPage):
         window_id = str(snapshot.get("window_id") or "")
         finder = sys.platform == "darwin"
         embedded = bool(self.context.get("embedded"))
+        motion = _motion_enabled()
+        history = _api("session.history") if self._tab == "history" else None
+        draft_reader = history.get("pinned_draft") if history else None
+        draft = draft_reader() if callable(draft_reader) else ""
+        if draft != self.__dict__.get("_last_pin_draft", ""):
+            self._last_pin_draft = draft
+            _mark_rows_changed(self)
         return {
+            "pinnedDraft": draft,
             "tab": self._tab,
             "rows": rows,
             "projects": projects,
@@ -855,7 +866,8 @@ class HistoryPage(WebUIPage):
             "filterAll": _FILTER_ALL,
             "finder": finder,
             "embedded": embedded,
-            "rev": _current_rev(self, projects, window_id, finder, embedded),
+            "motion": motion,
+            "rev": _current_rev(self, projects, window_id, finder, embedded, motion),
         }
 
     @staticmethod
@@ -963,6 +975,17 @@ class HistoryPage(WebUIPage):
         api = _api("session.manage")
         return self._result(bool(api and api["new"]()))
 
+    def rpc_new_pinned(self) -> dict:
+        api = _api("session.manage")
+        create = api.get("new_pinned") if api else None
+        project = "" if self._filter == _FILTER_ALL else self._filter
+        return self._result(bool(callable(create) and create(project)))
+
+    def rpc_cancel_draft_pin(self, session_id: str = "") -> dict:
+        api = _api("session.manage")
+        cancel = api.get("cancel_draft_pin") if api else None
+        return self._result(bool(callable(cancel) and cancel(session_id)))
+
     def rpc_new_temp_session(self) -> dict:
         """新建临时会话：进入空白草稿并切到临时态（不落盘、不进历史）。"""
         api = _api("session.manage")
@@ -980,7 +1003,10 @@ class HistoryPage(WebUIPage):
             return self._result(False)
         # 点击阅读即已读：清掉该会话（含团队成员对应会话）的未读标记
         unread = self.__dict__.setdefault("_unread", set())
+        if session_id in unread:
+            _mark_rows_changed(self)
         unread.discard(session_id)
+        self.__dict__.pop("_manual_unread_current", None)
         member = self._member_lookup.get(session_id)
         if member is not None:
             member_sid = str(member.get("session_id") or "")
@@ -1020,7 +1046,10 @@ class HistoryPage(WebUIPage):
                 if not job["done"]:
                     return {"done": False, "request_id": request_id}
                 jobs.pop(request_id, None)
-                return {"done": True, "results": job["results"]}
+                response = {"done": True, "results": job["results"]}
+                if job.get("failed"):
+                    response["failed"] = True
+                return response
         with lock:
             for job in jobs.values():
                 if not job["done"]:
@@ -1033,9 +1062,14 @@ class HistoryPage(WebUIPage):
         search = api.get("search_content") if api else None
         if not callable(search):
             return {"done": True, "results": []}
+        # 与侧栏可见范围一致，避免隐藏项目占满前 100 个正文命中名额。
+        hidden = set(self._preferences.get("hidden") or [])
         session_ids = []
         for row in self._history_rows():
-            if self._filter not in (_FILTER_ALL, str(row.get("project") or "")):
+            project = str(row.get("project") or "")
+            if row.get("temp") or self._filter not in (_FILTER_ALL, project):
+                continue
+            if self._filter == _FILTER_ALL and project in hidden:
                 continue
             session_id = str(row.get("session_id") or "")
             if session_id:
@@ -1051,19 +1085,60 @@ class HistoryPage(WebUIPage):
             jobs[token] = {"done": False, "results": [], "cancel": cancel}
 
         def run_search() -> None:
+            failed = False
             try:
                 results = search(term, session_ids=session_ids, limit=100, is_cancelled=cancel.is_set) or []
             except Exception as exc:  # noqa: BLE001 - content search must not break the history pane
                 logger.warning(f"[history-manager] 正文搜索失败: {exc}")
+                failed = True
                 results = []
             with lock:
                 current = jobs.get(token)
                 if current is not None:
+                    current["failed"] = failed
                     current["results"] = results
                     current["done"] = True
 
         threading.Thread(target=run_search, name="DriFoxHistorySearch", daemon=True).start()
         return {"done": False, "request_id": token}
+
+    def rpc_mark_read(self, session_ids: list, read: bool = True) -> dict:
+        """只更新本页已有会话，与后台任务完成产生的未读点共用一份状态。"""
+        ids = _known_session_ids(self).intersection(session_ids)
+        if not ids:
+            return self._result(False)
+        if read:
+            self._unread.difference_update(ids)
+            self._pending_finished.difference_update(ids)
+            if self.__dict__.get("_manual_unread_current") in ids:
+                self.__dict__.pop("_manual_unread_current", None)
+        else:
+            self._unread.update(ids)
+            current = self._snapshot().get("session_id")
+            if current in ids:
+                self._manual_unread_current = current
+        _mark_rows_changed(self)
+        return self._result(True)
+
+    def rpc_rename(self, session_id: str = "") -> dict:
+        from app.plugins.sdk import SingleInputDialog
+
+        row = next((r for r in self._history_rows() if r["id"] == session_id), None)
+        if not row or row.get("team") or row.get("temp"):
+            return self._result(False)
+        dialog = SingleInputDialog(
+            title="重命名会话", default_text=row["title"], confirm_text="保存", parent=self.window()
+        )
+        titles = []
+        dialog.confirmed.connect(titles.append)
+        dialog.exec_()
+        dialog.deleteLater()
+        title = titles[0].strip() if titles else ""
+        if not title or title == row["title"]:
+            return self._result(True)
+        api = _api("session.history.write")
+        rename = api.get("rename") if api else None
+        return self._result(bool(callable(rename) and rename(session_id, title)))
 
     def rpc_pin(self, session_id: str = "", pinned: bool = False) -> dict:
         api = _api("session.history.write")

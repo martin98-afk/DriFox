@@ -99,7 +99,11 @@ def test_history_rows_cache_updates_selected_and_state(monkeypatch):
     assert rows2[1]["state"] == "streaming"
 
 
-def test_history_content_search_scopes_to_visible_session_and_team_member_ids(monkeypatch):
+@pytest.mark.parametrize(
+    ("project", "expected_ids"),
+    [(None, ["leader-1", "member-1", "session-2"]), ("项目 Q", ["hidden"])],
+)
+def test_history_content_search_scopes_to_visible_session_and_team_member_ids(monkeypatch, project, expected_ids):
     web = _web()
     records = [
         {
@@ -111,6 +115,7 @@ def test_history_content_search_scopes_to_visible_session_and_team_member_ids(mo
             "members": [{"session_id": "member-1", "agent_name": "成员"}],
         },
         {"session_id": "session-2", "title": "普通会话", "project": "项目 P"},
+        {"session_id": "hidden", "title": "隐藏会话", "project": "项目 Q"},
     ]
     captured = {}
 
@@ -119,11 +124,15 @@ def test_history_content_search_scopes_to_visible_session_and_team_member_ids(mo
             return None
         return {
             "list": lambda *args: records,
+            "temp_sessions": lambda: [{"session_id": "temp"}],
             "search_content": lambda query, **kwargs: captured.update(query=query, **kwargs) or [],
         }
 
     monkeypatch.setattr(web, "_api", api_for)
     page = _make_page(web)
+    page._preferences = {"hidden": ["项目 Q"]}
+    # 显式筛选单个项目时，以用户本次选择为准。
+    page._filter = project or web._FILTER_ALL
 
     started = web.HistoryPage.rpc_search_content(page, "rare phrase")
     assert started["done"] is False
@@ -137,7 +146,7 @@ def test_history_content_search_scopes_to_visible_session_and_team_member_ids(mo
     assert result == {"done": True, "results": []}
     assert {key: value for key, value in captured.items() if key != "is_cancelled"} == {
         "query": "rare phrase",
-        "session_ids": ["leader-1", "member-1", "session-2"],
+        "session_ids": expected_ids,
         "limit": 100,
     }
     assert callable(captured["is_cancelled"])

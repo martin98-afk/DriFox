@@ -620,7 +620,7 @@ def test_above_batches_decrement_on_recycle(monkeypatch):
     )
     win.chat_layout = MagicMock()
     win.chat_layout.indexOf.return_value = 0
-    win._try_detach_card_viewer = lambda c: True
+    win._try_detach_card_viewer = lambda c, *, distance_h: True
 
     win._recycle_out_of_view_batches()
 

@@ -147,8 +147,9 @@ def test_reading_position_restored_after_background_stream_growth(flow):
     qtbot.wait(100)
 
 
-def test_bottom_follow_calibrated_after_kept_restore(flow):
-    """贴底切走、后台静默（粘滞与高度事件窗口都过期）：切回后应重新贴底。"""
+@pytest.mark.parametrize("background_growth", [False, True], ids=["idle", "stream"])
+def test_bottom_follow_calibrated_after_kept_restore(flow, background_growth):
+    """贴底切走，后台静默或积累多屏流式正文，切回后都应跟随最新消息。"""
     mw, backend, svc, engines, qtbot = (flow["mw"], flow["backend"], flow["svc"], flow["engines"], flow["qtbot"])
     sa = mw.session_manager.get_current_session()
     sid_a = sa.session_id
@@ -159,10 +160,11 @@ def test_bottom_follow_calibrated_after_kept_restore(flow):
     mw._display_current_session()
     qtbot.wait(500)
 
-    _start_running_session(flow, sa, sid_a, with_placeholder_card=True)
+    _, worker = _start_running_session(flow, sa, sid_a, with_placeholder_card=True)
     qtbot.wait(200)
     bar = mw.chat_scroll_area.verticalScrollBar()
-    assert bar.value() == mw._landed_bottom_value()
+    old_bottom = mw._landed_bottom_value()
+    assert bar.value() == old_bottom
 
     _seed_session(
         mw,
@@ -188,7 +190,11 @@ def test_bottom_follow_calibrated_after_kept_restore(flow):
         except Exception:
             pass
 
+    if background_growth:
+        worker._response_content_blocks = [{"type": "text", "text": "后台流式新增正文。\n\n" * 100}]
     mw._switch_to_session_by_id(sid_a)
+    if background_growth:
+        qtbot.waitUntil(lambda: mw._landed_bottom_value() > old_bottom + 500, timeout=5000)
     qtbot.wait(500)
     assert mw._should_follow_bottom() is True
     assert bar.value() == mw._landed_bottom_value(), (

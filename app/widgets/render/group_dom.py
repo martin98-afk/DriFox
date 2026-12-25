@@ -16,6 +16,9 @@ GROUP_CSS = """
 }
 #tool-section #tool-content[data-fold-motion] { max-height:none !important; opacity:1; }
 .dfx-group-body[data-group-hidden] { display:none !important; }
+/* 流式文本换成段落前后，标题与正文都保留普通段落的 8px 间距。
+   只靠首段的外边距折叠，首次排版可能只留下标题的 2px 下边距。 */
+#content-placeholder > .dfx-group-body[data-group-hidden] + [data-block-kind="text"] { margin-top:8px; }
 body.dfx-grouped #tool-section { display:none !important; }
 """
 

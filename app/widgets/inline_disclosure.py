@@ -1,10 +1,11 @@
 """消息底部面板共用的高度过渡与键盘折叠按钮。"""
 
-from PyQt5.QtCore import QAbstractAnimation, QEasingCurve, QObject, QPointF, Qt, QVariantAnimation, pyqtSignal
+from PyQt5.QtCore import QAbstractAnimation, QObject, QPointF, Qt, QVariantAnimation, pyqtSignal
 from PyQt5.QtGui import QColor, QPainter, QPen, QPolygonF
 from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QSizePolicy, QToolButton, QVBoxLayout
 
 from app.utils.design_tokens import Animations, BorderRadius, Colors, font_size_css, qcolor_from_token
+from app.utils.motion import retarget
 from app.utils.utils import get_font_family_css, get_icon
 
 
@@ -152,10 +153,7 @@ class DisclosureMotion(QObject):
         self._progress = float(self._expanded)
         self._natural_max = body.maximumHeight()
         self._anim = QVariantAnimation(self)
-        self._anim.setStartValue(0.0)
-        self._anim.setEndValue(1.0)
         self._anim.valueChanged.connect(self._frame)
-        self._anim.finished.connect(self._finish)
 
     def _natural_height(self):
         return min(self._natural_max, max(0, self._body.sizeHint().height()))
@@ -175,7 +173,8 @@ class DisclosureMotion(QObject):
             self._finish()
             return
         self._from_h = start
-        self._to_h = self._natural_height() if expanded else 0
+        natural = self._natural_height()
+        self._to_h = natural if expanded else 0
         self._from_p = self._progress
         if start == self._to_h and self._progress == float(expanded):
             self._finish()
@@ -184,12 +183,17 @@ class DisclosureMotion(QObject):
         body.show()
         self._changed()
         duration = Animations.ENTER_MS if expanded else Animations.EXIT_MS
-        fraction = max(
-            abs(float(expanded) - self._from_p), abs(start - self._to_h) / max(1, self._natural_height(), start)
-        )
-        self._anim.setDuration(max(1, round(duration * min(1.0, fraction))))
-        self._anim.setEasingCurve(QEasingCurve(Animations.EASE_ENTER if expanded else Animations.EASE_EXIT))
-        self._anim.start()
+        fraction = max(abs(float(expanded) - self._from_p), abs(start - self._to_h) / max(1, natural, start))
+        # 从当前实测高度重新插值。参数设置阶段不能把上一段的时间进度送入新曲线。
+        if not retarget(
+            self._anim,
+            0.0,
+            1.0,
+            duration=round(duration * min(1.0, fraction)),
+            curve=Animations.EASE_ENTER if expanded else Animations.EASE_EXIT,
+            on_finished=self._finish,
+        ):
+            self._finish()
 
     def _frame(self, value):
         self._progress = self._from_p + (float(self._expanded) - self._from_p) * value

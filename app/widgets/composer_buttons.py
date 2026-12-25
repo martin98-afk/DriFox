@@ -31,9 +31,9 @@ class HoverMotion(QVariantAnimation):
 
     def eventFilter(self, button, event):
         kind = event.type()
-        if kind in (QEvent.Enter, QEvent.Leave, QEvent.Hide, QEvent.EnabledChange):
-            target = float(kind == QEvent.Enter and button.isEnabled())
-            duration = Animations.HOVER_MS if kind in (QEvent.Enter, QEvent.Leave) else 0
+        if kind in (QEvent.Type.Enter, QEvent.Type.Leave, QEvent.Type.Hide, QEvent.Type.EnabledChange):
+            target = float(kind == QEvent.Type.Enter and button.isEnabled())
+            duration = Animations.HOVER_MS if kind in (QEvent.Type.Enter, QEvent.Type.Leave) else 0
             if not retarget(self, self.progress, target, duration=duration, curve=Animations.EASE_HOVER, epsilon=1 / 255):
                 self._apply(target)
         return False

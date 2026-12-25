@@ -2,6 +2,7 @@
 """消息列表内搜索的纯逻辑与交互回归。"""
 
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from PyQt5.QtCore import QPoint, Qt
@@ -286,3 +287,103 @@ def test_search_bar_is_owned_tool_window_for_gl_overlay(qapp):
     OpenAIChatToolWindow._position_message_search_bar(win)
     assert bar.geometry().topLeft() == area.mapToGlobal(QPoint(10, 6))
     assert bar.width() == 480
+
+
+def test_dense_results_preserve_tool_and_batch_offsets():
+    hits = collect_message_search_hits(
+        [
+            [
+                {"role": "assistant", "content": "a" * 10000},
+                {"role": "tool", "content": "AA"},
+                {"role": "assistant", "content": "a"},
+            ],
+            [{"role": "user", "content": "A"}],
+        ],
+        "a",
+    )
+    assert len(hits) == 10004
+    assert hits[9999] == (0, 0, 9999)
+    assert hits[10001] == (0, 1, 1)
+    assert hits[10002] == (0, 2, 10000)
+    assert hits[-1] == (1, 0, 0)
+    with pytest.raises(IndexError):
+        _ = hits[len(hits)]
+
+
+def test_search_cancels_older_pages_when_cleared_or_hidden(qtbot):
+    from app.main_widget import OpenAIChatToolWindow
+
+    bar = MessageSearchBar()
+    qtbot.addWidget(bar)
+    bar.show_search()
+    calls = []
+    host: Any = SimpleNamespace(
+        _message_search_bar=bar,
+        _history_window_active=True,
+        _history_has_more_before=True,
+        _history_loaded_start=360,
+        _message_batch=[],
+        _apply_message_search_highlight=calls.append,
+    )
+
+    def read_page():
+        calls.append(host._history_loaded_start)
+        host._history_loaded_start -= 120
+        host._history_has_more_before = host._history_loaded_start > 0
+
+    host._load_more_history_window = read_page
+    host._load_all_history_for_search = lambda: OpenAIChatToolWindow._load_all_history_for_search(host)
+    bar.queryChanged.connect(lambda text: OpenAIChatToolWindow._on_message_search_query(host, text))
+    bar.input.setText("旧查询")
+    bar.next_button.click()
+    assert calls == [360]
+    bar.input.clear()
+    qtbot.wait(20)
+    assert calls == [360, ""]
+    bar.input.setText("新查询")
+    bar.previous_button.click()
+    bar.hide()
+    qtbot.wait(20)
+    assert calls == [360, "", 240]
+    assert not bar._work_timer.isActive()
+
+
+def test_user_search_does_not_leave_selected_text(qtbot):
+    from app.widgets.message_card import MessageCard
+
+    edit = QTextEdit()
+    qtbot.addWidget(edit)
+    edit.setPlainText("a a")
+    card: Any = SimpleNamespace(role="user", viewer=SimpleNamespace(text_edit=edit))
+    MessageCard.apply_search_highlight(card, "a", scroll=True, occurrence_index=1)
+    first, active = edit.extraSelections()
+    assert first.format.background() != active.format.background()
+    MessageCard.apply_search_highlight(card, "")
+    assert not edit.extraSelections() and not edit.textCursor().hasSelection()
+
+
+def test_dense_user_highlights_jump_after_emoji(qtbot):
+    from app.widgets.message_card import MessageCard
+
+    edit = QTextEdit()
+    qtbot.addWidget(edit)
+    edit.setPlainText("🐾 a " * 10000)
+    card: Any = SimpleNamespace(role="user", viewer=SimpleNamespace(text_edit=edit))
+    assert MessageCard.apply_search_highlight(card, "A", scroll=True, occurrence_index=9999) == 10000
+    assert 0 < len(edit.extraSelections()) <= 256
+    assert edit.extraSelections()[-1].cursor.selectedText() == "a"
+    assert edit.textCursor().position() == 49999
+
+
+def test_dense_web_highlights_preserve_text_and_reach_final_match(search_page):
+    from app.widgets.message_card import MessageCard
+
+    load, evaluate = search_page
+    view = load("<p>" + "ab " * 10000 + "</p>")
+    card: Any = SimpleNamespace(role="assistant", viewer=view)
+    MessageCard.apply_search_highlight(card, "ab")
+    assert evaluate("document.querySelectorAll('mark').length") == 256
+    MessageCard.apply_search_highlight(card, "ab", scroll=True, occurrence_index=9999)
+    assert evaluate("document.querySelector('[data-dfx-find-active]').nextSibling.textContent") == " "
+    MessageCard.apply_search_highlight(card, "")
+    assert evaluate("document.querySelector('p').textContent === 'ab '.repeat(10000)") is True

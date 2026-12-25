@@ -97,7 +97,12 @@ def ui_app(request):
 
     settings = Settings.get_instance()
     try:
-        setTheme(Theme.LIGHT if settings.theme_mode.value == "light" else Theme.DARK)
+        # 与 main.py 相同，先解析自动外观，再决定 Fluent 图标的明暗。
+        from app.utils.theme_manager import theme_manager
+        from app.utils.theme_mode import reconcile_on_startup
+
+        reconcile_on_startup()
+        setTheme(Theme.LIGHT if theme_manager.is_light_theme() else Theme.DARK)
     except Exception:  # noqa: BLE001 — 主题失败不阻断
         setTheme(Theme.DARK)
     setFontFamilies([settings.llm_font_family.value])

@@ -54,7 +54,8 @@ card = LLMSettingsCard()
 
 # 快照 2：主卡构造后（MCP 页保持懒 / personalInfoPage 已建）
 after_construct = {
-    "mcp_list_card_none": card.mcpListCard is None,
+    # MCP 已迁到能力管理，主设置卡不再持有此属性。下方另验能力页首次进入时创建桥。
+    "mcp_list_card_none": not hasattr(card, "mcpListCard"),
     "personal_info_page_built": getattr(card, "personalInfoPage", None) is not None,
 }
 

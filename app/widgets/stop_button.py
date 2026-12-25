@@ -125,10 +125,10 @@ class SendStopButton(QWidget):
         if not retarget(self._fade, self._activation, target, duration=duration, epsilon=1 / 255):
             self._set_activation(target)
 
-    def hideEvent(self, event):
+    def hideEvent(self, a0):
         self._fade.stop()
         self._activation = float(self.is_stop_mode() or self._send_enabled)
-        super().hideEvent(event)
+        super().hideEvent(a0)
 
     def _set_activation(self, value: float):
         self._activation = value

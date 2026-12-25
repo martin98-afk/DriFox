@@ -30,6 +30,53 @@ html, body { overflow: hidden; }
 .tree-head { gap: 6px; padding: 6px 0 4px; }
 .tree-foot { height: 1.8em; min-height: 24px; }
 .archive-link { flex: 1; font-weight: 500; }
+#root .tree-foot .caption { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.tree-foot svg { width: 15px; height: 15px; }
+@media (max-width: 220px) {
+    #root .tree-head { gap: 2px; }
+    #root .tree-head .search input { padding-left: 22px; padding-right: 21px; }
+    #root .tree-head .search svg { left: 5px; }
+    #root .tree-head .search .hint { left: 22px; right: 4px; }
+    #root .tree-head .search .clear { right: 1px; }
+}
+.search-info {
+    display: flex;
+    align-items: center;
+    flex: none;
+    gap: 6px;
+    min-height: 24px;
+    padding: 1px 5px 4px;
+    font-size: .82em;
+    color: var(--text-secondary);
+}
+.search-summary { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#root .clear-status, #root .tree-head .filtered {
+    flex: none;
+    color: var(--accent);
+    background: var(--hover);
+}
+#root .clear-status:hover { background: var(--selected); }
+#root .tree-body .key-active {
+    background-color: var(--hover);
+    box-shadow: inset 0 0 0 1px var(--accent);
+}
+.result-lines {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    line-height: 1.4;
+    gap: 2px;
+    overflow: hidden;
+}
+.result-detail {
+    font-size: .87em;
+    color: var(--text-secondary);
+    font-weight: 400;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
 #root .tool {
     justify-content: center;
     flex: none;
@@ -75,12 +122,14 @@ html, body { overflow: hidden; }
 .tree-body .list-item + .list-item { border-top: none; }
 /* 导航和项目名为第一层，会话标题降半档。高亮绝不改变行高和命中范围。 */
 #root .tree-body .pick { font-size: .94em; font-weight: 400; }
+/* 当前会话只用柔和底色区分，不改变标题字重或缩进。 */
 #root .tree-body .current {
-    background: var(--selected);
-    background: color-mix(in srgb, var(--selected) 68%, transparent);
+    background: var(--hover);
+    background: color-mix(in srgb, var(--text) 7%, transparent);
 }
-#root .tree-body .current .pick { color: var(--text); font-weight: 550; }
 #root .tree-body .project-name { font-weight: 600; }
+.tree-body .draft { font-size: .94em; }
+.tree-body .draft-note { color: var(--text-secondary); font-size: .85em; padding-right: 4px; }
 #root .tree-body .more button { color: inherit; }
 .tree-body .label, .tree-body .empty { color: var(--text-secondary); font-size: .84em; padding-left: 6px; font-weight: 500; }
 .tree-body .label:hover, .tree-body .empty:hover { background: transparent; }
@@ -279,9 +328,10 @@ html, body { overflow: hidden; }
 #root .tree-body .list-item.pointer-hover .chat-actions { display: flex; }
 #root .row-action { width: 22px; height: 22px; padding: 0; justify-content: center; border-radius: 6px; color: var(--text-secondary); }
 #root .row-action:hover { color: var(--text); background: var(--hover); }
-/* 当前项目筛选态：可点的胶囊（✕ 全部项目），与分组标题拉开层级 */
+/* 当前项目名可点击清除，给分组标题和悬停按钮留出空间。 */
 #root .reset-filter {
-    flex: none;
+    flex: 0 1 auto;
+    max-width: 46%;
     gap: 4px;
     height: 22px;
     padding: 0 8px 0 6px;
@@ -362,7 +412,7 @@ html.run-state-overlay .tree-body.run-state-animating .run-state.waiting { backg
     color: var(--text);
     overflow: hidden;
 }
-.drag-ghost .project-name {
+.drag-ghost .project-name, .drag-ghost .pick {
     display: flex;
     align-items: center;
     gap: 8px;
@@ -380,7 +430,7 @@ html.run-state-overlay .tree-body.run-state-animating .run-state.waiting { backg
     white-space: nowrap;
 }
 .drag-ghost .caption { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.drag-ghost .tool { display: none; }
+.drag-ghost .tool, .drag-ghost .chat-side { display: none; }
 .drag-indicator {
     position: fixed;
     z-index: 9999;

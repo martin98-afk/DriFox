@@ -45,6 +45,7 @@ from PyQt5.QtCore import (
     pyqtProperty,
     pyqtSignal,
 )
+from PyQt5.QtWidgets import QWidget
 
 from app.utils.design_tokens import Animations
 
@@ -372,14 +373,14 @@ class LoopTimer(QObject):
         self._timer.setInterval(max(1, int(interval_ms)))
         self._timer.timeout.connect(self._handle_timeout)
         self._requested = False
-        if parent.isWidgetType():
+        if isinstance(parent, QWidget):
             parent.installEventFilter(self)
 
-    def eventFilter(self, watched, event):
-        if watched is self._host and self._requested:
-            if event.type() == QEvent.Hide:
+    def eventFilter(self, a0, a1):
+        if a0 is self._host and self._requested and a1 is not None:
+            if a1.type() == QEvent.Type.Hide:
                 self._timer.stop()
-            elif event.type() == QEvent.Show and not self.running:
+            elif a1.type() == QEvent.Type.Show and not self.running:
                 self._timer.start()
         return False
 
@@ -418,7 +419,7 @@ class LoopTimer(QObject):
         if interval_ms is not None:
             self._timer.setInterval(max(1, int(interval_ms)))
         self._requested = True
-        if not self._host.isWidgetType() or self._host.isVisible():
+        if not isinstance(self._host, QWidget) or self._host.isVisible():
             self._timer.start()
 
     def stop(self) -> None:

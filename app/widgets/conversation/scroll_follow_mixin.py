@@ -518,14 +518,14 @@ class ScrollFollowMixin:
         self._scroll_to_bottom(sticky_ms=900)
 
     def _scroll_to_bottom(self, sticky_ms: int = 0):
-        self._pending_scroll_to_bottom = True
         if sticky_ms > 0:
             self._bottom_anchor_deadline = max(
                 self._bottom_anchor_deadline,
                 time.monotonic() + sticky_ms / 1000.0,
             )
         # 合并到已经排队的这一拍。连续高度回报不能反复重置 50ms 倒计时。
-        if not self._scroll_bottom_timer.isActive():
+        if not self._pending_scroll_to_bottom:
+            self._pending_scroll_to_bottom = True
             self._scroll_bottom_timer.start()
 
     def _calibrate_scroll_on_reshow(self):

@@ -249,15 +249,17 @@ def test_window_state_change_keeps_chat_text(ui_app, qtbot, state):
     assert not any(f for _p, f, _v in bad), f"{state}: 切换期冻结了对话区绘制：{bad}"
     assert not any(v for _p, _f, v in bad), f"{state}: 切换期 viewer 被隐藏：{bad}"
 
+
 @pytest.mark.ui
-def test_history_header_actions_receive_clicks(ui_app, qtbot):
+def test_history_header_actions_receive_clicks(ui_app, qtbot, ui_capture):
     from pathlib import Path
 
-    from PyQt5.QtCore import Qt
+    from PyQt5.QtCore import QPoint, Qt
 
     from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
 
     tm, chat = ui_app["tm"], ui_app["chat_window"]
+    qtbot.waitUntil(lambda: not chat._initialization_in_progress, timeout=30000)
     registry = UIPluginRegistry.get_instance()
     card_id = "history-manager"
     plugin = Path(__file__).resolve().parents[2] / "plugins" / card_id
@@ -266,17 +268,27 @@ def test_history_header_actions_receive_clicks(ui_app, qtbot):
     registry.toggle_floating_card(card_id, main_widget=chat)
     try:
         page = registry.get_floating_card_widget(card_id, main_widget=chat)
-        qtbot.waitUntil(page.isVisible)
-        archived = next(btn for btn in page._sub_buttons if btn.tab_id == "archived")
-        for button in (archived, page._close_btn):
-            def hit():
-                return tm.childAt(tm.mapFromGlobal(button.mapToGlobal(button.rect().center())))
+        assert page is not None
+        qtbot.waitUntil(page.isVisible, timeout=10000)
+        qtbot.waitUntil(lambda: page._ready and page.view.width() > 100, timeout=10000)
+        # 归档入口已移到网页底栏，关闭仍在右上角。通过真实命中控件发送点击，
+        # 避免直接调用 RPC 绕过停靠卡、拖拽区或透明覆盖层。
+        view = page.view
+        surface = view.focusProxy() or view
 
-            qtbot.waitUntil(lambda: hit() is button or button.isAncestorOf(hit()))
-            target = hit()
-            qtbot.mouseClick(target, Qt.LeftButton, pos=target.mapFromGlobal(button.mapToGlobal(button.rect().center())))
-            if button is archived:
-                qtbot.waitUntil(lambda: page._current_tab == "archived")
+        def click(point):
+            def hit():
+                return tm.childAt(view.mapTo(tm, point))
+
+            qtbot.waitUntil(lambda: hit() is surface or surface.isAncestorOf(hit()))
+            qtbot.mouseClick(hit(), Qt.MouseButton.LeftButton, pos=hit().mapFromGlobal(view.mapToGlobal(point)))
+
+        ui_capture(tm, "history-dock")
+        click(QPoint(38, view.height() - 15))
+        qtbot.waitUntil(lambda: page._tab == "archived")
+        # Python 先切换 tab，网页还要收到 RPC 响应并重排隐藏了筛选按钮的标题栏。
+        qtbot.wait(250)
+        click(QPoint(view.width() - 18, 19))
         qtbot.waitUntil(lambda: not page.isVisible())
     finally:
         registry.hide_floating_card_globally(card_id)

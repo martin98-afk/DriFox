@@ -19,7 +19,7 @@ from tools.ui_driver import place_offscreen
 pytestmark = pytest.mark.ui
 
 
-def test_open_widgets_follow_mode_in_both_directions(ui_app, qtbot):
+def test_open_widgets_follow_mode_in_both_directions(ui_app, qtbot, monkeypatch):
     host = ui_app["chat_window"]
     tm = ui_app["tm"]
     qtbot.waitUntil(lambda: not host._initialization_in_progress, timeout=10000)
@@ -29,6 +29,16 @@ def test_open_widgets_follow_mode_in_both_directions(ui_app, qtbot):
     host._open_settings_popup()
     settings = host._settings_popup
     settings._set_active_page("common")
+    # 个人信息页已使用网页主题变量，观察实际下发的主题更新。
+    theme_updates = []
+    forward = settings.personalInfoPage._run_js
+
+    def track_theme(script):
+        if "window.__applyTheme" in script:
+            theme_updates.append(script)
+        forward(script)
+
+    monkeypatch.setattr(settings.personalInfoPage, "_run_js", track_theme)
     sidebar = tm._tab_panel
     info = WindowInfo(
         plugin_name="shortcut-manager",
@@ -53,7 +63,7 @@ def test_open_widgets_follow_mode_in_both_directions(ui_app, qtbot):
             assert plugin._content._search.text() == "保留筛选"
             assert Colors.CONTENT_BG in plugin.styleSheet()
             assert plugin._content.palette().window().color() == card_container_surface_color(246)
-            assert Colors.TEXT_PRIMARY in settings.personalInfoPage.styleSheet()
+            assert theme_updates and f"--text: {Colors.TEXT_PRIMARY}" in theme_updates[-1]
             start_page = next(iter(tm.workbench_panel._start_tabs.values()))
             assert theme_manager.get_current_colors()["text_primary"] in start_page._theme_css
             assert Colors.TEXT_PRIMARY in host._file_mention_card._crumb_labels[-1].styleSheet()

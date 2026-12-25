@@ -4108,7 +4108,8 @@ _SKELETON_CACHE_MAX = 48
 # v170：简洁模式整个折叠框左移 10px——分组标题左侧 padding 归零，
 #   分组栏竖线同步从 21px 收到 11px（仍落在标题图标槽中心）。
 # v171：流式正文和思考按到包节奏逐帧显示。
-_SKELETON_CACHE_VERSION = 171
+# v172：折叠分组与后续正文的间距在流式排版和最终排版中保持一致。
+_SKELETON_CACHE_VERSION = 172
 
 
 def _js_literal(value) -> str:

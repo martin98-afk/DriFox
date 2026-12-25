@@ -254,7 +254,7 @@ class SendableTextEdit(TextEdit):
         self._paste_save_semaphore = threading.Semaphore(2)
 
         # ⚠️ 必须先于 textChanged.connect 初始化：
-        # _on_text_changed → _schedule_detail_sync() 会读 _detail_sync_timer；
+        # _on_slash_trigger_check → _schedule_detail_sync() 会读 _detail_sync_timer；
         # _on_text_changed → _reset_history_mode 分支会读 _history_index/_history_list。
         # QTimer 占位为 None，下方原位置再创建实例（依赖 self 的 QObject 父对象）。
         self._detail_sync_timer: Optional[QTimer] = None
@@ -514,12 +514,10 @@ class SendableTextEdit(TextEdit):
                 self.slashDismissed.emit()
             return
 
-        # 无论什么分支，先同步 detail 模式参数显隐（删除/修改参数时恢复列表项）
-        # 走防抖：textChanged 每次敲键都会触发本方法，直接同步会每键重建
-        # 值列表 widget（打断输入法）。参考命令卡片列表 100ms 防抖合并。
-        self._schedule_detail_sync()
-
+        # 只为已经打开的参数面板调度一次，普通正文不启动防抖计时器。
         card = self._get_card()
+        if card and getattr(card, "is_detail_mode", False):
+            self._schedule_detail_sync()
         try:
             # 普通正文不用展开胶囊，也不用从首段逐个计算光标偏移。
             first = self.document().characterAt(0)
@@ -563,8 +561,6 @@ class SendableTextEdit(TextEdit):
                 # 避免每次敲键都触发 get_skill_by_name（扫描文件系统）和 signal 发射
                 card = self._get_card()
                 if card and card.is_detail_mode and card.detail_cmd_name == cmd_name:
-                    # 同步参数显隐：追踪输入框中的参数变化（走防抖合并快速敲键）
-                    self._schedule_detail_sync()
                     return
 
                 from app.core.commands.command_manager import CommandManager
@@ -608,6 +604,7 @@ class SendableTextEdit(TextEdit):
                     else:
                         selected_type = card._current_selected_type if card else ""
                     self.slashShowHint.emit(check_name, selected_type)
+                    self._schedule_detail_sync()
                 else:
                     # 未知命令/技能 + 参数 → 关闭
                     if card and card.is_card_visible:
@@ -742,7 +739,10 @@ class SendableTextEdit(TextEdit):
             if any(ch in query for ch in (" ", "\t", "\u3000")):
                 # 空格即确认：@ 后文本是真实存在的路径时折叠成胶囊并登记附件
                 # （与 /cmd 空格的 _collapse_command_token 对称），否则保持字面
-                self._collapse_file_mention_token(at_pos, cursor_pos, query)
+                # 内部空格也可能属于文件名。仅在光标前是确认空白时解析路径，
+                # 避免在「@名字 后续正文」的每次按键上访问工作区文件系统。
+                if query.endswith((" ", "\t", "\u3000")):
+                    self._collapse_file_mention_token(at_pos, cursor_pos, query)
                 self._cancel_at_throttle()
                 self._at_trigger_pos = -1
                 if file_card and file_card.is_card_visible:
@@ -1745,10 +1745,6 @@ class SendableTextEdit(TextEdit):
         # 文本 → 附件 反向同步：正文里的 [[basename]] 被删掉时通知附件栏
         self._sync_placeholder_removals(text)
         self.draftTextChanged.emit(text)
-        # detail 模式参数同步（防抖：合并快速敲键，参考 / 命令触发节流）
-        # IME 组合进行中（打拼音）跳过同步，避免每次敲键重建值列表打断输入法；
-        # 提交后（preedit 清空）textChanged 再次触发，走防抖后正常同步。
-        self._schedule_detail_sync()
 
     # ==================== 文本 → 附件 反向同步 ====================
 
@@ -2448,11 +2444,12 @@ class SendableTextEdit(TextEdit):
         同时追踪 IME 组合状态（preedit），组合进行中时跳过 @ 检测，
         避免每次按键触发卡片刷新打断输入法。
         """
-        _ime_trace(
-            "IME",
-            f"preedit={event.preeditString()!r} commit={event.commitString()!r} "
-            f"pos={self.textCursor().position()} focus={_widget_desc(QApplication.focusWidget())}",
-        )
+        if _IME_TRACE_ENABLED:
+            _ime_trace(
+                "IME",
+                f"preedit={event.preeditString()!r} commit={event.commitString()!r} "
+                f"pos={self.textCursor().position()} focus={_widget_desc(QApplication.focusWidget())}",
+            )
         # 追踪 IME 组合状态。判据保持「preedit 非空即组字中」：不用「空事件
         # 保持旧状态」的写法，因为输入法取消组字（Esc）发的同样是一枚全空
         # 事件，那样会让 _ime_composing 永久卡在 True，高度从此不再更新。

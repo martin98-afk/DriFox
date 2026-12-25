@@ -2133,7 +2133,12 @@ class CodeWebViewer(ServoView):
         # 上报直接吞掉（不发 contentHeightChanged），风暴接断；期内高度变化
         # （真实内容到达）立即解禁，静默损失仅限「确实还在报同值」的时段。
         _now = time.monotonic()
-        if not group_motion and _now < getattr(self, "_empty_report_blocked_until", 0.0):
+        # 单行短回复也可能低于 40px。正文落地时即使高度与空白帧相同，
+        # 也要允许这次上报解除历史占位；旧页面缺少文本长度时保留原防护。
+        if dom_text_len > 0:
+            self._empty_report_blocked_until = 0.0
+            self._empty_report_streak = (None, 0)
+        elif not group_motion and _now < getattr(self, "_empty_report_blocked_until", 0.0):
             if h == getattr(self, "_empty_report_blocked_value", None):
                 return
             # 高度变化 = 真实内容到达，立即解禁（连报计数一并清零）

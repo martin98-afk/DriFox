@@ -334,3 +334,21 @@ def test_jump_settle_aborts_when_card_destroyed(monkeypatch):
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
+
+
+def test_short_reply_needs_current_document_text_and_matching_report(qapp):
+    from types import SimpleNamespace
+
+    card = _card(applied=40, viewer_h=40)
+    assert card.viewer is not None
+    page = SimpleNamespace(_dom_text_len=0)
+    card.viewer.__dict__["_page"] = page
+    card.viewer._last_reported_target = 41
+    assert not card.is_layout_height_settled()
+    page._dom_text_len = 28
+    assert card.is_layout_height_settled()
+    card._layout_height_pinned = True
+    assert not card.is_layout_height_settled()
+    card._layout_height_pinned = False
+    card.viewer._last_reported_target = 100
+    assert not card.is_layout_height_settled()

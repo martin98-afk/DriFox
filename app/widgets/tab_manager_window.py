@@ -7553,6 +7553,11 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             if self._new_chat_is_noop(
                 view, project=project, worktree_path=worktree_path, temp_scope=temp_scope
             ):
+                # 普通新建复用空白页时取消旧的置顶意图，置顶入口会在新建成功后重新设置。
+                draft = view.session_manager.get_current_session()
+                if getattr(draft, "pin_on_first_save", False):
+                    draft.pin_on_first_save = False
+                    view._notify_history_data_changed()
                 if hasattr(view, "_close_history_panel"):
                     try:
                         view._close_history_panel()

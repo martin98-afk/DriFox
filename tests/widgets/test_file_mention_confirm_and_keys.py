@@ -517,3 +517,17 @@ def test_deferred_select_first_skips_section_title(qapp):
     assert card._selected_index == 1
     assert not card._item_widgets[0]._selected
     assert card._item_widgets[1]._selected
+
+
+def test_plain_typing_after_mention_skips_path_checks_and_command_timer(qtbot, monkeypatch):
+    editor = SendableTextEdit()
+    qtbot.addWidget(editor)
+    calls = []
+    monkeypatch.setattr(editor, "_collapse_file_mention_token", lambda *args: calls.append(args))
+    editor.insertPlainText("@用户 ")
+    assert len(calls) == 1
+    for ch in "请阅读以下内容":
+        editor.insertPlainText(ch)
+    assert len(calls) == 1
+    assert editor._detail_sync_timer is not None
+    assert not editor._detail_sync_timer.isActive()

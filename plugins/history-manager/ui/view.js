@@ -50,55 +50,140 @@ let stateMemberById = new Map();
 // 状态补丁先到、对应行还没进 state.rows（新会话 / 切 tab 瞬间）时暂存，
 // 下一次 apply(data) 重建索引后重放，避免 patch 静默丢失。
 const pendingState = {rows:{}, members:{}, unreadRows:{}, unreadMembers:{}};
+// 快捷切换在单独的列表中进行，退出时还原原树的折叠和滚动位置。
+let searchTop = null;
+let activeKey = '';
+let statusFilter = '';
+let contentStatus = '';
+let contentRunning = false;
+const statusNames = {'':'全部状态', unread:'未读', waiting:'等待回答', running:'运行中', error:'出错'};
 const search = kit.search({placeholder:'搜索会话', label:'搜索会话', onInput: value => {
+    if (!value && !state.embedded && !statusFilter) {
+        closeSearch();
+        search.focus();
+        return;
+    }
+    if (searchTop === null) searchTop = host.scrollTop;
     resetSearch(value.trim().toLowerCase());
     const seq = contentSearchSeq;
     if (query.length >= 3 && state.tab !== 'archived') {
-        contentSearchTimer = window.setTimeout(() => {
-            drifox.rpc('search_content', {query}).then(result => {
-                if (seq !== contentSearchSeq || query !== value.trim().toLowerCase()) return;
-                if (result.done) applyContentSearch(result.results || []);
-                else pollContentSearch(result.request_id, seq, query);
-            }).catch(() => {});
-        }, 260);
+        contentStatus = '正在搜索正文…';
+        contentSearchTimer = window.setTimeout(() => searchContent(seq), 260);
     }
     host.scrollTop = 0;
     draw();
 }});
 const projectOverview = control('项目纵览', 'folder', e => menu(e.currentTarget, overviewMenu()));
 const closeButton = control('关闭', 'close', () => state.embedded ? closeSearch() : act('close'));
+const filterButton = control('按会话状态筛选', 'filter', e => {
+    menu(e.currentTarget, Object.entries(statusNames).map(([key,label]) => ({
+        label, checked:statusFilter === key, action:() => setStatusFilter(key),
+    })));
+});
+const searchInfo = el('div', 'search-info');
+const clearStatus = control('清除状态筛选', null, () => setStatusFilter(''), 'clear-status');
+const summary = el('span', 'search-summary');
+summary.setAttribute('role', 'status');
+searchInfo.append(clearStatus, summary);
+searchInfo.hidden = true;
 let renderedFootTab = null;
 let renderedHintTab = null;
 let lastEmbedded = null;
-root.append(head, host, foot);
-head.append(search, projectOverview, closeButton);
+root.append(head, searchInfo, host, foot);
+head.append(search, filterButton, projectOverview, closeButton);
 head.style.display = 'none';
 
+function setStatusFilter(value) {
+    if (!state.embedded && !value && !query) return closeSearch();
+    if (searchTop === null) searchTop = host.scrollTop;
+    statusFilter = value;
+    activeKey = '';
+    host.scrollTop = 0;
+    draw();
+    search.focus();
+}
+
 function openSearch() {
+    if (searchTop === null) {
+        searchTop = host.scrollTop;
+        host.scrollTop = 0;
+    }
     head.style.display = '';
+    draw();
     search.focus();
     search.input.select();
 }
 
 function closeSearch() {
+    const top = searchTop;
+    searchTop = null;
+    statusFilter = '';
     resetSearch();
     search.input.blur();
     if (state.embedded) head.style.display = 'none';
     draw();
+    if (top !== null) host.scrollTop = top;
 }
 
 drifox.on('open-search', openSearch);
 search.input.addEventListener('keydown', e => {
-    if (e.key !== 'Escape' || e.isComposing || !state.embedded) return;
-    e.stopImmediatePropagation();
+    if (e.isComposing || e.keyCode === 229) {
+        if (e.key === 'Escape') e.stopImmediatePropagation();
+        return;
+    }
+    if (e.key === 'Escape' && (state.embedded || searchTop !== null)) {
+        e.stopImmediatePropagation();
+        e.preventDefault();
+        closeSearch();
+        return;
+    }
+    if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || searchTop === null) return;
+    const step = e.key === 'ArrowDown' ? 1 : e.key === 'ArrowUp' ? -1 : 0;
+    if (!step && e.key !== 'Enter') return;
+    const index = list.items.findIndex(item => rowKey(item) === activeKey);
+    if (index < 0) return;
     e.preventDefault();
-    closeSearch();
+    if (!step) {
+        if (!e.repeat) openResult(list.items[index], search);
+        return;
+    }
+    const next = Math.max(0, Math.min(list.items.length - 1, index + step));
+    activeKey = rowKey(list.items[next]);
+    revealResult(next);
+    syncActiveResult();
 }, true);
+
+function revealResult(index) {
+    const height = rowHeight();
+    const top = index * height;
+    if (top < host.scrollTop) host.scrollTop = top;
+    else if (top + height > host.scrollTop + host.clientHeight) host.scrollTop = top + height - host.clientHeight;
+}
+
+function syncActiveResult() {
+    const previous = host.querySelector('.key-active');
+    if (previous && previous.dataset.key === activeKey) return;
+    if (previous) previous.classList.remove('key-active');
+    if (!activeKey) return;
+    for (const node of host.querySelectorAll('.list-item')) {
+        if (node.dataset.key === activeKey) {
+            node.classList.add('key-active');
+            break;
+        }
+    }
+}
 
 function resetSearch(next = '') {
     if (!next) search.set('');
     query = next;
+    activeKey = '';
+    contentStatus = '';
     contentHits.clear();
+    // 空查询只取消后台任务，避免退出后仍持续扫描历史库。
+    if (contentRunning) {
+        contentRunning = false;
+        drifox.rpc('search_content', {query:''}).catch(() => {});
+    }
     ++contentSearchSeq;
     window.clearTimeout(contentSearchTimer);
 }
@@ -108,31 +193,33 @@ function selectResult(item) {
     act('select', {session_id:item.id, message_id:hit ? hit.message_id : ''});
 }
 
-search.input.addEventListener('keydown', e => {
-    if (e.key !== 'Enter' || e.isComposing || !query || state.tab === 'archived') return;
-    const first = list.items[0];
-    if (first?.kind !== 'history' || first.team) return;
-    e.preventDefault();
-    selectResult(first);
-});
+function openResult(item, anchor) {
+    if (item.kind === 'archived' || item.team) chatMenu(anchor, item);
+    else selectResult(item);
+}
+
 const rowKey = item => item.kind + (item.zone ? ':' + item.zone : '') + ':' + item.id;
 
-function applyContentSearch(results) {
-    contentHits = new Map(results.map(item => [item.session_id, item]));
+async function searchContent(seq, requestId) {
+    if (seq !== contentSearchSeq) return;
+    contentRunning = true;
+    try {
+        const result = await drifox.rpc('search_content', requestId ? {request_id:requestId} : {query});
+        if (seq !== contentSearchSeq) return;
+        if (!result.done) {
+            contentSearchTimer = window.setTimeout(() => searchContent(seq, result.request_id), 140);
+            return;
+        }
+        contentHits = new Map(result.results.map(item => [item.session_id, item]));
+        contentStatus = result.failed ? '正文搜索失败' : '';
+    } catch {
+        if (seq !== contentSearchSeq) return;
+        contentStatus = '正文搜索失败';
+    }
+    contentRunning = false;
     draw();
 }
 
-function pollContentSearch(requestId, seq, expectedQuery) {
-    if (!requestId || seq !== contentSearchSeq || query !== expectedQuery) return;
-    window.setTimeout(() => {
-        if (seq !== contentSearchSeq || query !== expectedQuery) return;
-        drifox.rpc('search_content', {request_id:requestId}).then(result => {
-            if (seq !== contentSearchSeq || query !== expectedQuery) return;
-            if (result.done) applyContentSearch(result.results || []);
-            else pollContentSearch(requestId, seq, expectedQuery);
-        }).catch(() => {});
-    }, 140);
-}
 const list = kit.list(host, {
     key: rowKey,
     render: renderRow,
@@ -143,6 +230,7 @@ const list = kit.list(host, {
     onRender: () => scheduleRunStateOverlay(),
 });
 host.addEventListener('scroll', () => {
+    if (slidingRow) stopCaptionSlide(slidingRow);
     host.classList.add('scrolling');
     // 滚动条脚本已监听 document scroll 事件并按 rAF 合并，无需再手动 dispatch
     window.clearTimeout(scrollTimer);
@@ -187,50 +275,50 @@ const CAPTION_SLIDE_STEPS = 36;
 const CAPTION_SLIDE_INTERVAL_MS = 80;
 // 悬停后先静置一小段再滑动：鼠标快速划过列表时不该每行都闪一下（对齐 _ElidedLabel）
 const CAPTION_SLIDE_START_DELAY_MS = 300;
+let slidingRow = null;
 function startCaptionSlide(row) {
-    const box = row.querySelector('.caption');
-    const text = row.querySelector('.caption-text');
-    if (!box || !text) return;
-    stopCaptionSlide(row);
-    text.style.transform = '';
-    const overflow = text.scrollWidth - box.clientWidth;
-    if (overflow <= 2) return;
-    const stepPx = Math.max(3, Math.ceil(overflow / CAPTION_SLIDE_STEPS));
-    const slide = {text, overflow, stepPx, pos: 0, dir: 1, timer: null, hold: 0};
+    if (slidingRow) stopCaptionSlide(slidingRow);
+    if (!state.motion || document.hidden || host.classList.contains('run-state-scrolling')) return;
+    slidingRow = row;
+    // 先等待悬停意图。快速划过只取消计时器，不读尺寸也不强制布局。
+    const slide = {text: null, timer: null};
     row._slide = slide;
-    const tick = () => {
-        if (row._slide !== slide) return;
-        if (slide.hold > 0) {
-            slide.hold -= 1;
-            slide.timer = window.setTimeout(tick, CAPTION_SLIDE_INTERVAL_MS);
-            return;
-        }
-        slide.pos += slide.dir * slide.stepPx;
-        if (slide.pos >= overflow) {
-            slide.pos = overflow;
-            slide.dir = -1;
-            slide.hold = 5;
-        } else if (slide.pos <= 0) {
-            slide.pos = 0;
-            slide.dir = 1;
-            slide.hold = 3;
-        }
-        text.style.transform = slide.pos ? 'translateX(-' + slide.pos + 'px)' : '';
-        slide.timer = window.setTimeout(tick, CAPTION_SLIDE_INTERVAL_MS);
-    };
-    slide.timer = window.setTimeout(tick, CAPTION_SLIDE_START_DELAY_MS);
+    const valid = () => row._slide === slide && row.isConnected && !document.hidden && state.motion;
+    slide.timer = window.setTimeout(() => {
+        if (!valid()) return stopCaptionSlide(row);
+        const box = row.querySelector('.caption');
+        const text = row.querySelector('.caption-text');
+        if (!box || !text) return stopCaptionSlide(row);
+        const overflow = text.scrollWidth - box.clientWidth;
+        if (overflow <= 2) return stopCaptionSlide(row);
+        slide.text = text;
+        const step = Math.max(3, Math.ceil(overflow / CAPTION_SLIDE_STEPS));
+        let pos = 0, dir = 1;
+        const tick = () => {
+            if (!valid() || !text.isConnected) return stopCaptionSlide(row);
+            pos = Math.min(overflow, pos + dir * step);
+            // 读完一趟回到标题开头，静置指针不再循环触发 Servo 整页重绘。
+            if (pos <= 0) return stopCaptionSlide(row);
+            text.style.transform = 'translateX(-' + pos + 'px)';
+            if (pos === overflow) dir = -1;
+            slide.timer = window.setTimeout(tick, pos === overflow ? 480 : CAPTION_SLIDE_INTERVAL_MS);
+        };
+        tick();
+    }, CAPTION_SLIDE_START_DELAY_MS);
 }
 
 function stopCaptionSlide(row) {
     const slide = row._slide;
-    if (slide) {
-        window.clearTimeout(slide.timer);
-        row._slide = null;
-    }
-    const text = row.querySelector('.caption-text');
-    if (!text) return;
-    text.style.transform = '';
+    if (!slide) return;
+    if (slidingRow === row) slidingRow = null;
+    window.clearTimeout(slide.timer);
+    if (slide.text) slide.text.style.transform = '';
+    row._slide = null;
 }
+
+document.addEventListener('visibilitychange', () => {
+    if (document.hidden && slidingRow) stopCaptionSlide(slidingRow);
+});
 
 // 会话运行状态标识（参考 Codex）：运行中旋转环 / 等待回答橙点 / 出错红点
 function stateBadge(state) {
@@ -349,6 +437,10 @@ async function act(method, args = {}, hideRowId = null) {
         const result = await drifox.rpc(method, args);
         if (!result.ok) throw new Error('操作未生效，请刷新后重试');
         if (method === 'select' && state.embedded && head.style.display !== 'none') closeSearch();
+        if (method === 'new_pinned') {
+            if (prefs.collapsed.includes('pins')) toggle('collapsed', 'pins');
+            host.scrollTop = 0;
+        }
         if (hideRowId) {
             archiving.add(hideRowId);
             window.clearTimeout(archivingTimer);
@@ -378,10 +470,15 @@ function apply(data) {
     if (data && data.rev != null && state.rev != null && data.rev <= state.rev && state.rows) return;
     if (state.tab !== data.tab || state.windowId !== data.windowId || state.filter !== data.filter) {
         resetSearch();
+        statusFilter = '';
+        searchTop = null;
+        if (data.embedded) head.style.display = 'none';
         host.scrollTop = 0;
         callbacks = [];
     }
     Object.assign(state, data);
+    host.classList.toggle('motion', !!state.motion);
+    if (!state.motion && slidingRow) stopCaptionSlide(slidingRow);
     if (archiving.size) {
         const present = new Set((state.rows || []).map(row => row.id));
         for (const id of Array.from(archiving)) {
@@ -395,7 +492,7 @@ function apply(data) {
         for (const member of row.members || []) stateMemberById.set(member.id, member);
     }
     prefs = {pinned:[], folded:[], hidden:[], aliases:{}, sort:'recent', layout:'group', order:[], collapsed:[],
-        ...state.preferences, ...pendingPrefs};
+        pinSort:'recent', pinOrder:[], ...state.preferences, ...pendingPrefs};
     const embedded = !!state.embedded;
     if (lastEmbedded !== embedded) {
         lastEmbedded = embedded;
@@ -408,6 +505,7 @@ function apply(data) {
         else head.setAttribute('data-drifox-titlebar', '');
     }
     const archive = state.tab === 'archived';
+    filterButton.hidden = archive;
     if (renderedHintTab !== state.tab) {
         renderedHintTab = state.tab;
         search.querySelector('.hint').textContent = archive ? '搜索归档' : '搜索会话';
@@ -467,32 +565,71 @@ function matches(...fields) {
     return fields.some(field => field && field.toLowerCase().includes(query));
 }
 
-function matchesRow(row, ...fields) {
-    return matches(...fields) || contentHits.has(row.session_id)
-        || (row.members || []).some(member => contentHits.has(member.session_id));
+// 搜索结果按会话去重，团队成员可独立进入。标题优先，同一档保留原始时间顺序。
+function searchRows() {
+    const filtered = state.filter !== state.filterAll;
+    const archive = state.tab === 'archived';
+    const results = [];
+    const seen = new Set();
+    function add(row, parent) {
+        if (statusFilter && !(statusFilter === 'unread' ? row.unread : stateKind(row.state) === statusFilter)) return;
+        const project = parent.project;
+        const name = parent.temp ? '临时会话' : nameOf(project);
+        const member = row !== parent;
+        const title = member ? row.name : row.title;
+        const hit = contentHits.get(row.session_id);
+        const desc = hit?.snippet || (member ? row.title : row.desc) || '';
+        const text = title.toLowerCase();
+        let rank = 0;
+        if (query && text !== query) {
+            if (text.startsWith(query)) rank = 1;
+            else if (text.includes(query)) rank = 2;
+            else if (hit || matches(desc, parent.branch)) rank = 3;
+            else if (matches(project, name, parent.title)) rank = 4;
+            else return;
+        }
+        if (seen.has(row.id)) return;
+        seen.add(row.id);
+        // 正文片段最多有 80 字前缀；窄侧栏优先露出实际匹配位置。
+        const snippet = desc.replace(/\s+/g, ' ');
+        const offset = query ? snippet.toLowerCase().indexOf(query) : -1;
+        const preview = offset > 6 ? '…' + snippet.slice(offset - 5) : snippet;
+        const context = [name, member ? parent.title : parent.branch].filter(Boolean).join(' · ');
+        const detail = hit || offset >= 0 ? [preview, context] : [context, preview];
+        results.push({...row, title, desc, project, rank, detail:detail.filter(Boolean).join(' · '),
+            kind:archive ? 'archived' : member ? 'member' : 'history', flat:true, zone:'search'});
+    }
+    for (const row of state.rows) {
+        if (archiving.has(row.id)) continue;
+        if (filtered ? row.project !== state.filter : !archive && prefs.hidden.includes(row.project)) continue;
+        if (row.team && row.members.length) {
+            for (const member of row.members) add(member, row);
+        } else add(row, row);
+    }
+    if (query) results.sort((a,b) => a.rank - b.rank);
+    if (!results.some(item => rowKey(item) === activeKey)) activeKey = results.length ? rowKey(results[0]) : '';
+    clearStatus.hidden = !statusFilter;
+    clearStatus.firstChild.textContent = statusFilter ? statusNames[statusFilter] + ' ×' : '';
+    filterButton.classList.toggle('filtered', !!statusFilter);
+    const scope = filtered ? nameOf(state.filter) : query || statusFilter ? '' : archive ? '已归档' : '最近';
+    const hint = results.length ? contentStatus || '↑↓ 选择  ↵ ' + (archive ? '操作' : '打开') : '';
+    summary.textContent = [scope, results.length + ' 条', hint].filter(Boolean).join(' · ');
+    if (!results.length) {
+        const short = query && query.length < 3 && !archive;
+        const message = short ? '输入至少 3 个字符可搜索正文' : '没有匹配的会话';
+        results.push({id:'empty', kind:'empty', title:contentStatus || message});
+    }
+    return results;
 }
 
 function pushChatRows(result, rows) {
     for (const row of rows) {
-        const rootHit = contentHits.get(row.session_id);
-        const localMatch = matches(row.title, row.desc, row.project, nameOf(row.project), row.branch,
-            ...(row.members || []).flatMap(member => [member.name, member.title]));
-        if (!row.team) {
-            result.push({...row, desc:rootHit ? rootHit.snippet : row.desc, kind:'history', unread:!!row.unread});
-            continue;
-        }
-        const opened = teams.has(teamKey(row)) || Boolean(query);
+        const opened = !!row.team && teams.has(teamKey(row));
         result.push({...row, kind:'history', unread:!!row.unread, opened, selected:row.selected && !opened});
-        if (opened) {
-            const visibleMembers = !localMatch && !rootHit
-                ? row.members.filter(member => contentHits.has(member.session_id))
-                : row.members;
-            for (const member of visibleMembers) {
-                const hit = contentHits.get(member.session_id);
-                result.push({...member, kind:'member', project:row.project, desc:member.title, title:member.name,
-                    ...(hit ? {desc:hit.snippet} : {}), state:member.state || '', unread:!!member.unread,
-                    zone:row.zone || ''});
-            }
+        if (!opened) continue;
+        for (const member of row.members) {
+            result.push({...member, kind:'member', project:row.project, desc:member.title, title:member.name,
+                state:member.state || '', unread:!!member.unread, zone:row.zone || ''});
         }
     }
 }
@@ -507,18 +644,37 @@ function sectionLabel(id, title, folded, extra) {
 
 // 最近分组：按最后用户发言时间倒序（state.rows 顺序）取前 N 条，方便追踪刚聊过的会话；
 // 临时会话（不落盘、不属于任何项目）排最前，只进本分组。默认显示 10 条，
-// 超出部分由「展开更多」逐页追加（搜索态同样默认 10 条可展开）。
+// 超出部分由「展开更多」逐页追加。
 function recentChatRows(rows) {
     const out = [];
+    // 置顶区已展示的会话不再占用最近名额；折叠置顶区时仍可从最近进入。
+    if (!prefs.collapsed.includes('pins')) rows = rows.filter(row => !row.pinned);
     const total = rows.length;
     const limit = Math.max(RECENT_LIMIT, recentLimit);
     const visible = rows.slice(0, limit);
     pushChatRows(out, visible.map(row => ({...row, flat:true, zone:'recent'})));
     if (total > RECENT_LIMIT) {
-        out.push({id:'recent', zone:'recent', kind:'more', full: visible.length >= total,
+        out.push({id:'recent', zone:'recent', kind:'more', full: visible.length >= total, remaining:total-visible.length,
                   count: visible.length, step: RECENT_STEP});
     }
     return out;
+}
+
+function sortPins(rows) {
+    if (prefs.pinSort !== 'manual') return rows;
+    const order = new Map(prefs.pinOrder.map((id,i) => [id, i]));
+    return rows.sort((a,b) => (order.get(a.id) ?? -1) - (order.get(b.id) ?? -1));
+}
+
+// 未发送的草稿只在置顶区提示，不计入历史、归档或搜索结果。
+function pinnedChatRows(rows) {
+    sortPins(rows);
+    const result = [];
+    if (state.pinnedDraft && !stateRowById.has(state.pinnedDraft)) {
+        result.push({kind:'draft', id:state.pinnedDraft, title:'新建置顶会话'});
+    }
+    pushChatRows(result, rows.map(row => ({...row, flat:true, zone:'pins'})));
+    return result;
 }
 
 function mergedRows() {
@@ -536,62 +692,49 @@ function mergedRows() {
             // 临时会话不属于任何项目：只在「最近」分组显示（筛选某项目时不显示）
             if (filtered) continue;
             if (archiving.has(row.id)) continue;
-            if (query && !matchesRow(row, row.title, row.desc, row.branch)) continue;
             tempRows.push(row);
             continue;
         }
         if (!allowed.has(row.project)) continue;
         if (archiving.has(row.id)) continue;
-        if (query && !matchesRow(row, row.title, row.desc, row.project, nameOf(row.project), row.branch,
-            ...row.members.flatMap(m => [m.name,m.title]))) continue;
         ordered.push(row);
         (row.pinned ? pins : rest).push(row);
     }
-    // 搜索时每个会话只展示一次，不受「最近」上限和项目折叠状态影响。
-    if (query) {
-        const hits = [...tempRows, ...ordered];
-        const rank = row => {
-            const title = row.title.toLowerCase();
-            if (title === query) return 0;
-            if (title.startsWith(query)) return 1;
-            if (title.includes(query)) return 2;
-            if (matches(row.desc, row.branch) || contentHits.has(row.session_id)) return 3;
-            return 4;
-        };
-        hits.sort((a, b) => rank(a) - rank(b));
-        const result = [];
-        pushChatRows(result, hits.map(row => ({...row, flat:true})));
-        if (!result.length) result.push({id:'empty', kind:'empty', title:'没有匹配的会话'});
-        return result;
-    }
     if (prefs.sort === 'oldest') rest.reverse();
     if (prefs.sort === 'title') rest.sort((a,b) => a.title.localeCompare(b.title,'zh'));
-    const folded = id => !query && prefs.collapsed.includes(id);
-    const pinRows = [];
-    pushChatRows(pinRows, pins.map(row => ({...row, flat:true})));
+    const folded = id => prefs.collapsed.includes(id);
+    const pinRows = pinnedChatRows(pins);
     const recentRows = recentChatRows([...tempRows, ...ordered]);
+    // 合并且按时间浏览时，最近列表下接更早的会话。切换排序或折叠最近后展示完整列表。
+    const continuing = !folded('recent') && prefs.sort === 'recent';
+    const recentIds = new Set(recentRows.filter(row => row.kind === 'history').map(row => row.id));
+    const remaining = continuing ? rest.filter(row => !recentIds.has(row.id)) : rest;
     const restRows = [];
-    pushChatRows(restRows, rest.map(row => ({...row, flat:true})));
+    pushChatRows(restRows, remaining.map(row => ({...row, flat:true})));
     const result = [];
     if (pinRows.length) {
-        result.push(sectionLabel('pins', '置顶', folded('pins')));
+        result.push(sectionLabel('pins', '置顶', folded('pins'), {canSort:pins.length > 1}));
         if (!folded('pins')) result.push(...pinRows);
         else if (exitingSection === 'pins') result.push(...exitingRows);
     }
     result.push(sectionLabel('recent', '最近', folded('recent')));
     if (!folded('recent')) result.push(...recentRows);
     else if (exitingSection === 'recent') result.push(...exitingRows);
-    result.push(sectionLabel('projects', '全部会话', folded('projects'), {filter:state.filter}));
-    if (!folded('projects')) result.push(...restRows);
-    else if (exitingSection === 'projects') result.push(...exitingRows);
+    result.push(sectionLabel('projects', continuing ? '更早' : '全部会话', folded('projects'), {filter:state.filter}));
+    if (!folded('projects')) {
+        result.push(...restRows);
+        if (continuing && !remaining.length && recentRows.length) {
+            result.push({id:'end', kind:'empty', title:'没有更早的会话'});
+        }
+    } else if (exitingSection === 'projects') result.push(...exitingRows);
     if (!pinRows.length && !recentRows.length && !restRows.length) {
-        result.push({id:'empty', kind:'empty', title: query ? '没有匹配的会话' : '通过筛选恢复项目，或点击 ＋ 新建会话'});
+        result.push({id:'empty', kind:'empty', title: '通过筛选恢复项目，或点击 ＋ 新建会话'});
     }
     return result;
 }
 
 function treeRows() {
-    if (query || prefs.layout === 'merged') return mergedRows();
+    if (prefs.layout === 'merged') return mergedRows();
     const filtered = state.filter !== state.filterAll;
     const projects = filtered ? [state.filter] : state.projects.filter(p => !prefs.hidden.includes(p));
     const groups = new Map(projects.map(name => [name, []]));
@@ -603,14 +746,11 @@ function treeRows() {
             // 临时会话不属于任何项目：只在「最近」分组显示（筛选某项目时不显示）
             if (filtered) continue;
             if (archiving.has(row.id)) continue;
-            if (query && !matchesRow(row, row.title, row.desc, row.branch)) continue;
             tempRows.push(row);
             continue;
         }
         if (!groups.has(row.project)) continue;
         if (archiving.has(row.id)) continue;
-        if (query && !matchesRow(row, row.title, row.desc, row.project, nameOf(row.project), row.branch,
-            ...row.members.flatMap(m => [m.name,m.title]))) continue;
         allowed.push(row);
         (row.pinned ? pins : groups.get(row.project)).push(row);
     }
@@ -622,8 +762,7 @@ function treeRows() {
     });
     // 置顶区：置顶会话在前、置顶项目（含其会话）在后；项目区只放未置顶项目
     const countsByProject = projectStateCounts();
-    const pinnedRows = [];
-    pushChatRows(pinnedRows, pins.map(row => ({...row, flat:true})));
+    const pinnedRows = pinnedChatRows(pins);
     for (const project of projects) {
         if (prefs.pinned.includes(project)) {
             pushProjectRows(pinnedRows, project, groups.get(project), countsByProject.get(project));
@@ -636,10 +775,10 @@ function treeRows() {
             pushProjectRows(projectRows, project, groups.get(project), countsByProject.get(project));
         }
     }
-    const folded = id => !query && prefs.collapsed.includes(id);
+    const folded = id => prefs.collapsed.includes(id);
     const result = [];
     if (pinnedRows.length) {
-        result.push(sectionLabel('pins', '置顶', folded('pins')));
+        result.push(sectionLabel('pins', '置顶', folded('pins'), {canSort:pins.length > 1}));
         if (!folded('pins')) result.push(...pinnedRows);
         else if (exitingSection === 'pins') result.push(...exitingRows);
     }
@@ -650,14 +789,13 @@ function treeRows() {
     if (!folded('projects')) result.push(...projectRows);
     else if (exitingSection === 'projects') result.push(...exitingRows);
     if (!pinnedRows.length && !recentRows.length && !projectRows.length) {
-        result.push({id:'empty', kind:'empty', title: query ? '没有匹配的会话' : '通过筛选恢复项目，或点击 ＋ 新建项目'});
+        result.push({id:'empty', kind:'empty', title: '通过筛选恢复项目，或点击 ＋ 新建项目'});
     }
     return result;
 }
 
 function pushProjectRows(result, project, rows, counts) {
-    if (query && !rows.length && !matches(project, nameOf(project))) return;
-    const folded = prefs.folded.includes(project) && !query;
+    const folded = prefs.folded.includes(project);
     result.push({id:project, kind:'project', folded, title:nameOf(project), pinned:prefs.pinned.includes(project),
         runCount: counts ? counts.running : 0, waitCount: counts ? counts.waiting : 0,
         errCount: counts ? counts.error : 0});
@@ -667,22 +805,25 @@ function pushProjectRows(result, project, rows, counts) {
     }
     if (prefs.sort === 'oldest') rows.reverse();
     if (prefs.sort === 'title') rows.sort((a,b) => a.title.localeCompare(b.title,'zh'));
-    const limit = query ? rows.length : Math.max(4, expanded.get(project) || 4);
+    const limit = Math.max(4, expanded.get(project) || 4);
     const full = limit >= rows.length;
     const visible = rows.slice(0, limit);
     const current = rows.find(r => r.selected);
     if (current && !visible.includes(current)) visible[visible.length - 1] = current;
     pushChatRows(result, visible);
-    if (!query && rows.length > 4) result.push({id:project, kind:'more', full, count:visible.length});
+    if (rows.length > 4) result.push({id:project, kind:'more', full, count:visible.length,
+        remaining:rows.length-visible.length});
 }
 
 let rowHeightRevision = -1;
 let rowHeightPx = 32;
 // 行高只在主题/字号变更（visualRevision 递增）时重算；每次 draw 读 getComputedStyle 会强制样式解析
 function rowHeight() {
-    if (rowHeightRevision !== visualRevision) {
-        rowHeightRevision = visualRevision;
-        rowHeightPx = Math.max(32, Math.round(parseFloat(getComputedStyle(root).fontSize) * 1.72));
+    const revision = visualRevision * 2 + Number(searchTop !== null);
+    if (rowHeightRevision !== revision) {
+        rowHeightRevision = revision;
+        const font = parseFloat(getComputedStyle(root).fontSize);
+        rowHeightPx = searchTop !== null ? Math.max(46, Math.round(font * 3.4)) : Math.max(32, Math.round(font * 1.72));
         host.style.setProperty('--row-height', rowHeightPx + 'px');
     }
     return rowHeightPx;
@@ -725,13 +866,17 @@ function draw() {
     if (!prefs.hidden) return;
     const archive = state.tab === 'archived';
     const filtered = state.filter !== state.filterAll;
-    const rows = archive
-        ? state.rows.filter(r => (!filtered || r.project === state.filter) && matches(r.title, r.desc))
+    const searching = searchTop !== null;
+    searchInfo.hidden = !searching;
+    if (!searching) filterButton.classList.remove('filtered');
+    const activeIndex = searching && activeKey ? list.items.findIndex(item => rowKey(item) === activeKey) : -1;
+    const rows = searching ? searchRows() : archive
+        ? state.rows.filter(r => !filtered || r.project === state.filter)
             .map(r => ({...r, kind:'archived'}))
         : treeRows();
-    if (archive) {
+    if (archive && !searching) {
         rows.unshift({id:'archive', kind:'label', title:'已归档'});
-        if (rows.length === 1) rows.push({id:'none', kind:'empty', title: query ? '没有匹配的会话' : '暂无归档会话'});
+        if (rows.length === 1) rows.push({id:'none', kind:'empty', title:'暂无归档会话'});
     }
     const height = rowHeight();
     // 投影对象复用：与上一轮同 key 且内容深相等的行直接沿用旧对象，让 kit.list 的
@@ -744,17 +889,22 @@ function draw() {
     });
     // 展开/新增行做入场：已有行原地不动；切页签/筛选/搜索或首屏不播。
     // 高度展开只给用户折叠/展开动作（expandMotion），普通新增只做透明度淡入。
-    const previousKeys = new Set(prevByKey.keys());
-    const context = [state.tab, query, state.filter, prefs.layout].join('\u0001');
-    const animateEnter = previousKeys.size > 0 && context === drawContext;
+    const context = [state.tab, searching, query, statusFilter, state.filter, prefs.layout].join('\u0001');
+    const animateEnter = state.motion && prevByKey.size > 0 && context === drawContext;
     drawContext = context;
     const expanding = expandMotion;
     expandMotion = false;
     const shown = animateEnter
-        ? reused.map(item => (item.entering != null || item.exiting || previousKeys.has(rowKey(item))
+        ? reused.map(item => (item.entering != null || item.exiting || prevByKey.has(rowKey(item))
             ? item : (expanding ? {...item, entering: true, expanding: true} : {...item, entering: true})))
         : reused;
     list.update(shown, height);
+    if (searching) {
+        // 异步正文命中或实时状态插入行时，跟随原来选中的会话，避免回车误开别的行。
+        const index = shown.findIndex(item => rowKey(item) === activeKey);
+        if (index >= 0 && activeIndex >= 0 && activeIndex !== index) revealResult(index);
+        syncActiveResult();
+    }
     // 高度过渡期间（展开/折叠 expanding/exiting）getBoundingClientRect 是中间帧，
     // 覆盖层若此刻取坐标会停在偏上处：先回退 Web 静态点，过渡结束再重报。
     if (!list.isVirtual() && shown.some(item => item.expanding || item.exiting)) beginRunStateAnimate();
@@ -762,6 +912,7 @@ function draw() {
     if (appliedQuery !== query) {
         appliedQuery = query;
         for (const node of host.querySelectorAll('[data-fit]')) node.dataset.query = query;
+        if (searching) scheduleFit(host);
     }
     syncPointerHover();
     scheduleRunStateOverlay();
@@ -780,9 +931,11 @@ let runStateAnimTimer = 0;
 function runStateOverlayState() {
     // 可见范围取滚动容器 host：行被 overflow 裁掉时 getBoundingClientRect 仍会返回
     // host 外的位置，覆盖层是整页透明窗、不受 Web 裁剪，不裁剪就会画到页头/页脚上。
+    const nodes = host.querySelectorAll('.run-state.running, .run-state.waiting');
+    if (!nodes.length) return {items: []};
     const view = host.getBoundingClientRect();
     const items = [];
-    for (const node of host.querySelectorAll('.run-state.running, .run-state.waiting')) {
+    for (const node of nodes) {
         const r = node.getBoundingClientRect();
         if (r.width <= 0 || r.height <= 0) continue;
         if (r.bottom <= view.top || r.top >= view.bottom
@@ -854,6 +1007,10 @@ function endRunStateScroll() {
     }
     const epoch = runStateScrollEpoch;
     const payload = runStateOverlayState();
+    if (!payload.items.length && runStateOverlaySig === '[]') {
+        host.classList.remove('run-state-scrolling');
+        return;
+    }
     runStateOverlaySig = runStateOverlaySigOf(payload);
     const finish = () => {
         if (epoch === runStateScrollEpoch) host.classList.remove('run-state-scrolling');
@@ -894,6 +1051,8 @@ host.addEventListener('pointerover', e => {
     scheduleRunStateOverlay();
 }, {passive:true});
 host.addEventListener('pointerleave', () => {
+    pointerAt = null;
+    clearPointerHover();
     if (overlayHoverRow === null) return;
     overlayHoverRow = null;
     scheduleRunStateOverlay();
@@ -967,7 +1126,12 @@ function updateRow(node, item) {
         setRowState(node, b, parts, item);
         return true;
     }
+    if (parts.detail && parts.detail.dataset.full !== item.detail) {
+        parts.detail.textContent = item.detail;
+        parts.detail.dataset.full = item.detail;
+    }
     if (parts.title !== item.title) {
+        b.setAttribute('aria-label', item.title);
         parts.title = item.title;
         parts.captionText.textContent = item.title;
         parts.captionText.dataset.full = item.title;
@@ -1003,11 +1167,12 @@ function renderRow(node, item) {
     node.onpointerdown = null;
     node.onmouseenter = null;
     node.onmouseleave = null;
-    if (node._slide) { window.clearTimeout(node._slide.timer); node._slide = null; }
+    if (node._slide) stopCaptionSlide(node);
     delete node.dataset.project;
+    delete node.dataset.pinId;
     node.className = 'list-item ' + (node.classList.contains('virtual') ? 'virtual ' : '') + item.kind +
         (item.entering ? ' entering' : '') + (item.expanding ? ' expanding' : '') +
-        (item.exiting ? ' exiting' : '');
+        (item.exiting ? ' exiting' : '') + (item.zone === 'search' && rowKey(item) === activeKey ? ' key-active' : '');
     if (item.kind === 'label') {
         if (item.section) {
             const b = control(item.title, null, () => toggleSectionFold(item.id), 'section-toggle');
@@ -1018,13 +1183,24 @@ function renderRow(node, item) {
         } else {
             node.append(el('span','grow',item.title));
         }
-        if (item.id === 'recent') {
+        if (item.id === 'pins') {
+            if (item.canSort) {
+                const actions = el('div', 'label-actions');
+                actions.append(control('置顶排序', 'sliders', e => pinSortMenu(e.currentTarget)));
+                node.append(actions);
+            }
+            node.append(control('新建置顶会话', 'compose', () => act('new_pinned')));
+        } else if (item.id === 'recent') {
             const actions = el('div', 'label-actions');
-            actions.append(control('新建','plus',e => newMenu(e.currentTarget)));
+            actions.append(control('最近会话选项','more',e => newMenu(e.currentTarget)),
+                control('新建会话','compose',() => act('new_session')));
             node.append(actions);
         } else if (item.id === 'projects') {
             if (state.filter !== state.filterAll) {
-                node.append(control('全部项目','close',() => filterProject(state.filterAll),'reset-filter'));
+                const reset = control(nameOf(state.filter), 'close', () => filterProject(state.filterAll), 'reset-filter');
+                reset.title = '当前项目：' + nameOf(state.filter) + ' · 点击显示全部项目';
+                reset.setAttribute('aria-label', reset.title);
+                node.append(reset);
             }
             const actions = el('div', 'label-actions');
             actions.append(control('筛选与整理项目','sliders', e => settingsMenu(e.currentTarget)),
@@ -1033,10 +1209,16 @@ function renderRow(node, item) {
                     : control('新建项目','plus',() => projectAction('pick_folder')));
             node.append(actions);
         }
+    } else if (item.kind === 'draft') {
+        node.classList.add('current');
+        node.append(control('取消草稿置顶','pin',() => act('cancel_draft_pin',{session_id:item.id})),
+            el('span','grow','新对话'), el('span','draft-note','草稿'));
+        node.title = '发送首条消息后自动置顶，点击图钉可取消';
     } else if (item.kind === 'empty') {
         node.append(el('span','empty-message',item.title));
     } else if (item.kind === 'more') {
-        node.append(control(item.full ? '收起显示' : '展开更多', null, () => {
+        const label = item.full ? '收起显示' : '展开更多 · 还剩 ' + item.remaining + ' 条';
+        node.append(control(label, null, () => {
             if (item.zone === 'recent') {
                 recentLimit = item.full ? RECENT_LIMIT : item.count + (item.step || RECENT_STEP);
             } else if (item.full) expanded.delete(item.id);
@@ -1047,7 +1229,6 @@ function renderRow(node, item) {
     } else if (item.kind === 'project') {
         const p = item.id;
         const b = control(item.title,null,() => {
-            if (query) resetSearch();
             toggleProjectFold(p);
         },'project-name');
         b.prepend(projectGlyph(item.folded));
@@ -1076,7 +1257,7 @@ function renderRow(node, item) {
         // 整行可拖拽重排（工具按钮除外），位移超过阈值才进入拖拽，否则仍是点击折叠
         node.dataset.project = p;
         node.onpointerdown = e => beginProjectDrag(e, p);
-    } else if (item.kind === 'member') {
+    } else if (item.kind === 'member' && item.zone !== 'search') {
         const b = control(item.name,null,() => {
             selectResult(item);
         },'member-row');
@@ -1102,6 +1283,8 @@ function renderRow(node, item) {
 // 折叠/展开动画：收起时先把即将消失的行以 exiting 状态留在列表里播高度收起，
 // 160ms 后再真正移除；展开（或新增）的行在 draw 里标 entering 播高度展开。
 function collectExitingRows(startIndex, stop) {
+    // 虚拟行不支持高度过渡，立即移除，避免折叠时停顿一整个动画时长。
+    if (!state.motion || list.isVirtual()) return [];
     const rows = [];
     for (let i = startIndex; i < list.items.length; i += 1) {
         const row = list.items[i];
@@ -1124,8 +1307,8 @@ function startExitTimer() {
 
 function toggleProjectFold(project) {
     if (exitTimer) { window.clearTimeout(exitTimer); exitTimer = null; }
-    const isFolded = prefs.folded.includes(project) && !query;
-    if (!isFolded && !query) {
+    const isFolded = prefs.folded.includes(project);
+    if (!isFolded) {
         const idx = list.items.findIndex(row => row.kind === 'project' && row.id === project);
         exitingSection = null;
         exitingRows = idx < 0 ? [] : collectExitingRows(idx + 1,
@@ -1143,8 +1326,8 @@ function toggleProjectFold(project) {
 
 function toggleSectionFold(section) {
     if (exitTimer) { window.clearTimeout(exitTimer); exitTimer = null; }
-    const isFolded = prefs.collapsed.includes(section) && !query;
-    if (!isFolded && !query) {
+    const isFolded = prefs.collapsed.includes(section);
+    if (!isFolded) {
         const idx = list.items.findIndex(row => row.kind === 'label' && row.id === section);
         exitingProject = null;
         exitingRows = idx < 0 ? [] : collectExitingRows(idx + 1, row => row.kind === 'label');
@@ -1175,7 +1358,7 @@ function chatActions(item) {
         add('关闭', 'close', () => act('close_temp', {session_id:item.id}, item.id), 'archive-action');
         return box;
     }
-    if (item.path) {
+    if (item.kind === 'archived') {
         add('恢复会话', 'refresh', () => act('restore', {path:item.path}));
         add('彻底删除', 'trash', () => act('delete_archived', {path:item.path}));
     } else if (item.team) {
@@ -1193,15 +1376,17 @@ function chatActions(item) {
 function renderChat(node,item) {
     // 增量更新不重建节点：点击/右键时从 node._item 取最新数据（kit.list 渲染后回写）
     const current = () => node._item || item;
-    const b = control(item.title, item.pinned ? 'pin' : item.team ? 'team' : item.temp ? 'hourglass' : null, () => {
+    const member = item.kind === 'member';
+    const glyph = item.pinned ? 'pin' : item.team || member ? 'team' : item.temp ? 'hourglass' : null;
+    const b = control(item.title, glyph, () => {
         const cur = current();
+        if (cur.zone === 'search') return openResult(cur, b);
         if (cur.team) {
             const key = teamKey(cur);
-            if (query) resetSearch();
             if (cur.opened) teams.delete(key);
             else teams.add(key);
             draw();
-        } else if (cur.path) chatMenu(b, cur);
+        } else if (cur.kind === 'archived') chatMenu(b, cur);
         else {
             selectResult(cur);
         }
@@ -1210,7 +1395,13 @@ function renderChat(node,item) {
     const caption = el('span', 'caption');
     const captionText = fit(item.title, 'caption-text', true);
     caption.append(captionText);
-    b.replaceChild(caption, b.lastChild);
+    let detail = null;
+    if (item.zone === 'search') {
+        const lines = el('span', 'result-lines');
+        detail = fit(item.detail, 'result-detail', true);
+        lines.append(caption, detail);
+        b.replaceChild(lines, b.lastChild);
+    } else b.replaceChild(caption, b.lastChild);
     if (item.selected) {
         node.classList.add('current');
         b.setAttribute('aria-current','true');
@@ -1231,13 +1422,18 @@ function renderChat(node,item) {
         if (item.state === 'error') side.classList.add('state-error');
     }
     side.append(time);
-    side.append(chatActions(item));
+    if (!member) side.append(chatActions(item));
     node.append(b, side);
-    node._parts = {kind:'chat', b, caption, captionText, side, stateBadge: runState, state: item.state,
+    node._parts = {kind:'chat', b, caption, captionText, detail, side, stateBadge: runState, state: item.state,
         time, title: item.title, selected: !!item.selected, memberCount, unread: false, unreadDot: null};
     setUnread(b, node._parts, item);
     node.onmouseenter = () => startCaptionSlide(node);
     node.onmouseleave = () => stopCaptionSlide(node);
+    if (item.zone === 'pins' && !item.exiting) {
+        node.dataset.pinId = item.id;
+        node.onpointerdown = e => beginProjectDrag(e, item.id, true);
+    }
+    if (member) return;
     node.oncontextmenu = e => {
         e.preventDefault();
         e.stopPropagation();
@@ -1268,13 +1464,13 @@ function releaseDragCapture(drag) {
     drag.pointerId = null;
 }
 
-function beginProjectDrag(event, project) {
+function beginProjectDrag(event, project, chat = false) {
     if (event.button !== 0) return;
     // 上一次拖拽没收尾（指针在页面外松开，pointerup 未送达）→ 先清理，否则状态卡死
     if (projectDrag) cancelProjectDrag();
-    if (event.target && event.target.closest && event.target.closest('.tool')) return;
+    if (event.target && event.target.closest && event.target.closest('.tool, .chat-side')) return;
     projectDrag = {
-        project, node: event.currentTarget, pinned: prefs.pinned.includes(project),
+        project, chat, node: event.currentTarget, pinned: prefs.pinned.includes(project),
         startX: event.clientX, startY: event.clientY,
         pointerId: event.pointerId == null ? null : event.pointerId,
         active: false, ghost: null, indicator: null, targetIndex: -1,
@@ -1284,7 +1480,8 @@ function beginProjectDrag(event, project) {
     document.addEventListener('pointercancel', onProjectDragEnd);
 }
 
-function projectRowNodes(pinned) {
+function projectRowNodes({pinned, chat}) {
+    if (chat) return Array.from(host.querySelectorAll('[data-pin-id]'));
     return Array.from(host.querySelectorAll('.list-item.project'))
         .filter(node => prefs.pinned.includes(node.dataset.project) === pinned);
 }
@@ -1313,7 +1510,7 @@ function activateProjectDrag(drag) {
 }
 
 function updateProjectIndicator(drag, clientY) {
-    const rows = projectRowNodes(drag.pinned);
+    const rows = projectRowNodes(drag);
     if (!rows.length) return;
     let index = rows.length;
     for (let i = 0; i < rows.length; i += 1) {
@@ -1343,7 +1540,7 @@ function onProjectDragMove(event) {
     updateProjectIndicator(drag, event.clientY);
 }
 
-function onProjectDragEnd() {
+function onProjectDragEnd(event) {
     document.removeEventListener('pointermove', onProjectDragMove);
     document.removeEventListener('pointerup', onProjectDragEnd);
     document.removeEventListener('pointercancel', onProjectDragEnd);
@@ -1357,14 +1554,25 @@ function onProjectDragEnd() {
     if (drag.ghost) drag.ghost.remove();
     if (drag.indicator) drag.indicator.remove();
     drag.node.classList.remove('drag-source');
-    const ids = projectRowNodes(drag.pinned).map(node => node.dataset.project).filter(Boolean);
+    if (event.type === 'pointercancel' || drag.targetIndex < 0) return;
+    const ids = projectRowNodes(drag).map(node => drag.chat ? node.dataset.pinId : node.dataset.project).filter(Boolean);
+    const original = ids.slice();
     const from = ids.indexOf(drag.project);
     if (from < 0) return;
     ids.splice(from, 1);
     let to = drag.targetIndex;
     if (from < to) to -= 1;
     to = Math.max(0, Math.min(ids.length, to));
+    if (from === to) return;
     ids.splice(to, 0, drag.project);
+    if (drag.chat) {
+        // 虚拟滚动或项目筛选下只替换可见槽位，保留其余置顶项的相对位置。
+        const visible = new Set(original);
+        let cursor = 0;
+        const pinOrder = allPinnedIds().map(id => visible.has(id) ? ids[cursor++] : id);
+        change({pinSort:'manual', pinOrder});
+        return;
+    }
     // 只重排同分区；另一分区的相对顺序保持不变
     const rest = (prefs.order || []).filter(p => !ids.includes(p));
     const order = drag.pinned ? [...ids, ...rest] : [...rest, ...ids];
@@ -1432,9 +1640,35 @@ function layoutChoices() {
         ({label,checked:(prefs.layout || 'group')===key,action:() => change({layout:key})}));
 }
 
+function allPinnedIds() {
+    return sortPins(state.rows.filter(row => row.pinned)).map(row => row.id);
+}
+
+function pinSortMenu(anchor) {
+    menu(anchor, [
+        {label:'手动排序', checked:prefs.pinSort === 'manual',
+            action:() => change({pinSort:'manual',pinOrder:allPinnedIds()})},
+        {label:'最近更新', checked:prefs.pinSort === 'recent',action:() => change({pinSort:'recent'})},
+    ]);
+}
+
+function markReadItems(project) {
+    const ids = [];
+    const scope = project ?? state.filter;
+    for (const row of state.rows) {
+        if (!row.unread || archiving.has(row.id)) continue;
+        if (scope === state.filterAll ? prefs.hidden.includes(row.project) : row.project !== scope) continue;
+        for (const entry of [row, ...row.members]) {
+            if (entry.unread && entry.session_id) ids.push(entry.session_id);
+        }
+    }
+    return ids.length ? [{label:'全部标为已读',action:() => act('mark_read',{session_ids:ids})},'-'] : [];
+}
+
 function newMenu(anchor) {
     menu(anchor,[
-        {label:'新建会话',icon:'compose',action:() => act('new_session')},
+        ...markReadItems(),
+        {label:'新建置顶会话',icon:'pin',action:() => act('new_pinned')},
         {label:'新建临时会话',icon:'hourglass',action:() => act('new_temp_session')},
     ]);
 }
@@ -1456,6 +1690,9 @@ function projectMenu(anchor,p) {
     const pinned = prefs.pinned.includes(p);
     menu(anchor,[
         {label:pinned?'取消置顶':'置顶',icon:'pin',action:() => toggle('pinned',p)},
+        ...markReadItems(p),
+        {label:state.filter === p ? '显示全部项目' : '仅看此项目', icon:'filter',
+            action:() => filterProject(state.filter === p ? state.filterAll : p)},
         {label:'编辑项目…',icon:'edit',action:() => projectAction('edit',p)},'-',
         {label:state.finder?'在 Finder 中显示':'打开项目目录',icon:'folder',action:() => projectAction('open_folder',p)},
         {label:'复制项目路径',icon:'copy',action:() => copyProjectPath(p)},
@@ -1472,7 +1709,7 @@ function chatMenu(anchor,item) {
         menu(anchor,[
             {label:'关闭',icon:'close',action:() => act('close_temp',{session_id:sid}, item.id)},
         ]);
-    } else if (item.path) {
+    } else if (item.kind === 'archived') {
         menu(anchor,[
             {label:'恢复会话',icon:'refresh',action:() => act('restore',{path:item.path})},'-',
             {label:'彻底删除…',icon:'trash',danger:true,action:() => act('delete_archived',{path:item.path})},
@@ -1487,6 +1724,9 @@ function chatMenu(anchor,item) {
         const targets = state.projects.filter(p => p!==item.project);
         menu(anchor,[
             {label:item.pinned?'取消置顶':'置顶',icon:'pin',action:() => act('pin',{session_id:sid,pinned:!item.pinned})},
+            {label:'重命名会话…', icon:'edit', action:() => act('rename',{session_id:sid})},
+            {label:item.unread?'标记为已读':'标记为未读',
+                action:() => act('mark_read',{session_ids:[sid],read:!!item.unread})},
             ...(targets.length ? [{label:'移动到项目',icon:'folder',children:targets.map(p =>
                 ({label:nameOf(p),action:() => moveChat(item,p)}))}] : []),'-',
             {label:'归档',icon:'archive',action:() => act('archive',{session_id:sid}, item.id)},
@@ -1538,6 +1778,11 @@ function applyStatePatch(payload) {
         delete pendingState.unreadMembers[id];
         if (!!member.unread !== !!unreadMembers[id]) member.unread = !!unreadMembers[id];
     }
+    // 状态筛选会改变成员集合，普通模式仍只原位更新徽标。
+    if (statusFilter) {
+        draw();
+        return;
+    }
     const stateChanged = Object.keys(rowStates).length > 0 || Object.keys(memberStates).length > 0;
     const countsByProject = stateChanged ? projectStateCounts() : null;
     const items = list.items;
@@ -1585,10 +1830,7 @@ drifox.on('project-panel',open => {
     menu({x:rect.left + 10, y:rect.top + 6}, projectChoices());
 });
 drifox.on('reveal-project',p => {
-    if (query) {
-        resetSearch();
-        draw();
-    }
+    if (searchTop !== null) closeSearch();
     const collapsed = prefs.collapsed || [];
     const openSections = collapsed.filter(v => v !== 'pins' && v !== 'projects');
     if (prefs.folded.includes(p) || prefs.hidden.includes(p) || openSections.length !== collapsed.length) {
@@ -1600,7 +1842,7 @@ drifox.on('reveal-project',p => {
     else host.children[index]?.scrollIntoView({block:'nearest'});
 });
 document.addEventListener('keydown',e => {
-    if (e.key === '/' && e.target!==search.input) {
+    if (e.key === '/' && !e.isComposing && !e.ctrlKey && !e.metaKey && !e.altKey && e.target!==search.input) {
         e.preventDefault();
         openSearch();
     }
@@ -1609,6 +1851,7 @@ function refreshChromeIcons() {
     for (const [button, glyph, size] of [
         [projectOverview, 'folder', 16],
         [closeButton, 'close', 16],
+        [filterButton, 'filter', 16],
         [foot.firstElementChild, state.tab === 'archived' ? 'inbox' : 'archive', 18],
     ]) {
         const previous = button?.querySelector('svg');

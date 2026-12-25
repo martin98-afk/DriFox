@@ -17,6 +17,7 @@ from PyQt5.QtCore import (
     QSize,
     Qt,
     QTimer,
+    QVariantAnimation,
     pyqtSignal,
     pyqtSlot,
 )
@@ -54,8 +55,10 @@ from app.utils.design_tokens import (
     get_ui_font_size,
     invalidate_font_cache,
     make_scroll_content_opaque,
+    qcolor_from_token,
     scale_icon_size,
 )
+from app.utils.motion import retarget
 from app.utils.startup_manager import (
     AutoStartCancelled,
     build_startup_command,
@@ -78,6 +81,44 @@ from app.widgets.cards.settings.render_status_card import RenderStatusCard
 from app.widgets.cards.settings.system_card_frame import SystemCardFrame
 from app.widgets.cards.settings.theme_music_card import ThemeMusicCard
 from app.widgets.cards.settings.context_pipeline_page import ContextPipelinePage
+
+
+class _SettingsNavButton(QToolButton):
+    """选中标记在按钮内部展开，页面切换无需等待动画或重新排版。"""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self._progress = 0.0
+        self._motion = QVariantAnimation(self)
+        self._motion.valueChanged.connect(self._set_progress)
+
+    def set_active(self, active):
+        target = float(active)
+        duration = Animations.HOVER_MS if self.isVisible() else 0
+        if not retarget(self._motion, self._progress, target, duration=duration, epsilon=1 / 255):
+            self._set_progress(target)
+
+    def _set_progress(self, progress):
+        self._progress = progress
+        self.update(0, 0, 8, self.height())
+
+    def hideEvent(self, a0):
+        self._motion.stop()
+        self._progress = float(self.property("active") == "true")
+        super().hideEvent(a0)
+
+    def paintEvent(self, a0):
+        super().paintEvent(a0)
+        if self._progress <= 0:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(qcolor_from_token(Colors.TEXT_ACCENT))
+        painter.setOpacity(self._progress)
+        height = 16 * self._progress
+        painter.drawRoundedRect(QRectF(3, (self.height() - height) / 2, 3, height), 1.5, 1.5)
+        painter.end()
 
 
 class _ContentHeightLock(QObject):
@@ -5208,7 +5249,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                 self._nav_group_labels.append(label)
                 body_layout.addWidget(label)
             for tab_id, tab_name, icon_src in items:
-                btn = QToolButton(body)
+                btn = _SettingsNavButton(body)
                 btn.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
                 btn.setIcon(self._resolve_nav_icon(icon_src))
                 btn.setIconSize(QSize(18, 18))
@@ -5292,7 +5333,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
     def _resolve_nav_icon(icon_src) -> QIcon:
         """导航图标源 → QIcon：字符串走主题感知资源图标，AppIcon 枚举走动态主题图标"""
         if isinstance(icon_src, AppIcon):
-            return get_icon(icon_src.value)
+            return icon_src.qicon()
         if isinstance(icon_src, str):
             return get_icon(icon_src)
         # FluentIconBase.icon() 在调用瞬间把当前主题烧进静态 QIcon（文件名含颜色），
@@ -5749,7 +5790,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             if key in infos:
                 continue
             infos[key] = info
-            btn = QToolButton(self._nav_frame)
+            btn = _SettingsNavButton(self._nav_frame)
             btn.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
             btn.setIcon(self._resolve_plugin_tab_icon(info))
             btn.setIconSize(QSize(18, 18))
@@ -5897,6 +5938,8 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             if btn.property("active") == want:
                 continue
             btn.setProperty("active", want)
+            if isinstance(btn, _SettingsNavButton):
+                btn.set_active(tab_id == cur)
             btn.style().unpolish(btn)
             btn.style().polish(btn)
             btn.update()
@@ -5969,7 +6012,6 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
     @staticmethod
     def _accent_tinted_icon(icon) -> QIcon:
         """返回按钮图标染成主题强调色（QSS color 不影响 FluentIcon 绘制色）。"""
-        from app.utils.design_tokens import qcolor_from_token
         from PyQt5.QtGui import QImage, QPixmap
 
         color = qcolor_from_token(Colors.TEXT_ACCENT)

@@ -311,7 +311,7 @@ def _mw_attr(widget, name, default=None):
 
 @contextlib.contextmanager
 def _defer_placeholder_layout(host):
-    """占位摘除、新卡显示和归还高度之间不排版，避免阅读锚点追逐中间位置。"""
+    """卡片与等高占位互换时只排版一次，避免阅读锚点追逐缺卡或两者共存的中间位置。"""
     layout = _mw_attr(host, "chat_layout")
     if not isinstance(layout, QVBoxLayout) or not layout.isEnabled():
         yield
@@ -321,7 +321,6 @@ def _defer_placeholder_layout(host):
         yield
     finally:
         layout.setEnabled(True)
-        layout.invalidate()
         layout.activate()
 
 
@@ -3103,7 +3102,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         """处理窗口大小变化"""
         # 从其他应用切回时，聊天页可能从未隐藏，不会经过 showEvent。
         if (
-            event.type() == QEvent.WindowActivate
+            event.type() == QEvent.Type.WindowActivate
             and obj is self.__dict__.get("chat_container")
             and self.__dict__.get("_session_initialized")
             and not self.__dict__.get("_reshow_token")
@@ -4044,7 +4043,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     def _close_message_search(self):
         bar = getattr(self, "_message_search_bar", None)
         if bar is not None:
-            bar.hide()
+            bar.reset_search()
         self._message_search_query = ""
         self._message_search_hits = []
         self._message_search_hit_index = -1
@@ -4052,47 +4051,63 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._apply_message_search_highlight("")
 
     def _on_message_search_query(self, query: str):
-        from app.widgets.message_search import collect_message_search_hits
+        from app.widgets.message_search import MessageSearchIndex
 
         query = str(query or "").strip()
         self._message_search_query = query
-        load_history = getattr(self, "_load_all_history_for_search", None)
-        if callable(load_history):
-            load_history()
-        self._message_search_hits = collect_message_search_hits(getattr(self, "_message_batch", []), query)
-        total = len(self._message_search_hits)
+        self._message_search_hits = []
         self._message_search_hit_index = -1
         self._message_search_active_card = None
         bar = getattr(self, "_message_search_bar", None)
-        if bar is not None:
-            if query:
-                bar.set_result_count(total)
-            else:
+        if not query:
+            if bar is not None:
                 bar.result_label.clear()
-        self._apply_message_search_highlight(query)
-        if total:
-            self._navigate_message_search(1)
+            self._apply_message_search_highlight("")
+            return
 
-    def _load_all_history_for_search(self) -> None:
-        """搜索前补齐分段历史，确保老消息也能命中并定位。"""
+        def search():
+            if getattr(self, "_history_window_active", False):
+                yield from self._load_all_history_for_search()
+            batches = getattr(self, "_message_batch", [])
+            hits = MessageSearchIndex(query)
+            deadline = time.perf_counter() + 0.004
+            for index, batch in enumerate(batches):
+                hits.add_batch(index, batch)
+                if time.perf_counter() >= deadline:
+                    yield True
+                    if batches is not self._message_batch:
+                        return
+                    deadline = time.perf_counter() + 0.004
+            self._message_search_hits = hits.results()
+            if bar is not None:
+                bar.set_result_count(len(hits))
+            if hits and not getattr(bar, "submitting", False):
+                self._navigate_message_search(getattr(bar, "direction", 1))
+            self._apply_message_search_highlight(query)
+
+        if bar is not None and callable(getattr(bar, "run_search", None)):
+            bar.run_search(search())
+        else:
+            for _ in search():
+                pass
+
+    def _load_all_history_for_search(self):
+        """每读取一个历史窗口就让出事件循环。游标未向前推进时停止。"""
         if not getattr(self, "_history_window_active", False):
             return
-        previous_start = None
-        # 每次读取由存储层限制为一页。游标没有前进时停止，避免存储插件
-        # 返回异常游标导致搜索卡死。
-        while getattr(self, "_history_has_more_before", False):
-            current_start = getattr(self, "_history_loaded_start", None)
-            if current_start == previous_start:
+        while self._history_has_more_before:
+            start = self._history_loaded_start
+            self._load_more_history_window()
+            if self._history_loaded_start >= start:
                 break
-            previous_start = current_start
-            if not self._load_more_history_window():
-                next_start = getattr(self, "_history_loaded_start", None)
-                if next_start == current_start:
-                    break
+            yield True
 
     def _apply_message_search_highlight(self, query: str, *, scroll: bool = False):
         for cards in getattr(self, "_batch_cards", ()) or ():
             for card in cards or ():
+                # 定位本身已高亮目标卡，重复投递会作废尚未落地的 JS 定位回调。
+                if query and card is self._message_search_active_card:
+                    continue
                 try:
                     card.apply_search_highlight(query, scroll=scroll)
                 except (AttributeError, RuntimeError):
@@ -4103,6 +4118,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if not hits:
             return
         current = self._message_search_hit_index
+        if current == -1 and direction < 0:
+            current = 0
         self._message_search_hit_index = (current + (1 if direction >= 0 else -1)) % len(hits)
         batch_index, message_index, occurrence = hits[self._message_search_hit_index]
         bar = getattr(self, "_message_search_bar", None)
@@ -13216,15 +13233,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return
 
         if self.__dict__.get("_displayed_session_id") not in (None, session.session_id):
-            self.__dict__["_message_search_query"] = ""
-            self.__dict__["_message_search_hits"] = []
-            self.__dict__["_message_search_hit_index"] = -1
-            self.__dict__["_message_search_active_card"] = None
-            search_bar = self.__dict__.get("_message_search_bar")
-            if search_bar is not None:
-                search_bar.hide()
-                search_bar.input.clear()
-                search_bar.result_label.clear()
+            self._reset_search_on_session_leave()
 
         self.title_edit.setText(self._get_session_display_title(session))
         # 同步对话框窗口标题（便于 Windows 任务栏区分各窗口）
@@ -13763,6 +13772,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 不能把正在聊的普通会话标成临时（否则切走时跳过落盘直接丢失）
         if session is not None and is_session_empty(session):
             session.is_temp = enabled
+            if enabled:
+                session.pin_on_first_save = False
         if not enabled:
             # 从临时态切回普通：没有保留的临时会话时清掉整页临时目录；
             # 还有保留的临时会话（历史列表可切回）时目录要留着当工作目录
@@ -14775,7 +14786,21 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     f"cost={(time.perf_counter() - _restore_t0) * 1000:.1f}ms"
                 )
 
-            # 第二步：回收超出缓冲区的批次
+            recycled_count = self._recycle_outside_buffer(active_start, active_end, (vp_start, vp_end))
+            if recycled_count or lazy_render_count:
+                logger.debug(
+                    f"[virtual-scroll] 懒渲染 {lazy_render_count}，回收 {recycled_count} 个离屏批次（含数据清理）"
+                )
+        finally:
+            self._is_virtual_recycling = False
+
+        # 上一拍可能因 viewer 高度未落定而跳过离屏卡。空闲拍即使没有新建卡也要复核配额。
+        if self._rendered_card_count > self._effective_max_rendered_cards():
+            self._recycle_lru_batches()
+
+    def _recycle_outside_buffer(self, active_start: int, active_end: int, vp_range: tuple[int, int]) -> int:
+        """同一轮回收共用替换前的视口范围，避免按新旧控件共存时的临时高度计算距离。"""
+        with _defer_placeholder_layout(self):
             recycled_count = 0
             recycled_card_ids = set()
 
@@ -14843,7 +14868,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                             )
                             # [池化] 高度已记录、占位已装好，此时摘 WebView 不影响几何
                             # 距离只在进入 detach 候选时算一次（批次单位≈屏）
-                            _dist = float(self._batch_distance(batch_idx))
+                            _dist = float(self._batch_distance(batch_idx, vp_range))
                             for card in batch_cards:
                                 self._try_detach_card_viewer(card, distance_h=_dist)
                         recycled_count += 1
@@ -14902,7 +14927,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                             )
                             # [池化] 同上：几何已固定后再摘 WebView
                             # 距离只在进入 detach 候选时算一次（批次单位≈屏）
-                            _dist = float(self._batch_distance(batch_idx))
+                            _dist = float(self._batch_distance(batch_idx, vp_range))
                             for card in batch_cards:
                                 self._try_detach_card_viewer(card, distance_h=_dist)
                         recycled_count += 1
@@ -14930,25 +14955,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 self._pending_lazy_cards = [
                     c for c in self._pending_lazy_cards if id(c) not in recycled_card_ids and self._is_widget_alive(c)
                 ]
-
-            # 回收完成，如果有回收触发GC
-            if recycled_count > 0 or lazy_render_count > 0:
-                logger.debug(
-                    f"[virtual-scroll] 懒渲染 {lazy_render_count}，回收 {recycled_count} 个离屏批次（含数据清理）"
-                )
-                if recycled_count > 0:
-                    # [T23 改动3] 批次回收 = 卡片离场，节点定位结构变化
-                    # [T23 改动2] 剔除已回收卡的 id：id() 是内存地址，卡片销毁后
-                    # 新卡可能复用同一地址，残留集合会让新卡被误判「已在视口」
-                    # 而永久跳过宽度同步（表现为宽度不跟随窗口）。
-                    self._last_visible_card_ids -= recycled_card_ids
-
-        finally:
-            self._is_virtual_recycling = False
-
-        # 上一拍可能因 viewer 高度未落定而跳过离屏卡。空闲拍即使没有新建卡也要复核配额。
-        if self._rendered_card_count > self._effective_max_rendered_cards():
-            self._recycle_lru_batches()
+                self._last_visible_card_ids -= recycled_card_ids
+            return recycled_count
 
     # ── B4 温和层：WebEngine 并发页上限（T12 蓝图） ──
 
@@ -15449,7 +15457,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
     def _batch_distance(self, batch_idx: int, vp_range: Optional[tuple] = None) -> int:
         """批次到**可视区**的距离（批次数，0 = 在视口内）。"""
-        vp_start, vp_end = self._resolve_viewport_range(vp_range)
+        vp_start, vp_end = vp_range if vp_range is not None else self._resolve_viewport_range()
         if batch_idx < vp_start:
             return vp_start - 1 - batch_idx
         if batch_idx > vp_end:
@@ -16156,8 +16164,15 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         except Exception:  # noqa: BLE001
             pass
 
+    def _reset_search_on_session_leave(self):
+        bar = self.__dict__.get("_message_search_bar")
+        if self.__dict__.get("_message_search_query") or (bar is not None and not bar.isHidden()):
+            self._close_message_search()
+
     def _park_or_cache_current_session_cards(self) -> bool:
         """离开当前会话前调用：可驻留（运行中 / 保留期）则保留卡片树，否则走原销毁链。"""
+        # 新建、分支和切换都在驻留前清除高亮，避免旧查询跟随缓存卡片回来。
+        self._reset_search_on_session_leave()
         try:
             if self._keep_previous_session_tab():
                 return True
@@ -18402,24 +18417,31 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         session_id = session_record.get("session_id")
         if not session_id:
             return
-        # 1. 更新 history_manager 内存缓存（按 session_id 定位，避免 index 并发错位）
+        self._rename_history_session_by_id(session_id, new_title)
+
+    def _rename_history_session_by_id(self, session_id: str, new_title: str) -> bool:
+        """原生历史卡和 Web 侧栏共用稳定 ID，避免排序变化时改错标题。"""
+        new_title = new_title.strip()
+        if not session_id or not new_title or not self.history_manager:
+            return False
+        if self.session_store and not self.session_store.update_session_title(session_id, new_title):
+            return False
         if not self.history_manager.update_session_title_by_id(session_id, new_title):
-            return
+            return False
         self.history_manager.set_user_edited_title_by_id(session_id, True)
-        # 2. 持久化到 DB
-        if self.session_store:
-            self.session_store.update_session_title(session_id, new_title)
-        # 3. 同步当前 session 对象（若正在查看该会话）
-        current_session = self.session_manager.get_current_session() if self.session_manager else None
-        if current_session and current_session.session_id == session_id:
-            current_session.set_topic_summary(new_title)
-            current_session.set_user_edited_title(True)
+        current = self.session_manager.get_current_session() if self.session_manager else None
+        is_current = current is not None and current.session_id == session_id
+        lookup = getattr(getattr(self, "backend", None), "_session_by_id", None)
+        target = current if is_current else lookup(session_id) if callable(lookup) else None
+        if target is not None:
+            target.set_topic_summary(new_title)
+            target.set_user_edited_title(True)
+        if is_current:
+            self.title_edit.setText(new_title)
             self._publish_team_title(new_title, overwrite=True)
-            # 4. 同步窗口标题 → Tab 标题（windowTitleChanged 信号自动传播）
             self._sync_dialog_title()
-        # 5. 会话数据变更统一通知：刷新历史卡片 + 失效欢迎卡片（recent_sessions
-        #    标题会变化）+ 跨窗口广播（其他窗口的欢迎卡片也展示该标题）
         self._notify_history_data_changed()
+        return True
 
     def _on_session_imported(self, data: dict):
         """处理导入的会话文件"""
@@ -25643,6 +25665,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     def _write_session_history(self, session):
         saved_messages = list(session.messages)
         written = False
+        # 标记属于草稿对象，不按当前选中行猜测。首条消息与置顶位一起入库。
+        pin_draft = getattr(session, "pin_on_first_save", False) is True and not getattr(session, "is_temp", False)
+        initial_flags = {"pinned": True} if pin_draft else {}
 
         # 团队快照包含尚未发言的成员，每次保存都按来源会话收集。
         team_kwargs = self._team_kwargs_for_session(session)
@@ -25691,6 +25716,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 self.history_manager.save_session(
                     saved_messages,
                     title=session_title,  # 使用已有的 topic_summary
+                    **initial_flags,
                     session_id=session.session_id if session else None,
                     compaction_state=getattr(session, "compaction_state", {}),
                     compaction_cache=getattr(session, "compaction_cache", {}),
@@ -25704,6 +25730,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 self._current_session_id = session.session_id if session else None
                 written = True
             else:
+                # 若标题生成等先写入了记录，补写同一个会话的置顶位。
+                if pin_draft and not self.history_manager.set_session_pinned(session.session_id, True):
+                    raise RuntimeError("新会话置顶失败")
                 written = True
         else:
             # 🛡️ 新会话首次入库：优先用 session.originating_project（用户首次发消息时锁定），
@@ -25715,6 +25744,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self.history_manager.save_session(
                 saved_messages,
                 title=session_title,  # 使用已有的 topic_summary
+                **initial_flags,
                 session_id=session.session_id if session else None,
                 compaction_state=getattr(session, "compaction_state", {}),
                 compaction_cache=getattr(session, "compaction_cache", {}),
@@ -25729,6 +25759,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             written = True
 
         # 🛡️ 成功保存后清除脏标记，后续无变更的重复 save 将被跳过
+        if pin_draft:
+            session.pin_on_first_save = False
         self._session_dirty = False
         self._update_node_preview()
         # 🆕 会话数据变更统一通知：历史面板刷新（可见时）+ 欢迎卡片缓存失效 +
