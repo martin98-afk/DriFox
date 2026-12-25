@@ -688,6 +688,39 @@ function rowHeight() {
     return rowHeightPx;
 }
 
+// ── 指针 hover 补偿 ───────────────────────────────
+// 点击归档等操作移除行后，Servo 不随 DOM 变更重算 :hover 链：指针下的新行
+// 不显示按钮（光标形状也停在旧元素上）。记下最后指针坐标，draw 后按坐标给
+// 指针下的行补 .pointer-hover（CSS 与 :hover 同规则）；指针一动即清掉交还 :hover。
+let pointerAt = null;
+let pointerHoverRow = null;
+
+function clearPointerHover() {
+    if (!pointerHoverRow) return;
+    pointerHoverRow.classList.remove('pointer-hover');
+    pointerHoverRow = null;
+}
+
+function syncPointerHover() {
+    if (!pointerAt) return;
+    const hit = document.elementFromPoint(pointerAt.x, pointerAt.y);
+    const row = hit && hit.closest ? hit.closest('.list-item') : null;
+    const target = row && host.contains(row) ? row : null;
+    if (target === pointerHoverRow && (!target || target.classList.contains('pointer-hover'))) return;
+    clearPointerHover();
+    if (!target) return;
+    pointerHoverRow = target;
+    target.classList.add('pointer-hover');
+}
+
+document.addEventListener('pointermove', e => {
+    pointerAt = {x: e.clientX, y: e.clientY};
+    clearPointerHover();
+}, {passive: true});
+document.addEventListener('pointerdown', e => {
+    pointerAt = {x: e.clientX, y: e.clientY};
+}, {passive: true});
+
 function draw() {
     if (!prefs.hidden) return;
     const archive = state.tab === 'archived';
@@ -730,6 +763,7 @@ function draw() {
         appliedQuery = query;
         for (const node of host.querySelectorAll('[data-fit]')) node.dataset.query = query;
     }
+    syncPointerHover();
     scheduleRunStateOverlay();
 }
 

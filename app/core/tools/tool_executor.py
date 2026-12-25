@@ -819,6 +819,7 @@ class ToolExecutor:
                 "project": project,
                 "agent_name": self._current_agent_name(supplied_context, session_id),
                 "events": events,
+                "call_id": call_id,
                 "cancelled": supplied_context.get("_cancelled"),
             }
         )
@@ -1367,6 +1368,10 @@ class ToolExecutor:
             ctx["is_cancelled"] = (hook_context or {}).get("_cancelled")
 
         events = (hook_context or {}).get("_session_events")
+        if plugin_name == "system-core" and getattr(reg, "name", "") == "write":
+            discovery = getattr(events, "_capability_discovery", None)
+            if discovery and (candidate := discovery.offered.get(("tool", "write"))):
+                ctx["verify_write"] = discovery.checks[candidate[0]] == ("written", None, None)
         if events and events.sid == session_id and plugin_name in events.state:
             ctx["turn_local"] = events.state[plugin_name][1]
         # 排队中的工具在获得共享资源后仍须检查本轮是否已取消。

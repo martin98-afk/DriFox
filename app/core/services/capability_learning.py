@@ -12,6 +12,7 @@ from collections import defaultdict
 from contextlib import closing
 from dataclasses import dataclass, field
 from functools import lru_cache
+from uuid import uuid4
 
 import orjson
 from loguru import logger
@@ -58,22 +59,26 @@ def _store(scope, sample):
     path = _db_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(path, timeout=0.3)) as db, db:
+        db.execute("PRAGMA foreign_keys=ON")
         db.execute(
             "CREATE TABLE IF NOT EXISTS observations "
             "(id INTEGER PRIMARY KEY, scope TEXT NOT NULL, stamp REAL NOT NULL, sample BLOB NOT NULL)"
         )
         now = time.time()
-        db.execute("INSERT INTO observations(scope,stamp,sample) VALUES(?,?,?)", (scope, now, orjson.dumps(sample)))
+        row = db.execute("INSERT INTO observations(scope,stamp,sample) VALUES(?,?,?)", (scope, now, orjson.dumps(sample)))
         db.execute(
             "DELETE FROM observations WHERE stamp < ? OR id <= (SELECT MAX(id) FROM observations) - ?",
             (now - 30 * _DAY, _LIMIT),
         )
+        return row.lastrowid
 
 
 @dataclass
 class Advice:
     weights: list[dict] = field(default_factory=list)
     recipe: tuple = ()
+    grade: str = "execution"
+    reflection: str = ""
 
 
 def _recommend(scope, vectors, revision):
@@ -141,8 +146,11 @@ def _recommend(scope, vectors, revision):
 class Discovery:
     """一次查询的一页候选。只有按步骤依次完成的整条路径可复用。"""
 
-    def __init__(self, scope, steps, resolve):
+    def __init__(self, scope, steps, resolve, checks=None):
         self.scope = scope
+        self.checks = checks or [None] * len(steps)
+        self.trace = uuid4().hex
+        self.last = None
         self.vectors = [_vector(step, scope) for step in steps]
         self.offered = {}
         self.completed = []
@@ -188,24 +196,35 @@ class Attempt:
     serial: bool
     start: float
 
-    def finish(self, result):
+    def finish(self, result, events, call_id):
+        from app.core.services import capability_quality as quality
+
         run = self.discovery
         run.pending.discard(self.key)
-        item = {"features": run.vectors[self.step], "key": self.key, "revision": self.revision}
+        check = quality.evaluate(run.checks[self.step], self.key, result)
+        item = {"features": run.vectors[self.step], "key": self.key, "revision": self.revision, "check": check}
         ok = bool(result and result.success)
         content = getattr(result, "content", None)
         event: dict = dict(
             item,
             ok=ok,
+            trace=run.trace,
             ms=int((time.monotonic() - self.start) * 1000),
             size=len(content) if isinstance(content, str) else 0,
         )
         # 派发成功只能说明代理接受了任务，不能当作后台任务已完成。
-        if ok and self.serial and self.key[0] != "agent" and self.step == len(run.completed):
+        if reason := quality.negative(event):
+            quality.request_correction(events, run.trace, self.step, reason)
+        elif self.serial and self.key[0] != "agent" and self.step == len(run.completed):
             run.completed.append(item)
-            if len(run.completed) == len(run.vectors) > 1:
-                event["chain"] = run.completed
-        _store(run.scope, event)
+            if len(run.completed) == len(run.vectors):
+                event["complete"] = all(part["check"] == "verified" for part in run.completed)
+                if len(run.completed) > 1:
+                    event["chain"] = run.completed
+        run.last = None
+        rowid = _store(run.scope, event)
+        if rowid and call_id:
+            run.last = (rowid, run.trace, _digest(call_id))
 
 
 def _enabled(context, events):
@@ -235,13 +254,16 @@ def attach(ctx):
         return
     scope = _scope(context)
 
-    def prepare(steps, resolve):
+    def prepare(steps, resolve, checks=None):
+        from app.core.services.capability_quality import parse_checks
+
+        criteria = parse_checks(checks, len(steps))
         token = object()
         with _LOCK:
             events._capability_discovery = None
             events._discovery_token = token
         try:
-            discovery = Discovery(scope, steps, resolve)
+            discovery = Discovery(scope, steps, resolve, criteria)
         except Exception as exc:
             logger.debug(f"[能力检索] 经验不可用，使用基础排序 {type(exc).__name__}")
             return None
@@ -287,6 +309,6 @@ def finish(ticket, result):
             return
         with _LOCK:
             if events._capability_discovery is attempt.discovery:
-                attempt.finish(result)
+                attempt.finish(result, events, context.get("call_id"))
     except Exception as exc:
         logger.debug(f"[能力检索] 跳过执行记录 {type(exc).__name__}")

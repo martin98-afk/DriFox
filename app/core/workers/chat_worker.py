@@ -3369,6 +3369,10 @@ class OpenAIChatWorker(QThread):
                             self._clear_pending_response_state()
                             continue
 
+                    if not self._is_cancelled and getattr(self._session_events, "_capability_discovery", None):
+                        from app.core.services.capability_quality import deliver
+
+                        deliver(self._session_events, current_session_messages, self.full_response)
                     self._emit_with_callback(
                         "finished_with_messages", self.finished_with_messages, current_session_messages
                     )

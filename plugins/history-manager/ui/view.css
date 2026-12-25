@@ -69,6 +69,7 @@ html, body { overflow: hidden; }
     overflow: hidden;
     user-select: none;
     -webkit-user-select: none;
+    cursor: default;
     transition: none;
 }
 .tree-body .list-item + .list-item { border-top: none; }
@@ -108,6 +109,7 @@ html, body { overflow: hidden; }
     gap: 1px;
 }
 #root .tree-body .label:hover .label-actions,
+#root .tree-body .label.pointer-hover .label-actions,
 #root .tree-body .label:focus-within .label-actions {
     display: flex;
 }
@@ -149,6 +151,7 @@ html, body { overflow: hidden; }
     display: none;
 }
 #root .tree-body .project:hover > .tool,
+#root .tree-body .project.pointer-hover > .tool,
 #root .tree-body .project:focus-within > .tool {
     display: flex;
 }
@@ -216,6 +219,7 @@ html, body { overflow: hidden; }
 #root .tree-body .state-count.waiting .state-dot { background: #f59e0b; }
 #root .tree-body .state-count.error .state-dot { background: var(--danger); }
 #root .tree-body .project:hover > .project-state-counts,
+#root .tree-body .project.pointer-hover > .project-state-counts,
 #root .tree-body .project:focus-within > .project-state-counts { display: none; }
 /* 折叠/展开的几何动画只在非虚拟行生效（见上）；虚拟列表只做透明度淡入。 */
 #root .tree-body .indent { padding-left: 24px; }
@@ -232,6 +236,9 @@ html, body { overflow: hidden; }
 .tree-body .list-item.history:hover .caption,
 .tree-body .list-item.archived:hover .caption,
 .tree-body .list-item.project:hover .caption,
+.tree-body .list-item.history.pointer-hover .caption,
+.tree-body .list-item.archived.pointer-hover .caption,
+.tree-body .list-item.project.pointer-hover .caption,
 .tree-body .list-item.history:focus-within .caption,
 .tree-body .list-item.archived:focus-within .caption,
 .tree-body .list-item.project:focus-within .caption {
@@ -252,7 +259,8 @@ html, body { overflow: hidden; }
 }
 #root .tree-body .member-row .unread-dot { margin: 0 4px 0 0; }
 #root .tree-body .chat-actions { display: none; align-items: center; gap: 1px; flex: none; }
-#root .tree-body .list-item:hover .chat-side .time { display: none; }
+#root .tree-body .list-item:hover .chat-side .time,
+#root .tree-body .list-item.pointer-hover .chat-side .time { display: none; }
 #root .tree-body .chat-side.has-state .time { display: none; }
 #root .tree-body .chat-side.has-unread .time { display: none; }
 #root .tree-body .chat-side.has-state .archive-action { display: none; }
@@ -260,7 +268,8 @@ html, body { overflow: hidden; }
 #root .tree-body .chat-side.has-state.state-error .archive-action { display: flex; }
 /* 置顶/归档按钮只在 hover 时显示：选中行点击后 button 获焦会命中 :focus-within，
    曾导致选中态常显按钮（去掉 focus-within 规则） */
-#root .tree-body .list-item:hover .chat-actions { display: flex; }
+#root .tree-body .list-item:hover .chat-actions,
+#root .tree-body .list-item.pointer-hover .chat-actions { display: flex; }
 #root .row-action { width: 22px; height: 22px; padding: 0; justify-content: center; border-radius: 6px; color: var(--text-secondary); }
 #root .row-action:hover { color: var(--text); background: var(--hover); }
 /* 当前项目筛选态：可点的胶囊（✕ 全部项目），与分组标题拉开层级 */

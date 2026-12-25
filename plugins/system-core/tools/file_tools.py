@@ -584,8 +584,15 @@ def _write_impl(tool_ctx, **kwargs):
             raw_before = full_path.read_bytes() if full_path.exists() else None
             if _edit_engine.decode(old_content.encode("utf-8")) is not None:
                 _edit_engine._validate(full_path, old_content, content)
-            _edit_engine._write(full_path, raw_before,
-                                _edit_engine._decode_write(content, raw_before))
+            payload = _edit_engine._decode_write(content, raw_before)
+            _edit_engine._write(full_path, raw_before, payload)
+            proof = None
+            if tool_ctx.get("verify_write"):
+                try:
+                    with full_path.open("rb") as saved:
+                        proof = {"write_verified": saved.read(len(payload) + 1) == payload}
+                except OSError:
+                    pass
         _record_mtime(tool_ctx, full_path)
         # unified diff（新建/覆盖均生成，与主程序行为一致）
         diff_str = ""
@@ -598,7 +605,7 @@ def _write_impl(tool_ctx, **kwargs):
             )
             diff_str = "\n".join(diff_lines) if diff_lines else ""
         display = _display_path(workdir, full_path, path)
-        return ToolResult(True, content=f"已写入 {display} ({len(content)} 字符)", diff=diff_str)
+        return ToolResult(True, content=f"已写入 {display} ({len(content)} 字符)", diff=diff_str, data=proof)
     except Exception as e:
         return ToolResult(False, error=f"Write error: {str(e)}")
 
