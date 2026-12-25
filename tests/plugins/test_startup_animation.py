@@ -47,7 +47,7 @@ def test_approach_follow_the_star_and_retreat():
     assert high.pitch < -20 and low.pitch > 8
     assert high.gaze > 0.9 and low.gaze < -0.9
     assert high.flick > 9 and low.flick < -9
-    assert fox._position(0.54)[3] > 50 and fox._position(4.75)[3] > 50
+    assert fox._position(0.54)[3] > 50 and fox._position(5.15)[3] > 50
 
 
 def _profile_frame(t):
@@ -87,20 +87,40 @@ def test_profile_keeps_logo_contour_and_blinks_in_close_up():
         assert max(xs) - min(xs) < 26  # 单只眼睛的宽度，防止切回双眼正脸。
         return len(pixels), sum(ys) / len(ys)
 
-    raised, closed, lowered = eye(2.30), eye(2.53), eye(3.04)
+    raised, closed, lowered = eye(2.30), eye(3.2), eye(3.04)
     assert 0 < closed[0] < min(raised[0], lowered[0]) / 3
     assert raised[1] + 15 < lowered[1]
 
 
+def test_fox_investigates_then_touches_the_star():
+    # 远耳先转，头才抬起。试探、收回、再次靠近时落点和景深保持不动。
+    listening = fox._pose(1.975)
+    assert listening.far_ear < -18 and abs(listening.pitch) < 1
+    sniff, pause, touch, smile = [fox._pose(t) for t in (2.755, 2.89, 3.06, 3.2)]
+    assert pause.lean < sniff.lean < touch.lean
+    assert touch.turn == 1 and touch.blink == 0
+    assert smile.blink == 1 and smile.lean < touch.lean
+    assert all(fox._position(ms / 1000) == fox._position(2) for ms in range(2000, 3600, 10))
+
+    # 检查鼻尖到星心之间的实际像素。相碰的一刻才连成一片，光晕不能算作接触。
+    def gap_alpha(ms):
+        frame = _frame(ms)
+        return min(frame.pixelColor(x, 253).alpha() for x in range(310, 331))
+
+    assert gap_alpha(2890) < 50
+    assert gap_alpha(3060) > 110
+    assert gap_alpha(3200) < 70
+
+
 def test_return_jumps_and_folds_back_into_the_logo():
-    times = [i / 60 for i in range(201, 305)]
+    times = [i / 60 for i in range(225, 329)]
     positions = [fox._position(t) for t in times]
     assert all(a[2] >= b[2] for a, b in zip(positions, positions[1:]))
-    assert fox._position(4.24)[0] < -95
-    assert fox._position(4.39)[0] < fox._position(4.73)[0] < fox._position(5.08)[0]
-    assert fox._pose(4.73).free > 0.95
-    assert fox._pose(5.08).free == 0
-    for t in (3.49, 3.94, 4.39, 5.07):
+    assert fox._position(4.64)[0] < -95
+    assert fox._position(4.79)[0] < fox._position(5.13)[0] < fox._position(5.48)[0]
+    assert fox._pose(5.13).free > 0.95
+    assert fox._pose(5.48).free == 0
+    for t in (3.89, 4.34, 4.79, 5.47):
         assert fox._position(t)[3] == 0
         assert _frame(round(t * 1000)) != _frame(0)
 
@@ -121,7 +141,7 @@ def test_landings_anchor_the_belly_while_the_body_settles():
         ]
         return min(rows), max(rows)
 
-    for start, end in ((790, 890), (1210, 1300), (1650, 1900), (3940, 4025), (4390, 4490), (5005, 5210)):
+    for start, end in ((790, 890), (1210, 1300), (1650, 1900), (4340, 4425), (4790, 4890), (5405, 5610)):
         times = range(start, end + 1, 10)
         contacts = [fox._position(ms / 1000) for ms in times]
         assert all(pos[:3] == contacts[0][:3] and pos[3] == 0 for pos in contacts)
@@ -139,7 +159,7 @@ def test_landing_follow_through_and_return_pose():
     tail = min(times, key=lambda ms: poses[ms].wave)
     assert shoulder + 30 <= ear and ear + 30 <= tail
     # 去程探头，回程收颈卷尾，最后一跃再探头。
-    approach, retreat, last = (fox._pose(t) for t in (1.42, 3.77, 4.68))
+    approach, retreat, last = (fox._pose(t) for t in (1.42, 4.17, 5.08))
     assert min(approach.lean, last.lean) > 15 and retreat.lean < -10
     assert approach.curl == last.curl == 0 and retreat.curl > 0.9
 
@@ -155,7 +175,7 @@ def test_camera_and_turn_have_bounded_frame_steps():
 
 def test_logo_blend_stays_opaque_and_neck_is_continuous():
     # 直接把两层半透明图叠在一起会使不透明的区域在中间帧闪暗。
-    for ms in (160, 202, 245, 5205, 5262, 5320):
+    for ms in (160, 202, 245, 5605, 5662, 5720):
         assert _frame(ms).pixelColor(240, 210).alpha() >= 250
     # 靠近后抬头的第一帧不应出现轮廓跳变。
     before, after = _frame(1869), _frame(1871)
@@ -169,7 +189,7 @@ def test_logo_blend_stays_opaque_and_neck_is_continuous():
 
 def test_belly_and_curled_tail_form_a_single_silhouette():
     # 去掉镜头变换，横向扫描腹部下缘，靠近、张望、回跃时都只有一段连续的轮廓。
-    for ms in (900, 1150, 1325, 1900, 2300, 2570, 3000, 3500, 3700):
+    for ms in (900, 1150, 1325, 1900, 2300, 2570, 3000, 3060, 3200, 3500, 3700, 3900, 4100):
         image = QImage(320, 320, QImage.Format_ARGB32_Premultiplied)
         image.fill(Qt.transparent)
         painter = QPainter(image)
