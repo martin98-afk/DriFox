@@ -1,0 +1,61 @@
+"""欢迎页首次采用用户字号时，输入首字不能改变输入框高度。"""
+
+import pytest
+
+
+@pytest.mark.ui
+def test_input_startup_height(ui_app, qtbot, monkeypatch):
+    from app.widgets import bottom_input_area
+
+    window = ui_app["chat_window"]
+    editor = window.input_area
+    qtbot.waitUntil(lambda: not window._initialization_in_progress and editor.isVisible(), timeout=30000)
+    assert editor.document().isEmpty()
+
+    # 模拟启动后才应用较大字号，不修改用户的字体配置。
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(bottom_input_area, "font_size_css", lambda size: f"font-size: {size + 8}px;")
+            editor.refresh_style()
+            qtbot.waitUntil(lambda: editor.font().pixelSize() == 23 and editor.verticalScrollBar().maximum() == 0)
+            qtbot.waitUntil(lambda: window._input_card.height() == window._input_card.sizeHint().height())
+
+            def heights():
+                return editor.height(), window._input_card.height()
+
+            initial = heights()
+            assert editor.viewport().height() >= editor.document().size().height()
+            editor.setFocus()
+            editor.insertPlainText("字")
+            assert heights() == initial
+            editor.clear()
+            assert heights() == initial
+    finally:
+        editor.clear()
+        editor.refresh_style()
+
+
+@pytest.mark.ui
+@pytest.mark.parametrize("size", [22, 23])
+def test_first_show_during_window_restore(qtbot, monkeypatch, size):
+    """启动定位窗口时，拖动节流不能使空输入框一直停在默认高度。"""
+    from app.utils import window_drag_state
+    from app.widgets import bottom_input_area
+
+    monkeypatch.setattr(window_drag_state, "any_window_dragging", True)
+    monkeypatch.setattr(bottom_input_area, "get_font_family_css", lambda: "font-family: '楷体';")
+    monkeypatch.setattr(bottom_input_area, "font_size_css", lambda base: f"font-size: {size}px;")
+    editor = bottom_input_area.SendableTextEdit()
+    qtbot.addWidget(editor)
+    editor.resize(680, 44)
+    editor.show()
+    qtbot.waitUntil(lambda: not editor._initializing)
+    initial = editor.height()
+    assert editor.verticalScrollBar().maximum() == 0
+    assert editor.viewport().height() >= editor.document().size().height()
+
+    monkeypatch.setattr(window_drag_state, "any_window_dragging", False)
+    editor.insertPlainText("字")
+    assert editor.height() == initial
+    editor.clear()
+    assert editor.height() == initial

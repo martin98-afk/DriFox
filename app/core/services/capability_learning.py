@@ -288,9 +288,13 @@ def _scope(context):
 
 def attach(ctx):
     """仅由宿主为内置检索入口提供当轮接口，临时会话、关闭接管和角色禁用时不学习。"""
-    context = get_active_tool_context()
+    if prepare := _preparer(get_active_tool_context(), ctx["denied_tools"]):
+        ctx["prepare_discovery"] = prepare
+
+
+def _preparer(context, denied):
     events = context.get("events")
-    if events is None or not _enabled(context, events) or "manage_capabilities" in ctx["denied_tools"]:
+    if events is None or not _enabled(context, events) or "manage_capabilities" in denied:
         return
     backend = context["tool_executor"]._backend
     if backend and getattr(backend.get_current_session(events.sid), "is_temp", False):
@@ -315,7 +319,36 @@ def attach(ctx):
                 events._capability_discovery = discovery
         return discovery
 
-    ctx["prepare_discovery"] = prepare
+    return prepare
+
+
+def offer_hint(events, executor, denied, entries, steps, serial=False):
+    """首轮提示同样只学习模型随后真正使用的候选。显式搜索会替换提示。"""
+    if getattr(events, "_capability_discovery", None):
+        return None
+    try:
+        sid = events.sid
+        backend = executor._backend
+        get_project = getattr(backend, "get_session_project", None)
+        context = dict(
+            events=events,
+            session_id=sid,
+            tool_executor=executor,
+            project=str(get_project(sid) or "") if callable(get_project) else "",
+            workdir=executor._resolve_session_workdir(sid),
+            agent_name=executor._current_agent_name(None, sid),
+        )
+        prepare = _preparer(context, denied)
+        if not prepare:
+            return None
+        visible = {("tool", e.name): (e.source, e.description, e.schema.get("function")) for e in entries}
+        run = prepare(steps, visible.get)
+        if run:
+            run.offer([(i if serial else 1, "tool", e.schema) for i, e in enumerate(entries, 1)])
+            return run.advice
+    except Exception as exc:
+        logger.debug(f"[能力提示] 跳过经验 {type(exc).__name__}")
+    return None
 
 
 def begin(tool, args):

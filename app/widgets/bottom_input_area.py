@@ -39,6 +39,7 @@ from PyQt5.QtGui import (
     QTextCharFormat,
     QTextCursor,
     QTextFormat,
+    QTextLayout,
     QTextObjectInterface,
 )
 from PyQt5.QtWidgets import (
@@ -416,7 +417,7 @@ class SendableTextEdit(TextEdit):
     def _finish_initialization(self):
         """初始化完成后重置标志，允许高度调整"""
         self._initializing = False
-        self._adjust_height_to_content()
+        self._adjust_height_to_content(initial=True)
 
     def _on_fluent_vbar_range_changed(self, rng=None):
         """同步原生滚动范围与 Fluent 竖条的可见状态。"""
@@ -2082,7 +2083,20 @@ class SendableTextEdit(TextEdit):
             return
         self._sync_detail_params()
 
-    def _adjust_height_to_content(self):
+    def _input_line_height(self) -> int:
+        """按 Qt 实际排版量一行中英文，字体或屏幕 DPI 改变后才重新测量。"""
+        font = self.font()
+        key = (font, self.logicalDpiY())
+        if self.__dict__.get("_input_line_key") != key:
+            layout = QTextLayout("输入消息，@", font, self)
+            layout.beginLayout()
+            line = layout.createLine()
+            layout.endLayout()
+            self._input_line_px = max(self.fontMetrics().lineSpacing(), math.ceil(line.height()))
+            self._input_line_key = key
+        return self._input_line_px
+
+    def _adjust_height_to_content(self, *, initial=False):
         """根据内容自动调整高度
 
         setFixedHeight + resize + updateGeometry 三步保证：
@@ -2106,16 +2120,17 @@ class SendableTextEdit(TextEdit):
         if self._ime_composing:
             return
 
-        # 窗口拖拽过程中跳过高度调整，防止布局重算干扰窗口管理
+        # 启动时恢复窗口位置也会置上拖动标志。空输入框只需量一行，
+        # 必须在首绘前定高；已有正文仍在拖动期间跳过换行重排。
+        doc = self.document()
         try:
             from app.utils.window_drag_state import any_window_dragging
 
-            if any_window_dragging:
+            if any_window_dragging and not (initial and doc.isEmpty()):
                 return
         except ImportError:
             pass
 
-        doc = self.document()
         # 14 = QSS 上下 padding (8 + 4) + 2px 余量；最小高度 44（单行时
         # 文字区 44-12=32px，完整容纳 15px 字号一行不裁切）
         #
@@ -2132,13 +2147,10 @@ class SendableTextEdit(TextEdit):
         ):
             content_height = 300
         else:
-            # 空文档 / 布局尚未按最终字体刷新时 doc.size() 偏小（构造函数里的
-            # 0ms 初始化时就是如此），只按它算会把高度钉在一行都放不下的值，
-            # placeholder 下半截被视口裁掉，点击后光标滚动才"恢复"。
-            # 用字体度量给一行完整文字兜底：行高 + 文档上下边距 + padding/余量 14。
-            doc_margin = int(doc.documentMargin())
-            one_line = self.fontMetrics().lineSpacing() + 2 * doc_margin + 14
-            content_height = max(int(doc.size().height()) + 14, one_line)
+            # 空文档按主字体排版，中文回退字体可能更高。用中英文混排行高
+            # 作为下限，避免提示文字被裁切，或输入第一个汉字时才增高。
+            one_line = self._input_line_height() + 2 * int(doc.documentMargin())
+            content_height = max(int(doc.size().height()), one_line) + 14
         new_height = max(44, min(300, content_height))
 
         if self.height() != new_height:
@@ -2225,6 +2237,8 @@ class SendableTextEdit(TextEdit):
 
     def showEvent(self, event):
         super().showEvent(event)
+        # 首次显示时字体和视口宽度已确定，按实际行高排版，避免首字输入时撑高卡片。
+        self._adjust_height_to_content(initial=True)
         if not self._team_recipient and not self.hasFocus():
             self._placeholder_tip_timer.start()
         # 首次显示时同步定位发送按钮——showEvent 在 paintEvent 之前
@@ -2781,6 +2795,8 @@ class SendableTextEdit(TextEdit):
     def refresh_style(self):
         """刷新样式（响应主题切换）"""
         self._apply_input_style()
+        # 启动时用户字号可能晚于首次布局加载，字体变化本身不会触发 textChanged。
+        self._adjust_height_to_content()
         if hasattr(self, "_agent_combo") and self._agent_combo:
             self._apply_agent_combo_style()
 

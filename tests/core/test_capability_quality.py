@@ -344,3 +344,24 @@ def test_delivery_index_expires_with_its_observation(lab, monkeypatch):
     with closing(sqlite3.connect(lab.path)) as db:
         assert db.execute("SELECT COUNT(*) FROM deliveries").fetchone()[0] == 2
         assert not db.execute("PRAGMA foreign_key_check").fetchall()
+
+
+@pytest.mark.parametrize(
+    "response,passed",
+    [("总金额为42元", True), ("总金额为142元", False), ("共-42元", False), ("共42.5元", False), ("已查到", False)],
+)
+def test_answer_check_compares_delivered_value_and_stores_only_outcome(lab, response, passed):
+    lab.add("amounts", QUERIES[0], lambda: sdk.ToolResult(True, content='{"sales":[{"amount":42}]}'))
+    lab.add("report", QUERIES[1])
+    lab.search(*QUERIES, checks=["answer:/sales/0/amount", CHECKS[1]])
+    assert _execute(lab, "amounts").success and _execute(lab, "report").success
+    session = _session(lab, "amounts", "report")
+    session.messages[-1]["content"] = response
+    quality.deliver(lab.ctx["_session_events"], session.messages, response)
+    status = _status(session)
+    assert status["ok"] and status["complete"] is passed and not status["rating"]
+    assert status["answer"] == ("included" if passed else "omitted")
+    page = lab.search(*QUERIES)
+    assert ("★" in page) is passed
+    assert ("回复中未找到原值" in page) is not passed
+    assert b"sales/0/amount" not in lab.path.read_bytes() and response.encode() not in lab.path.read_bytes()

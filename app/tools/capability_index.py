@@ -84,23 +84,30 @@ def _tokens(text: str):
             yield word
 
 
+_OTHER_SERVER = re.compile(r"语言服务器|数据库|网页|mcp|lsp|redis|mysql|代理服务器|ftp|https?", re.I)
+
+
 def remote_action(query: str) -> str:
     """区分远程登录、管理连接和在主机上执行。语言服务器、MCP 等不借用 SSH 意图。"""
-    text = _normalize(query)
-    explicit = re.search(r"(?<![a-z0-9])ssh(?![a-z0-9])",text)
+    text = _normalize(query).replace("_", " ")
+    explicit = re.search(r"(?<![a-z0-9])ssh(?![a-z0-9])", text)
     if not explicit:
-        if re.search(r"语言服务器|数据库|网页|mcp|lsp|redis|mysql|代理服务器|ftp|https?",text):
+        if _OTHER_SERVER.search(text):
             return ""
-        if not (re.search(r"服务器|远程主机|远程机器|云主机|\bserver\b|\bremote host\b",text) and
-                re.search(r"连接|连上|连下|连一下|登录|登陆|登上|远程连|\bconnect\b|\blog in\b",text)):
+        if not (
+            re.search(r"服务器|远程主机|远程机器|云主机|\bserver\b|\bremote host\b", text)
+            and re.search(r"连接|连上|连下|连一下|登录|登陆|登上|远程连|\bconnect\b|\blog in\b", text)
+        ):
             return ""
-    if re.search(r"删除|移除|\b(?:remove|delete)\b",text):
+    if re.search(r"删除|移除|\b(?:remove|delete)\b", text):
         return "remove"
-    if re.search(r"断开|关闭连接|\bdisconnect\b",text):
+    if re.search(r"断开|关闭连接|\bdisconnect\b", text):
         return "disconnect"
-    if re.search(r"列出|有哪些|连接列表|已保存|查看连接|\blist\b",text):
+    if re.search(r"列出|有哪些|连接列表|已保存|查看连接|\blist\b", text):
         return "list"
-    if re.search(r"执行|命令|转发|传输|上传|下载|密钥|配置文件|公钥|隧道|\b(?:exec|forward|upload|download|keys?)\b",text):
+    if re.search(
+        r"执行|命令|转发|传输|上传|下载|密钥|配置文件|公钥|隧道|\b(?:exec|forward|upload|download|keys?)\b", text
+    ):
         return ""
     return "connect"
 
@@ -134,7 +141,7 @@ def task_features(query: str) -> dict[str, int]:
     tokens = list(dict.fromkeys(_tokens(_FILLER.sub(" ", query))))[:32]
     features = {"@" + axis: 5 for axis in encode(set(tokens), query)}
     if action := remote_action(query):
-        features["@ssh-"+action] = 5
+        features["@ssh-" + action] = 5
     for term in tokens:
         root = _SYNONYMS.get(term, (term,))[0]
         if root in _SYNONYMS:
@@ -197,7 +204,6 @@ class CapabilityIndex:
             aliases = (entry.cn_name, *(entry.aliases or ()))
             yield "tool", entry.name, aliases, entry.group or "", description[:512]
 
-
     @staticmethod
     @lru_cache(maxsize=1)
     def local(read, version):
@@ -206,7 +212,7 @@ class CapabilityIndex:
 
     @staticmethod
     def purposes(query):
-        return encode(set(_tokens(query)),query)
+        return encode(set(_tokens(query)), query)
 
     @staticmethod
     def intents(queries: list[str]) -> list[str]:
@@ -221,7 +227,9 @@ class CapabilityIndex:
                     break
                 yield word
 
-    def rank(self, query: str, other: CapabilityIndex, *, strict=False, feedback=None) -> list[tuple[str, str]]:
+    def rank(
+        self, query: str, other: CapabilityIndex, *, strict=False, feedback=None, use_dense=True
+    ) -> list[tuple[str, str]]:
         """合并两个索引段。相同分值保持目录顺序，避免分页时同分项漂移。"""
         segments = (self, other)
         total = sum(len(segment.keys) for segment in segments)
@@ -291,7 +299,7 @@ class CapabilityIndex:
         # 精确名称和别名最后处理，经验和语义均不能替换模型显式指定的目标。
         if not strict:
             vector = self.purposes(query)
-            dense = neighbors(query, segments)
+            dense = neighbors(query, segments) if use_dense else {}
             scale = max(scores.values(), default=1.0) if vector or dense else 1.0
             strong = max(dense.values(), default=0.0) * 0.78
             for key, similarity in dense.items():
@@ -307,16 +315,16 @@ class CapabilityIndex:
                             scores[key] = scores.get(key, 0.0) + scale * 1.15 * cosine
         # 同一系列的建立、列出、断开和删除描述高度相似，优先使用名称中的实际动作。
         if action := remote_action(query):
-            scale = max(scores.values(),default=1.0)
+            scale = max(scores.values(), default=1.0)
             for key in list(scores):
                 parts = set(_tokens(key[1]))
                 if "ssh" not in parts:
                     continue
-                if action == "connect" and parts & {"remove","delete","disconnect","close"}:
+                if action == "connect" and parts & {"remove", "delete", "disconnect", "close"}:
                     del scores[key]
                 elif action in parts:
                     scores[key] += scale * 3
-                elif action == "connect" and "list" in parts and parts & {"connections","hosts","profiles"}:
+                elif action == "connect" and "list" in parts and parts & {"connections", "hosts", "profiles"}:
                     scores[key] += scale * 2
         if feedback:
             scale = max(scores.values(), default=1.0)
@@ -325,6 +333,8 @@ class CapabilityIndex:
                     scores[key] *= 1 + adjustment
                 elif not strict and adjustment > 0:
                     scores[key] = scale * adjustment
+        if _OTHER_SERVER.search(query) and "ssh" not in exact:
+            scores = {key: value for key, value in scores.items() if "ssh" not in key[1].lower().split("_")}
         for segment in segments:
             for prefix, boost in (("!", 1_000_000), ("=", 100_000)):
                 for packed in segment.postings.get(prefix + exact, ()):

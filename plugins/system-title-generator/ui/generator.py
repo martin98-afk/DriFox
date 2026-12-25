@@ -26,7 +26,7 @@ class _SignalBridge(QObject):
 class _TitleController:
     def __init__(self, pool: Any):
         self._pool = pool
-        self._inflight: set[str] = set()
+        self._inflight: set[tuple[str, str]] = set()
         self._lock = threading.Lock()
 
     # ── 生命周期 ──
@@ -60,7 +60,11 @@ class _TitleController:
         for msg in messages:
             if not isinstance(msg, dict) or msg.get("role") not in ("user", "assistant"):
                 continue
+            if msg.get("_hook_event") != "TeamMail" and (msg.get("_hook_injected") or msg.get("_hook_event")):
+                continue
             content = msg.get("content", "")
+            if not content:
+                continue
             if isinstance(content, list):
                 content = "\n".join(
                     str(b.get("text", "")) for b in content
@@ -95,8 +99,9 @@ class _TitleController:
             )
         return (
             head
-            + "输出JSON（注意：topic_summary 必须是非空字符串，请生成合适的标题）：\n"
-            '```json\n{\n  "topic_summary": ""\n}\n```'
+            + "同时用 tool_queries 推荐本轮需要的工具用途，每项写动作和对象，最多3项，每项48字内。"
+            "如远程登录可填列出已保存的 SSH 连接、建立 SSH 连接。不要猜工具名、输出参数、地址或凭据。无需工具则填空数组。\n"
+            '只输出 JSON，topic_summary 须非空。格式为 {"topic_summary":"标题","tool_queries":[]}'
         )
 
     @staticmethod
@@ -145,9 +150,9 @@ class _TitleController:
         if not window_id:
             return
         with self._lock:
-            if window_id in self._inflight:
+            if (window_id, session_id) in self._inflight:
                 return
-            self._inflight.add(window_id)
+            self._inflight.add((window_id, session_id))
         self._refresh_pool()
         model_query = str(self._pool["plugin.config.read"]("title_model", "") or "")
         threading.Thread(
@@ -165,6 +170,14 @@ class _TitleController:
     def _generate(self, window_id: str, session_id: str, messages: list,
                   fallback: str, model_query: str) -> None:
         title = ""
+        parsed = None
+        job = None
+        try:
+            from app.core.services.capability_hint import title_job
+
+            job = title_job(session_id, messages)
+        except Exception as exc:
+            logger.debug(f"[system-title-generator] 跳过推荐 {type(exc).__name__}")
         try:
             raw = self._pool["model.complete"](
                 self.build_prompt(messages),
@@ -178,8 +191,16 @@ class _TitleController:
             logger.warning(f"[system-title-generator] 生成失败: {e}")
         title = " ".join((title or fallback).split())
         if not title:
+            with self._lock:
+                self._inflight.discard((window_id, session_id))
             return
         self._emit(window_id, session_id, title)
+        # 先交付标题，工具检索留在原后台线程，不等待也不另发模型请求。
+        if job and isinstance(parsed, dict):
+            try:
+                job(parsed.get("tool_queries"))
+            except Exception as exc:
+                logger.debug(f"[system-title-generator] 忽略异常推荐 {type(exc).__name__}")
 
     def _emit(self, window_id: str, session_id: str, title: str) -> None:
         """信号桥包一层：单测 monkeypatch 本方法即可断言生成结果。"""
@@ -189,7 +210,7 @@ class _TitleController:
     # ── 提交前复查 ──
     def _on_result(self, window_id: str, session_id: str, title: str) -> None:
         with self._lock:
-            self._inflight.discard(window_id)
+            self._inflight.discard((window_id, session_id))
         try:
             # 定向到发起窗口 + 发起会话：无参会解析到全局活跃窗口，切会话后误杀/误写结果。
             current = self._pool["session.read"](window_id, session_id=session_id) or {}

@@ -43,7 +43,7 @@ def parse_checks(checks, size):
         elif value.startswith("contains:") and value[9:].strip():
             parsed.append(("contains", None, value[9:]))
         elif value.startswith("answer:/") and value[8:].strip():
-            parsed.append(("answer",value[7:],None))
+            parsed.append(("answer", value[7:], None))
         elif value.startswith("json:/") and "=" in value:
             path, raw = value[5:].split("=", 1)
             try:
@@ -60,9 +60,9 @@ def parse_checks(checks, size):
 
 def _included(response, value):
     """核对原值。防止将 42 与 142、-42、42.5 或编号片段混为一谈。"""
-    if isinstance(value, (int,float)):
-        return re.search(r"(?<![\d.\-−])(?<!\d,)" + re.escape(str(value)) + r"(?!\d|[.,]\d)",response) is not None
-    return re.search(r"(?<![A-Za-z0-9_])" + re.escape(value) + r"(?![A-Za-z0-9_])",response) is not None
+    if isinstance(value, (int, float)):
+        return re.search(r"(?<![\d.\-−])(?<!\d,)" + re.escape(str(value)) + r"(?!\d|[.,]\d)", response) is not None
+    return re.search(r"(?<![A-Za-z0-9_])" + re.escape(value) + r"(?![A-Za-z0-9_])", response) is not None
 
 
 def evaluate(check, key, result, answers):
@@ -106,7 +106,7 @@ def evaluate(check, key, result, answers):
             else:
                 return "mismatch"
         if kind == "answer":
-            if type(obj) not in (str,int,float) or not str(obj).strip() or len(str(obj)) > 160:
+            if type(obj) not in (str, int, float) or not str(obj).strip() or len(str(obj)) > 160:
                 return "no_evidence"
             # 仅在本轮内存保留，决不放进持久化的 item 或纠错提示。
             answers.append(obj)
@@ -230,7 +230,7 @@ def feedback(session, turn, *, trace=None, rating=None):
                     return None
                 sample["rating"] = rating
                 db.execute("UPDATE observations SET sample=? WHERE id=?", (orjson.dumps(sample), row[0]))
-            return {k: sample.get(k) for k in ("trace", "ok", "check", "rating","answer")} | {
+            return {k: sample.get(k) for k in ("trace", "ok", "check", "rating", "answer")} | {
                 "complete": bool(sample.get("complete"))
             }
     except sqlite3.Error, ValueError, KeyError:

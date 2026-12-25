@@ -80,6 +80,10 @@ class TurnEvents:
                 self.state[name] = (cb, local)
 
     def emit(self, event, **data):
+        if event in ("finish", "abort") and hasattr(self, "_hint_key"):
+            from app.core.services.capability_hint import discard
+
+            discard(self)
         if not self.state or self.closed:
             return ""
         if event in ("finish", "abort"):
@@ -105,16 +109,16 @@ class TurnEvents:
     def before_request(self, worker, messages):
         if not self.steering and (reason := self.emit("before_request")):
             return reason
-        if not getattr(self, "_discovery_checked", False):
-            self._discovery_checked = True
-            if not self.steering and getattr(worker,"tools",None):
-                try:
-                    from app.core.services.capability_hint import suggest
+        if not self.steering and not getattr(self, "_hint_sent", False) and getattr(worker, "tools", None):
+            try:
+                from app.core.services.capability_hint import suggest
 
-                    if hint := suggest(worker,self):
-                        self.steering.extend(context_messages("capability-discovery",hint))
-                except Exception as exc:
-                    log.debug("跳过当轮工具提示 %s",type(exc).__name__)
+                if hint := suggest(worker, self):
+                    self._hint_sent = True
+                    self.steering.extend(context_messages("capability-discovery", hint))
+            except Exception as exc:
+                self._hint_sent = True
+                log.debug("跳过当轮工具提示 %s", type(exc).__name__)
         if getattr(self, "_quality_pending", None):
             from app.core.services.capability_quality import take_correction
 
