@@ -1,7 +1,6 @@
 """独立绘制、首尾一致、插件选择与启动交接。"""
 
 from importlib import import_module
-from math import cos, sin
 from types import SimpleNamespace
 
 import pytest
@@ -40,31 +39,86 @@ def test_rest_is_the_original_logo_before_and_after_the_run():
     assert resting.pixelColor(225, 250).alpha() == 255
 
 
-def test_approach_look_both_ways_and_retreat():
+def test_approach_follow_the_star_and_retreat():
     start, near, end = [fox._position(t) for t in (0, 2.25, fox.DURATION_MS / 1000)]
     assert start == end
     assert near[2] > 2.5 * start[2] and near[1] > start[1] + 150
-    assert sin(fox._pose(1.3)[0]) > 0.95
-    assert cos(fox._pose(2.25)[0]) < -0.3
-    assert cos(fox._pose(2.94)[0]) > 0.3
-    assert sin(fox._pose(4.3)[0]) < -0.95
+    high, low = fox._pose(2.3), fox._pose(3.04)
+    assert high.pitch < -20 and low.pitch > 8
+    assert high.gaze > 0.9 and low.gaze < -0.9
+    assert high.flick > 9 and low.flick < -9
     assert fox._position(0.54)[3] > 50 and fox._position(4.75)[3] > 50
+
+
+def _profile_frame(t):
+    image = QImage(286, 275, QImage.Format_ARGB32_Premultiplied)
+    image.fill(Qt.transparent)
+    painter = QPainter(image)
+    painter.setRenderHint(QPainter.Antialiasing)
+    painter.translate(143, 137.5)
+    painter.scale(2, 2)
+    fox._fox(painter, *fox._pose(t))
+    painter.end()
+    return image
+
+
+def test_profile_keeps_logo_contour_and_blinks_in_close_up():
+    # 以原图的耳、额头、吻部和卷尾为参照，跳过气泡所在的行。
+    def edges(image, y):
+        xs = [x for x in range(image.width()) if image.pixelColor(x, y).alpha() > 127]
+        return min(xs), max(xs)
+
+    vector = _profile_frame(0)
+    for y in (12, 25, 38, 64, 109, 128, 140, 159, 195, 223, 243, 259):
+        width = 159 if y < 137 else 286
+        actual = edges(vector.copy(0, 0, width, 275), y)
+        original = edges(fox._LOGO.copy(0, 0, width, 275), y)
+        assert max(abs(a - b) for a, b in zip(actual, original)) <= 4
+
+    def eye(t):
+        image = _profile_frame(t)
+        pixels = [
+            (x, y)
+            for y in range(110)
+            for x in range(42, 180)
+            if image.pixelColor(x, y).alpha() > 180 and image.pixelColor(x, y).red() < 110
+        ]
+        xs, ys = zip(*pixels)
+        assert max(xs) - min(xs) < 26  # 单只眼睛的宽度，防止切回双眼正脸。
+        return len(pixels), sum(ys) / len(ys)
+
+    raised, closed, lowered = eye(2.30), eye(2.53), eye(3.04)
+    assert 0 < closed[0] < min(raised[0], lowered[0]) / 3
+    assert raised[1] + 15 < lowered[1]
+
+
+def test_return_jumps_and_folds_back_into_the_logo():
+    times = [i / 60 for i in range(201, 305)]
+    positions = [fox._position(t) for t in times]
+    assert all(a[2] >= b[2] for a, b in zip(positions, positions[1:]))
+    assert fox._position(4.24)[0] < -95
+    assert fox._position(4.39)[0] < fox._position(4.73)[0] < fox._position(5.08)[0]
+    assert fox._pose(4.73).free > 0.95
+    assert fox._pose(5.08).free == 0
+    for t in (3.49, 3.94, 4.39, 5.07):
+        assert fox._position(t)[3] == 0
+        assert _frame(round(t * 1000)) != _frame(0)
 
 
 def test_camera_and_turn_have_bounded_frame_steps():
     times = [i / 60 for i in range(round(fox.DURATION_MS * 0.06) + 1)]
     poses = [fox._pose(t) for t in times]
     positions = [fox._position(t) for t in times]
-    assert max(abs(b[0] - a[0]) for a, b in zip(poses, poses[1:])) < 0.13
+    assert max(abs(b.pitch - a.pitch) for a, b in zip(poses, poses[1:])) < 3
     assert max(abs(b[2] - a[2]) for a, b in zip(positions, positions[1:])) < 0.04
     assert max(abs(b[0] - a[0]) for a, b in zip(positions, positions[1:])) < 4
 
 
-def test_logo_blend_stays_opaque_and_cheeks_do_not_flip():
+def test_logo_blend_stays_opaque_and_neck_is_continuous():
     # 直接把两层半透明图叠在一起会使不透明的区域在中间帧闪暗。
     for ms in (160, 250, 340, 5080, 5175, 5270):
         assert _frame(ms).pixelColor(240, 210).alpha() >= 250
-    # 视线越过正中时，白色面颊的左右轮廓应连续。
+    # 靠近后抬头的第一帧不应出现轮廓跳变。
     before, after = _frame(1869), _frame(1871)
     changed = sum(
         abs(before.pixelColor(x, y).green() - after.pixelColor(x, y).green()) > 60
@@ -72,6 +126,22 @@ def test_logo_blend_stays_opaque_and_cheeks_do_not_flip():
         for x in range(116, 418, 2)
     )
     assert changed < 80
+
+
+def test_belly_and_curled_tail_form_a_single_silhouette():
+    # 去掉镜头变换，横向扫描腹部下缘，靠近、张望、回跃时都只有一段连续的轮廓。
+    for ms in (900, 1150, 1325, 1900, 2300, 2570, 3000, 3500, 3700):
+        image = QImage(320, 320, QImage.Format_ARGB32_Premultiplied)
+        image.fill(Qt.transparent)
+        painter = QPainter(image)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.translate(160, 160)
+        fox._fox(painter, *fox._pose(ms / 1000))
+        painter.end()
+        for y in (26, 32, 38):
+            row = [x for x in range(-130, 131) if image.pixelColor(x + 160, y + 160).alpha() > 180]
+            assert len(row) > 20, (ms, y)
+            assert len(row) == row[-1] - row[0] + 1, (ms, y)
 
 
 @pytest.fixture

@@ -34,6 +34,10 @@ def _digest(value):
 
 def _vector(query, scope):
     features = task_features(query)
+    # 字段名相同也可能来自不同数据源。只在同一交付目标内部迁移历史权重、组合和方法。
+    if target := acceptance.answer_target(query):
+        scope = (scope, "answer", target)
+        features["@answer"] = 3
     norm = math.sqrt(sum(w * w for w in features.values()))
     return {_digest((scope, term)): round(w / norm, 5) for term, w in features.items()}
 

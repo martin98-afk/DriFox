@@ -54,6 +54,19 @@ def task_steps(text):
     return [re.sub(r"\x00(\d+)\x00", lambda m: literals[int(m[1])], part) for part in parts]
 
 
+def answer_target(text: str):
+    """显式字段交付要同时匹配查询对象和字段，保留来源、时间等限定词。仅用于生成散列。"""
+    match = _ANSWER.search(text)
+    if not match:
+        return None
+    before = re.sub(r"^(?:请|帮我|给我|查询|查一下|查看|获取|读取|\s)+", "", text[: match.start()])
+    before = re.sub(r"(?:并|后|然后|的|\s)+$", "", before)
+    after = text[match.end() :].strip(' `"”。，!！.？?')
+    if after in ("的原值", "原值"):
+        after = ""
+    return before, match[1], after
+
+
 def goal(text):
     """只从短用户请求提取封闭的条件，不能让工具输出或模型参数自行声明达标。"""
     if len(text) > 512 or re.search(r"\x60{3}|不要|禁止|无需|不用|\b(?:avoid|without|don't|do not)\b", text, re.I):

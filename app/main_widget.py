@@ -2278,8 +2278,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
     def _model_selector_visible(self) -> bool:
         """模型选择浮层是否正在显示（替代原卡片管理器的可见性查询）"""
-        popup = getattr(self, "_model_selector_card", None)
         try:
+            popup = getattr(self, "_model_selector_card", None)
             return bool(popup is not None and popup.isVisible())
         except RuntimeError:  # C++ 对象已销毁
             return False
@@ -11578,9 +11578,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             and hasattr(self._settings_popup, "llmProviderCard")
         ):
             self._settings_popup.llmProviderCard._refresh_items()
-        # 如果模型选择浮层当前可见，刷新内容
-        if self._model_selector_visible():
-            self._load_model_selector_to_card()
 
     def _execute_skill_toggle(self, skill_name: str, enable: bool):
         """执行技能启用/禁用（FUNCTION 命令，不发送消息给 LLM）"""
@@ -12720,6 +12717,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                         }
                     ]
                 )
+
+        # 首次加载和供应商变更都可能延后到浮层打开之后，在数据就绪时统一刷新。
+        if self._model_selector_visible():
+            self._load_model_selector_to_card()
 
     def _load_agent_list(self):
         """加载智能体列表到按钮组（仅显示 primary agents）"""
