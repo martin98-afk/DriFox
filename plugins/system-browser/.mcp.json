@@ -9,7 +9,8 @@
       "env": {},
       "headers": {},
       "auth": {},
-      "credential": {}
+      "credential": {},
+      "onDemand": true
     }
   }
 }

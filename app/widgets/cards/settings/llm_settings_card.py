@@ -372,6 +372,28 @@ class _McpListBridge(QObject):
             return "授权失效", "danger"
         return "已关闭", "off"
 
+    @staticmethod
+    def _connection_mode(server: dict) -> str:
+        if server.get("enabled", True):
+            return "always"
+        return "auto" if server.get("onDemand") is True else "off"
+
+    @staticmethod
+    def _connection_badge(server: dict, status: dict, global_on: bool) -> tuple:
+        if not global_on:
+            return "总开关已关", "off"
+        mode = _McpListBridge._connection_mode(server)
+        state = status.get("state")
+        if state == "auth_expired":
+            return "授权失效", "danger"
+        if mode == "off":
+            return "已关闭", "off"
+        if mode == "auto" and status.get("ephemeral") and status.get("connected"):
+            return "临时连接中", "ok"
+        if state in ("disabled", None):
+            return ("待调用", "off") if mode == "auto" else ("未连接", "warn")
+        return _McpListBridge._state_badge(state)
+
     def _refresh_status_dots(self) -> None:
         """3s 轮询：批量回推每台服务器的连接状态（不重建列表）"""
         from app.utils.window_drag_state import any_window_dragging
@@ -386,22 +408,20 @@ class _McpListBridge(QObject):
             if not mgr:
                 return
             status_map = {s["name"]: s for s in mgr.get_status()}
-            cfg_enabled = {s.get("name", ""): s.get("enabled", True) for s in self._get_servers()}
             global_on = self.cfg.mcp_enabled.value
             items = []
-            for name, enabled in cfg_enabled.items():
-                st = status_map.get(name)
-                if not global_on or st is None:
-                    text, tone = "已关闭", "off"
-                elif st.get("state") == "auth_expired":
-                    text, tone = "授权失效", "danger"
-                elif not enabled:
-                    text, tone = "已关闭", "off"
-                else:
-                    text, tone = self._state_badge(st.get("state", "disabled"))
+            tools = []
+            for server in self._get_servers():
+                name = server.get("name", "")
+                st = status_map.get(name, {})
+                tools.append([name, st.get("tools", []) if global_on and st.get("connected") else []])
+                text, tone = self._connection_badge(server, st, global_on)
                 items.append([name, text, tone])
             if items:
                 section.call_js("__setMcpStates", items)
+                if tools != self.__dict__.get("_last_tool_names"):
+                    self._last_tool_names = tools
+                    section.call_js("__setCapabilityTools", tools)
         except Exception:
             logger.debug("[MCP] 刷新状态徽章异常（卡片初始化时暂无可读状态）")
 
@@ -543,15 +563,16 @@ class _McpListBridge(QObject):
         self._set_auth_state(name, "authorized" if ok else "authorize")
         parent = self._card.window()
         if ok:
+            cfg = next((s for s in self._get_servers() if s.get("name", "") == name), None)
+            connect = cfg and cfg.get("enabled", True) and self.cfg.mcp_enabled.value
             InfoBar.success(
                 "授权成功",
-                f"「{name}」已授权，正在连接...",
+                f"「{name}」已授权" + ("，正在连接…" if connect else ""),
                 parent=parent,
                 duration=3000,
                 position=InfoBarPosition.BOTTOM,
             )
-            cfg = next((s for s in self._get_servers() if s.get("name", "") == name), None)
-            if cfg:
+            if connect:
                 self._hot_connect(name, cfg, force=True)
         elif cancelled:
             InfoBar.info(
@@ -715,6 +736,11 @@ class _McpListBridge(QObject):
         self._pending_server_switches[name] = enabled
         self._switch_debounce_timer.start()
 
+    def _on_mode_changed(self, name: str, mode: str) -> None:
+        if mode in ("always", "auto", "off"):
+            self._pending_server_switches[name] = mode
+            self._switch_debounce_timer.start()
+
     def _do_debounced_switch(self) -> None:
         if not self._pending_server_switches:
             return
@@ -725,15 +751,24 @@ class _McpListBridge(QObject):
         self._suppress_hot_reload_until = time.time() + 3.0
         servers = self._get_servers()
         pm = self._get_pm()
-        for name, enabled in tasks.items():
-            server_data = next((s for s in servers if s.get("name") == name), None)
-            if server_data:
-                server_data["enabled"] = enabled
-                pm.update_mcp_server(name, server_data)
-        for name, enabled in tasks.items():
+        for name, mode in tasks.items():
+            previous = next((s for s in servers if s.get("name") == name), None)
+            if not previous:
+                continue
+            # 兼容旧布尔开关。只写连接偏好，不回写已展开的命令、环境变量或凭据。
+            enabled = mode is True or mode == "always"
+            fields = {"enabled": enabled, "onDemand": mode == "auto"}
+            if pm.update_mcp_server(name, {"_source": previous.get("_source", ""), **fields}) is False:
+                from qfluentwidgets import InfoBar
+
+                self._refresh_if_visible()
+                InfoBar.error(
+                    title="连接方式未保存", content=f"请检查「{name}」配置文件的写入权限。",
+                    parent=self._card.window(), duration=4000,
+                )
+                continue
             if enabled and self.cfg.mcp_enabled.value:
-                server_data = next((s for s in servers if s.get("name") == name), {})
-                self._hot_connect(name, server_data, force=True)
+                self._hot_connect(name, {**previous, **fields}, force=True)
             else:
                 self._hot_disconnect(name)
         self._refresh_status_dots()
@@ -1179,15 +1214,9 @@ class CapabilityActions:
         else:
             desc = data.get("url", "")
         enabled = bool(data.get("enabled", True))
-        st = status_map.get(name)
-        if not global_on or st is None:
-            badge, tone = "已关闭", "off"
-        elif st.get("state") == "auth_expired":
-            badge, tone = "授权失效", "danger"
-        elif not enabled:
-            badge, tone = "已关闭", "off"
-        else:
-            badge, tone = _McpListBridge._state_badge(st.get("state", "disabled"))
+        st = status_map.get(name) or {}
+        badge, tone = _McpListBridge._connection_badge(data, st, global_on)
+        tools = (st.get("tools") or []) if global_on and st.get("connected") else []
 
         auth_item = None
         if (data.get("auth") or {}).get("type") == "oauth":
@@ -1232,7 +1261,9 @@ class CapabilityActions:
             "editable": row_cls._is_user_added(data),
             "auth": auth_item,
             "cred": cred_item,
-            "search": f"{name} {desc} {server_type}",
+            "mode": _McpListBridge._connection_mode(data),
+            "tools": tools,
+            "search": " ".join([name, desc, server_type, *tools]),
         }
 
     _MCP_ICON_CACHE: dict = {}
@@ -1289,6 +1320,9 @@ class CapabilityActions:
             return
         if key == "mcp_global":
             bridge._on_global_switch(str(value).lower() == "true")
+            return
+        if key.startswith("mcp_mode:"):
+            bridge._on_mode_changed(key.split(":", 1)[1], value)
             return
         if key.startswith("mcp_on:"):
             bridge._on_enabled_changed(key.split(":", 1)[1], str(value).lower() == "true")

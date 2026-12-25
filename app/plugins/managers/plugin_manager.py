@@ -2614,7 +2614,7 @@ class PluginManager:
             "_source": str(source_file),
         }
 
-    def update_mcp_server(self, name: str, server_data: dict):
+    def update_mcp_server(self, name: str, server_data: dict) -> bool:
         """更新指定 MCP 服务器配置（写入来源插件的 .mcp.json）
 
         Args:
@@ -2628,7 +2628,7 @@ class PluginManager:
         source = server_data.get("_source", "")
         if not source:
             logger.warning(f"[PluginManager] MCP server '{name}' has no _source, cannot update")
-            return
+            return False
 
         # 如果 _source 是名称而非路径，查表获取真实文件路径
         source_path = Path(source) if len(source) > 50 or source.endswith(".json") else None
@@ -2640,11 +2640,11 @@ class PluginManager:
                 source_path = Path(match["_source"])
             else:
                 logger.warning(f"[PluginManager] MCP server '{name}' has no _source, cannot update")
-                return
+                return False
 
         if not source_path.exists():
             logger.warning(f"[PluginManager] MCP source file not found: {source_path}")
-            return
+            return False
 
         # 逆展开：将运行时绝对路径还原为 ${CLAUDE_PLUGIN_ROOT} / ${CLAUDE_PLUGIN_DATA}
         # 只处理持久化字段，避免污染 _source 等元数据
@@ -2666,7 +2666,7 @@ class PluginManager:
 
             if not isinstance(mcp_servers, dict):
                 logger.warning(f"[PluginManager] Invalid MCP config format in {source_path}")
-                return
+                return False
 
             # 兼容旧格式：如果顶级是 {"Servers": [...]} 结构
             if "Servers" in mcp_servers and isinstance(mcp_servers["Servers"], list):
@@ -2707,8 +2707,10 @@ class PluginManager:
             logger.info(f"[PluginManager] Updated MCP server '{name}' in {source_path}")
         except Exception as e:
             logger.error(f"[PluginManager] Failed to update MCP server '{name}': {e}")
+            return False
         else:
             self._trigger_plugin_changed_hook("mcp_updated", name, server_data)
+            return True
 
     def add_mcp_server(self, name: str, server_data: dict):
         """添加 MCP 服务器到用户自定义插件（user-custom）的 .mcp.json

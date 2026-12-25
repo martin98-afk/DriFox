@@ -138,7 +138,25 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
         self._reload.start()
 
     def write_value(self, key, raw):
-        if key.startswith(("comp:", "item:")):
+        if key == "tool_loading":
+            if raw in ("auto", "full"):
+                self.cfg.set(self.cfg.tool_loading, raw, save=True)
+                self._reload.start()
+        elif key.startswith("pin_tool:"):
+            from app.tools.registry import ToolRegistry
+            from app.tools.tool_loading import pinned_names
+
+            name = key.split(":", 1)[1]
+            pins = pinned_names(self.cfg)
+            if raw == "true" and ToolRegistry.get_instance().has(name):
+                pins.add(name)
+            elif raw == "false":
+                pins.discard(name)
+            else:
+                return
+            self.cfg.set(self.cfg.pinned_tools, sorted(pins), save=True)
+            self._reload.start()
+        elif key.startswith(("comp:", "item:")):
             parts = key.split(":", 3)
             if len(parts) < 3 or parts[2] not in ("tools", "agents"):
                 return
@@ -474,21 +492,31 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
         live = defaultdict(list)
         token_cost = {}
         if tab == "tools":
-            import json
-
-            from app.tools import _ensure_plugin_tools_loaded, compact_tool_schemas
             from app.core.infra.token_estimator import estimate_tokens
+            from app.tools import _ensure_plugin_tools_loaded, compact_tool_schemas
             from app.tools.registry import ToolRegistry
+            from app.tools.tool_loading import can_defer, pinned_names, project_tools
 
             _ensure_plugin_tools_loaded()
             entries = ToolRegistry.get_instance().list()
             for reg in entries:
                 live[reg.source].append(reg)
-            # 按默认主对话实际可见的精简定义计量，每次只遍历一次注册表。
+            # 用默认主对话口径预览，具体助手和角色可能进一步缩减可见范围。
+            base = compact_tool_schemas([reg.schema for reg in entries if not reg.team_only])
+            projected = project_tools(base, self.cfg)
+            names = {s["function"]["name"] for s in base}
+            direct = {s["function"]["name"] for s in projected}
+            pins = pinned_names(self.cfg)
+            loading = {
+                "mode": self.cfg.tool_loading.value,
+                "ready": can_defer(names),
+                "direct": len(direct),
+                "deferred": len(names - direct),
+            }
             try:
                 token_cost = {
                     schema["function"]["name"]: estimate_tokens(json.dumps(schema, ensure_ascii=False, sort_keys=True))
-                    for schema in compact_tool_schemas([reg.schema for reg in entries])
+                    for schema in projected
                 }
             except Exception as exc:
                 logger.debug(f"工具定义估算不可用：{exc}")
@@ -504,11 +532,13 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
             if tab == "tools":
                 registered = live["plugin:" + name]
                 items = self.catalog.items(plugin, registered, available and enabled, disabled)
-                if token_cost is not None:
-                    names = {reg.name for reg in registered}
-                    for tool in items:
-                        key = tool["id"]
-                        tool["tokens"] = token_cost.get(key, 0) if key in names else 0
+                for tool in items:
+                    key = tool["id"]
+                    if key in names:
+                        tool["loading"] = "direct" if key in direct else "deferred"
+                        tool["pinned"] = key in pins
+                    if token_cost is not None:
+                        tool["tokens"] = token_cost.get(key, 0)
             else:
                 items = []
                 from app.plugins.component_items import list_component_items
@@ -535,6 +565,8 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
                 }
             )
         result = {"groups": groups}
+        if tab == "tools":
+            result["loading"] = loading
         if tab == "tools" and token_cost is not None:
             result["tokens"] = sum(
                 item["tokens"] for group in groups if group["available"] and group["checked"]
@@ -554,7 +586,10 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
                 servers = pm.get_mcp_servers() if pm.is_initialized() else []
                 return {
                     "groups": [
-                        {"items": [{"label": s.get("name"), "checked": s.get("enabled", True)} for s in servers]}
+                        {"items": [
+                            {"label": s.get("name"), "checked": _McpListBridge._connection_mode(s) != "off"}
+                            for s in servers
+                        ]}
                     ],
                     "global": bool(self.cfg.mcp_enabled.value),
                 }
@@ -675,8 +710,10 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
                                 "active": active,
                             }
                         )
-                overview[name] = {"items": records, "unknown": unknown, "tokens": data.get("tokens"),
-                                  "summary": data.get("summary", "")}
+                overview[name] = {
+                    "items": records, "unknown": unknown, "tokens": data.get("tokens"),
+                    "summary": data.get("summary", ""), "loading": data.get("loading"),
+                }
             except Exception:
                 logger.exception(f"读取能力目录失败：{name}")
                 overview[name] = {"error": "读取失败"}

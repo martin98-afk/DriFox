@@ -1,7 +1,7 @@
 html,body,#root,#root>.section,#root>.section>.section-body,.caps{height:100%;min-height:0;overflow:hidden;padding:0;margin:0}
 #root>.section>.section-body{display:block;border:0;background:transparent}
 /* 字号继承 body（用户外观设置），整体比正文小一号（1px 一档），子项一律 em 相对 */
-.caps{display:flex;flex-direction:column;line-height:1.55;font-size:calc(1em - 1px);color:var(--text);padding:0 14px}
+.caps{--surface:var(--panel);display:flex;flex-direction:column;line-height:1.55;font-size:calc(1em - 1px);color:var(--text);padding:0 14px}
 .caps button,.caps input{font:inherit;color:inherit;min-width:0}
 .caps button{cursor:pointer}
 .caps button:disabled{opacity:.55;cursor:default}
@@ -36,6 +36,7 @@ html,body,#root,#root>.section,#root>.section>.section-body,.caps{height:100%;mi
 .ca-note{font-weight:400;font-size:.857em;color:var(--text-secondary);overflow-wrap:anywhere}
 .ca-narrow-only{display:none}
 .ca-filter,.ca-choices{display:flex;align-items:center;flex-wrap:wrap;gap:5px}
+.ca-filter .ca-option{display:inline-flex;gap:6px;align-items:center;margin:0 4px;flex:none;width:auto}
 .ca-filter{margin:0 0 10px;min-height:34px;flex-shrink:0}
 .ca-meter{display:inline-block;margin-left:auto;padding:3px 8px;border-radius:6px;color:var(--text-secondary);font-size:.857em;line-height:20px;font-variant-numeric:tabular-nums;white-space:nowrap;background:var(--sunken)}
 .ca-tile .ca-meter{margin-top:8px;padding:0;background:none}
@@ -435,4 +436,35 @@ html,body,#root,#root>.section,#root>.section>.section-body,.caps{height:100%;mi
 @media(max-width:610px){
  .ca-he-body{padding:12px 11px 22px;gap:12px}
  .ca-he-card{padding:11px 12px}
+}
+
+/* 用同一组分段按钮表达对话加载策略与服务连接方式，保留开关给启停操作。 */
+.ca-loading,.ca-mcp-guide{flex:none;padding:11px 14px;margin-bottom:12px;border:1px solid var(--border);border-radius:10px;background:var(--sunken)}
+.ca-loading>.ca-note{margin-top:5px}
+.ca-loading-stats{display:flex;align-items:baseline;gap:4px 14px;flex-wrap:wrap;margin-top:8px;font-size:.94em;font-variant-numeric:tabular-nums}
+.ca-loading-stats>span:first-child{color:var(--accent);font-weight:600}
+.ca-segments{display:inline-flex;flex:none;gap:2px;background:var(--surface);border:1px solid var(--border);padding:2px;border-radius:8px}
+.caps .ca-segment,.caps .ca-show-tools{border:none;background:none;color:var(--text-secondary);font-size:.92em;white-space:nowrap;border-radius:6px;padding:4px 10px}
+.caps .ca-segment:hover,.caps .ca-show-tools:hover{background:var(--hover)}
+.caps .ca-segment[aria-pressed=true]{background:var(--selected);color:var(--accent);font-weight:600}
+.ca-kind{flex:none;font-size:.8em;color:var(--text-secondary);margin:0 6px}
+.ca-kind.pinned{color:var(--accent);font-weight:600}
+.ca-server-head{flex-wrap:wrap}
+.ca-server-head .ca-grow{min-width:110px}
+.caps .ca-show-tools{padding:3px 4px;color:var(--accent)}
+.ca-show-tools::before{content:'›';display:inline-block;margin-right:6px}
+.ca-show-tools[aria-expanded=true]::before{transform:rotate(90deg)}
+.ca-tool-names:not([hidden]){display:flex;flex-wrap:wrap;gap:4px;margin:5px 0;user-select:text}
+.ca-tool-names code{background:var(--sunken);padding:3px 6px;border-radius:4px;font-size:.9em}
+.ca-loading .ca-line>strong{flex:1 0 auto}
+.ca-empty-text{padding:12px}
+@media(max-width:610px){
+ .ca-loading,.ca-mcp-guide{padding:8px 10px;margin-bottom:8px}
+ .ca-loading-stats,.ca-loading>.ca-note{display:none}
+ .ca-loading .ca-line{gap:4px}
+ .ca-loading .ca-line>strong{font-size:.92em}
+ .ca-filter .ca-choices{gap:3px}
+ .caps .ca-segment{padding:4px 7px}
+ .ca-kind{margin:0 3px}
+ .ca-filter .ca-btn{padding:4px 7px}
 }

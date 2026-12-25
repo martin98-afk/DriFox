@@ -249,3 +249,21 @@ def test_search_preserves_complete_best_definition_and_large_exact_lookup(monkey
     assert "```" not in deferred and all(s["function"]["name"] in deferred for s in schemas)
     exact = m._search_impl(ctx, tool_names=["mcp__wiki__find"]).content
     assert json.loads(exact.split("```json\n")[1].split("\n```")[0]) == params
+
+
+def test_lazy_mcp_hint_excludes_disabled_and_denied(monkeypatch):
+    _setup_registry(monkeypatch, [])
+
+    class Services(_FakeMcp):
+        def get_status(self):
+            return [
+                {"name": "wiki-lazy", "enabled": False, "onDemand": True},
+                {"name": "wiki-closed", "enabled": False, "onDemand": False},
+            ]
+
+    ctx = {"services": {"mcp": Services([])}}
+    hint = m._search_impl(ctx, queries=["wiki"]).content
+    assert "wiki-lazy" in hint and "enable" in hint and "wiki-closed" not in hint
+    for denied in ("mcp", "mcp_manage"):
+        result = m._search_impl({**ctx, "denied_tools": [denied]}, queries=["wiki"])
+        assert "wiki-lazy" not in result.content

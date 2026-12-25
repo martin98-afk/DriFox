@@ -1,0 +1,77 @@
+"""能力管理的加载偏好应只影响主对话的新快照。"""
+
+from copy import deepcopy
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from app.tools.tool_loading import conversation_tools, project_tools
+
+
+def _schemas(*names):
+    return [{"type": "function", "function": {"name": name, "description": "原文"}} for name in names]
+
+
+def _config(mode="auto", pins=()):
+    return SimpleNamespace(
+        tool_loading=SimpleNamespace(value=mode),
+        pinned_tools=SimpleNamespace(value=list(pins)),
+        mcp_enabled=SimpleNamespace(value=True),
+    )
+
+
+def test_discovery_keeps_order_and_only_advertises_servers():
+    schemas = _schemas("read", "tool_search", "wiki", "mcp__docs__create", "calendar", "tool_execute", "mcp__docs__list")
+    before = deepcopy(schemas)
+    result = project_tools(schemas, _config(pins=["calendar", "missing"]))
+    assert [s["function"]["name"] for s in result] == ["read", "tool_search", "calendar", "tool_execute"]
+    description = result[1]["function"]["description"]
+    assert description.count("docs") == 1 and "wiki" in description
+    assert "missing" not in description and "create" not in description
+    assert schemas == before
+
+
+@pytest.mark.parametrize("names", [(), ("tool_search",), ("tool_execute",), ("tool_search", "tool_execute")])
+def test_respects_filtered_tools_and_falls_back_when_discovery_unavailable(names):
+    schemas = _schemas(*names, "docs", "mcp__clock__time")
+    assert project_tools(schemas, _config("full")) == schemas
+    if len(names) < 2:
+        assert project_tools(schemas, _config()) == schemas
+    assert project_tools([], _config(pins=["read"])) == []
+
+
+def test_lazy_server_hint_is_names_only_and_respects_global_switch(monkeypatch):
+    cfg = _config()
+    pm = Mock()
+    pm.get_mcp_servers.return_value = [
+        {"name": "wiki", "enabled": False, "onDemand": True, "url": "private-value"},
+        {"name": "blocked", "enabled": False},
+    ]
+    monkeypatch.setattr("app.utils.config.Settings.get_instance", lambda: cfg)
+    monkeypatch.setattr("app.plugins.managers.plugin_manager.PluginManager.get_instance", lambda: pm)
+    schemas = _schemas("tool_search", "tool_execute", "mcp_manage")
+    hint = conversation_tools(schemas)[0]["function"]["description"]
+    assert "wiki" in hint and "blocked" not in hint and "private-value" not in hint
+    assert conversation_tools(schemas[:2]) == schemas[:2]
+    cfg.mcp_enabled.value = False
+    assert conversation_tools(schemas) == schemas
+    pm.get_mcp_servers.assert_called_once()
+
+
+def test_cached_registry_does_not_freeze_mcp_across_sessions(monkeypatch):
+    import app.tools as tools
+
+    reg = Mock()
+    reg.schemas.return_value = _schemas("read")
+    reg.list.return_value = []
+    reg.apply_schema_filters.side_effect = lambda schemas, _: schemas
+    monkeypatch.setattr(tools.ToolRegistry, "get_instance", lambda: reg)
+    monkeypatch.setattr(tools, "_ensure_plugin_tools_loaded", lambda: None)
+    for key in ("_CACHE_RESULT", "_CACHE_TIMESTAMP", "_CACHE_VERSION", "_CACHE_AGENT_REF"):
+        monkeypatch.setattr(tools, key, None)
+    bt = Mock()
+    bt.mcp_manager.get_tool_schemas.side_effect = [_schemas("mcp__clock__time"), []]
+    assert len(tools.get_builtin_tools_schema(builtin_tools=bt)) == 2
+    assert tools.get_builtin_tools_schema(builtin_tools=bt) == _schemas("read")
+    reg.schemas.assert_called_once()

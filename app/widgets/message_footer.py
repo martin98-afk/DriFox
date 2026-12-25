@@ -3,13 +3,12 @@
 from math import cos, tau
 
 from PyQt5.QtCore import QEasingCurve, QRectF, QSize, Qt, QVariantAnimation
-from PyQt5.QtGui import QBrush, QColor, QFont, QFontMetrics, QGradient, QIcon, QLinearGradient, QPainter, QPen
+from PyQt5.QtGui import QColor, QGradient, QIcon, QLinearGradient, QPainter
 from PyQt5.QtWidgets import QHBoxLayout, QSizePolicy, QToolButton, QWidget
 
 from app.utils.design_tokens import (
     Animations,
     Colors,
-    _get_global_font,
     qcolor_from_token,
     scale_font_size,
     scale_icon_size,
@@ -111,11 +110,6 @@ class FooterActions(QWidget):
         self.refresh_style()
 
     def refresh_style(self):
-        font = QFont(_get_global_font())
-        font.setPixelSize(footer_font_size())
-        self.setFont(font)
-        self._label_width = QFontMetrics(font).horizontalAdvance("生成中")
-        self.setMinimumWidth(self._label_width + 22)
         # 主题色决定主色相，纯黑白主题用蓝紫色。只在主题变更时计算颜色。
         accent = qcolor_from_token(Colors.TEXT_ACCENT)
         hue = accent.hslHue() if accent.hslSaturation() > 45 else 220
@@ -173,7 +167,7 @@ class FooterActions(QWidget):
 
     def _frame(self, value):
         if self.streaming:
-            self._phase = value
+            self._phase = value % 1.0
         else:
             self.action_opacity = value
         self.update()
@@ -193,25 +187,29 @@ class FooterActions(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
         remaining = 1.0 - self.action_opacity
-        painter.setOpacity(remaining)
+        painter.setOpacity(remaining * remaining)
 
-        # 波形和文字共用一束移动高光。渐变两端同色，跨周期时无跳色。
-        span = self._label_width + 42
-        start = (self._phase - 0.5) * span
+        # 隐藏按钮保留原尺寸，波形始终在操作区内居中，不移动右侧的模型和计时。
+        cx, cy = self.width() / 2, self.height() / 2
+        scale = min(1.0, self.height() / 34)
+        step = 4.5 * scale
+        radius = 1.35 * scale
+
+        # 高光跟随主波峰由左向右扫过，重复渐变在周期边界保持连续。
+        travel = 2 * self._phase
+        span = step * 11
+        start = cx + (travel - 0.5) * span
         gradient = QLinearGradient(start, 0, start + span, 0)
         gradient.setSpread(QGradient.RepeatSpread)
-        gradient.setStops([(0, self._ink), (0.32, self._trail), (0.50, self._glint), (0.75, self._ink)])
-        brush = QBrush(gradient)
+        gradient.setStops(
+            [(0, self._trail), (0.28, self._ink), (0.5, self._glint), (0.82, self._ink), (1, self._trail)]
+        )
         painter.setPen(Qt.NoPen)
-        painter.setBrush(brush)
-        center = self.height() / 2
-        scale = min(1.0, self.font().pixelSize() / 14)
-        # 两组错相波叠加，外侧较短。收尾时从最后一帧收拢，避免先复位再淡出。
-        for i in range(-2, 3):
-            wave = 0.5 + 0.36 * cos(tau * (2 * self._phase - i * 0.16))
-            wave += 0.14 * cos(tau * (3 * self._phase + i * 0.09))
-            height = 3 + (12 - 2.5 * abs(i)) * scale * wave * remaining
-            x = 10 + i * 3.3
-            painter.drawRoundedRect(QRectF(x - 1.1, center - height / 2, 2.2, height), 1.1, 1.1)
-        painter.setPen(QPen(brush, 1))
-        painter.drawText(self.rect().adjusted(21, 0, 0, 0), Qt.AlignLeft | Qt.AlignVCenter, "生成中")
+        painter.setBrush(gradient)
+        for i in range(-5, 6):
+            # 叠加反向小波，收尾时从最后一帧向中线收拢。
+            wave = 0.5 + 0.34 * cos(tau * (travel - i / 11))
+            wave += 0.16 * cos(tau * (3 * self._phase + i / 6))
+            height = 2 * radius + (14 - 2 * abs(i)) * scale * wave * remaining
+            x = cx + i * step
+            painter.drawRoundedRect(QRectF(x - radius, cy - height / 2, 2 * radius, height), radius, radius)

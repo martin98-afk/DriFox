@@ -141,7 +141,7 @@ def _resolve_mcp_server_icon(server_data: dict):
         pm = PluginManager.get_instance()
         if not pm.is_initialized():
             return None
-        plugin = pm.get_plugin(Path(str(source)).parent.name)
+        plugin = pm.get_plugin(Path(str(source).replace("\\", "/")).parent.name)
         icon_config = getattr(plugin, "icon_config", None) if plugin else None
         if not icon_config:
             return None
@@ -577,6 +577,9 @@ class MCPEditCard(QWidget):
                 # 保留来源信息（从原始数据继承，供 PluginManager 更新使用）
                 if self._original_name:
                     server_data["_source"] = self._original_name
+                    # JSON 预览不含启用开关，编辑连接参数时保留原连接模式。
+                    server_data["enabled"] = self._server_data.get("enabled", True)
+                    server_data["onDemand"] = self._server_data.get("onDemand", False)
                 # JSON 模式若没写 auth / credential，从原数据继承，避免丢配置
                 for _key in ("auth", "credential"):
                     _val = self._server_data.get(_key)
@@ -703,7 +706,7 @@ class MCPServerRow(CardWidget):
             from app.core.mcp_oauth import McpOAuthManager
 
             source = data.get("_source", "")
-            plugin = Path(str(source)).parent.name if str(source).endswith(".json") else ""
+            plugin = Path(str(source).replace("\\", "/")).parent.name if str(source).endswith(".json") else ""
             if not plugin:
                 return False
             return McpOAuthManager.get_instance().has_token(plugin, data.get("name", ""))
@@ -958,7 +961,7 @@ class MCPServerRow(CardWidget):
         """该 server 所属插件名（凭据存储的命名空间）。"""
         source = self._server_data.get("_source", "")
         if source and str(source).endswith(".json"):
-            return Path(str(source)).parent.name
+            return Path(str(source).replace("\\", "/")).parent.name
         return ""
 
     @staticmethod
@@ -972,7 +975,7 @@ class MCPServerRow(CardWidget):
         source = data.get("_source", "")
         if not source or not str(source).endswith(".json"):
             return True
-        return Path(str(source)).parent.name == "user-custom"
+        return Path(str(source).replace("\\", "/")).parent.name == "user-custom"
 
     def _setup_credential_row(self, data: dict, layout: QVBoxLayout):
         """按 .mcp.json 的 credential 声明构造 Key 输入行；无声明则不加行。

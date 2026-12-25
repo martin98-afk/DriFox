@@ -5,7 +5,8 @@ from collections.abc import Iterable
 _DISCOVERY = {"tool_search", "tool_execute"}
 _DIRECT = _DISCOVERY | {
     "programmatic", "read", "grep", "glob", "list", "write", "edit", "multi_edit", "bash",
-    "question", "skill", "mcp_manage", "task", "todowrite", "todoread", "websearch", "webfetch",
+    "question", "skill", "mcp_manage", "subagent", "subagent_thread", "todowrite", "todoread", "websearch", "webfetch",
+    "team_manage", "team_task", "team_send_message",
 }
 
 

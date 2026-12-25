@@ -318,13 +318,7 @@ def get_builtin_tools_schema(agent_manager=None, builtin_tools=None, session_id:
         and _CACHE_VERSION == current_version
         and _CACHE_AGENT_REF is agent_manager  # 引用比对：agent 实例更换即失效（多窗口隔离）
     ):
-        result = _shallow_clone_schemas(_CACHE_RESULT)
-        # 对话前 schema 过滤（缓存之后应用，助手权限档位等按 owner 裁剪）
-        try:
-            result = ToolRegistry.get_instance().apply_schema_filters(result, {"session_id": session_id})
-        except Exception as e:
-            logger.warning(f"[BuiltinTools] schema 过滤失败，返回全量: {e}")
-        return result
+        return _session_schemas(_shallow_clone_schemas(_CACHE_RESULT), builtin_tools, session_id)
 
     # 动态获取子智能体名称列表
     subagent_names = []
@@ -368,24 +362,28 @@ def get_builtin_tools_schema(agent_manager=None, builtin_tools=None, session_id:
             if callable(builder):
                 schema["function"]["description"] = builder(subagent_names)
 
-    # 动态注入 MCP 工具 schema（走 mcp_manager property：未配置 MCP 时返回
-    # None 且不加载 SDK；异常吞护保持原样）
-    if builtin_tools is not None:
-        try:
-            mcp_schemas = builtin_tools.mcp_manager.get_tool_schemas() if builtin_tools.mcp_manager else None
-            if mcp_schemas:
-                schemas.extend(mcp_schemas)
-                logger.debug(f"[BuiltinTools] 注入 {len(mcp_schemas)} 个 MCP 工具 schema")
-        except Exception:
-            pass
-
     # 写入缓存
     _CACHE_RESULT = schemas
     _CACHE_TIMESTAMP = now
     _CACHE_VERSION = current_version
     _CACHE_AGENT_REF = agent_manager
 
-    result = copy.deepcopy(schemas)
+    return _session_schemas(copy.deepcopy(schemas), builtin_tools, session_id)
+
+
+def _session_schemas(result: List[Dict], builtin_tools, session_id: str) -> List[Dict]:
+    # 只缓存注册表。每次新建会话快照都重读当前连接，避免复用已关闭服务或漏掉新连接。
+    # 动态注入 MCP 工具 schema（走 mcp_manager property：未配置 MCP 时返回
+    # None 且不加载 SDK；异常吞护保持原样）
+    if builtin_tools is not None:
+        try:
+            mcp_schemas = builtin_tools.mcp_manager.get_tool_schemas() if builtin_tools.mcp_manager else None
+            if mcp_schemas:
+                result.extend(mcp_schemas)
+                logger.debug(f"[BuiltinTools] 注入 {len(mcp_schemas)} 个 MCP 工具 schema")
+        except Exception:
+            pass
+
     # 对话前 schema 过滤（缓存之后应用，助手权限档位等按 owner 裁剪）
     try:
         result = ToolRegistry.get_instance().apply_schema_filters(result, {"session_id": session_id})

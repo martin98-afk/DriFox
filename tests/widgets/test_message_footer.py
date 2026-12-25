@@ -136,3 +136,26 @@ def test_footer_large_text_keeps_small_icons_and_full_hit_area(qtbot, registry, 
         assert button.iconSize().width() == 15
         assert button.width() == button.height() == 35
     assert card._footer_model_label.font().pixelSize() == 15
+
+
+def test_wave_is_seamless_and_keeps_screen_reader_status(qtbot, registry, monkeypatch):
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    card = _card(qtbot)
+    actions = card._assistant_action_btns
+    bounds = actions.geometry()
+    card.start_streaming_anim()
+    actions._animation.pause()
+    assert actions.accessibleName() == "生成中"
+
+    def frame(phase):
+        actions._frame(phase)
+        return actions.grab().toImage()
+
+    start = frame(0.0)
+    assert frame(0.25) != start
+    assert frame(1.0) == start
+    assert actions.geometry() == bounds
+    frame(0.42)
+    card.stop_streaming_anim()
+    assert actions._phase == pytest.approx(0.42)
+    assert actions.accessibleName() == "回复操作"

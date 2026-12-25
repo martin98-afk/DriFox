@@ -622,7 +622,7 @@ def _plugin_name_from_source(config: dict) -> str:
     """从 config["_source"]（.mcp.json 路径）反推插件名，取不到返回空串。"""
     source = config.get("_source", "")
     if source and source.endswith(".json"):
-        return Path(source).parent.name
+        return Path(source.replace("\\", "/")).parent.name
     return ""
 
 

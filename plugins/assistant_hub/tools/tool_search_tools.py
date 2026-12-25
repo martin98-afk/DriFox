@@ -173,13 +173,19 @@ def _offline_hint(services: dict, terms: list) -> str:
     if mcp is None:
         return ""
     try:
-        offline = [row["name"] for row in mcp.get_status() if not row.get("connected") and row.get("name")]
+        offline = {
+            row["name"]: row for row in mcp.get_status()
+            if not row.get("connected") and row.get("name") and (row.get("enabled", True) or row.get("onDemand"))
+        }
     except Exception:
         return ""
     tokens = [token.casefold() for term in terms for token in term.split()]
     matches = sorted(name for name in offline if any(token in name.casefold() for token in tokens))
     if not matches:
         return ""
+    lazy = [name for name in matches if offline[name].get("onDemand")]
+    if lazy:
+        return " 匹配到按需 MCP 服务：" + "、".join(lazy[:8]) + "。用 mcp_manage 的 enable 临时连接，使用后 disable。"
     return " 匹配到尚未连接的 MCP 服务：" + "、".join(matches[:8]) + "。可查 mcp_manage 的 list 操作了解状态。"
 
 
@@ -274,28 +280,19 @@ def _search_impl(tool_ctx=None, **kw):
     # 精确查找优先（registry → 别名 → MCP）
     if tool_names:
         registry = _tool_api("read")
-        reg_has = registry["has"] if registry is not None else None
-        reg_get = registry["get"] if registry is not None else None
-        reg_list = registry["list"] if registry is not None else None
+        entries = registry["list"]() if registry is not None else []
+        by_name = {r.name: r.schema for r in entries if r.name != _SELF_NAME and not _denied_hit(r.name, denied)}
         mcp_by_name = {_fname(s): s for s in mcp_schemas}
         for raw in tool_names:
             name = raw.strip()
             if not name:
                 continue
-            hit = None
-            if (
-                not _denied_hit(name, denied)
-                and name != _SELF_NAME
-                and callable(reg_has)
-                and reg_has(name)
-            ):
-                entry = reg_get(name) if callable(reg_get) else None
-                hit = entry.schema if entry is not None else None
-            elif not _denied_hit(name, denied):
-                for target in reg_list() if callable(reg_list) else []:
-                    if _denied_hit(target.name, denied):
-                        continue
-                    if name.lower() in [a.lower() for a in (target.aliases or [])]:
+            if _denied_hit(name, denied):
+                continue
+            hit = by_name.get(name)
+            if hit is None:
+                for target in entries:
+                    if target.name in by_name and name.lower() in [a.lower() for a in (target.aliases or [])]:
                         hit = target.schema
                         break
             if hit is None:
@@ -337,7 +334,7 @@ def _search_impl(tool_ctx=None, **kw):
         return ToolResult(
             True,
             content="没有找到匹配的工具。可换中英文关键词或用 tool_names 精确查找。"
-            + _offline_hint(services, queries + tool_names),
+            + ("" if denied & {"mcp", "mcp_manage"} else _offline_hint(services, queries + tool_names)),
         )
 
     header = "已列工具直接调用，其余用 tool_execute。只列名称的候选可用 tool_names 获取完整参数。"
