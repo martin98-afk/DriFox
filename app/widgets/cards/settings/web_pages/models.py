@@ -337,25 +337,33 @@ function makeSuggestCombo(row, input, commit) {
         close(true);
         commit();
     }
+    let placement = null;
     function open() {
+        if (placement) { placement.cleanup(); placement = null; }
         menu.hidden = false;
-        // 菜单是绝对定位，超出 ServoView 边界会被裁；空间不足就朝上弹
-        const rect = btn.getBoundingClientRect();
-        menu.classList.toggle("up", rect.top > menu.offsetHeight + 12);
-        menu.classList.toggle("down", rect.top <= menu.offsetHeight + 12);
+        // 共享外层滚动区可见区间定向与限高；无该桥接口时退回 window 视口
+        if (window.placeMenuInVisibleSpace) {
+            placement = window.placeMenuInVisibleSpace(btn, menu, { maxHeight: 280, gap: 5 });
+        } else {
+            const rect = btn.getBoundingClientRect();
+            const up = window.innerHeight - rect.bottom < Math.min(280, menu.offsetHeight || 220);
+            menu.classList.toggle("up", up);
+            menu.classList.toggle("down", !up);
+        }
         btn.setAttribute("aria-expanded", "true");
         syncSelected();
         const sel = items.find((li) => li.getAttribute("aria-selected") === "true") || items[0];
         if (sel) sel.focus();
         document.addEventListener("mousedown", onDocDown, true);
-        bridge && bridge.setMenuOpen(true);
+        bridge && bridge.setMenuOpen && bridge.setMenuOpen(true);
     }
     function close(refocus) {
+        if (placement) { placement.cleanup(); placement = null; }
         if (menu.hidden) return;
         menu.hidden = true;
         btn.setAttribute("aria-expanded", "false");
         document.removeEventListener("mousedown", onDocDown, true);
-        bridge && bridge.setMenuOpen(false);
+        bridge && bridge.setMenuOpen && bridge.setMenuOpen(false);
         if (refocus) btn.focus();
     }
     function onDocDown(e) {

@@ -574,6 +574,27 @@ function pmark(menu, inp) {
     b.className = (v && Number(b.getAttribute('data-v')) === v) ? 'on' : '';
   });
 }
+function placePmenu(anchor, menu) {
+  const gap = 4, limit = 210, pad = 6;
+  const bodyRect = pbody ? pbody.getBoundingClientRect() : { top: 0, bottom: window.innerHeight };
+  const topBound = Math.max(0, bodyRect.top) + pad;
+  const botBound = Math.min(window.innerHeight || 600, bodyRect.bottom) - pad;
+  const r = anchor.getBoundingClientRect();
+  const host = menu.offsetParent || menu.parentElement;
+  const hr = host ? host.getBoundingClientRect() : r;
+  const above = r.top - topBound - gap;
+  const below = botBound - r.bottom - gap;
+  const need = Math.min(limit, menu.scrollHeight || menu.offsetHeight || 120);
+  const up = below < need && (above >= need || above > below);
+  menu.style.maxHeight = Math.max(60, Math.min(limit, up ? above : below)) + 'px';
+  if (up) {
+    menu.style.top = 'auto';
+    menu.style.bottom = Math.round((host ? hr.bottom : r.top) - r.top + gap) + 'px';
+  } else {
+    menu.style.bottom = 'auto';
+    menu.style.top = Math.round((host ? (r.bottom - hr.top) : r.height) + gap) + 'px';
+  }
+}
 function presetLabel(v) {
   // 整百万先说 M：1000000 按 1024 除会变成 976.5625K
   if (v >= 1000000 && v % 1000000 === 0) return (v / 1000000) + 'M';
@@ -656,7 +677,7 @@ function pfield(f) {
       pcloseMenus(menu);
       menu.hidden = !open;
       cur.setAttribute('aria-expanded', open ? 'true' : 'false');
-      if (open) pscrollToOn(menu);
+      if (open) { placePmenu(cur, menu); pscrollToOn(menu); }
     };
     wrap.appendChild(cur);
     wrap.appendChild(menu);
@@ -707,7 +728,7 @@ function pfield(f) {
       pcloseMenus(menu);
       menu.hidden = !open;
       btn.setAttribute('aria-expanded', open ? 'true' : 'false');
-      if (open) { pmark(menu, inp); pscrollToOn(menu); }
+      if (open) { placePmenu(btn, menu); pmark(menu, inp); pscrollToOn(menu); }
     };
     // 支持 "128K" / "1M" 简写，失焦换算成数字
     inp.onblur = () => {

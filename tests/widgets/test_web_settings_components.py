@@ -908,3 +908,141 @@ class TestHookMcpListIncrementalRefresh:
         assert "HOOK_RENDERERS[row.key]" in hooks.SCRIPT
         assert "window.__setMcpList" in mcp.SCRIPT
         assert "MCP_RENDERERS[row.key]" in mcp.SCRIPT
+
+
+class TestDropdownVisibleSpace:
+    """下拉方向必须按外层 QScrollArea 视口而不是整页 window.innerHeight 决定。
+
+    回归背景：设置页 ServoView 被撑成整页内容高度（外观页可达 2600px），JS 里
+    ``window.innerHeight`` 返回 2600，导致屏幕底部只剩几十像素时仍误判下方充足，
+    菜单朝下弹出被窗口下边缘裁掉（界面字体下拉）。
+    """
+
+    def test_compute_menu_space_maps_outer_viewport_to_css_coords(self, qapp):
+        from types import SimpleNamespace
+
+        from PyQt5.QtCore import QPoint
+        from PyQt5.QtWidgets import QAbstractScrollArea
+
+        from app.widgets.cards.settings.web_settings_page import SettingsWebPage
+
+        page = SettingsWebPage.__new__(SettingsWebPage)
+        page.__dict__["_suspended"] = False
+        page.__dict__["_last_inner_h"] = 2600.0
+        page.__dict__["_inner_scroll"] = False
+        vp = SimpleNamespace(
+            height=lambda: 800,
+            mapToGlobal=lambda pt: QPoint(50, 500) + QPoint(0, 0),
+        )
+        area = SimpleNamespace(
+            isVisible=lambda: True,
+            viewport=lambda: vp,
+        )
+        page.__dict__["isVisible"] = lambda: True
+        page.__dict__["_view"] = SimpleNamespace(
+            height=lambda: 2600,
+            mapToGlobal=lambda pt: QPoint(100, 200),
+        )
+        page.__dict__["_outer_area"] = lambda: area
+
+        # innerHeight=2600 = view.height=2600（比例 1:1）；视口屏幕 y=500..1300、文档顶部屏幕 y=200
+        space = page.compute_menu_space(2600)
+        assert space == {"top": 300.0, "bottom": 1100.0}
+
+        # 未向下滚动（文档顶部在屏幕 700 > 视口顶 500）：top 收为 0，bottom=500+600-700=400
+        page.__dict__["_view"] = SimpleNamespace(
+            height=lambda: 2600,
+            mapToGlobal=lambda pt: QPoint(100, 700),
+        )
+        vp.height = lambda: 600
+        space2 = page.compute_menu_space(2600)
+        assert space2 == {"top": 0.0, "bottom": 400.0}
+
+    def test_js_place_menu_flips_up_and_caps_height_by_outer_space(self, tmp_path):
+        import json as _json
+        import shutil
+        import subprocess
+
+        from app.widgets.cards.settings.web_pages import base
+
+        node = shutil.which("node") or shutil.which("node.exe")
+        if not node:
+            pytest.skip("node 不可用")
+
+        cut_src = base.SCRIPT
+        start = cut_src.index("let __menuSpaceCache = null;")
+        end = cut_src.index("function makeSwitch(")
+        helper_js = cut_src[start:end]
+
+        harness = r"""
+const helperSrc = __HELPER__;
+const window = { innerHeight: 2600 };
+let bridge = { menuSpace: (_ih, cb) => cb(JSON.stringify({ top: -280, bottom: 780 })) };
+eval(helperSrc);
+
+let r = { top: 700, bottom: 734, height: 34, left: 600, right: 720 };
+let hr = { top: 650.0, bottom: 760.0 };
+const host = { getBoundingClientRect: () => hr };
+const anchor = { isConnected: true, getBoundingClientRect: () => r };
+let lastPlace = '';
+function makeMenu() {
+  lastPlace = '';
+  const classes = new Set();
+  const attrs = {};
+  return {
+    hidden: false, scrollHeight: 220, offsetHeight: 200, offsetParent: host, parentElement: host,
+    style: { top: '', bottom: '', maxHeight: '' },
+    get place() { return attrs['data-place']; },
+    classList: { remove: (...xs) => xs.forEach(x => classes.delete(x)), add: (...xs) => xs.forEach(x => classes.add(x)) },
+    setAttribute: (k, v) => { attrs[k] = v; },
+  };
+}
+
+// 案例 1：下方只剩 46px、上方 974px -> 向上弹，相对 host 底偏移 = 760 - 700 + 6 = 66px
+const m1 = makeMenu();
+window.placeMenuInVisibleSpace(anchor, m1, { maxHeight: 280, gap: 6 });
+if (m1.place !== 'up' || m1.style.top !== 'auto' || Math.abs(Number.parseFloat(m1.style.bottom) - 66) > 1) {
+  throw new Error('case1 failed: ' + JSON.stringify({ b: m1.style.bottom, t: m1.style.top, p: m1.place }));
+}
+
+// 案例 2：按钮贴近可见顶部（-230..-196），上方仅 44px、下方有 976px -> 向下弹
+r = { top: -230, bottom: -196, height: 34, left: 600, right: 720 };
+hr = { top: -280.0, bottom: -160.0 };
+const m2 = makeMenu();
+m1.hidden = true; m1.release && m1.release();
+window.placeMenuInVisibleSpace(anchor, m2, { maxHeight: 280, gap: 6 });
+if (m2.place !== 'down' || m2.style.bottom !== 'auto') {
+  throw new Error('case2 failed: ' + m2.style.top + ' p=' + m2.place);
+}
+
+// 案例 3：上方 120px、下方 44px（均不够 280） -> 选较大侧（上方）并把 maxHeight 限到 120px
+bridge.menuSpace = (_ih, cb) => cb(JSON.stringify({ top: 580, bottom: 790 }));
+r = { top: 706, bottom: 740, height: 34, left: 600, right: 720 };
+hr = { top: 690.0, bottom: 760.0 };
+m2.hidden = true;
+const m3 = makeMenu();
+const pl = window.placeMenuInVisibleSpace(anchor, m3, { maxHeight: 280, gap: 6 });
+pl.cleanup();
+if (m3.place !== 'up' || Number.parseFloat(m3.style.maxHeight) > 120.5) {
+  throw new Error('case3 failed: mh=' + m3.style.maxHeight + ' p=' + m3.place);
+}
+console.log('OK');
+"""
+        script = harness.replace("__HELPER__", _json.dumps(helper_js))
+        f = tmp_path / "dropdown_space_harness.js"
+        f.write_text(script, encoding="utf-8")
+        r = subprocess.run(
+            [node, str(f)], capture_output=True, encoding="utf-8", errors="replace", timeout=30
+        )
+        assert r.returncode == 0, r.stderr[:1200]
+        assert "OK" in r.stdout
+
+    def test_siblings_use_visible_placement_helpers(self):
+        from app.widgets.cards.settings import context_pipeline_page
+        from app.widgets.cards.settings.web_pages import model_selector, models
+
+        assert "window.placeMenuInVisibleSpace" in models.SCRIPT
+        assert "placePickerMenu(button,menu)" in context_pipeline_page._SCRIPT
+        assert "bridge.menuSpace" in context_pipeline_page._SCRIPT
+        assert "placePmenu(cur, menu)" in model_selector._SCRIPT
+        assert "placePmenu(btn, menu)" in model_selector._SCRIPT

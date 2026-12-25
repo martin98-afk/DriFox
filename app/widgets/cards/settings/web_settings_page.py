@@ -858,7 +858,9 @@ class SettingsWebPage(QWidget):
             self._run_js("window.__reportHeightNow && window.__reportHeightNow()")
 
     def _schedule_menu_space(self, *_args) -> None:
-        self._menu_space_timer.start()
+        timer = self.__dict__.get("_menu_space_timer")
+        if timer is not None:
+            timer.start()
 
     def compute_menu_space(self, inner_height: float) -> dict:
         """QScrollArea 真实可见上下边界在 ``getBoundingClientRect`` 坐标系中的 y。
@@ -936,8 +938,9 @@ class SettingsWebPage(QWidget):
         if obj is self._hooked_viewport and event.type() == QEvent.Resize:
             self._apply_height()
             self._sync_render_visibility()
-            if self.menu_open:
-                self._menu_space_timer.start(0)
+            timer = self.__dict__.get("_menu_space_timer")
+            if timer is not None:
+                timer.start(0)
         elif obj is self._hooked_viewport and event.type() in (QEvent.Show, QEvent.Hide):
             self._sync_render_visibility()
         return super().eventFilter(obj, event)

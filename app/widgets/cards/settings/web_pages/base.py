@@ -1002,76 +1002,90 @@ function fitAll(root) {
     }
 }
 
-// 外层 QScrollArea.viewport 真正可见的上下边界（文档 getBoundingClientRect 坐标系，
-// 单位 CSS px）。SettingsWebPage 把 ServoView 撑成整页高度，window.innerHeight
-// 是几千像素的整页高而不是屏幕一屏高，下拉方向必须按这里的可见区间判断。
+// 外层 QScrollArea.viewport 真正可见的上下边界（getBoundingClientRect 文档坐标，CSS px）。
+// SettingsWebPage 把 ServoView 撑成整页高度，window.innerHeight 是几千像素的整页高，
+// 不等于屏幕一屏高；下拉朝向与限高必须按外层真正可见区间判断。
 let __menuSpaceCache = null;
-let __menuRepositionCb = null;
+const __menuOpenRepositioners = new Set();
+let __activeDropdownCloser = null;
 window.__setMenuSpace = function (s) {
     if (s && typeof s.top === 'number' && typeof s.bottom === 'number' && s.bottom > s.top) {
         __menuSpaceCache = { top: s.top, bottom: s.bottom, ih: window.innerHeight };
     } else {
         __menuSpaceCache = null;
     }
-    if (__menuRepositionCb) __menuRepositionCb();
+    __menuOpenRepositioners.forEach(fn => fn());
 };
 
-// 同步取当前可见顶/底；首次打开缓存未到时返回 window 兜底值，并在 40ms 内回调校正。
-function menuVisibleBounds(btnRect, onUpdate) {
-    if (typeof bridge !== 'undefined' && bridge && bridge.menuSpace) {
-        let done = false;
-        bridge.menuSpace(window.innerHeight, function (raw) {
+function menuVisibleBounds(onUpdate, customBridge, clipEl) {
+    const b = customBridge || (typeof bridge !== 'undefined' ? bridge : null);
+    if (b && typeof b.menuSpace === 'function') {
+        let settled = false;
+        b.menuSpace(window.innerHeight, function (raw) {
             try {
                 const s = typeof raw === 'string' ? JSON.parse(raw) : raw;
-                if (s && typeof s.top === 'number' && s.bottom > s.top && s.bottom <= window.innerHeight + 2) {
+                if (s && typeof s.top === 'number' && s.bottom > s.top) {
                     __menuSpaceCache = { top: s.top, bottom: s.bottom, ih: window.innerHeight };
-                    if (!done && onUpdate) {
-                        onUpdate({ top: s.top, bottom: s.bottom });
+                    if (!settled && onUpdate) {
+                        const bds = menuVisibleBounds(null, customBridge, clipEl);
+                        onUpdate(bds);
                     }
                 }
-            } catch (e) { /* ignore */ }
-            done = true;
+            } catch (e) { /* 回调解析失败时保留默认定位 */ }
+            settled = true;
         });
     }
+    let top = 0;
+    let bottom = window.innerHeight;
     if (__menuSpaceCache && Math.abs(__menuSpaceCache.ih - window.innerHeight) <= 12) {
-        return { top: __menuSpaceCache.top, bottom: __menuSpaceCache.bottom };
+        top = __menuSpaceCache.top;
+        bottom = __menuSpaceCache.bottom;
     }
-    return { top: 0, bottom: window.innerHeight };
+    if (clipEl) {
+        const c = clipEl.getBoundingClientRect();
+        top = Math.max(top, c.top);
+        bottom = Math.min(bottom, c.bottom);
+    }
+    return { top, bottom };
 }
 
-// 把绝对定位在 anchor 所在 positioned 祖先内的 menu 放到可见空间够的一侧。
-// 返回侧向（'up' 或 'down'）。调用方需保证 menu 已取消 hidden。
-function placeMenuInVisibleSpace(anchor, menu, defaultMaxH) {
-    const limit = defaultMaxH || 280;
-    const apply = (bounds) => {
-        if (menu.hidden || !menu.parentNode) return;
+// 把菜单放到外层可视容器内空间够的一侧，并按该侧剩余高度限高。
+// 返回 { reposition(), cleanup() }，关闭时清理监听。
+window.placeMenuInVisibleSpace = function placeMenuInVisibleSpace(anchor, menu, opts) {
+    opts = opts || {};
+    const limit = opts.maxHeight || 280;
+    const gap = typeof opts.gap === 'number' ? opts.gap : 6;
+    const apply = (boundsArg) => {
+        if (!menu || menu.hidden || !anchor.isConnected) return;
         menu.classList.remove('up', 'down');
         const rect = anchor.getBoundingClientRect();
-        // 可见边界必须落在当前 DOM 可见范围附近，异常缓存时退回可视 rect 所在的一侧
-        let bTop = bounds ? bounds.top : 0;
-        let bBot = bounds ? bounds.bottom : window.innerHeight;
-        if (!(bBot > bTop)) { bTop = 0; bBot = window.innerHeight; }
-        const gap = 6;
+        const bds = boundsArg || menuVisibleBounds(apply, opts.bridge || null, opts.clipEl || null);
+        const bTop = bds.top;
+        const bBot = bds.bottom;
         const above = rect.top - bTop - gap;
         const below = bBot - rect.bottom - gap;
-        const need = Math.min(limit, menu.scrollHeight || menu.offsetHeight || 220);
+        const naturalH = menu.scrollHeight || menu.offsetHeight || Math.min(limit, 220);
+        const need = Math.min(limit, naturalH);
         const up = below < need && (above >= need || above > below);
         const host = menu.offsetParent || menu.parentElement;
-        const hostRect = host.getBoundingClientRect();
+        const hostRect = host ? host.getBoundingClientRect() : { bottom: 0, top: 0 };
         menu.style.maxHeight = Math.max(64, Math.min(limit, up ? above : below)) + 'px';
         if (up) {
             menu.style.top = 'auto';
-            menu.style.bottom = Math.round(hostRect.bottom - rect.top + gap) + 'px';
+            menu.style.bottom = Math.round((host ? hostRect.bottom : rect.top) - rect.top + gap) + 'px';
         } else {
             menu.style.bottom = 'auto';
-            menu.style.top = Math.round(rect.bottom - hostRect.top + gap) + 'px';
+            menu.style.top = Math.round((host ? rect.top - hostRect.top : 0) + rect.height + gap) + 'px';
         }
         menu.setAttribute('data-place', up ? 'up' : 'down');
     };
-    const bounds = menuVisibleBounds(null, apply);
-    apply(bounds);
-    return apply;
-}
+    apply();
+    __menuOpenRepositioners.add(apply);
+    return {
+        reposition: apply,
+        cleanup: () => { __menuOpenRepositioners.delete(apply); },
+    };
+};
 
 function makeSwitch(row, value, labelId) {
     const box = el('button', 'switch');
@@ -1145,13 +1159,19 @@ function makeSelect(row, value, labelId) {
         }
     }
 
+    let placement = null;
     function open() {
         // 菜单是绝对定位，超出外层 QScrollArea 可视区会被裁；按外层可见空间定向与限高。
         // Servo 刚去掉 hidden 时 offsetHeight 可能尚未更新，用兜底高度估算。
+        if (__activeDropdownCloser && __activeDropdownCloser !== close) {
+            const prev = __activeDropdownCloser;
+            __activeDropdownCloser = null;
+            prev(false);
+        }
+        __activeDropdownCloser = close;
         menu.hidden = false;
-        placeMenuInVisibleSpace(btn, menu, 280);
+        placement = placeMenuInVisibleSpace(btn, menu, { maxHeight: 280 });
         btn.setAttribute('aria-expanded', 'true');
-        __menuRepositionCb = () => { if (!menu.hidden) placeMenuInVisibleSpace(btn, menu, 280); };
         const sel = items.find(li => li.getAttribute('aria-selected') === 'true') || items[0];
         if (sel) sel.focus();
         document.addEventListener('mousedown', onDocDown, true);
@@ -1159,12 +1179,13 @@ function makeSelect(row, value, labelId) {
     }
 
     function close(refocus) {
+        if (placement) { placement.cleanup(); placement = null; }
+        if (!menu.hidden && __activeDropdownCloser === close) __activeDropdownCloser = null;
         if (menu.hidden) return;
         menu.hidden = true;
         btn.setAttribute('aria-expanded', 'false');
         document.removeEventListener('mousedown', onDocDown, true);
         bridge && bridge.setMenuOpen(false);
-        if (__menuRepositionCb) __menuRepositionCb = null;
         if (refocus) btn.focus();
     }
 
@@ -1179,7 +1200,10 @@ function makeSelect(row, value, labelId) {
         if (!inside) close(false);
     }
 
-    btn.addEventListener('click', () => (menu.hidden ? open() : close(true)));
+    btn.addEventListener('click', () => {
+        if (menu.hidden) open();
+        else close(true);
+    });
     btn.addEventListener('keydown', (e) => {
         if (e.key === 'ArrowDown' || e.key === 'Enter' || e.key === ' ') {
             e.preventDefault();

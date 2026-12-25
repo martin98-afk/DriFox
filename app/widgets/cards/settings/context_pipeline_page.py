@@ -299,9 +299,40 @@ function picker(key,value,options,label,extra){
   const current=opts.find(o=>String(o.value)===String(value))||opts[0]||{value:'',label:'无可用选项'};
   return `<div class="cpw-picker ${extra||''}" data-picker="${esc(key)}"><button type="button" class="cpw-picker-trigger" role="combobox" aria-label="${esc(label)}" aria-haspopup="listbox" aria-expanded="false" data-picker-toggle><span>${esc(current.label)}</span></button><div class="cpw-picker-menu" role="listbox" aria-label="${esc(label)}" hidden>${opts.map(o=>`<button type="button" class="cpw-picker-option" role="option" aria-selected="${String(o.value)===String(value)}" data-picker-option="${esc(key)}" data-value="${esc(o.value)}">${esc(o.label)}</button>`).join('')}</div></div>`;
 }
+let pickerPlacements=[];
 function closePickers(){
+  if(bridge&&bridge.setMenuOpen) bridge.setMenuOpen(false);
+  pickerPlacements.forEach(pl=>pl&&pl.cleanup&&pl.cleanup());
+  pickerPlacements=[];
   root.querySelectorAll('[data-picker-toggle]').forEach(b=>b.setAttribute('aria-expanded','false'));
   root.querySelectorAll('.cpw-picker-menu').forEach(m=>m.hidden=true);
+}
+function placePickerMenu(anchor,menu,clipEl){
+  const gap=5, limit=240;
+  const apply=(bds)=>{
+    if(menu.hidden||!anchor.isConnected) return;
+    const rect=anchor.getBoundingClientRect();
+    const bTop=bds?bds.top:0, bBot=bds?bds.bottom:(window.innerHeight||600);
+    const above=rect.top-bTop-gap, below=bBot-rect.bottom-gap;
+    const natural=menu.scrollHeight||menu.offsetHeight||180;
+    const need=Math.min(limit, natural);
+    const up=below<need && (above>=need || above>below);
+    const host=menu.offsetParent||menu.parentElement;
+    const hr=host?host.getBoundingClientRect():rect;
+    menu.style.maxHeight=Math.max(64,Math.min(limit,up?above:below))+'px';
+    if(up){ menu.style.top='auto'; menu.style.bottom=Math.round((host?hr.bottom:rect.top)-rect.top+gap)+'px'; }
+    else { menu.style.bottom='auto'; menu.style.top=Math.round((host?rect.bottom-hr.top:rect.height)+gap)+'px'; }
+  };
+  const spaceCb=(raw)=>{
+    let bds=null;
+    try{const s=typeof raw==='string'?JSON.parse(raw):raw;if(s&&s.top!==undefined)bds={top:s.top,bottom:s.bottom};}catch(e){}
+    apply(bds);
+  };
+  apply(null);
+  if(bridge&&bridge.menuSpace){
+    bridge.menuSpace(window.innerHeight,function(raw){ if(!menu.hidden) spaceCb(raw); });
+  }
+  return {reposition:()=>apply(null), cleanup:()=>{}};
 }
 function openPicker(button){
   const pickerRoot=button.closest('.cpw-picker');
@@ -314,6 +345,8 @@ function openPicker(button){
   const width=document.documentElement.clientWidth||window.innerWidth;
   if(menu.getBoundingClientRect().right>width-8){ menu.style.left='auto'; menu.style.right='0'; menu.classList.add('edge-right'); }
   if(menu.getBoundingClientRect().left<8){ menu.style.left='0'; menu.style.right='auto'; menu.classList.remove('edge-right'); }
+  pickerPlacements.push(placePickerMenu(button,menu));
+  if(bridge&&bridge.setMenuOpen) bridge.setMenuOpen(true);
 }
 function renderSteps(){
   const stages=state.stages||[];
