@@ -1,6 +1,6 @@
-## [v0.8.0] - 2026-12-25
+## [v0.8.0] - 2026-12-25 (重新发布 #1)
 
-自 v0.8.0b3 以来的变更 | 提交数：149 · 文件变更：531 · +59764/-16122 | 贡献者：dingma, drifox-bot, mading, martin98-afk
+自 v0.8.0b3 以来的变更 | 提交数：154 · 文件变更：552 · +60862/-16154 | 贡献者：dingma, drifox-bot, mading, martin98-afk
 
 ### ✨ 新功能 (New Features)
 - **fox-runtime 运行时** (`fox-runtime/`): 新增独立运行时包——会话引擎与事件处理、审批（approval）、能力租约（capabilities）、证据（evidence）、hooks、host、plugins、上下文审计与 transcript，以及 Drifox 工具适配器（`adapters/drifox_tools.py`）。
@@ -54,6 +54,17 @@
 
 ### 🔧 其他 (Chores & Build)
 - 版本号更新（v0.9.15 / v0.9.16 / v0.9.18 / v0.9.20）；插件市场清单自动重新生成；SVG 图标更新与 provider 内联流程测试；图像画廊与 lightbox 测试；会话级提问生命周期测试。
+
+### ✨ 新功能 (New Features) · 重新发布 #1 追加
+- **OpenAI Codex OAuth 插件** (`plugins/codex-oauth/`): 新增独立插件，支持 OpenAI Codex OAuth 登录（Device Flow）、Codex Responses Transport 请求转发、明暗主题图标与接入说明文档，附 `test_codex_responses_transport` 测试。
+- **外置插件 SDK 隐藏依赖收集** (`build.py` · `e285f628d`): PyInstaller `hidden_imports()` 纳入 `app.plugins.sdk` 懒加载符号引用的全部 `app.*` 宿主模块，避免外置插件经 SDK 懒加载时打包漏模块，附 SDK 依赖打包测试。
+
+### 🐛 问题修复 (Bug Fixes) · 重新发布 #1 追加
+- **无人值守续轮耗时与消息身份保留** (`app/core/conversation/message_merge.py` · `bfb2bd205`): assistant 快照合并匹配时忽略会话侧补写的 `_identity` 差异，匹配后保留历史身份并补回缺失的 `elapsed` 耗时，避免续轮合并丢失耗时展示，附续轮与统一会话流测试。
+- **贴底聊天展开待办不再撑满 + 历史菜单重入测试加固** (`plugins/system-core/ui/todo_panel.py` · `plugins/history-manager/ui/tree_menu.py`): 去掉任务列表布局尾部 stretch（会吸走贴底聊天布局剩余高度），展开待办时也立即计高展示，附贴底布局与历史菜单重入回归测试。
+
+### 🔧 其他 (Chores & Build) · 重新发布 #1 追加
+- **插件市场清单自动同步** (`marketplace.json` · `b02a1231d`): 由 GitHub Actions 根据 `plugin.json` 自动重新生成，收录新增的 `codex-oauth` 插件条目。
 
 ## [v0.8.0b3] - 2026-12-21
 
