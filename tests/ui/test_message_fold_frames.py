@@ -63,7 +63,8 @@ def test_fold_keeps_last_line_at_footer(ui_app, qtbot):
     watch = Watch()
     viewer.installEventFilter(watch)
     try:
-        for expand in (False, True):
+        # 反复跨越旧画布和新画布的交接点，单次开合覆盖不到合成时序差异。
+        for expand in (False, True) * 6:
             frames.clear()
             js("document.querySelector('.cm-collapsible__summary').click()")
             qtbot.waitUntil(lambda: bool(js("!foldFrames.size && !groupReportFrame")))

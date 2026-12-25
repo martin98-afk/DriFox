@@ -26,7 +26,10 @@ from .webui import WebUIPage
 _FILTER_ALL = "__all__"
 _PLUGIN_NAME = "history-manager"
 _PREF_KEY = "preferences"
-_PREF_KEYS = {"pinned", "folded", "hidden", "aliases", "sort", "layout", "order", "collapsed", "pinSort", "pinOrder"}
+_PREF_KEYS = {
+    "pinned", "folded", "hidden", "aliases", "sort", "layout", "order", "collapsed", "pinSort", "pinOrder",
+    "sections", "sectionOrder", "orders",
+}
 # 运行状态聚合优先级：等待回答 > 出错 > 输出中 > 思考中
 _STATE_PRIORITY = {"question": 4, "error": 3, "streaming": 2, "thinking": 1}
 # 相对时间按分钟桶缓存：一次刷新遍历全部行，同一分钟内的重复刷新不再逐行解析时间
@@ -855,7 +858,11 @@ class HistoryPage(WebUIPage):
         if draft != self.__dict__.get("_last_pin_draft", ""):
             self._last_pin_draft = draft
             _mark_rows_changed(self)
+        section_draft = {}
+        if history and callable(history.get("section_draft")):
+            section_draft = self._sync_section_draft(history["section_draft"](), rows)
         return {
+            "sectionDraft": section_draft,
             "pinnedDraft": draft,
             "tab": self._tab,
             "rows": rows,
@@ -942,14 +949,100 @@ class HistoryPage(WebUIPage):
             logger.warning(f"[history-manager] 保存侧栏偏好失败: {e}")
             return False
 
+    def _sync_section_draft(self, draft: dict, rows: list[dict]) -> dict:
+        # 新建复用同一空白页。只在首条历史出现后写分区，切走时也检查上一份草稿。
+        previous = self.__dict__.get("_last_section_draft", {})
+        pending = previous or draft
+        if pending and any(r["id"] == pending["id"] for r in rows):
+            sections = copy.deepcopy(self._preferences.get("sections", []))
+            target = next((v for v in sections if v["id"] == pending["section"]), None)
+            if target and pending["id"] not in target["items"]:
+                target["items"].insert(0, pending["id"])
+                if not self.rpc_preferences({"sections": sections})["ok"]:
+                    return previous
+            if draft == pending:
+                self.rpc_clear_section_draft(draft["id"])
+                draft = {}
+        if draft != previous:
+            self._last_section_draft = draft
+            _mark_rows_changed(self)
+        return draft
+
+    def rpc_new_in_section(self, section: str) -> dict:
+        target = next((v for v in self._preferences.get("sections", []) if v["id"] == section), None)
+        if not target:
+            return self._result(False)
+        projects = [key.removeprefix("project:") for key in target["items"] if key.startswith("project:")]
+        project = self._filter if self._filter != _FILTER_ALL else projects[0] if len(projects) == 1 else ""
+        api = _api("session.manage")
+        create = api.get("new_in_section") if api else None
+        return self._result(bool(callable(create) and create(project, section)))
+
+    def rpc_clear_section_draft(self, session_id: str) -> dict:
+        api = _api("session.manage")
+        clear = api.get("clear_section_draft") if api else None
+        return self._result(bool(callable(clear) and clear(session_id)))
+
+    def rpc_section_name(self, name: str = "") -> dict:
+        from app.plugins.sdk import SingleInputDialog
+
+        dialog = SingleInputDialog(
+            title="编辑分区" if name else "新建分区", default_text=name,
+            confirm_text="保存" if name else "创建", parent=self.window(),
+        )
+        names = []
+        dialog.confirmed.connect(names.append)
+        dialog.exec_()
+        dialog.deleteLater()
+        return {"name": names[0].strip() if names else "", "id": "custom:" + uuid.uuid4().hex}
+
     def rpc_preferences(self, values: dict | None = None) -> dict:
         if not isinstance(values, dict):
             return self._result(False)
+        previous = self._preferences.copy()
         self._preferences.update({key: value for key, value in values.items() if key in _PREF_KEYS})
         ok = self._save_preferences()
         if not ok:
-            logger.warning(f"[history-manager] 侧栏偏好保存失败: {self._preferences}")
+            self._preferences = previous
+            logger.warning("[history-manager] 侧栏偏好保存失败")
         return self._result(ok)
+
+    def rpc_place(self, session_ids: list[str], pinned: bool, project: str, values: dict) -> dict:
+        """先验证整批会话，再更新真实项目/置顶状态和侧栏顺序。失败时逆序恢复。"""
+        rows = {r["id"]: r for r in self._history_rows() if not r.get("team") and not r.get("temp")}
+        if not session_ids or any(sid not in rows for sid in session_ids):
+            return self._result(False)
+        api = _api("session.history.write") or {}
+        undo = []
+        try:
+            for sid in dict.fromkeys(session_ids):
+                row = rows[sid]
+                for method, old, new in (
+                    ("move_to_project", row["project"], project or row["project"]),
+                    ("set_pinned", bool(row.get("pinned")), pinned),
+                ):
+                    if old == new:
+                        continue
+                    if not api[method](sid, new):
+                        raise RuntimeError(method)
+                    undo.append((method, sid, old))
+            if not self.rpc_preferences(values)["ok"]:
+                raise RuntimeError("preferences")
+        except Exception as exc:
+            logger.warning(f"[history-manager] 移动会话失败: {exc}")
+            for method, sid, old in reversed(undo):
+                try:
+                    if not api[method](sid, old):
+                        logger.error(f"[history-manager] 恢复 {method} 失败")
+                except Exception:
+                    logger.exception("[history-manager] 无法恢复会话位置")
+            return self._result(False)
+        finally:
+            if undo:
+                self._rows_cache_key = None
+        if project and self._filter != _FILTER_ALL:
+            self._filter = project
+        return self._result(True)
 
     def rpc_new_session(self, project: str = "") -> dict:
         """新建会话：非当前项目先切项目再新建，当前项目直接走纯新建。
@@ -1154,6 +1247,49 @@ class HistoryPage(WebUIPage):
         api = _api("session.history.write")
         return self._result(bool(api and api["move_to_project"](session_id, project)))
 
+    def rpc_archive_section(self, section: str) -> dict:
+        """只归档当前范围内、归属此分区的普通空闲会话，不跨入其他分区。"""
+        sections = self._preferences.get("sections", [])
+        target = next((v for v in sections if v["id"] == section), None)
+        api = _api("session.history.write")
+        if not target or not api:
+            return self._result(False)
+        direct = {key: v["id"] for v in sections for key in v["items"]}
+        hidden = set(self._preferences["hidden"])
+        pinned = set(self._preferences["pinned"])
+
+        def eligible():
+            for row in self._history_rows():
+                project = row["project"]
+                if self._filter != _FILTER_ALL and self._filter != project:
+                    continue
+                if self._filter == _FILTER_ALL and project in hidden:
+                    continue
+                if row["pinned"] or row["team"] or row.get("temp") or row["state"] not in ("", "error"):
+                    continue
+                parent = None if project in pinned else direct.get("project:" + project)
+                if direct.get(row["id"], parent) == section:
+                    yield row["id"]
+
+        ids = list(eligible())
+        if not ids:
+            QMessageBox.information(self, "归档聊天", "当前分区没有可归档的普通会话。")
+            return self._result(True)
+        answer = QMessageBox.question(
+            self, "归档聊天",
+            f"归档“{target['name']}”中当前筛选范围内的 {len(ids)} 条普通会话？包含分区内项目的会话，"
+            "跳过运行中、等待回答和团队会话。可在已归档中恢复。",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        )
+        if answer != QMessageBox.Yes:
+            return self._result(True)
+        # 确认期间状态可能变化，不能把刚开始执行的会话纳入归档。
+        allowed = set(eligible())
+        failed = sum(1 for sid in ids if sid in allowed and not api["archive"](sid))
+        if failed:
+            QMessageBox.warning(self, "归档聊天", f"有 {failed} 条会话归档失败。")
+        return self._result(True)
+
     def rpc_archive(self, session_id: str = "") -> dict:
         api = _api("session.history.write")
         return self._result(bool(api and api["archive"](session_id)))
@@ -1180,6 +1316,19 @@ class HistoryPage(WebUIPage):
         )
         return self._result(all(bool(api["import"](path)) for path in paths) if paths else True)
 
+    def _update_project_placement(self, project: str, new_name: str = "") -> None:
+        key = "project:" + project
+        replacement = "project:" + new_name
+        orders = self._preferences.get("orders", {})
+        order = orders.pop(key, None)
+        if new_name and order is not None:
+            orders[replacement] = order
+        for group, field in [(self._preferences, "pinOrder")] + [
+            (section, "items") for section in self._preferences.get("sections", [])
+        ]:
+            if key in group.get(field, []):
+                group[field] = [replacement if k == key else k for k in group[field] if new_name or k != key]
+
     def rpc_project(self, action: str = "", project: str = "") -> dict:
         if action == "edit":
             api = _api("project.write")
@@ -1188,6 +1337,7 @@ class HistoryPage(WebUIPage):
             if not new_name:
                 return self._result(False)
             if new_name != project:
+                self._update_project_placement(project, new_name)
                 for key in ("pinned", "folded", "hidden", "order"):
                     self._preferences[key] = [new_name if item == project else item for item in self._preferences[key]]
                 aliases = dict(self._preferences.get("aliases") or {})
@@ -1268,6 +1418,7 @@ class HistoryPage(WebUIPage):
         delete = api.get("delete") if api else None
         if not callable(delete) or not delete(project):
             return self._result(False)
+        self._update_project_placement(project)
         for key in ("pinned", "folded", "hidden", "order"):
             self._preferences[key] = [item for item in self._preferences[key] if item != project]
         aliases = dict(self._preferences.get("aliases") or {})

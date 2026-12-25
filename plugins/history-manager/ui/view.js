@@ -28,14 +28,10 @@ let prefSeq = 0;
 // 超时（失败或丢通知）自动回滚显示。
 const archiving = new Set();
 let archivingTimer = 0;
-// 折叠/展开动画：收起时保留原行做高度收起（exiting），用户展开动作出现的新行
-// 做高度展开（expanding，见 expandMotion）；普通新增行（新会话等）只做透明度入场
-// （entering），不改几何——高度动画期间状态 patch 重建行会把高度打回 0
-// （新会话行「折叠展开才刷出来」）。
-let exitingProject = null;
-let exitingSection = null;
-let exitingRows = [];
-let exitTimer = null;
+// 每个分区和项目都有自己的进度。相反方向从已显示的进度开始，所有行共享一拍。
+const folds = new Map();
+let foldFrame = 0;
+let movingRows = [];
 let expandMotion = false;
 let drawContext = '';
 let query = '';
@@ -104,6 +100,8 @@ function setStatusFilter(value) {
 }
 
 function openSearch() {
+    cancelDrag();
+    clearSelection();
     if (searchTop === null) {
         searchTop = host.scrollTop;
         host.scrollTop = 0;
@@ -227,7 +225,10 @@ const list = kit.list(host, {
     revision: () => visualRevision,
     virtualThreshold: 100,
     // 虚拟列表/尺寸变化自己 rAF 重排行（不经过 draw）→ 行重排后再同步覆盖层坐标
-    onRender: () => scheduleRunStateOverlay(),
+    onRender: () => {
+        scheduleRunStateOverlay();
+        if (marked.size) paintSelection();
+    },
 });
 host.addEventListener('scroll', () => {
     if (slidingRow) stopCaptionSlide(slidingRow);
@@ -420,27 +421,13 @@ function sameTreeItem(a, b) {
     return count === 0;
 }
 
-async function moveChat(item, project) {
-    try {
-        const result = await drifox.rpc('move', {session_id:item.id, project});
-        if (!result.ok) throw new Error('移动会话失败，请刷新后重试');
-        const filteredFrom = state.filter === item.project;
-        const data = filteredFrom
-            ? await drifox.rpc('filter_project', {value:project})
-            : await drifox.rpc('data');
-        apply(data);
-    } catch (e) { report(e); }
-}
-
 async function act(method, args = {}, hideRowId = null) {
     try {
         const result = await drifox.rpc(method, args);
         if (!result.ok) throw new Error('操作未生效，请刷新后重试');
         if (method === 'select' && state.embedded && head.style.display !== 'none') closeSearch();
-        if (method === 'new_pinned') {
-            if (prefs.collapsed.includes('pins')) toggle('collapsed', 'pins');
-            host.scrollTop = 0;
-        }
+        const section = method === 'new_pinned' ? 'pins' : method === 'new_in_section' ? args.section : null;
+        if (section && prefs.collapsed.includes(section)) toggle('collapsed', section);
         if (hideRowId) {
             archiving.add(hideRowId);
             window.clearTimeout(archivingTimer);
@@ -448,6 +435,7 @@ async function act(method, args = {}, hideRowId = null) {
             draw();
         }
         if (method !== 'close') apply(await drifox.rpc('data'));
+        if (section) revealSection(section);
     } catch (e) { report(e); }
 }
 
@@ -469,6 +457,8 @@ function apply(data) {
     // 都整轮跳过——旧快照会把列表顺序/选中态冲回去（新建会话时偶发跳回旧序）。
     if (data && data.rev != null && state.rev != null && data.rev <= state.rev && state.rows) return;
     if (state.tab !== data.tab || state.windowId !== data.windowId || state.filter !== data.filter) {
+        cancelDrag();
+        clearSelection();
         resetSearch();
         statusFilter = '';
         searchTop = null;
@@ -491,8 +481,7 @@ function apply(data) {
         stateRowById.set(row.id, row);
         for (const member of row.members || []) stateMemberById.set(member.id, member);
     }
-    prefs = {pinned:[], folded:[], hidden:[], aliases:{}, sort:'recent', layout:'group', order:[], collapsed:[],
-        pinSort:'recent', pinOrder:[], ...state.preferences, ...pendingPrefs};
+    readPreferences();
     const embedded = !!state.embedded;
     if (lastEmbedded !== embedded) {
         lastEmbedded = embedded;
@@ -528,6 +517,11 @@ function filterProject(value) {
     drifox.rpc('filter_project', {value}).then(apply).catch(report);
 }
 
+function readPreferences() {
+    prefs = {pinned:[], folded:[], hidden:[], aliases:{}, sort:'recent', layout:'group', order:[], collapsed:[],
+        pinSort:'recent', pinOrder:[], sections:[], sectionOrder:[], orders:{}, ...state.preferences, ...pendingPrefs};
+}
+
 function change(values) {
     Object.assign(prefs, values);
     Object.assign(pendingPrefs, values);
@@ -536,25 +530,25 @@ function change(values) {
     }
     draw();
     const seq = ++prefSeq;
-    drifox.rpc('preferences', {values:prefs}).then(result => {
-        if (!result.ok) report('侧栏偏好未能保存');
-        if (seq === prefSeq) { pendingPrefs = {}; prefSeq = 0; }
+    const patch = {...pendingPrefs};
+    drifox.rpc('preferences', {values:patch}).then(result => {
+        if (!result.ok) throw new Error('侧栏偏好未能保存');
+        Object.assign(state.preferences, patch);
     }).catch(e => {
         report(e);
-        if (seq === prefSeq) { pendingPrefs = {}; prefSeq = 0; }
-    });
+        if (seq === prefSeq) {
+            pendingPrefs = {};
+            readPreferences();
+            draw();
+            drifox.rpc('data').then(apply).catch(report);
+        }
+    }).finally(() => { if (seq === prefSeq) pendingPrefs = {}; });
 }
 
 function toggle(key, value) {
     const items = new Set(prefs[key]);
-    const added = !items.delete(value);
-    if (added) items.add(value);
-    const values = {[key]:Array.from(items)};
-    // 项目顺序由 prefs.order 决定：置顶时直接挪到最前
-    if (key === 'pinned' && added) {
-        values.order = [value, ...(prefs.order || []).filter(p => p !== value)];
-    }
-    change(values);
+    if (!items.delete(value)) items.add(value);
+    change({[key]:Array.from(items)});
 }
 
 function nameOf(project) {
@@ -660,136 +654,138 @@ function recentChatRows(rows) {
     return out;
 }
 
-function sortPins(rows) {
-    if (prefs.pinSort !== 'manual') return rows;
-    const order = new Map(prefs.pinOrder.map((id,i) => [id, i]));
-    return rows.sort((a,b) => (order.get(a.id) ?? -1) - (order.get(b.id) ?? -1));
+// 会话沿用旧版 pinOrder 的稳定 ID。项目是整体，子行顺序另存，折叠和分页不改变插入位置。
+const projectKey = name => 'project:' + name;
+const entryKey = item => item.kind === 'project' ? projectKey(item.id) : item.id;
+const isProjectKey = key => key.startsWith('project:');
+const customSection = id => prefs.sections.find(section => section.id === id);
+const containerKeys = new Map();
+const placements = new Map();
+
+function sectionIds(sections = prefs.sections) {
+    const ids = ['pins', ...sections.map(s => s.id), 'recent', 'projects'];
+    return [...new Set([...prefs.sectionOrder.filter(id => ids.includes(id)), ...ids])];
 }
 
-// 未发送的草稿只在置顶区提示，不计入历史、归档或搜索结果。
-function pinnedChatRows(rows) {
-    sortPins(rows);
-    const result = [];
-    if (state.pinnedDraft && !stateRowById.has(state.pinnedDraft)) {
-        result.push({kind:'draft', id:state.pinnedDraft, title:'新建置顶会话'});
-    }
-    pushChatRows(result, rows.map(row => ({...row, flat:true, zone:'pins'})));
-    return result;
+function orderedKeys(keys, order, missing = -1) {
+    if (!order?.length) return keys;
+    const rank = new Map(order.map((key, index) => [key, index]));
+    return keys.sort((a,b) => (rank.get(a) ?? missing) - (rank.get(b) ?? missing));
 }
 
-function mergedRows() {
-    const filtered = state.filter !== state.filterAll;
-    const projects = filtered
-        ? [state.filter]
-        : state.projects.filter(p => !prefs.hidden.includes(p));
-    const allowed = new Set(projects);
-    const pins = [];
-    const rest = [];
-    const ordered = [];
-    const tempRows = [];
-    for (const row of state.rows) {
-        if (row.temp) {
-            // 临时会话不属于任何项目：只在「最近」分组显示（筛选某项目时不显示）
-            if (filtered) continue;
-            if (archiving.has(row.id)) continue;
-            tempRows.push(row);
-            continue;
-        }
-        if (!allowed.has(row.project)) continue;
-        if (archiving.has(row.id)) continue;
-        ordered.push(row);
-        (row.pinned ? pins : rest).push(row);
+function sortedChats(rows, container) {
+    const order = prefs.orders[container];
+    if (order) {
+        const rank = new Map(order.map((key, index) => [key, index]));
+        rows.sort((a,b) => (rank.get(a.id) ?? -1) - (rank.get(b.id) ?? -1));
+    } else if (container !== 'recent' && !Object.hasOwn(prefs.orders, container)) {
+        if (prefs.sort === 'oldest') rows.reverse();
+        if (prefs.sort === 'title') rows.sort((a,b) => a.title.localeCompare(b.title,'zh'));
     }
-    if (prefs.sort === 'oldest') rest.reverse();
-    if (prefs.sort === 'title') rest.sort((a,b) => a.title.localeCompare(b.title,'zh'));
-    const folded = id => prefs.collapsed.includes(id);
-    const pinRows = pinnedChatRows(pins);
-    const recentRows = recentChatRows([...tempRows, ...ordered]);
-    // 合并且按时间浏览时，最近列表下接更早的会话。切换排序或折叠最近后展示完整列表。
-    const continuing = !folded('recent') && prefs.sort === 'recent';
-    const recentIds = new Set(recentRows.filter(row => row.kind === 'history').map(row => row.id));
-    const remaining = continuing ? rest.filter(row => !recentIds.has(row.id)) : rest;
-    const restRows = [];
-    pushChatRows(restRows, remaining.map(row => ({...row, flat:true})));
-    const result = [];
-    if (pinRows.length) {
-        result.push(sectionLabel('pins', '置顶', folded('pins'), {canSort:pins.length > 1}));
-        if (!folded('pins')) result.push(...pinRows);
-        else if (exitingSection === 'pins') result.push(...exitingRows);
-    }
-    result.push(sectionLabel('recent', '最近', folded('recent')));
-    if (!folded('recent')) result.push(...recentRows);
-    else if (exitingSection === 'recent') result.push(...exitingRows);
-    result.push(sectionLabel('projects', continuing ? '更早' : '全部会话', folded('projects'), {filter:state.filter}));
-    if (!folded('projects')) {
-        result.push(...restRows);
-        if (continuing && !remaining.length && recentRows.length) {
-            result.push({id:'end', kind:'empty', title:'没有更早的会话'});
-        }
-    } else if (exitingSection === 'projects') result.push(...exitingRows);
-    if (!pinRows.length && !recentRows.length && !restRows.length) {
-        result.push({id:'empty', kind:'empty', title: '通过筛选恢复项目，或点击 ＋ 新建会话'});
-    }
-    return result;
+    containerKeys.set(container, rows.map(row => row.id));
+    return rows;
 }
 
 function treeRows() {
-    if (prefs.layout === 'merged') return mergedRows();
     const filtered = state.filter !== state.filterAll;
+    const merged = prefs.layout === 'merged';
+    const folded = id => prefs.collapsed.includes(id);
     const projects = filtered ? [state.filter] : state.projects.filter(p => !prefs.hidden.includes(p));
+    orderedKeys(projects, prefs.order, Infinity);
     const groups = new Map(projects.map(name => [name, []]));
-    const pins = [];
-    const allowed = [];
-    const tempRows = [];
+    const countsByProject = projectStateCounts();
+    placements.clear();
+    containerKeys.clear();
+    for (const section of prefs.sections) {
+        for (const key of section.items) placements.set(key, section.id);
+    }
+    for (const name of prefs.pinned) placements.set(projectKey(name), 'pins');
+    const mixed = new Map(['pins', ...prefs.sections.map(s => s.id)].map(id => [id, []]));
+    const recent = [], temp = [], rest = [];
     for (const row of state.rows) {
+        if (archiving.has(row.id)) continue;
         if (row.temp) {
-            // 临时会话不属于任何项目：只在「最近」分组显示（筛选某项目时不显示）
-            if (filtered) continue;
-            if (archiving.has(row.id)) continue;
-            tempRows.push(row);
+            if (!filtered) temp.push(row);
             continue;
         }
+        if (row.pinned) placements.set(row.id, 'pins');
         if (!groups.has(row.project)) continue;
-        if (archiving.has(row.id)) continue;
-        allowed.push(row);
-        (row.pinned ? pins : groups.get(row.project)).push(row);
-    }
-    const orderIndex = new Map((prefs.order || []).map((p,i) => [p,i]));
-    projects.sort((a,b) => {
-        const ia = orderIndex.has(a) ? orderIndex.get(a) : Infinity;
-        const ib = orderIndex.has(b) ? orderIndex.get(b) : Infinity;
-        return ia === ib ? 0 : ia - ib;
-    });
-    // 置顶区：置顶会话在前、置顶项目（含其会话）在后；项目区只放未置顶项目
-    const countsByProject = projectStateCounts();
-    const pinnedRows = pinnedChatRows(pins);
-    for (const project of projects) {
-        if (prefs.pinned.includes(project)) {
-            pushProjectRows(pinnedRows, project, groups.get(project), countsByProject.get(project));
+        const section = placements.get(row.id);
+        if (section) {
+            mixed.get(section).push(row.id);
+            if (section === 'pins' && folded('pins')) recent.push(row);
+            continue;
         }
+        groups.get(row.project).push(row);
+        recent.push(row);
+        if (!placements.has(projectKey(row.project))) rest.push(row);
     }
-    const recentRows = recentChatRows([...tempRows, ...allowed]);
-    const projectRows = [];
-    for (const project of projects) {
-        if (!prefs.pinned.includes(project)) {
-            pushProjectRows(projectRows, project, groups.get(project), countsByProject.get(project));
-        }
+    const home = [];
+    for (const name of projects) {
+        const key = projectKey(name);
+        sortedChats(groups.get(name), key);
+        const section = placements.get(key);
+        if (section) mixed.get(section).push(key);
+        else home.push(key);
     }
-    const folded = id => prefs.collapsed.includes(id);
     const result = [];
-    if (pinnedRows.length) {
-        result.push(sectionLabel('pins', '置顶', folded('pins'), {canSort:pins.length > 1}));
-        if (!folded('pins')) result.push(...pinnedRows);
-        else if (exitingSection === 'pins') result.push(...exitingRows);
+    const recentRows = recentChatRows([...temp, ...sortedChats(recent, 'recent')]);
+    const continuing = merged && !folded('recent') && prefs.sort === 'recent';
+    const recentIds = new Set(recentRows.filter(row => row.kind === 'history').map(row => row.id));
+    if (merged) sortedChats(rest, 'merged');
+    containerKeys.set('projects', home);
+
+    function addSection(id, title, rows, extra) {
+        result.push(sectionLabel(id, title, folded(id), extra));
+        const visible = folded(id) && !folds.has('section:' + id) ? [] : rows;
+        for (const row of visible) result.push({...row, sectionId:id});
     }
-    result.push(sectionLabel('recent', '最近', folded('recent')));
-    if (!folded('recent')) result.push(...recentRows);
-    else if (exitingSection === 'recent') result.push(...exitingRows);
-    result.push(sectionLabel('projects', '项目', folded('projects'), {filter:state.filter}));
-    if (!folded('projects')) result.push(...projectRows);
-    else if (exitingSection === 'projects') result.push(...exitingRows);
-    if (!pinnedRows.length && !recentRows.length && !projectRows.length) {
-        result.push({id:'empty', kind:'empty', title: '通过筛选恢复项目，或点击 ＋ 新建项目'});
+    function addProject(rows, key) {
+        const project = key.slice(8);
+        const start = rows.length;
+        pushProjectRows(rows, project, groups.get(project), countsByProject.get(project));
+        for (let i = start + 1; i < rows.length; i++) rows[i].foldProject = key;
+    }
+    for (const id of sectionIds()) {
+        const rows = [];
+        if (id === 'recent') {
+            addSection(id, '最近', recentRows);
+        } else if (id === 'projects') {
+            if (merged) {
+                const remaining = continuing ? rest.filter(row => !recentIds.has(row.id)) : rest;
+                pushChatRows(rows, remaining.map(row => ({...row, flat:true})));
+                if (continuing && !remaining.length && recentRows.length) {
+                    rows.push({id:'end', kind:'empty', title:'没有更早的会话'});
+                }
+            } else {
+                for (const key of home) addProject(rows, key);
+            }
+            addSection(id, !merged ? '项目' : continuing ? '更早' : '全部会话', rows, {filter:state.filter});
+        } else {
+            const pins = id === 'pins';
+            const section = customSection(id);
+            const draft = pins ? state.pinnedDraft : state.sectionDraft?.section === id && state.sectionDraft.id;
+            if (draft && !stateRowById.has(draft)) {
+                rows.push({kind:'draft', id:draft, title:pins ? '新建置顶会话' : '新对话'});
+            }
+            const keys = mixed.get(id);
+            if ((pins ? prefs.pinSort : section.sort) === 'manual') {
+                orderedKeys(keys, pins ? prefs.pinOrder : section.items);
+            }
+            containerKeys.set(id, keys);
+            for (const key of keys) {
+                if (isProjectKey(key)) addProject(rows, key);
+                else pushChatRows(rows, [{...stateRowById.get(key), flat:true, zone:id}]);
+            }
+            if (!rows.length) {
+                if (pins) continue;
+                rows.push({kind:'empty', id, title:'将会话或项目拖到这里'});
+            }
+            addSection(id, pins ? '置顶' : section.name, rows, {canSort:keys.length > 1});
+        }
+    }
+    if (!projects.length && !temp.length && !prefs.sections.length) {
+        result.push({id:'empty', kind:'empty', title:'通过筛选恢复项目，或点击 ＋ 新建会话'});
     }
     return result;
 }
@@ -799,12 +795,7 @@ function pushProjectRows(result, project, rows, counts) {
     result.push({id:project, kind:'project', folded, title:nameOf(project), pinned:prefs.pinned.includes(project),
         runCount: counts ? counts.running : 0, waitCount: counts ? counts.waiting : 0,
         errCount: counts ? counts.error : 0});
-    if (folded) {
-        if (exitingProject === project) result.push(...exitingRows);
-        return;
-    }
-    if (prefs.sort === 'oldest') rows.reverse();
-    if (prefs.sort === 'title') rows.sort((a,b) => a.title.localeCompare(b.title,'zh'));
+    if (folded && !folds.has(projectKey(project))) return;
     const limit = Math.max(4, expanded.get(project) || 4);
     const full = limit >= rows.length;
     const visible = rows.slice(0, limit);
@@ -885,7 +876,7 @@ function draw() {
     for (const it of list.items) prevByKey.set(rowKey(it), it);
     const reused = rows.map(item => {
         const prev = prevByKey.get(rowKey(item));
-        return prev && prev.entering == null && prev.exiting == null && sameTreeItem(prev, item) ? prev : item;
+        return prev && prev.entering == null && sameTreeItem(prev, item) ? prev : item;
     });
     // 展开/新增行做入场：已有行原地不动；切页签/筛选/搜索或首屏不播。
     // 高度展开只给用户折叠/展开动作（expandMotion），普通新增只做透明度淡入。
@@ -895,10 +886,11 @@ function draw() {
     const expanding = expandMotion;
     expandMotion = false;
     const shown = animateEnter
-        ? reused.map(item => (item.entering != null || item.exiting || prevByKey.has(rowKey(item))
+        ? reused.map(item => (item.entering != null || folds.size || prevByKey.has(rowKey(item))
             ? item : (expanding ? {...item, entering: true, expanding: true} : {...item, entering: true})))
         : reused;
     list.update(shown, height);
+    if (folds.size || movingRows.length) syncFoldRows();
     if (searching) {
         // 异步正文命中或实时状态插入行时，跟随原来选中的会话，避免回车误开别的行。
         const index = shown.findIndex(item => rowKey(item) === activeKey);
@@ -907,7 +899,7 @@ function draw() {
     }
     // 高度过渡期间（展开/折叠 expanding/exiting）getBoundingClientRect 是中间帧，
     // 覆盖层若此刻取坐标会停在偏上处：先回退 Web 静态点，过渡结束再重报。
-    if (!list.isVirtual() && shown.some(item => item.expanding || item.exiting)) beginRunStateAnimate();
+    if (!list.isVirtual() && (folds.size || shown.some(item => item.expanding))) beginRunStateAnimate();
     // 新渲染的节点在 fit() 创建时已带 data-query；只有查询词变化才需要扫全表重写
     if (appliedQuery !== query) {
         appliedQuery = query;
@@ -1154,9 +1146,17 @@ function updateRow(node, item) {
 
 function renderRow(node, item) {
     const prev = node._item;
+    // 折叠只改按钮状态，保留键盘焦点、拖拽命中和箭头的过渡起点。
+    if (prev && item.section && prev.folded !== item.folded && sameTreeItem({...prev, folded:item.folded}, item)) {
+        const button = node.querySelector('.section-toggle');
+        if (button) {
+            button.setAttribute('aria-expanded', String(!item.folded));
+            return;
+        }
+    }
     // entering 状态一致（都在进入态或都不是）时走增量更新：状态 patch 不重建正在
     // 淡入的行（重建会重播动画），只在 entering 翻转时全量重绘换 class。
-    if (prev && node._parts && !item.exiting && !prev.exiting &&
+    if (prev && node._parts &&
         !!item.entering === !!prev.entering &&
         prev.kind === item.kind && rowShape(prev) === rowShape(item) && updateRow(node, item)) {
         return;
@@ -1172,7 +1172,7 @@ function renderRow(node, item) {
     delete node.dataset.pinId;
     node.className = 'list-item ' + (node.classList.contains('virtual') ? 'virtual ' : '') + item.kind +
         (item.entering ? ' entering' : '') + (item.expanding ? ' expanding' : '') +
-        (item.exiting ? ' exiting' : '') + (item.zone === 'search' && rowKey(item) === activeKey ? ' key-active' : '');
+        (item.zone === 'search' && rowKey(item) === activeKey ? ' key-active' : '');
     if (item.kind === 'label') {
         if (item.section) {
             const b = control(item.title, null, () => toggleSectionFold(item.id), 'section-toggle');
@@ -1180,6 +1180,16 @@ function renderRow(node, item) {
             // 折叠箭头用 CSS 边框绘制（不用 SVG）：Servo 下 SVG 旋转/重绘偶发丢帧显示空白
             b.prepend(el('span', 'section-caret'));
             node.append(b);
+            node.onpointerdown = e => beginDrag(e, item);
+            node.oncontextmenu = e => {
+                e.preventDefault();
+                e.stopPropagation();
+                const at = {x:e.clientX, y:e.clientY};
+                if (item.id === 'projects') settingsMenu(at);
+                else if (item.id === 'recent') newMenu(at);
+                else if (item.id === 'pins') pinSortMenu(at);
+                else sectionMenu(at, item.id);
+            };
         } else {
             node.append(el('span','grow',item.title));
         }
@@ -1208,12 +1218,19 @@ function renderRow(node, item) {
                     ? control('新建会话','plus',() => act('new_session'))
                     : control('新建项目','plus',() => projectAction('pick_folder')));
             node.append(actions);
+        } else if (item.section) {
+            const actions = el('div', 'label-actions');
+            actions.append(control('分区选项', 'more', e => sectionMenu(e.currentTarget, item.id)),
+                control('在分区中新建会话', 'compose', () => act('new_in_section', {section:item.id})));
+            node.append(actions);
         }
     } else if (item.kind === 'draft') {
         node.classList.add('current');
-        node.append(control('取消草稿置顶','pin',() => act('cancel_draft_pin',{session_id:item.id})),
+        const pin = item.sectionId === 'pins';
+        node.append(control(pin ? '取消草稿置顶' : '从分区中移除', pin ? 'pin' : 'close',
+            () => act(pin ? 'cancel_draft_pin' : 'clear_section_draft',{session_id:item.id})),
             el('span','grow','新对话'), el('span','draft-note','草稿'));
-        node.title = '发送首条消息后自动置顶，点击图钉可取消';
+        node.title = pin ? '发送首条消息后自动置顶，点击图钉可取消' : '发送首条消息后加入分区';
     } else if (item.kind === 'empty') {
         node.append(el('span','empty-message',item.title));
     } else if (item.kind === 'more') {
@@ -1246,7 +1263,7 @@ function renderRow(node, item) {
         const summary = projectCountBadge(item);
         if (summary) node.append(summary);
         if (item.pinned) {
-            const pin = control('取消置顶','pin',e => { e.stopPropagation(); toggle('pinned',p); });
+            const pin = control('取消置顶','pin',e => { e.stopPropagation(); togglePin({kind:'project',id:p}); });
             pin.classList.add('pin-toggle');
             node.append(pin);
         }
@@ -1256,7 +1273,7 @@ function renderRow(node, item) {
         node.oncontextmenu = e => {e.preventDefault(); e.stopPropagation(); projectMenu({x:e.clientX, y:e.clientY}, p);};
         // 整行可拖拽重排（工具按钮除外），位移超过阈值才进入拖拽，否则仍是点击折叠
         node.dataset.project = p;
-        node.onpointerdown = e => beginProjectDrag(e, p);
+        node.onpointerdown = e => beginDrag(e, node._item);
     } else if (item.kind === 'member' && item.zone !== 'search') {
         const b = control(item.name,null,() => {
             selectResult(item);
@@ -1280,66 +1297,70 @@ function renderRow(node, item) {
     }
 }
 
-// 折叠/展开动画：收起时先把即将消失的行以 exiting 状态留在列表里播高度收起，
-// 160ms 后再真正移除；展开（或新增）的行在 draw 里标 entering 播高度展开。
-function collectExitingRows(startIndex, stop) {
-    // 虚拟行不支持高度过渡，立即移除，避免折叠时停顿一整个动画时长。
-    if (!state.motion || list.isVirtual()) return [];
-    const rows = [];
-    for (let i = startIndex; i < list.items.length; i += 1) {
-        const row = list.items[i];
-        if (stop(row)) break;
-        rows.push({...row, entering: false, exiting: true});
+function paintFoldRows() {
+    for (const {node, section, project} of movingRows) {
+        const progress = (section?.value ?? 1) * (project?.value ?? 1);
+        node.style.setProperty('--fold-height', (rowHeightPx * progress) + 'px');
+        node.style.setProperty('--fold-opacity', String(progress));
     }
-    return rows;
 }
 
-function startExitTimer() {
-    if (exitTimer) window.clearTimeout(exitTimer);
-    exitTimer = window.setTimeout(() => {
-        exitingProject = null;
-        exitingSection = null;
-        exitingRows = [];
-        exitTimer = null;
-        draw();
-    }, 160);
+function syncFoldRows() {
+    for (const {node} of movingRows) {
+        node.removeAttribute('data-folding');
+        node.style.removeProperty('--fold-height');
+        node.style.removeProperty('--fold-opacity');
+    }
+    movingRows = [];
+    if (!folds.size || list.isVirtual()) return;
+    for (const node of host.querySelectorAll('.list-item')) {
+        const item = node._item;
+        if (!item) continue;
+        const section = folds.get('section:' + item.sectionId);
+        const project = folds.get(item.foldProject);
+        if (!section && !project) continue;
+        node.setAttribute('data-folding', '');
+        movingRows.push({node, section, project});
+    }
+    paintFoldRows();
+}
+
+function stepFolds(now) {
+    foldFrame = 0;
+    let finished = false;
+    for (const [key, motion] of folds) {
+        const t = Math.max(0, Math.min(1, (now - motion.start) / motion.duration));
+        motion.value = motion.to + (motion.from - motion.to) * (1 - t) ** 2;
+        if (t === 1 || !state.motion || document.hidden || list.isVirtual()) {
+            folds.delete(key);
+            finished = true;
+        }
+    }
+    if (finished) draw();
+    else paintFoldRows();
+    if (folds.size) foldFrame = requestAnimationFrame(stepFolds);
+}
+
+function toggleFold(field, id, key) {
+    // 虚拟列表按固定行高计算窗口，直接切换可见集合，滚动时不临时装载整组。
+    if (state.motion && !list.isVirtual() && !document.hidden) {
+        const to = Number(prefs[field].includes(id));
+        const from = folds.get(key)?.value ?? 1 - to;
+        folds.set(key, {from, to, value:from, start:performance.now(),
+            duration:Math.max(1, 150 * Math.abs(to - from))});
+        if (!foldFrame) foldFrame = requestAnimationFrame(stepFolds);
+    } else {
+        folds.delete(key);
+    }
+    toggle(field, id);
 }
 
 function toggleProjectFold(project) {
-    if (exitTimer) { window.clearTimeout(exitTimer); exitTimer = null; }
-    const isFolded = prefs.folded.includes(project);
-    if (!isFolded) {
-        const idx = list.items.findIndex(row => row.kind === 'project' && row.id === project);
-        exitingSection = null;
-        exitingRows = idx < 0 ? [] : collectExitingRows(idx + 1,
-            row => row.kind === 'project' || row.kind === 'label');
-        exitingProject = exitingRows.length ? project : null;
-    } else {
-        exitingProject = null;
-        exitingSection = null;
-        exitingRows = [];
-        expandMotion = true;
-    }
-    toggle('folded', project);
-    if (exitingProject) startExitTimer();
+    toggleFold('folded', project, projectKey(project));
 }
 
 function toggleSectionFold(section) {
-    if (exitTimer) { window.clearTimeout(exitTimer); exitTimer = null; }
-    const isFolded = prefs.collapsed.includes(section);
-    if (!isFolded) {
-        const idx = list.items.findIndex(row => row.kind === 'label' && row.id === section);
-        exitingProject = null;
-        exitingRows = idx < 0 ? [] : collectExitingRows(idx + 1, row => row.kind === 'label');
-        exitingSection = exitingRows.length ? section : null;
-    } else {
-        exitingProject = null;
-        exitingSection = null;
-        exitingRows = [];
-        expandMotion = true;
-    }
-    toggle('collapsed', section);
-    if (exitingSection) startExitTimer();
+    toggleFold('collapsed', section, 'section:' + section);
 }
 
 function chatActions(item) {
@@ -1366,7 +1387,7 @@ function chatActions(item) {
         add('归档团队', 'archive', () => act('team', {action:'archive', run_id:item.team}, item.id), 'archive-action');
     } else {
         add(item.pinned ? '取消置顶' : '置顶', 'pin',
-            () => act('pin', {session_id:item.id, pinned:!item.pinned}));
+            () => togglePin(item));
         // 运行中（chat-side.has-state）只保留置顶按钮，归档按钮隐藏
         add('归档', 'archive', () => act('archive', {session_id:item.id}, item.id), 'archive-action');
     }
@@ -1378,8 +1399,9 @@ function renderChat(node,item) {
     const current = () => node._item || item;
     const member = item.kind === 'member';
     const glyph = item.pinned ? 'pin' : item.team || member ? 'team' : item.temp ? 'hourglass' : null;
-    const b = control(item.title, glyph, () => {
+    const b = control(item.title, glyph, e => {
         const cur = current();
+        if (canDragChat(cur) && selectForDrag(e, cur)) return;
         if (cur.zone === 'search') return openResult(cur, b);
         if (cur.team) {
             const key = teamKey(cur);
@@ -1429,10 +1451,8 @@ function renderChat(node,item) {
     setUnread(b, node._parts, item);
     node.onmouseenter = () => startCaptionSlide(node);
     node.onmouseleave = () => stopCaptionSlide(node);
-    if (item.zone === 'pins' && !item.exiting) {
-        node.dataset.pinId = item.id;
-        node.onpointerdown = e => beginProjectDrag(e, item.id, true);
-    }
+    if (item.zone === 'pins') node.dataset.pinId = item.id;
+    if (canDragChat(item)) node.onpointerdown = e => beginDrag(e, current());
     if (member) return;
     node.oncontextmenu = e => {
         e.preventDefault();
@@ -1441,148 +1461,440 @@ function renderChat(node,item) {
     };
 }
 
-// ── 项目拖拽排序（类似 Codex：浮动行跟随指针 + 蓝色插入指示线）──
-let projectDrag = null;
-let suppressClick = false;
-
-function cancelProjectDrag() {
-    document.removeEventListener('pointermove', onProjectDragMove);
-    document.removeEventListener('pointerup', onProjectDragEnd);
-    document.removeEventListener('pointercancel', onProjectDragEnd);
-    const drag = projectDrag;
-    projectDrag = null;
-    if (!drag) return;
-    if (drag.ghost) drag.ghost.remove();
-    if (drag.indicator) drag.indicator.remove();
-    if (drag.node) drag.node.classList.remove('drag-source');
-    releaseDragCapture(drag);
+// 顺序依据完整模型计算。投影中不可见的项目、归档会话和分页外的条目保留原槽位。
+function completeOrder(container, saved) {
+    saved = saved || [];
+    const visible = containerKeys.get(container) || [];
+    const set = new Set(visible);
+    const merged = [];
+    let index = 0;
+    for (const key of saved) {
+        if (!set.has(key)) merged.push(key);
+        else if (index < visible.length) merged.push(visible[index++]);
+    }
+    return merged.concat(visible.slice(index));
 }
 
-function releaseDragCapture(drag) {
-    if (drag.pointerId == null) return;
-    try { drag.node.releasePointerCapture(drag.pointerId); } catch (e) { /* 已释放 */ }
-    drag.pointerId = null;
+function insertKeys(order, keys, before) {
+    const moving = new Set(keys);
+    const index = before == null ? order.length : order.indexOf(before);
+    const keep = k => !moving.has(k);
+    if (index < 0) return order;
+    return [...order.slice(0,index).filter(keep), ...keys, ...order.slice(index).filter(keep)];
 }
 
-function beginProjectDrag(event, project, chat = false) {
-    if (event.button !== 0) return;
-    // 上一次拖拽没收尾（指针在页面外松开，pointerup 未送达）→ 先清理，否则状态卡死
-    if (projectDrag) cancelProjectDrag();
-    if (event.target && event.target.closest && event.target.closest('.tool, .chat-side')) return;
-    projectDrag = {
-        project, chat, node: event.currentTarget, pinned: prefs.pinned.includes(project),
-        startX: event.clientX, startY: event.clientY,
-        pointerId: event.pointerId == null ? null : event.pointerId,
-        active: false, ghost: null, indicator: null, targetIndex: -1,
+function revealSection(id) {
+    const index = list.items.findIndex(r => r.kind === 'label' && r.id === id);
+    if (index < 0) return;
+    if (list.isVirtual()) list.scrollToIndex(index);
+    else host.children[index]?.scrollIntoView({block:'nearest'});
+}
+
+function togglePin(item) {
+    const pinned = placements.get(entryKey(item)) === 'pins';
+    return placeItems(dragItems(item), pinned ? null : 'pins');
+}
+
+let placing = false;
+async function placeItems(items, dest, before, created) {
+    if (placing || !items.length) return;
+    const project = items[0].kind === 'project';
+    const keys = items.map(entryKey);
+    const moving = new Set(keys);
+    const sections = created ? [...prefs.sections, created] : prefs.sections;
+    const custom = sections.find(s => s.id === dest);
+    const into = dest && isProjectKey(dest) ? dest.slice(8) : '';
+    const manual = before !== undefined;
+    const values = {};
+    if (project && dest && !custom && dest !== 'pins' && dest !== 'projects') return;
+    if (created) values.sectionOrder = insertKeys(sectionIds(), [created.id], 'recent');
+    const strip = list => list.filter(k => !moving.has(k));
+    const ordered = saved => {
+        const all = completeOrder(dest, saved);
+        return insertKeys(all, keys, manual ? before : all[0]);
     };
-    document.addEventListener('pointermove', onProjectDragMove);
-    document.addEventListener('pointerup', onProjectDragEnd);
-    document.addEventListener('pointercancel', onProjectDragEnd);
-}
-
-function projectRowNodes({pinned, chat}) {
-    if (chat) return Array.from(host.querySelectorAll('[data-pin-id]'));
-    return Array.from(host.querySelectorAll('.list-item.project'))
-        .filter(node => prefs.pinned.includes(node.dataset.project) === pinned);
-}
-
-function activateProjectDrag(drag) {
-    drag.active = true;
-    // 指针捕获：拖出 webview 边界后仍能收到 pointermove/pointerup，拖拽不会悬空
-    if (drag.pointerId != null) {
-        try { drag.node.setPointerCapture(drag.pointerId); } catch (e) { /* 不支持则退回 document 监听 */ }
+    if (custom || keys.some(k => customSection(placements.get(k)))) {
+        values.sections = sections.map(s => {
+            if (s.id !== dest) return {...s, items:strip(s.items)};
+            return {...s, items:ordered(s.items), sort:manual ? 'manual' : s.sort};
+        });
     }
-    const rect = drag.node.getBoundingClientRect();
-    drag.grabOffset = drag.startY - rect.top;
-    const ghost = drag.node.cloneNode(true);
-    ghost.classList.add('drag-ghost');
-    ghost.style.width = rect.width + 'px';
-    ghost.style.height = rect.height + 'px';
-    ghost.style.left = rect.left + 'px';
-    ghost.style.top = rect.top + 'px';
-    document.body.appendChild(ghost);
-    drag.ghost = ghost;
-    drag.node.classList.add('drag-source');
-    const indicator = el('div', 'drag-indicator');
-    indicator.append(el('span', 'drag-dot'));
-    document.body.appendChild(indicator);
-    drag.indicator = indicator;
-}
-
-function updateProjectIndicator(drag, clientY) {
-    const rows = projectRowNodes(drag);
-    if (!rows.length) return;
-    let index = rows.length;
-    for (let i = 0; i < rows.length; i += 1) {
-        const rect = rows[i].getBoundingClientRect();
-        if (clientY < rect.top + rect.height / 2) { index = i; break; }
+    if (project) {
+        const name = items[0].id;
+        values.pinned = prefs.pinned.filter(p => p !== name);
+        if (dest === 'pins') values.pinned.unshift(name);
+        if (dest === 'projects') values.order = ordered(prefs.order.map(projectKey)).map(k => k.slice(8));
     }
-    drag.targetIndex = index;
-    const ref = index < rows.length ? rows[index] : rows[rows.length - 1];
-    const rect = ref.getBoundingClientRect();
-    const y = index < rows.length ? rect.top : rect.bottom;
-    const hostRect = host.getBoundingClientRect();
-    drag.indicator.style.top = (y - 1) + 'px';
-    drag.indicator.style.left = (hostRect.left + 6) + 'px';
-    drag.indicator.style.width = Math.max(0, hostRect.width - 12) + 'px';
-    drag.indicator.style.display = 'block';
-}
-
-function onProjectDragMove(event) {
-    const drag = projectDrag;
-    if (!drag) return;
-    if (!drag.active) {
-        if (Math.abs(event.clientY - drag.startY) < 5 && Math.abs(event.clientX - drag.startX) < 5) return;
-        activateProjectDrag(drag);
+    if (dest === 'pins') {
+        values.pinOrder = ordered(prefs.pinOrder);
+        if (manual) values.pinSort = 'manual';
+    } else if (prefs.pinOrder.some(k => moving.has(k))) values.pinOrder = strip(prefs.pinOrder);
+    if (into || dest === 'recent' || dest === 'merged') {
+        const orders = {...prefs.orders};
+        if (into) {
+            for (const item of items) {
+                const from = projectKey(item.project);
+                if (from !== dest && orders[from]) orders[from] = strip(orders[from]);
+            }
+            values.folded = prefs.folded.filter(p => p !== into);
+            values.hidden = prefs.hidden.filter(p => p !== into);
+        }
+        if (manual || orders[dest]) orders[dest] = ordered(orders[dest]);
+        values.orders = orders;
     }
-    event.preventDefault();
-    if (drag.ghost) drag.ghost.style.top = (event.clientY - drag.grabOffset) + 'px';
-    updateProjectIndicator(drag, event.clientY);
+    if (into && manual) {
+        const needed = values.orders[dest].indexOf(keys[keys.length-1]) + 1;
+        if (needed > Math.max(4,expanded.get(into) || 4)) expanded.set(into, needed);
+    }
+    if (dest === 'recent' && manual) {
+        recentLimit = Math.max(recentLimit, values.orders.recent.indexOf(keys[keys.length-1]) + 1);
+    }
+    const section = into ? placements.get(dest) || 'projects' : dest === 'merged' ? 'projects' : dest;
+    if (section) values.collapsed = prefs.collapsed.filter(v => v !== section);
+    if (project) {
+        change(values);
+    } else {
+        placing = true;
+        try {
+            const result = await drifox.rpc('place', {session_ids:keys, pinned:dest === 'pins', project:into, values});
+            apply(await drifox.rpc('data'));
+            if (!result.ok) throw new Error('移动会话失败，请检查当前列表');
+        } catch (e) { report(e); return; }
+        finally { placing = false; }
+    }
+    clearSelection();
+    if (created) revealSection(created.id);
 }
 
-function onProjectDragEnd(event) {
-    document.removeEventListener('pointermove', onProjectDragMove);
-    document.removeEventListener('pointerup', onProjectDragEnd);
-    document.removeEventListener('pointercancel', onProjectDragEnd);
-    const drag = projectDrag;
-    projectDrag = null;
-    if (!drag || !drag.active) return;
-    releaseDragCapture(drag);
-    // 拖拽结束后紧跟的 click 不能触发折叠/展开
+function createSectionItem(items = [], before = 'recent') {
+    return {label:'新建分区…',icon:'plus',action:() => editSection(null, items, before)};
+}
+
+async function editSection(section, items, before) {
+    try {
+        const {id, name} = await drifox.rpc('section_name', {name:section?.name || ''});
+        if (!name) return;
+        if (section) return change({sections:prefs.sections.map(s => s.id === section.id ? {...s,name} : s)});
+        const created = {id, name, items:[], sort:'manual'};
+        if (items.length) return placeItems(items, id, undefined, created);
+        change({sections:[...prefs.sections, created], sectionOrder:insertKeys(sectionIds(), [id], before)});
+        revealSection(id);
+    } catch (e) { report(e); }
+}
+
+function placementItems(item) {
+    const source = placements.get(entryKey(item));
+    const items = dragItems(item);
+    const targets = sectionIds().map(customSection).filter(s => s && s.id !== source);
+    const children = targets.map(s => ({label:s.name, action:() => placeItems(items,s.id)}));
+    if (children.length) children.push('-');
+    children.push(createSectionItem(items));
+    const result = [{label:'移至分区',icon:'layout',children}];
+    if (customSection(source)) result.push({label:'从分区中移除',action:() => placeItems(items,null)});
+    return result;
+}
+
+function orderChoices(id) {
+    const section = customSection(id);
+    const manual = section ? section.sort === 'manual' : !!prefs.orders[id];
+    function set(enabled) {
+        if (section) {
+            change({sections:prefs.sections.map(s => s.id !== id ? s :
+                {...s, sort:enabled ? 'manual' : 'recent', items:completeOrder(id,s.items)})});
+        } else {
+            const orders = {...prefs.orders};
+            if (enabled) orders[id] = completeOrder(id, orders[id]);
+            else orders[id] = null;
+            change({orders});
+        }
+    }
+    return [{label:'手动排序', checked:manual, action:() => set(true)},
+        {label:'最近更新', checked:!manual, action:() => set(false)}];
+}
+
+function sectionMenu(anchor, id) {
+    const section = customSection(id);
+    if (!section) return;
+    menu(anchor, [
+        {label:'编辑分区…',icon:'edit',action:() => editSection(section)},
+        {label:'排序方式',icon:'sort',children:orderChoices(id)},
+        ...markReadItems(null, id),
+        {label:'归档聊天…',icon:'archive',action:() => act('archive_section',{section:id})},
+        '-',
+        createSectionItem([], id),
+        {label:'移除分区',action:() => {
+            if (state.sectionDraft?.section === id) act('clear_section_draft',{session_id:state.sectionDraft.id});
+            change({sections:prefs.sections.filter(s => s.id !== id),
+                sectionOrder:sectionIds().filter(v => v !== id), collapsed:prefs.collapsed.filter(v => v !== id)});
+        }},
+    ]);
+}
+
+const marked = new Set();
+let selectionAnchor = '';
+function canDragChat(row) {
+    return row.kind === 'history' && !row.team && !row.temp && !row.exiting && row.zone !== 'search';
+}
+function paintSelection() {
+    for (const node of host.querySelectorAll('.history')) {
+        node.classList.toggle('marked', !!node._item && marked.has(rowKey(node._item)));
+    }
+}
+function clearSelection() {
+    if (marked.size) { marked.clear(); paintSelection(); }
+    selectionAnchor = '';
+}
+function selectForDrag(e, row) {
+    const key = rowKey(row);
+    if (e.shiftKey && selectionAnchor) {
+        const start = list.items.findIndex(r => rowKey(r) === selectionAnchor);
+        const end = list.items.findIndex(r => rowKey(r) === key);
+        if (start >= 0) {
+            marked.clear();
+            for (const r of list.items.slice(Math.min(start,end), Math.max(start,end)+1)) {
+                if (canDragChat(r)) marked.add(rowKey(r));
+            }
+            paintSelection();
+            return true;
+        }
+    }
+    if (!e.metaKey && !e.ctrlKey && !e.shiftKey) {
+        clearSelection();
+        selectionAnchor = key;
+        return false;
+    }
+    selectionAnchor = key;
+    if (!marked.delete(key)) marked.add(key);
+    paintSelection();
+    return true;
+}
+
+function dragItems(item) {
+    if (!marked.has(rowKey(item))) return [item];
+    const byId = new Map();
+    for (const r of list.items) {
+        if (canDragChat(r) && marked.has(rowKey(r))) byId.set(r.id, r);
+    }
+    return Array.from(byId.values());
+}
+
+// 抓取稳定的列表宿主。虚拟滚动过程中原行可能已经被回收。
+let drag = null;
+let suppressClick = false;
+function beginDrag(e, item) {
+    if (e.button !== 0 || item.exiting || searchTop !== null || placing ||
+        e.target.closest('.tool, .chat-side, .reset-filter, .label-actions')) return;
+    cancelDrag();
+    suppressClick = false;
+    drag = {item, node:e.currentTarget, pointer:e.pointerId, startX:e.clientX, startY:e.clientY,
+        x:e.clientX, y:e.clientY, items:dragItems(item)};
+    document.addEventListener('pointermove', dragMove);
+    document.addEventListener('pointerup', dragEnd);
+    document.addEventListener('pointercancel', cancelDrag);
+}
+
+function cancelDrag() {
+    const d = drag;
+    if (!d) return;
+    drag = null;
+    document.removeEventListener('pointermove', dragMove);
+    document.removeEventListener('pointerup', dragEnd);
+    document.removeEventListener('pointercancel', cancelDrag);
+    if (!d.ghost) return;
     suppressClick = true;
-    window.setTimeout(() => { suppressClick = false; }, 50);
-    if (drag.ghost) drag.ghost.remove();
-    if (drag.indicator) drag.indicator.remove();
-    drag.node.classList.remove('drag-source');
-    if (event.type === 'pointercancel' || drag.targetIndex < 0) return;
-    const ids = projectRowNodes(drag).map(node => drag.chat ? node.dataset.pinId : node.dataset.project).filter(Boolean);
-    const original = ids.slice();
-    const from = ids.indexOf(drag.project);
-    if (from < 0) return;
-    ids.splice(from, 1);
-    let to = drag.targetIndex;
-    if (from < to) to -= 1;
-    to = Math.max(0, Math.min(ids.length, to));
-    if (from === to) return;
-    ids.splice(to, 0, drag.project);
-    if (drag.chat) {
-        // 虚拟滚动或项目筛选下只替换可见槽位，保留其余置顶项的相对位置。
-        const visible = new Set(original);
-        let cursor = 0;
-        const pinOrder = allPinnedIds().map(id => visible.has(id) ? ids[cursor++] : id);
-        change({pinSort:'manual', pinOrder});
+    window.setTimeout(() => { suppressClick = false; }, 100);
+    if (d.frame) cancelAnimationFrame(d.frame);
+    d.ghost.remove();
+    d.indicator.remove();
+    d.target?.classList.remove('drop-inside');
+    d.node.classList.remove('drag-source');
+    host.classList.remove('dragging');
+    try { host.releasePointerCapture(d.pointer); } catch { /* 已释放 */ }
+}
+
+function dragMove(e) {
+    const d = drag;
+    if (!d || e.pointerId !== d.pointer) return;
+    d.x = e.clientX;
+    d.y = e.clientY;
+    if (!d.ghost) {
+        if (Math.hypot(d.x-d.startX, d.y-d.startY) < 6) return;
+        try { host.setPointerCapture(d.pointer); } catch { /* 旧版宿主使用 document 事件 */ }
+        if (slidingRow) stopCaptionSlide(slidingRow);
+        host.classList.add('dragging');
+        d.node.classList.add('drag-source');
+        d.ghost = el('div', 'drag-ghost');
+        d.ghost.append(el('span','caption', d.item.title));
+        if (d.items.length > 1) d.ghost.append(el('span','drag-count',String(d.items.length)));
+        d.indicator = el('div', 'drag-indicator');
+        d.indicator.append(el('span', 'drag-dot'));
+        document.body.append(d.ghost, d.indicator);
+    }
+    e.preventDefault();
+    updateDrag(d);
+}
+
+// 子行共享父项目的分区槽位。分区或项目重排时插入线跨过下属的所有行。
+function dropAt(d, row, offset, icon, top, height) {
+    const source = d.item;
+    const project = source.kind === 'project';
+    const label = source.kind === 'label';
+    const section = row.kind === 'label' ? row.id : row.sectionId;
+    if (!section || row.exiting) return null;
+    const after = offset >= height / 2;
+    const y = top + (after ? height : 0);
+    function block(test) {
+        const index = list.items.indexOf(row);
+        let start = index, end = index+1;
+        while (start > 0 && test(list.items[start-1])) start--;
+        while (end < list.items.length && test(list.items[end])) end++;
+        // 标题下半区可直接移至整个块之后，也能在下一块的上半区插入。
+        const header = label ? row.kind === 'label' : row.kind === 'project';
+        const below = header ? after : index-start+offset/height >= (end-start)/2;
+        return {after:below, y:top + ((below ? end : start)-index)*height};
+    }
+    function around(dest, key, edge) {
+        const keys = containerKeys.get(dest) || [];
+        const at = keys.indexOf(key);
+        if (at < 0) return null;
+        return {dest, before:edge.after ? keys[at+1] ?? null : key, y:edge.y};
+    }
+    if (label) {
+        const edge = block(r => (r.sectionId || r.id) === section);
+        const ids = sectionIds();
+        return {dest:'sections', before:edge.after ? ids[ids.indexOf(section)+1] ?? null : section, y:edge.y};
+    }
+    if (project && (section === 'recent' || (section === 'projects' && prefs.layout === 'merged'))) return null;
+    if (row.kind === 'label' || row.kind === 'empty' || row.kind === 'draft') {
+        if (!project && section === 'projects') {
+            if (prefs.layout === 'merged') return {dest:'merged'};
+            return d.items.some(r => placements.has(r.id)) ? {dest:null} : null;
+        }
+        return {dest:section};
+    }
+    if (row.kind === 'member' || row.temp) return null;
+    const parent = row.kind === 'project' ? row.id : row.kind === 'more' && !row.zone ? row.id :
+        row.kind === 'history' && !row.flat ? row.project : '';
+    if (parent) {
+        const key = projectKey(parent);
+        if (!project && row.kind === 'project' && (icon || (offset >= 10 && offset < height-10))) {
+            return {dest:key};
+        }
+        if (project || (row.kind === 'project' && section !== 'projects')) {
+            const edge = block(r => r.sectionId === section && (
+                (r.kind === 'project' || r.kind === 'more') ? r.id === parent : !r.flat && r.project === parent));
+            return around(section, key, edge);
+        }
+        if (row.kind === 'project') {
+            if (!after) return null;
+            return {dest:key, before:containerKeys.get(key)?.[0] ?? null, y};
+        }
+        if (row.kind === 'more') return {dest:key, before:containerKeys.get(key)?.[row.count] ?? null, y:top};
+        return around(key, row.id, {after, y});
+    }
+    if (row.kind === 'more') return {dest:'recent', before:containerKeys.get('recent')?.[row.count] ?? null, y:top};
+    return around(section === 'projects' ? 'merged' : section, row.id, {after, y});
+}
+
+function updateDrag(d) {
+    const box = host.getBoundingClientRect();
+    const inside = d.x >= box.left && d.x < box.right && d.y >= box.top && d.y < box.bottom;
+    const height = rowHeight();
+    d.ghost.style.left = Math.max(box.left+4, Math.min(d.x+10, box.right-160)) + 'px';
+    d.ghost.style.top = (d.y+height+14 < box.bottom ? d.y+12 : d.y-height-12) + 'px';
+    d.target?.classList.remove('drop-inside');
+    d.target = null;
+    d.indicator.style.display = 'none';
+    d.drop = null;
+    if (!inside) return;
+    const margin = Math.max(16, box.height*.03);
+    const speed = d.y < box.top+margin ? -4 : d.y >= box.bottom-margin ? 4 : 0;
+    if (speed && !d.frame) {
+        d.frame = requestAnimationFrame(() => {
+            d.frame = null;
+            if (drag !== d) return;
+            const prev = host.scrollTop;
+            host.scrollTop += speed;
+            if (prev !== host.scrollTop) updateDrag(d);
+        });
+    }
+    const hit = document.elementFromPoint(d.x,d.y);
+    const node = hit?.closest('.list-item');
+    const row = node?._item;
+    let drop;
+    if (d.item.kind !== 'label' && !host.scrollTop && d.y < box.top+12 &&
+        !list.items.some(r => r.kind === 'label' && r.id === 'pins')) {
+        drop = {dest:'pins',y:box.top+2};
+        d.ghost.firstChild.textContent = '置顶 · ' + d.item.title;
+    } else {
+        d.ghost.firstChild.textContent = d.item.title;
+        if (!row) {
+            const last = list.items[list.items.length-1];
+            if (!last || !host.lastElementChild || d.y < box.top+list.items.length*height-host.scrollTop) return;
+            const section = last.sectionId || last.id;
+            const dest = d.item.kind === 'label' ? 'sections' : section;
+            if (dest === 'projects' && d.item.kind !== 'project') return;
+            if (dest === 'recent' && d.item.kind === 'project') return;
+            drop = {dest,before:null,y:box.top+list.items.length*height-host.scrollTop};
+        } else {
+            const rect = node.getBoundingClientRect();
+            drop = dropAt(d, row, d.y-rect.top, !!hit.closest('.folder-glyph'), rect.top, rect.height);
+        }
+    }
+    if (!drop) return;
+    if (drop.y != null) {
+        const gap = drop.y >= d.y ? d.y-42 : d.y+12;
+        if (gap > box.top && gap+30 < box.bottom) d.ghost.style.top = gap+'px';
+    }
+    d.drop = drop;
+    if (drop.y == null) {
+        d.target = node;
+        node.classList.add('drop-inside');
         return;
     }
-    // 只重排同分区；另一分区的相对顺序保持不变
-    const rest = (prefs.order || []).filter(p => !ids.includes(p));
-    const order = drag.pinned ? [...ids, ...rest] : [...rest, ...ids];
-    if (order.join('\n') === (prefs.order || []).join('\n')) return;
-    change({order});
+    const left = isProjectKey(drop.dest) ? 26 : 8;
+    Object.assign(d.indicator.style, {display:'block',left:(box.left+left)+'px',width:(box.width-left-14)+'px',
+        top:(Math.max(box.top+1,Math.min(box.bottom-1,drop.y))-1)+'px'});
 }
 
-// 窗口失焦（拖拽中切走）→ 取消拖拽，避免残留状态让后续拖拽全部失效
-window.addEventListener('blur', () => { if (projectDrag) cancelProjectDrag(); });
+function dragEnd(e) {
+    const d = drag;
+    if (!d || d.pointer !== e.pointerId) return;
+    if (d.ghost) {
+        d.x = e.clientX;
+        d.y = e.clientY;
+        updateDrag(d);
+    }
+    cancelDrag();
+    if (!d.drop) return;
+    const {dest,before} = d.drop;
+    if (dest === 'sections') {
+        const ids = sectionIds();
+        const sectionOrder = insertKeys(ids, [d.item.id], before);
+        if (sectionOrder.some((v,i) => v !== ids[i])) change({sectionOrder});
+        return;
+    }
+    const currentRows = new Set(list.items.map(rowKey));
+    if (d.items.some(item => !currentRows.has(rowKey(item)))) return;
+    const keys = d.items.map(entryKey);
+    const current = containerKeys.get(dest) || [];
+    if (dest && keys.every(k => current.includes(k)) && (before === undefined ||
+        insertKeys(current,keys,before).every((v,i) => v === current[i]))) return;
+    clearSelection();
+    placeItems(d.items, dest, before);
+}
 
+host.addEventListener('lostpointercapture', e => { if (e.target === host) cancelDrag(); });
+window.addEventListener('blur', cancelDrag);
+document.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && (drag || marked.size)) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        cancelDrag();
+        clearSelection();
+    }
+}, true);
+document.addEventListener('pointerdown', () => { suppressClick = false; }, true);
 document.addEventListener('click', e => {
     if (!suppressClick) return;
     suppressClick = false;
@@ -1621,10 +1933,11 @@ function settingsMenu(anchor) {
     const allClosed = state.projects.every(p => prefs.folded.includes(p));
     const sorting = [['recent','最近对话'],['oldest','最早对话'],['title','按标题']];
     menu(anchor,[
+        createSectionItem([], 'projects'),
         {label:'筛选项目',icon:'folder',children:projectChoices()},
         {label:'排列方式',icon:'layout',children:layoutChoices()},
         {label:'聊天排序方式',icon:'sort',children:sorting.map(([key,label]) =>
-            ({label,checked:key===prefs.sort,action:() => change({sort:key})}))},
+            ({label,checked:key===prefs.sort,action:() => change({sort:key, orders:prefs.orders.recent ? {recent:prefs.orders.recent} : {}})}))},
         ...(prefs.layout === 'merged' ? [] : [{label:allClosed?'展开所有项目':'折叠所有项目',icon:'collapse',
             action:() => change({folded:allClosed?[]:state.projects.slice()})}]),
         ...(prefs.hidden.length ? [{label:'恢复隐藏的项目',icon:'refresh',
@@ -1640,23 +1953,21 @@ function layoutChoices() {
         ({label,checked:(prefs.layout || 'group')===key,action:() => change({layout:key})}));
 }
 
-function allPinnedIds() {
-    return sortPins(state.rows.filter(row => row.pinned)).map(row => row.id);
-}
-
 function pinSortMenu(anchor) {
     menu(anchor, [
+        createSectionItem([], 'pins'),
         {label:'手动排序', checked:prefs.pinSort === 'manual',
-            action:() => change({pinSort:'manual',pinOrder:allPinnedIds()})},
+            action:() => change({pinSort:'manual',pinOrder:completeOrder('pins', prefs.pinOrder)})},
         {label:'最近更新', checked:prefs.pinSort === 'recent',action:() => change({pinSort:'recent'})},
     ]);
 }
 
-function markReadItems(project) {
+function markReadItems(project, section) {
     const ids = [];
     const scope = project ?? state.filter;
     for (const row of state.rows) {
         if (!row.unread || archiving.has(row.id)) continue;
+        if (section && (placements.get(row.id) || placements.get(projectKey(row.project))) !== section) continue;
         if (scope === state.filterAll ? prefs.hidden.includes(row.project) : row.project !== scope) continue;
         for (const entry of [row, ...row.members]) {
             if (entry.unread && entry.session_id) ids.push(entry.session_id);
@@ -1668,6 +1979,8 @@ function markReadItems(project) {
 function newMenu(anchor) {
     menu(anchor,[
         ...markReadItems(),
+        createSectionItem(),
+        {label:'聊天排序方式', icon:'sort', children:orderChoices('recent')},
         {label:'新建置顶会话',icon:'pin',action:() => act('new_pinned')},
         {label:'新建临时会话',icon:'hourglass',action:() => act('new_temp_session')},
     ]);
@@ -1689,8 +2002,10 @@ function projectChoices() {
 function projectMenu(anchor,p) {
     const pinned = prefs.pinned.includes(p);
     menu(anchor,[
-        {label:pinned?'取消置顶':'置顶',icon:'pin',action:() => toggle('pinned',p)},
+        {label:pinned?'取消置顶':'置顶',icon:'pin',action:() => togglePin({kind:'project',id:p})},
+        ...placementItems({kind:'project',id:p}),
         ...markReadItems(p),
+        {label:'聊天排序方式',icon:'sort',children:orderChoices(projectKey(p))},
         {label:state.filter === p ? '显示全部项目' : '仅看此项目', icon:'filter',
             action:() => filterProject(state.filter === p ? state.filterAll : p)},
         {label:'编辑项目…',icon:'edit',action:() => projectAction('edit',p)},'-',
@@ -1721,14 +2036,15 @@ function chatMenu(anchor,item) {
             {label:'归档整个团队',icon:'archive',action:() => act('team',{action:'archive',run_id:item.team}, item.id)},
         ]);
     } else {
-        const targets = state.projects.filter(p => p!==item.project);
+        const targets = state.projects.filter(p => p !== item.project || placements.has(item.id));
         menu(anchor,[
-            {label:item.pinned?'取消置顶':'置顶',icon:'pin',action:() => act('pin',{session_id:sid,pinned:!item.pinned})},
+            {label:item.pinned?'取消置顶':'置顶',icon:'pin',action:() => togglePin(item)},
             {label:'重命名会话…', icon:'edit', action:() => act('rename',{session_id:sid})},
             {label:item.unread?'标记为已读':'标记为未读',
                 action:() => act('mark_read',{session_ids:[sid],read:!!item.unread})},
+            ...placementItems(item),
             ...(targets.length ? [{label:'移动到项目',icon:'folder',children:targets.map(p =>
-                ({label:nameOf(p),action:() => moveChat(item,p)}))}] : []),'-',
+                ({label:nameOf(p),action:() => placeItems(dragItems(item), projectKey(p))}))}] : []),'-',
             {label:'归档',icon:'archive',action:() => act('archive',{session_id:sid}, item.id)},
         ]);
     }
@@ -1832,7 +2148,7 @@ drifox.on('project-panel',open => {
 drifox.on('reveal-project',p => {
     if (searchTop !== null) closeSearch();
     const collapsed = prefs.collapsed || [];
-    const openSections = collapsed.filter(v => v !== 'pins' && v !== 'projects');
+    const openSections = collapsed.filter(v => v !== (placements.get(projectKey(p)) || 'projects'));
     if (prefs.folded.includes(p) || prefs.hidden.includes(p) || openSections.length !== collapsed.length) {
         change({folded:prefs.folded.filter(v=>v!==p),hidden:prefs.hidden.filter(v=>v!==p),collapsed:openSections});
     }

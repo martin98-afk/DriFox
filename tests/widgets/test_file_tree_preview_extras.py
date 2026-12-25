@@ -13,8 +13,9 @@ import sys
 from pathlib import Path
 
 import pytest
-from PyQt5.QtCore import pyqtSignal
+from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtGui import QColor, QImage
+from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication, QWidget
 
 _QAPP = QApplication.instance() or QApplication(sys.argv)
@@ -595,6 +596,54 @@ class TestMediaAndRichKinds:
             QApplication.processEvents()
             assert page._media_view.is_stopped() is True
         finally:
+            page.deleteLater()
+            QApplication.processEvents()
+
+    @pytest.mark.skipif(sys.platform != "darwin", reason="macOS 原生视频输出回归")
+    def test_media_playback_keeps_macos_video_in_qt_scene(self, tmp_path, monkeypatch):
+        from PyQt5.QtMultimediaWidgets import QGraphicsVideoItem
+
+        active_outputs = []
+        plays = []
+        real_player = preview_mod.QMediaPlayer
+
+        class Player(real_player):
+            def setVideoOutput(self, output):  # noqa: N802
+                active_outputs.append(output)
+                super().setVideoOutput(output)
+
+            def setMedia(self, _media):  # noqa: N802
+                pass
+
+            def play(self):
+                plays.append(active_outputs[-1] if active_outputs else None)
+
+        monkeypatch.setattr(preview_mod, "QMediaPlayer", Player)
+        page = self._page()
+        page.resize(480, 360)
+        page.show()
+        try:
+            player_view = page._media_view
+            a = tmp_path / "sample.wav"
+            v = tmp_path / "sample.mp4"
+            for path in (a, v):
+                path.touch()
+            for path in (a, v, a):
+                assert page.load(str(path))
+                QApplication.processEvents()
+                assert player_view._play_btn.isVisible()
+                QTest.mouseClick(player_view._play_btn, Qt.LeftButton)
+            assert len(plays) == 3
+            assert plays[0] is None
+            assert isinstance(plays[1], QGraphicsVideoItem)
+            assert plays[2] is None
+            assert active_outputs == [plays[1], None]
+            assert page.load(str(v))
+            QApplication.processEvents()
+            QTest.mouseClick(player_view._video.viewport(), Qt.LeftButton)
+            assert plays[-1] is plays[1] and len(plays) == 4
+        finally:
+            page.hide()
             page.deleteLater()
             QApplication.processEvents()
 

@@ -7555,8 +7555,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             ):
                 # 普通新建复用空白页时取消旧的置顶意图，置顶入口会在新建成功后重新设置。
                 draft = view.session_manager.get_current_session()
-                if getattr(draft, "pin_on_first_save", False):
+                if getattr(draft, "pin_on_first_save", False) or getattr(draft, "sidebar_section_draft", ""):
                     draft.pin_on_first_save = False
+                    draft.sidebar_section_draft = ""
                     view._notify_history_data_changed()
                 if hasattr(view, "_close_history_panel"):
                     try:

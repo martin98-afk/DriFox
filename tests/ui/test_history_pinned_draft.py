@@ -46,3 +46,44 @@ def test_pinned_draft_first_save_and_reuse(flow):
     assert manage["new_temp"]()
     assert read["pinned_draft"]() == ""
     host.set_temp_scope(False)
+
+
+@pytest.mark.ui
+def test_custom_section_draft_first_save_and_reuse(flow, qtbot, monkeypatch):
+    from importlib import import_module
+
+    from app.plugins.capabilities.providers.history_core import _session_history, _session_manage
+
+    host, tm = flow["mw"], flow["tm"]
+    web = import_module("plugins.history-manager.ui.history_web_page")
+    manage = _session_manage(host)
+    read = _session_history(host)
+    caps = {"session.manage": manage, "session.history": read}
+    monkeypatch.setattr(web, "_api", caps.get)
+    monkeypatch.setattr(web.HistoryPage, "_load_preferences", staticmethod(dict))
+    monkeypatch.setattr(web.HistoryPage, "_save_preferences", lambda self: True)
+    page = web.HistoryPage(context={"embedded": True})
+    qtbot.addWidget(page)
+    section = "custom:release"
+    page._preferences["sections"] = [{"id": section, "name": "发布", "items": []}]
+    assert page.rpc_new_in_section(section)["ok"]
+    draft = host.session_manager.get_current_session()
+    sid = draft.session_id
+    flow["history_sids"].add(sid)
+    assert page._data()["sectionDraft"] == {"id": sid, "section": section}
+    assert host.history_manager.get_pin_state(sid) is None
+    assert tm.enter_new_chat() is host
+    assert not page._data()["sectionDraft"]
+    assert page.rpc_new_in_section(section)["ok"]
+    assert manage["new_pinned"]()
+    assert not page._data()["sectionDraft"]
+    assert page.rpc_new_in_section(section)["ok"]
+    assert not read["pinned_draft"]()
+    assert page._data()["sectionDraft"]["id"] == sid
+    draft.messages.append({"role": "user", "content": "分区内首条消息"})
+    host._on_user_added(draft)
+    host._save_current_session_to_history()
+    assert not page._data()["sectionDraft"]
+    assert not read["section_draft"]()
+    assert page._data()["preferences"]["sections"][0]["items"] == [sid]
+    assert not host.session_store.get_session(sid)["pinned"]

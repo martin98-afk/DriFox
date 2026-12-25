@@ -84,8 +84,30 @@ document.addEventListener('mousedown', function() { document.body.classList.remo
 const foldFrames = new Map();
 let foldFrame = 0;
 let groupReportFrame = 0;
+// 画布尺寸和实际合成的 DOM 可能相差一拍。仅开合期间用角点携带正文高度，
+// 让 Qt 能区分「新画布上的旧排版」和已完成的帧，分段长卡仍由绘制带处理。
+let foldStamp = null;
+let stampTimeout = 0;
+function clearFoldStamp() {
+    clearTimeout(stampTimeout);
+    foldStamp?.remove();
+    foldStamp = null;
+}
+function stampFoldHeight(height) {
+    if (window._dfxBandMarker || height > 4095) return clearFoldStamp();
+    if (!foldStamp) {
+        foldStamp = document.createElement('div');
+        foldStamp.setAttribute('aria-hidden', 'true');
+        foldStamp.style.cssText = 'position:fixed;left:0;top:0;width:1px;height:1px;pointer-events:none;z-index:2147483647';
+        document.documentElement.appendChild(foldStamp);
+    }
+    foldStamp.style.backgroundColor = 'rgb(213,' + (192 + (height >> 6)) + ',' + (192 + (height & 63)) + ')';
+    clearTimeout(stampTimeout);
+    stampTimeout = setTimeout(clearFoldStamp, 180);
+}
 // 复用时旧动画的完成回调不能再修改新卡片或上报开合高度。
 window._dfxCancelGroupMotion = function() {
+    clearFoldStamp();
     if (foldFrame) cancelAnimationFrame(foldFrame);
     if (groupReportFrame) cancelAnimationFrame(groupReportFrame);
     foldFrames.clear();

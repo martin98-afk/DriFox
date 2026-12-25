@@ -50,6 +50,7 @@ from PyQt5.QtGui import (
     QPainterPath,
     QPen,
     QPixmap,
+    QRegion,
     QTextCharFormat,
     QTextCursor,
     QTextDocument,
@@ -101,6 +102,7 @@ from app.widgets.render import (
     active_block_index,
     diff_message,
     live_key,
+    render_block,
     render_message,
 )
 from app.widgets.render.group_dom import GROUP_CSS, GROUP_JS
@@ -842,6 +844,7 @@ class CodeWebViewer(ServoView):
     # 定时器事件不会投递到主线程）；Qt 信号跨线程 emit 是线程安全的，
     # 自动 QueuedConnection 到主线程执行 _apply_render_result。
     renderDone = pyqtSignal(int, object)  # (seq, html)
+    historyTextDone = pyqtSignal(object)
     toolBodyDone = pyqtSignal(str, object, object)  # 调用 ID、请求标记、正文
 
     # 限制离屏 RGBA 画面的尺寸。消息正文的逻辑高度独立于这项预算。
@@ -884,6 +887,7 @@ class CodeWebViewer(ServoView):
         self._renderer_pid: int = 0
         # [B3] 连接线程池渲染完成信号（worker 线程 emit → 本槽在主线程执行）
         self.renderDone.connect(self._on_render_done_signal)
+        self.historyTextDone.connect(self._on_history_text_done, Qt.ConnectionType.QueuedConnection)
         self.toolBodyDone.connect(self._on_tool_body_done)
         self._tool_body_pending = {}
         self._markdown_text = ""
@@ -1182,6 +1186,7 @@ class CodeWebViewer(ServoView):
         # receiver 已失效即在槽代理里 AV（2026-11-30 00:50:03 实机，同栈 22:47
         # 复现）。直投语义与 DirectConnection 等价，帧时序不变。
         self._page.set_geometry_target(self)
+        self._page.groupToggleRequested.connect(self._begin_fold_probe)
         self._page.groupToggleRequested.connect(self.groupToggleRequested)
         self._page.contentReady.connect(self._on_js_ready)
         self._page.skeletonScriptFailed.connect(self._retry_skeleton_inline)
@@ -1640,20 +1645,40 @@ class CodeWebViewer(ServoView):
             # 合成线程偶尔会把新 DOM 画进上一拍的短画布，末行已被裁掉。
             # 已收到开合高度时保留完整旧帧，等新尺寸到达再替换。
             target = self.__dict__.get("_confirmed_toggle_height")
+            probe = self.__dict__.get("_fold_probe_timer")
+            tag = pixels[:4] if probe is not None and probe.isActive() else b""
+            stamped = len(tag) == 4 and tag[0] == 213 and tag[1] >= 192 and tag[2] >= 192 and tag[3] == 255
+            layout_height = (tag[1] - 192) * 64 + tag[2] - 192 if stamped else None
             if (
                 target is not None
                 and self._full_card_height
                 and not self._paint_y
                 and not self._resize_locked
-                and height != round(target * self.devicePixelRatioF())
+                and (
+                    height != round(target * self.devicePixelRatioF())
+                    or (stamped and layout_height != target)
+                )
                 and self._surface_height() == self.height()
                 and (self._surface_widget is not None or not self._image.isNull())
             ):
+                # 下一张共享帧的脏区相对此处丢掉的画面计算，必须强制整帧复制。
+                self._image_generation = -1
                 self._send("presented")
                 return
-            return super()._present_frame(
+            super()._present_frame(
                 pixels, width, height, first, end, generation, first_col=first_col, end_col=end_col, surface=surface
             )
+            # 角点仅供帧校验，不能将其显示给用户。两条呈现路径都在绘制前去掉角点。
+            if stamped and surface is not None and self._surface_widget is not None:
+                widget = self._surface_widget
+                widget.setMask(QRegion(widget.rect()).subtracted(QRegion(0, 0, 1, 1)))
+                self._fold_masked = True
+            elif stamped and not self._image.isNull():
+                edge = max(1, round(self.devicePixelRatioF()))
+                for y in range(min(edge, height)):
+                    for x in range(min(edge, width)):
+                        self._image.setPixel(x, y, 0)
+            return
         # 共享映射始终保留完整 RGBA，pipe 回退也提供完整帧。
         # ⚠️ 只有 `first == 0`（脏行从帧顶开始）时 pixels[:4] 才是左上角像素。
         # 增量帧只重写 [first, end) 行，顶部是上一帧残留 —— 拿它比标记会把
@@ -1866,6 +1891,9 @@ class CodeWebViewer(ServoView):
         self._band_input.clear()
         self._band_release_guard()
         self._band_retries = 0
+        if (probe := self.__dict__.get("_fold_probe_timer")) is not None and probe.isActive():
+            probe.stop()
+            self._end_fold_probe()
         self._paint_y = self._image_y = 0
         # 先作废旧卡，避免清空 DOM 和复位控件高度的回报落到下一张卡。
         self._geom_cycle = None
@@ -1962,6 +1990,8 @@ class CodeWebViewer(ServoView):
         self._last_rendered_html = None
         self._render_deferred = False
         # [perf-fix] 作废在途异步渲染：复用后旧任务结果不得落到新卡片
+        if job := self.__dict__.pop("_history_text_job", None):
+            job[1].cancel()
         self._render_seq += 1
         # [render-watchdog] 复用后从零开始计数：池中 viewer 的空文档不是故障
         self._live_watch_timer.stop()
@@ -2088,7 +2118,26 @@ class CodeWebViewer(ServoView):
             return False
         return True
 
+    def _begin_fold_probe(self):
+        if not self._full_card_height or self._band_pending is not None:
+            return
+        timer = self.__dict__.get("_fold_probe_timer")
+        if timer is None:
+            timer = self._fold_probe_timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(self._end_fold_probe)
+        if not timer.isActive() and self._surface_receiver is not None:
+            self._send("surface_probe", enabled=True)
+        timer.start(400)
+
+    def _end_fold_probe(self):
+        if self._surface_receiver is not None and self._band_pending is None:
+            self._send("surface_probe", enabled=False)
+        if self.__dict__.pop("_fold_masked", False) and self._surface_widget is not None:
+            self._surface_widget.clearMask()
+
     def _on_group_height_reported(self, h):
+        self._begin_fold_probe()
         self._on_height_reported(h, group_motion=True)
 
     def _on_height_reported(self, h, group_motion=False):
@@ -7551,6 +7600,7 @@ class CodeWebViewer(ServoView):
                     // 临时导出样式需要在 body 内分段截图，不能改写导出位置。
                     if (fullCard && _b.scrollTop && !document.getElementById('dfx-export-style')) _b.scrollTop = 0;
                     const h = fullCard ? _b.offsetHeight : _b.scrollHeight;
+                    if (fullCard && explicitToggle === true && (foldFrames.size || foldStamp)) stampFoldHeight(h + 2);
                     const _vw = Math.round(window.innerWidth || _b.clientWidth || 0);
                     console.log(prefix + h + '|' + (_b.scrollTop|0) + '|' + (_b.clientHeight|0) +
                         '|' + (_rd ? '1' : '0') + '|' + _cl + '|' + _ins + '|' + _vw + '|' + window._dfxGeometryEpoch);
@@ -10527,6 +10577,58 @@ class CodeWebViewer(ServoView):
             isinstance(b, dict) and b.get("type") not in ("text", "reasoning") for b in blocks[active + 1 :]
         )
 
+    def _defer_history_text(self, block, ctx) -> bool:
+        """单条长历史的 Markdown 在渲染池转换，线程只读文本快照，不接触 Qt 和卡片缓存。"""
+        from app.widgets.render.block_render import block_key
+
+        _, key = block_key(block, ctx, True)
+        if self._block_cache.get(key) is not None:
+            return False
+        stamp = (self._render_seq, ctx, key)
+        if pending := self.__dict__.get("_history_text_job"):
+            if pending[0] == stamp:
+                return True
+            pending[1].cancel()
+        if self.__dict__.get("_history_text_failed") == stamp:
+            return False
+        try:
+            future = _RENDER_POOL.submit(render_block, {"type": "text", "text": block["text"]}, ctx, True)
+        except RuntimeError:
+            return False
+        self._history_text_job = (stamp, future)
+        ref = weakref.ref(self)
+
+        def ready(done):
+            viewer = ref()
+            if viewer is not None and not done.cancelled():
+                try:
+                    viewer.historyTextDone.emit(done)
+                except RuntimeError:
+                    pass  # 已销毁
+
+        future.add_done_callback(ready)
+        return True
+
+    def _on_history_text_done(self, future):
+        job = self.__dict__.get("_history_text_job")
+        if not job or job[1] is not future:
+            return
+        stamp, _ = self.__dict__.pop("_history_text_job")
+        seq, ctx, key = stamp
+        if seq != self._render_seq or self._streaming or not self._is_history or not self._render_v2:
+            return
+        # 上下文变化时由正常渲染入口重新派发。即使原块就地修改也只能命中相同指纹。
+        if self._v2_render_ctx() == ctx:
+            try:
+                result = future.result()
+                if result.key != key:
+                    raise ValueError("历史块指纹不一致")
+                self._block_cache.put(key, result)
+            except Exception:
+                logger.exception("历史正文后台转换失败，本次回退到同步渲染")
+                self._history_text_failed = stamp
+        self._perform_update()
+
     def _perform_update_v2(self) -> bool:
         """block 级渲染：``render_message`` → ``diff_message`` → ``patchBlocks``。
 
@@ -10594,6 +10696,12 @@ class CodeWebViewer(ServoView):
             self._v2_ctx_sig = sig
             self._block_cache.clear()
             self._v2_last = None
+        if (
+            not self._streaming and self._is_history and len(blocks) == 1
+            and blocks[0].get("type") == "text" and len(blocks[0].get("text") or "") >= 12000
+            and self._defer_history_text(blocks[0], ctx)
+        ):
+            return True
         # 内容整体替换 / 主题 / 字体等旧信号同样触发全量重落地
         # 定型标记本帧消费：上面的 deferred / 无块源分支已提前 return，
         # 标志不会丢；必须早于 force_full 的 _v2_reset_live（它会清标志）
@@ -13251,6 +13359,8 @@ class CodeWebViewer(ServoView):
 
         # [B3] 视口销毁：递增渲染序号使在途线程池任务过期（weakref 判活兜底下，
         # 序号守卫提供第二道防线，防止旧任务结果应用到已释放的 DOM）。
+        if job := self.__dict__.pop("_history_text_job", None):
+            job[1].cancel()
         self._render_seq += 1
         # [PERF-final-async] 同步作废在途终渲染
         self._final_render_seq -= 1
@@ -13267,6 +13377,7 @@ class CodeWebViewer(ServoView):
             "_resize_unlock_timer",
             "_geom_poll_timer",
             "_band_guard_timer",
+            "_fold_probe_timer",
             "_finish_measure_timer",
             "_thaw_measure_timer",
             "_finish_defer_timer",
