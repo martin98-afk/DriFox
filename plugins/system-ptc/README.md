@@ -20,6 +20,10 @@ Hook `BLOCK` 属于单次调用被策略拦截，返回 `{ok:false, error:"<hook
 
 `tools.names()` / `tools.schema(name)` 和 `tools.search(q)` 共用 256 次查询预算；每次执行最多 128 个子调用，批次按实际提交任务计数。达到上限后返回 `query_limit` 或 `call_limit`，供脚本捕获和停止。`tools.budget()` 提供 `remaining_calls`、`remaining_queries`、`remaining_result_bytes` 与 `remaining_ms`。在循环或分批前检查预算，可减少失败调用。
 
+脚本遇到 `call_limit`、`query_limit`、`result_budget_exceeded` 或 `parallel_not_allowed` 时，应检查失败行的 `ok`、`code`、`error` 等字段，或直接交付包含失败行的结果。完全忽略这类失败并继续输出时，宿主会报告未处理的失败。读取状态只表示脚本看到了该结果，任务是否达成还需核验。
+
+`tools.search(q)` 在本次脚本可用范围内复用本地工具索引，支持中英文编码意图，最多返回 20 项简述。用 `tools.schema(name)` 获取具体参数。
+
 普通循环可直接检查错误码，保留已完成结果后停止：
 
 ```js

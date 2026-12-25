@@ -12,7 +12,7 @@ from collections.abc import Iterable
 from functools import lru_cache
 
 from app.tools.capability_embeddings import DenseIndex, neighbors
-from app.tools.capability_semantics import IntentIndex, encode
+from app.tools.capability_semantics import IntentIndex, coding_intent, encode
 
 _WORD = re.compile(r"[\u3400-\u9fff]+|(?:(?![\u3400-\u9fff])[^\W_])+", re.UNICODE)
 _CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
@@ -142,6 +142,8 @@ def task_features(query: str) -> dict[str, int]:
     features = {"@" + axis: 5 for axis in encode(set(tokens), query)}
     if action := remote_action(query):
         features["@ssh-" + action] = 5
+    if purpose := coding_intent(query):
+        features["@coding-" + purpose] = 5
     for term in tokens:
         root = _SYNONYMS.get(term, (term,))[0]
         if root in _SYNONYMS:
@@ -156,6 +158,7 @@ class CapabilityIndex:
 
     def __init__(self, rows: Iterable[tuple[str, str, tuple[str, ...], str, str]]):
         self.keys: list[tuple[str, str]] = []
+        self.routes: dict[str, list[tuple[str, str]]] = {}
         self.lengths = array("I")
         self.postings: dict[str, array] = {}
         self.dense = DenseIndex()
@@ -191,10 +194,13 @@ class CapabilityIndex:
         self.words = sorted(t for t in self.postings if t.isascii() and t.isalpha())
 
     @staticmethod
-    def registry_rows(entries):
+    def registry_rows(entries, routes=None):
         for entry in entries:
             if entry.name in ("tool_search", "tool_execute"):
                 continue
+            intent = (getattr(entry, "metadata", None) or {}).get("discovery_intent")
+            if routes is not None and isinstance(intent, str) and intent:
+                routes.setdefault(intent, []).append(("tool", entry.name))
             summary = entry.description or ""
             detail = entry.schema.get("function", {}).get("description") or ""
             # 注册表短描述常只写类别。补入用法首句，避免后面的其他工具引用干扰排序。
@@ -208,7 +214,21 @@ class CapabilityIndex:
     @lru_cache(maxsize=1)
     def local(read, version):
         """版本由注册表提供。只保留最新一代索引，不缓存角色、调用参数或查询结果。"""
-        return CapabilityIndex(CapabilityIndex.registry_rows(read()))
+        return CapabilityIndex.from_entries(read())
+
+    @staticmethod
+    def from_entries(entries):
+        routes = {}
+        index = CapabilityIndex(CapabilityIndex.registry_rows(entries, routes))
+        index.routes = routes
+        return index
+
+    def phrase_names(self, query):
+        """空格分开的完整英文工具名，例如 git status 对应 git_status。"""
+        exact = _normalize(query)
+        if " " in exact and exact.isascii():
+            for packed in self.postings.get("!" + "_".join(exact.split()), ()):
+                yield self.keys[packed >> 8]
 
     @staticmethod
     def purposes(query):
@@ -326,6 +346,12 @@ class CapabilityIndex:
                     scores[key] += scale * 3
                 elif action == "connect" and "list" in parts and parts & {"connections", "hosts", "profiles"}:
                     scores[key] += scale * 2
+        # 短关键词 AND 仅当整句就是一个操作时才能补入候选，例如 git status。
+        if self.routes and (intent := coding_intent(query, complete=bool(required))):
+            # 用途证据优先于描述中的泛词，仍保留显式名称、别名和反馈的优先级。
+            scale = max(scores.values(), default=1.0)
+            for key in self.routes.get(intent, ()):
+                scores[key] = scores.get(key, 0.0) + scale * 2
         if feedback:
             scale = max(scores.values(), default=1.0)
             for key, adjustment in feedback.items():
@@ -336,6 +362,8 @@ class CapabilityIndex:
         if _OTHER_SERVER.search(query) and "ssh" not in exact:
             scores = {key: value for key, value in scores.items() if "ssh" not in key[1].lower().split("_")}
         for segment in segments:
+            for key in segment.phrase_names(exact):
+                scores[key] = scores.get(key, 0.0) + 10_000
             for prefix, boost in (("!", 1_000_000), ("=", 100_000)):
                 for packed in segment.postings.get(prefix + exact, ()):
                     key = segment.keys[packed >> 8]

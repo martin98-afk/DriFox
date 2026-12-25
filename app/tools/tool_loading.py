@@ -38,6 +38,23 @@ def can_defer(names: Iterable[str]) -> bool:
     return _DISCOVERY.issubset(names)
 
 
+def can_discover(name: str, session_id: str, denied, *, child=False) -> bool:
+    """按实际工具复核可见性。只去掉按需加载的裁剪，保留角色、只读等限制。"""
+    from app.tools.registry import ToolRegistry
+
+    if name.lower() in denied or (name.startswith("mcp__") and "mcp" in denied):
+        return False
+    if name == "send_parent" and not child:
+        return False
+    registry = ToolRegistry.get_instance()
+    entry = registry.get(name)
+    if entry is None and not name.startswith("mcp__"):
+        return False
+    schema = entry.schema if entry else {"type": "function", "function": {"name": name}}
+    visible = registry.apply_schema_filters([schema], {"session_id": session_id, "nested_call": True})
+    return any(s.get("function", {}).get("name") == name for s in visible)
+
+
 def project_tools(schemas: list[dict], settings, *, servers: Iterable[str] = ()) -> list[dict]:
     """保留常用和固定工具，在搜索说明里提供短目录。缺少任一中转工具时保留原列表。"""
     if not getattr(getattr(settings, "ai_capability_management", None), "value", False):
@@ -63,7 +80,7 @@ def project_tools(schemas: list[dict], settings, *, servers: Iterable[str] = ())
                 break
             shown.append(entry)
             budget -= len(entry) + 1
-        tail = "…用 tool_search(mode=\"list\") 查看更多" if len(shown) < len(entries) else ""
+        tail = '…用 tool_search(mode="list") 查看更多' if len(shown) < len(entries) else ""
         return label + "、".join(shown) + tail
 
     hints = []
@@ -97,10 +114,23 @@ def fit_tool_budget(tools: list[dict], config: dict, pins: set[str] | None) -> l
         return tools
     keep = _DISCOVERY | pins
     by_name = {s["function"]["name"]: s for s in tools}
+    # 小窗口先卸下可重建的目录预览，保留参数契约、固定项和实际调用指引。
+    search = by_name["tool_search"]
+    fn = search["function"]
+    description = fn.get("description") or ""
+    lines = [
+        line
+        for line in description.splitlines()
+        if not line.startswith(
+            ("按需工具（", "可搜索的工具：", "当前工具快照的 MCP 服务：", "已连接的 MCP（", "按需 MCP（")
+        )
+    ]
+    if len(lines) < len(description.splitlines()):
+        by_name["tool_search"] = {**search, "function": {**fn, "description": "\n".join(lines)}}
     required = [s for name, s in by_name.items() if name in keep]
     # 给延后加载的提示留空间。若必要项已超预算，交由请求层做最终检查。
     remaining = budget - count_tools_tokens(required, model) - 100
-    priority = ("manage_capabilities", "skill", "mcp_manage", "read", "question", "bash")
+    priority = ("read", "grep", "bash", "edit", "skill", "mcp_manage", "manage_capabilities", "question")
     for name in dict.fromkeys((*priority, *by_name)):
         if name in keep or name not in by_name:
             continue
@@ -110,8 +140,13 @@ def fit_tool_budget(tools: list[dict], config: dict, pins: set[str] | None) -> l
             remaining -= cost
     deferred = [name for name in by_name if name not in keep]
     if not deferred:
-        return tools
-    hint = "窗口较小，以下工具也请按需搜索：" + "、".join(deferred)[:240]
+        return list(by_name.values())
+    shown = []
+    for name in deferred:
+        if sum(map(len, shown)) + len(shown) + len(name) > 220:
+            break
+        shown.append(name)
+    hint = "窗口较小，以下工具也请按需搜索：" + "、".join(shown)
     selected = []
     for name, schema in by_name.items():
         if name not in keep:
@@ -120,6 +155,9 @@ def fit_tool_budget(tools: list[dict], config: dict, pins: set[str] | None) -> l
             fn = schema["function"]
             schema = {**schema, "function": {**fn, "description": (fn.get("description") or "") + "\n" + hint}}
         selected.append(schema)
+    # 不能为提示本身挤掉必需的工具；固定项已超预算时交给最终请求预算检查。
+    if count_tools_tokens(selected, model) > budget:
+        return [s for name, s in by_name.items() if name in keep]
     return selected
 
 

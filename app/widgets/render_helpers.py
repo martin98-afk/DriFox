@@ -974,12 +974,17 @@ def _format_natural_preview(tool_name: str, tool_args: dict) -> str:
     return ""
 
 
-def _render_tool_status_badge(success: bool) -> str:
-    """生成工具执行状态的 HTML 徽章（显示在图标右上角）"""
+def _render_tool_status_badge(success: bool | None) -> str:
+    """生成可读的工具状态。普通布局贴工具图标，时间线布局对齐到状态列。"""
     if success is None:
         return ""
+    label = "已完成" if success else "失败"
     bg = "#4CAF50" if success else "#F44336"
-    return f'<span class="tool-status-badge" style="position:absolute;top:-2px;right:-2px;width:7px;height:7px;border-radius:50%;background:{bg};z-index:2;box-shadow:0 1px 2px rgba(0,0,0,0.35);"></span>'
+    return (
+        f'<span class="tool-status-badge" role="img" aria-label="{label}" '
+        'style="position:absolute;top:-2px;right:-2px;width:7px;height:7px;border-radius:50%;'
+        f'background:{bg};z-index:2;box-shadow:0 1px 2px rgba(0,0,0,0.35);"></span>'
+    )
 
 
 def _render_tool_body_heading(label: str, detail: str = "") -> str:
@@ -1079,7 +1084,7 @@ def _render_inline_tool(
     shell = f"""<div class="tool-block" data-tool-name="{escape(tool_name)}"{tc_id_attr}{_keep_attr}{_succ_attr} style="margin: 4px 0; background: transparent; border: none; border-radius: 6px; box-shadow: none; display: flex; {wrap}align-items: center; padding: 4px 10px; {_tool_font_css()}">"""
     header = f"""
         <span style="display: inline-flex; align-items: center; gap: 6px; flex: 0 0 auto;">
-            <span style="position:relative;display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;flex:0 0 auto;">
+            <span class="tool-result-icon" style="position:relative;display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;flex:0 0 auto;">
                 {icon_html}
                 {badge_html}
             </span>

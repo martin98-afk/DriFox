@@ -425,7 +425,7 @@ def register(registry):
         aliases=["WebSearch", "web_search", "Search", "SearchWeb"],
         preview=_preview_websearch,
         summarize=make_summarize_from_preview(_preview_websearch),
-        metadata={"permission_arg": "query"},
+        metadata={"permission_arg": "query", "discovery_intent": "web_search"},
     )
     registry.register(
         "webfetch",
@@ -441,6 +441,7 @@ def register(registry):
         summarize=make_summarize_from_preview(_preview_webfetch),
         metadata={
             "permission_arg": "url",
+            "discovery_intent": "web_fetch",
             "preview_target": _webfetch_preview_target,
             "open_preview": _webfetch_open_preview,
         },

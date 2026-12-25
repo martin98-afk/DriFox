@@ -353,7 +353,7 @@ def _serve(pipe, dispatch, cancelled, deadline, describe, lookup, output_limit, 
             details["start_index"] = start_index
         return failure(
             "call_limit",
-            f"本次脚本最多调用 {_MAX_CALLS} 次工具，已返回已完成结果",
+            f"本次脚本已达到 {_MAX_CALLS} 次工具调用上限，已返回已完成结果",
             **details,
         )
 
@@ -471,7 +471,7 @@ def _serve(pipe, dispatch, cancelled, deadline, describe, lookup, output_limit, 
             )
         elif op in ("names", "schema", "search"):
             if queries >= _MAX_QUERIES:
-                data = encode(failure("query_limit", f"本次脚本最多查询 {_MAX_QUERIES} 次工具目录"))
+                data = encode(failure("query_limit", f"本次脚本已达到 {_MAX_QUERIES} 次工具目录查询上限"))
             elif result_budget_exhausted:
                 data = encode(result_limit_reply())
             else:
@@ -785,6 +785,7 @@ def register(registry):
         description="按当前会话权限编排工具，每步分别检查权限",
         preview=lambda args: args.get("description", ""),
         metadata={
+            "discovery_intent": "orchestrate",
             "nested_tools": _LEGACY,
             "nested_mode": "session",
             "normalize_nested_args": _normalize,

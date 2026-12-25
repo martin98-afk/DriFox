@@ -403,7 +403,7 @@ _READ_SCHEMA = {
     "function": {
         "name": "read",
         "description": (
-            "读文件，返回 [ref] 供 edit 使用；edit 省略 ref 自动沿用最近快照。"
+            "读文件或查看本地图片（PNG/JPG 等）。文本返回 [ref] 供 edit 使用，省略 ref 沿用最近快照。"
             "多处代码先 outline 再 symbols 一次读多个函数/类（仅 .py，嵌套写 A.b），免分页。"
             "range 读连续行，默认 500 行，用 startline/endline 翻页；三种模式的区间同一 ref 可编辑。"
         ),
@@ -830,7 +830,7 @@ _MULTI_EDIT_SCHEMA = {
     "function": {
         "name": "multi_edit",
         "description": (
-            "连续编辑无需重读；省略 ref 自动合并本会话该文件已读范围。"
+            "同一文件多处编辑，跨文件请逐个调用。连续编辑无需重读，省略 ref 自动合并本会话该文件已读范围。"
             "短串和行操作按原快照定位，不可重叠，全有或全无；单行只填 start_line+text。"
         ),
         "parameters": {
@@ -1719,14 +1719,14 @@ def register(registry):
     registry.register(
         "read", _READ_SCHEMA, impl=_read_impl,
         danger="safe", icon="read", cn_name="读取",
-        group=GROUP_READ, description="读取文件内容",
-        aliases=["Read", "ReadFile", "ReadFiles", "cat"],
+        group=GROUP_READ, description="读取文件内容或查看本地图片",
+        aliases=["Read", "ReadFile", "ReadFiles", "cat", "view_image"],
         render_mode="inline",
         preview=_make_file_preview("read"),
         summarize=_make_file_summarize("read"),
         # provides_image：读取图片时返回 image_data（协议 B），供 chat_worker 视觉模型注入
         result_view=_read_result_view,
-        metadata={"permission_arg": "filePath", "provides_image": True, "ptc_parallel": True},
+        metadata={"permission_arg": "filePath", "provides_image": True, "ptc_parallel": True, "discovery_intent": "file_read"},
     )
     registry.register(
         "write", _WRITE_SCHEMA, impl=_write_impl,
@@ -1737,7 +1737,7 @@ def register(registry):
         summarize=_make_file_summarize("write"),
         render=_render_edit_diff_body,  # 全部 diff 渲染走插件闭包（主程序无兜底）
         keep_in_content=True,  # diff 卡常驻正文，不迁入工具折叠区
-        metadata={"permission_arg": "filePath"},
+        metadata={"permission_arg": "filePath", "discovery_intent": "file_create"},
     )
     registry.register(
         "edit", _EDIT_SCHEMA, impl=_edit_impl,
@@ -1750,18 +1750,18 @@ def register(registry):
         summarize=_make_file_summarize("edit"),
         # reconstruct_diff：历史消息 diff 缺失时，渲染层按 operations 参数重建伪 diff
         # （仅 edit 的 operations/anchor/lines 结构支持重建）
-        metadata={"permission_arg": "filePath", "reconstruct_diff": True},
+        metadata={"permission_arg": "filePath", "reconstruct_diff": True, "discovery_intent": "file_patch"},
     )
     registry.register(
         "multi_edit", _MULTI_EDIT_SCHEMA, impl=_multi_edit_impl,
         danger="dangerous", icon="编辑", cn_name="批量编辑",
-        group=GROUP_WRITE, description="批量文件编辑",
+        group=GROUP_WRITE, description="同一文件多处批量编辑",
         aliases=["MultiEdit", "MultiEditTool"],
         render=_render_edit_diff_body,
         keep_in_content=True,
         preview=_desc_preview(_make_file_preview("multi_edit"), _file_path_tail),
         summarize=_make_file_summarize("multi_edit"),
-        metadata={"permission_arg": "filePath"},
+        metadata={"permission_arg": "filePath", "discovery_intent": "file_batch"},
     )
     registry.register(
         "grep", _GREP_SCHEMA, impl=_grep_impl,
@@ -1771,7 +1771,7 @@ def register(registry):
         render_mode="inline",
         preview=_make_file_preview("grep"),
         summarize=_make_file_summarize("grep"),
-        metadata={"ptc_parallel": True},
+        metadata={"ptc_parallel": True, "discovery_intent": "source_text"},
     )
     registry.register(
         "list", _LIST_SCHEMA, impl=_list_impl,
@@ -1781,7 +1781,7 @@ def register(registry):
         render_mode="inline",
         preview=_make_file_preview("list"),
         summarize=_make_file_summarize("list"),
-        metadata={"ptc_parallel": True},
+        metadata={"ptc_parallel": True, "discovery_intent": "directory"},
     )
     registry.register(
         "glob", _GLOB_SCHEMA, impl=_glob_impl,
@@ -1791,7 +1791,7 @@ def register(registry):
         render_mode="inline",
         preview=_make_file_preview("glob"),
         summarize=_make_file_summarize("glob"),
-        metadata={"ptc_parallel": True},
+        metadata={"ptc_parallel": True, "discovery_intent": "file_pattern"},
     )
     registry.register(
         "scan_repo", _SCAN_REPO_SCHEMA, impl=_scan_repo_impl,
@@ -1801,4 +1801,5 @@ def register(registry):
         render_mode="inline",
         preview=_make_file_preview("scan_repo"),
         summarize=_make_file_summarize("scan_repo"),
+        metadata={"discovery_intent": "repository"},
     )

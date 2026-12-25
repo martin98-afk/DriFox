@@ -304,7 +304,7 @@ def register(registry):
         "subagent", _LAUNCH_SCHEMA, impl=dispatch_task, danger="dangerous", icon="设置-subagent",
         cn_name="派发任务", group=GROUP_SUBAGENT, description="启动后台子代理", keep_in_content=True,
         preview=lambda args: str(args.get("task") or "")[:120],
-        metadata={"subagent_task": True, "permission_task": True, "permission_task_agent": True,
+        metadata={"discovery_intent": "delegate_code", "subagent_task": True, "permission_task": True, "permission_task_agent": True,
                   "subagent_result_injector": _inject_subagent_result},
     )
     registry.register(
@@ -321,6 +321,7 @@ def register(registry):
         group=GROUP_SUBAGENT,
         description="查询子代理状态",
         aliases=["subagent-status", "TaskStatus", "Status"],
+        metadata={"discovery_intent": "agent_status"},
         preview=_preview_subagent_status,
         summarize=make_summarize_from_preview(_preview_subagent_status),
     )

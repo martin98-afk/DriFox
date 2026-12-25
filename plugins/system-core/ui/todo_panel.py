@@ -36,7 +36,6 @@ from app.plugins.sdk import (
     StatusDot,
     font_size_css,
     get_font_family_css,
-    is_light_theme,
 )
 
 
@@ -53,14 +52,6 @@ class InlineTodoPanel(QWidget):
     heightChanged = pyqtSignal()
 
     _PRI_LABELS = {"high": "高", "medium": "中", "low": "低"}
-    # 状态 → (符号, 颜色)；pending 圆点改用通用 StatusDot 矢量组件（字符 ● 发虚
-    # 且裁切），颜色按优先级分档（见 _pri_dot_color）；completed ✓ 恒绿；
-    # in_progress 走旋转图标，不走本表符号
-    _STATUS_META = {
-        "completed": ("✓", "#3fb950"),
-        "in_progress": ("◐", "#f59e0b"),
-        "pending": ("●", "#6b7280"),
-    }
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -90,9 +81,8 @@ class InlineTodoPanel(QWidget):
         # ── 进行中常驻条：脱离列表置顶，折叠态也可见 ──
         self._running_wrap = QFrame(self)
         self._running_wrap.setObjectName("taskRunningWrap")
-        self._running_wrap.setStyleSheet("background: transparent;")
         self._running_layout = QVBoxLayout(self._running_wrap)
-        self._running_layout.setContentsMargins(2, 2, 2, 2)
+        self._running_layout.setContentsMargins(0, 0, 0, 0)
         self._running_layout.setSpacing(1)  # 与列表行距一致（支持多条 in_progress）
         self._running_wrap.hide()
         layout.addWidget(self._running_wrap)
@@ -143,7 +133,8 @@ class InlineTodoPanel(QWidget):
         self.heightChanged.emit()
 
     def _on_collapse_clicked(self) -> None:
-        self._set_collapsed(not self._collapsed, animate=True)
+        if self._list_layout.count():
+            self._set_collapsed(not self._collapsed, animate=True)
 
     def _notify_height(self) -> None:
         lay = self.layout()
@@ -197,7 +188,8 @@ class InlineTodoPanel(QWidget):
             return
         self._last_todos_sig = sig
         self._clear_items()
-        done = sum(1 for t in todos if (t.get("status") or "pending") == "completed")
+        rows = [self._item_fields(t) for t in todos]
+        done = sum(status == "completed" for status, _, _ in rows)
         total = len(todos)
         pct = int(round(done * 100 / total)) if total else 0
 
@@ -205,25 +197,25 @@ class InlineTodoPanel(QWidget):
         self._header.set_extra(f"{done}/{total} 已完成" if todos else "")
         self._progress.setValue(pct)
         self._progress.setVisible(0 < done < total)
-        self._collapse_btn.setVisible(bool(todos))
         self.setVisible(bool(todos))
-
-        # 进行中置顶常驻条（折叠态也可见）；下面列表保持完整原序，不受置顶影响
-        running = [t for t in todos if self._item_fields(t)[0] == "in_progress"]
-        for t in running:
-            _status, content, priority = self._item_fields(t)
-            self._running_layout.addWidget(
-                self._make_item("in_progress", content, priority, self._running_wrap, pinned=True)
-            )
-        self._running_wrap.setVisible(bool(running))
-
-        # 重建列表：全部任务按原序
-        for t in todos:
-            status, content, priority = self._item_fields(t)
-            row = self._make_item(status, content, priority)
-            self._list_layout.addWidget(row)
-            if self._list_wrap.isVisible():
-                row.show()  # 展开态立即计高；折叠态由容器下次显示时排版
+        # 进行中只在常驻区显示一次。其余任务保留原顺序，避免同时驱动两个旋转图标。
+        for status, content, priority in rows:
+            running = status == "in_progress"
+            parent = self._running_wrap if running else self._list_wrap
+            layout = self._running_layout if running else self._list_layout
+            row = self._make_item(status, content, priority, parent, pinned=running)
+            layout.addWidget(row)
+            if parent.isVisible():
+                row.show()
+        self._running_wrap.setVisible(bool(self._running_layout.count()))
+        has_details = bool(self._list_layout.count())
+        self._collapse_btn.setVisible(has_details)
+        self._header.setCursor(Qt.PointingHandCursor if has_details else Qt.ArrowCursor)
+        self._header.set_expanded(not self._collapsed)
+        if not self._collapsed and (not has_details or done == total):
+            self._set_collapsed(True)
+        if not has_details:
+            self._header.setToolTip("")
         self._motion.refresh_target()
 
         # 强制本面板布局立即重算：子布局（_list_wrap）invalidate 不会即时传播到
@@ -241,8 +233,7 @@ class InlineTodoPanel(QWidget):
     ) -> QFrame:
         """单条任务：左状态符号 + 中内容（单行省略），右侧不放任何标签
 
-        置顶区条目（pinned=True）带琥珀竖条 + 600 字重重点样式；列表条目一律
-        普通行样式（completed 划线弱化、pending 中性灰圆点），不随状态强调。
+        进行中用主题色旋转图标，已完成弱化，待办用空心圆。
         优先级与全文合并进单一 tooltip（分设会弹两个气泡）。
         parent 缺省挂列表，进行中常驻条传自身容器。
         """
@@ -250,15 +241,13 @@ class InlineTodoPanel(QWidget):
         frame.setObjectName("taskItem")
         frame.setProperty("pinned", pinned)
         layout = QHBoxLayout(frame)
-        layout.setContentsMargins(8, 4, 8, 4)
+        layout.setContentsMargins(10, 3, 8, 3)
         layout.setSpacing(8)
 
-        mark, _color = self._STATUS_META.get(status, self._STATUS_META["pending"])
         if status == "in_progress":
             # 进行中：子智能体运行中同款旋转 SVG 图标（QPainter 原地旋转，无抖动）
             mark_widget: QWidget = RotatingIcon(":/icons/执行中.svg", size=16, parent=frame)
-            # 浅色主题叠加半透明黑色，避免亮背景下图标不可见（与子智能体悬浮框一致）
-            mark_widget.set_tint("#88000000" if is_light_theme() else None)
+            mark_widget.setObjectName("taskSpinner")
             # _RotatingIcon 无自驱动定时器，条目自带循环驱动。用 LoopTimer 门控：
             # 条目不可见（面板折叠 / 卡片离屏）或系统「减少动态效果」时自动跳过
             # 回调，不再在隐藏状态下空转重绘 SVG。80ms/32° 与子智能体悬浮框
@@ -275,16 +264,18 @@ class InlineTodoPanel(QWidget):
             layout.addWidget(mark_widget)
         elif status == "completed":
             # ✓ 对勾保持字符形：非圆点，StatusDot 无对应形态
-            mark_label = QLabel(mark, frame)
+            mark_label = QLabel("✓", frame)
             mark_label.setObjectName("taskMark")
             mark_label.setFixedWidth(16)
             mark_label.setAlignment(Qt.AlignCenter)
             layout.addWidget(mark_label)
         else:
             # pending：通用 StatusDot 矢量圆点，颜色按优先级分档
-            dot = StatusDot(8, color=self._pri_dot_color(priority), parent=frame)
+            dot = StatusDot(10, color=self._pri_dot_color(priority), hollow=True, parent=frame)
             dot.setObjectName("taskDot")
             dot.setToolTip(f"优先级：{self._PRI_LABELS.get(priority, '中')}")
+            layout.setContentsMargins(13, 3, 8, 3)
+            layout.setSpacing(11)
             layout.addWidget(dot)
             layout.setAlignment(dot, Qt.AlignVCenter)
 
@@ -315,7 +306,9 @@ class InlineTodoPanel(QWidget):
     def _apply_item_style(self, frame: QFrame) -> None:
         """应用条目样式（行式：默认透明，hover 淡背景；靠状态符号着色）"""
         status = frame.property("status") or "pending"
-        _mark, color = self._STATUS_META.get(status, self._STATUS_META["pending"])
+        spinner = frame.findChild(RotatingIcon, "taskSpinner")
+        if spinner is not None:
+            spinner.set_tint(Colors.TEXT_ACCENT)
 
         # pending 圆点：主题切换（refresh_style 重入）后颜色随语义色刷新
         dot = frame.findChild(StatusDot, "taskDot")
@@ -324,44 +317,29 @@ class InlineTodoPanel(QWidget):
 
         frame.setStyleSheet(
             "QFrame#taskItem { background: transparent; border: none;"
-            f" border-left: 3px solid transparent; border-radius: {BorderRadius.SM}; }}"
-            "QFrame#taskItem:hover {"
-            f" background: {Colors.HOVER_BG}; }}"
-            # 置顶区条目：左琥珀竖条；淡琥珀底由置顶容器承担，列表行不带强调
-            'QFrame#taskItem[pinned="true"] {'
-            f" border-left-color: {Colors.ACCENT_WARM}; }}"
+            f" border-radius: {BorderRadius.SM}; }}"
+            f"QFrame#taskItem:hover {{ background: {Colors.HOVER_BG}; }}"
         )
 
         mark_label = frame.findChild(QLabel, "taskMark")
         if mark_label is not None:
             mark_label.setStyleSheet(
-                f"color: {color}; background: transparent; font-weight: 700;"
+                f"color: {Colors.SUCCESS}; background: transparent; font-weight: 500;"
                 f" {get_font_family_css()} {font_size_css(13)};"
             )
 
         content_label = frame.findChild(QLabel, "taskContent")
         if content_label is not None:
-            if status == "completed":
-                line, c, weight = "text-decoration: line-through;", Colors.TEXT_MUTED, "normal"
-            elif frame.property("pinned"):
-                line, c, weight = "", Colors.TEXT_PRIMARY, "600"
-            else:
-                line, c, weight = "", Colors.TEXT_PRIMARY, "500"
+            color = Colors.TEXT_PRIMARY if status == "in_progress" else Colors.TEXT_SECONDARY
             content_label.setStyleSheet(
-                f"color: {c}; background: transparent; {line}"
-                f" font-weight: {weight};"
-                f" {get_font_family_css()} {font_size_css(12)};"
+                f"color: {color}; background: transparent; font-weight: normal;"
+                f" {get_font_family_css()} {font_size_css(11)};"
             )
 
     def refresh_style(self) -> None:
         """主题刷新（宿主在主题切换时调用）"""
         self._header.refresh_style()
-        # 置顶常驻区：淡琥珀底卡，与下方普通列表视觉区分
-        self._running_wrap.setStyleSheet(
-            "QFrame#taskRunningWrap { background: rgba(245, 158, 11, 0.10);"
-            f" border-radius: {BorderRadius.SM}; }}"
-        )
-        # 进度条：轨道 = BORDER 色，已完成块 = completed 绿
+        self._running_wrap.setStyleSheet("QFrame#taskRunningWrap { background: transparent; border: none; }")
         self._progress.setStyleSheet(
             "QProgressBar#taskProgressBar {"
             f" background: {Colors.BORDER};"
@@ -369,7 +347,7 @@ class InlineTodoPanel(QWidget):
             " border-radius: 2px;"
             " }"
             "QProgressBar#taskProgressBar::chunk {"
-            f" background: {self._STATUS_META['completed'][1]};"
+            f" background: {Colors.TEXT_ACCENT};"
             " border-radius: 2px;"
             " }"
         )

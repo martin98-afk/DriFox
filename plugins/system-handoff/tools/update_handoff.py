@@ -263,5 +263,5 @@ def register(registry):
         group=GROUP_CONTEXT,
         description="更新会话交接文档，供新会话无缝接手",
         aliases=["UpdateHandoff", "updateHandoff", "handoff"],
-        metadata={"no_offload": True, "no_prune": True},
+        metadata={"discovery_intent": "handoff", "no_offload": True, "no_prune": True},
     )

@@ -370,6 +370,7 @@ def register(registry):
         preview=_preview_lsp,
         summarize=make_summarize_from_preview(_preview_lsp),
         metadata={
+            "discovery_intent": "code_navigation",
             "operation_icons": {
                 "diagnostics": "工具",
                 "documentSymbols": "Search",

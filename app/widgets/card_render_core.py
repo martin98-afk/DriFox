@@ -1630,10 +1630,13 @@ def _render_tool_streaming_block(
 
     # 预览文本（右侧徽标是独立兄弟节点，避免长文本 ellipsis 把徽标裁掉）
     preview_text = preview or "准备中..."
+    waiting = _tool_preview_is_placeholder(tool_name, preview_text, char_count)
+    # 插件的自然语言预览常自带工具名，避免标题与参数重复显示同一个动词。
+    if cn_name and preview_text.startswith(cn_name + " "):
+        preview_text = preview_text[len(cn_name) :].lstrip()
     preview_display = escape(preview_text)
     title_steps, title_ms = tool_entry_timing(cn_name)
     preview_steps, preview_ms = tool_entry_timing(preview_text)
-    waiting = _tool_preview_is_placeholder(tool_name, preview_text, char_count)
     pending_params = ' data-awaiting-args=""' if waiting else ""
     # 五层裁剪共用一条时间线。紫色尾迹在后，青色前沿内嵌一束窄高光。
     sweep_layers = "".join(

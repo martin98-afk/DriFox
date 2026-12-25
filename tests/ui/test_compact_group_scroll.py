@@ -509,3 +509,30 @@ def test_long_reply_keeps_alignment_and_tail_after_tab_release(ui_app, qtbot):
         stack.removeWidget(other)
         other.deleteLater()
         _reset_to_empty_session(mw)
+
+
+@pytest.mark.ui
+def test_timeline_summary_and_statuses(ui_app, qtbot, compact_output_plugin):
+    """混合执行结果使用独立的状态列，短标题仍可查看原始摘要。"""
+    from tests.ui.test_history_first_paint import _reset_to_empty_session
+
+    mw = ui_app["chat_window"]
+    _reset_to_empty_session(mw)
+    card = mw._append_assistant_message()
+    card.start_streaming_anim()
+    for i, success in enumerate((True, False)):
+        card.append_tool_result(
+            tool_call_id=f"step-{i}", tool_name="shell", arguments={"command": "pwd"}, result="result", success=success
+        )
+    qtbot.waitUntil(lambda: bool(card.viewer and card.viewer._is_js_ready))
+    js = card.viewer._run_js_sync
+    qtbot.waitUntil(lambda: bool(js("document.querySelector('.dfx-group-fail') !== null")))
+    assert js("document.querySelector('.dfx-group-overview').innerText") == "执行过程 · 2 次操作"
+    assert js("document.querySelector('.dfx-group-fail').innerText") == "1 次失败"
+    assert js("document.querySelector('.dfx-group-button').title.includes('失败')")
+    assert js("getComputedStyle(document.querySelector('.dfx-group-label')).display") == "none"
+    assert js("Array.from(document.querySelectorAll('.tool-status-badge'), b => b.getAttribute('aria-label'))") == [
+        "已完成",
+        "失败",
+    ]
+    card.finish_streaming()

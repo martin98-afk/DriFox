@@ -726,5 +726,5 @@ def register(registry) -> None:
         description="工作树增删查、合并与切换（list/create/remove/merge/switch）",
         aliases=["ManageWorktree"],
         preview=_preview_manage,
-        metadata={"project_workspaces": True},
+        metadata={"project_workspaces": True, "discovery_intent": "worktree"},
     )

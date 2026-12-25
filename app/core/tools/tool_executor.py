@@ -1336,11 +1336,14 @@ class ToolExecutor:
             "denied_tools": self._denied_tools_for_call(hook_context, session_id),
         }
 
-        if (
-            plugin_name == "assistant_hub"
-            and getattr(reg, "name", "") == "tool_search"
-            and getattr(management, "value", False) is True
-        ):
+        is_search = plugin_name == "assistant_hub" and getattr(reg, "name", "") == "tool_search"
+        if is_search:
+            from app.tools.tool_loading import can_discover
+
+            child = bool((hook_context or {}).get("is_subagent_call"))
+            denied = ctx["denied_tools"]
+            ctx["allow_deferred"] = lambda name: can_discover(name, session_id, denied, child=child)
+        if is_search and getattr(management, "value", False) is True:
             try:
                 from app.core.services import capability_learning
 

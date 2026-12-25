@@ -1,9 +1,7 @@
 # -*- coding: utf-8 -*-
 """welcome_panel.py — 欢迎卡片「助手」tab 的面板渲染。
 
-布局（2026-12-04 用户定稿）：
-- 上：记忆（全局 / 项目 / 日志三段切换）+ 经验 双面板，纯内容预览；
-- 下：助手条（自动换行）+ 固定操作位（管理 / 用某助手对话）。
+布局：顶部是当前助手、切换入口和对话操作；下方是记忆、经验摘要和管理入口。
 
 两条口径：
 1. **开关只管注入**：memory_enabled / experience_enabled 关闭时预览照常渲染，
@@ -38,11 +36,10 @@ ACTION_TAB = "assistant-hub-tab"
 ACTION_NEW = "assistant-hub-new"
 ACTION_PRIMARY = "assistant-hub-primary"
 
-_PREVIEW_ROWS = 3       # 全局 / 项目各展示几条（高度优先）
-_LOG_DAYS = 2           # 日志段展示最近几天
-_LOG_ROWS = 2           # 每天最多几条
-_EXP_ROWS = 5           # 经验展示几个分类
-_MAX_AGENTS = 8         # 助手区最多铺 8 张卡，超出折成「更多」
+_PREVIEW_ROWS = 2      # 全局 / 项目各预览两条，详情从「全部记忆」进入
+_LOG_DAYS = 2
+_LOG_ROWS = 1          # 每天预览一条
+_EXP_ROWS = 2          # 预览两个经验分类
 
 #: 各窗口当前选中的助手（window_id → aid）
 _selected: Dict[str, str] = {}
@@ -314,9 +311,11 @@ def _sw_html(on: bool, aid: str, kind: str, anim: bool = False) -> str:
     # 不用 title：WebEngine 的原生 title tooltip 由 Chromium 绘制，标题栏主题
     # 管不到它（浅色主题下仍是黑底），统一改自绘 data-tip。
     return (
-        f'<span class="ah2-sw {state}{" anim" if anim else ""} context-tag" '
+        f'<button type="button" class="ah2-sw {state}{" anim" if anim else ""} context-tag" '
+        f'id="ah2-switch-{kind}" data-welcome-focus="ah2-switch-{kind}" '
         f'data-type="{ACTION_TOGGLE}" data-content="{escape(aid)}|{kind}" '
-        f'data-tip="{escape(tip)}" role="switch" aria-checked="{"true" if on else "false"}"></span>'
+        f'data-tip="{escape(tip)}" role="switch" aria-label="{"记忆" if kind == "memory" else "经验"}注入" '
+        f'aria-checked="{"true" if on else "false"}"></button>'
     )
 
 
@@ -324,7 +323,7 @@ def _off_note(on: bool) -> str:
     return "" if on else '<span class="ah2-off-inline">已关闭 · 不注入对话</span>'
 
 
-def _render_memory_pane(d: Dict[str, Any], aid: str, on: bool, color: str, sw_anim: bool = False) -> str:
+def _render_memory_pane(d: Dict[str, Any], aid: str, on: bool, tab: str, sw_anim: bool = False) -> str:
     g = d["global"]
     used, limit = int(g["used"]), int(g["limit"])
     over = used - limit if limit and used > limit else 0
@@ -415,24 +414,27 @@ def _render_memory_pane(d: Dict[str, Any], aid: str, on: bool, color: str, sw_an
             f'<div class="ah2-lst">{body}</div></div>'
         )
 
+    tabs = "".join(
+        f'<button type="button" class="ah2-tb context-tag" id="{_TAB_IDS[key]}" '
+        f'data-welcome-focus="{_TAB_IDS[key]}" aria-pressed="{str(tab == key).lower()}" '
+        f'data-type="{ACTION_TAB}" data-content="{key}">{label}</button>'
+        for key, label in (("global", "全局"), ("project", "项目"), ("daily", "日志"))
+    )
+    preview = {"global": pg, "project": pp, "daily": pd}[tab]
     return (
-        f'<section class="ah2-pn" style="--ah-c:{color}">'
-        f'<div class="ah2-ph"><span class="ah2-pt">记忆</span>'
-        f'<span class="ah2-seg">'
-        f'<label class="ah2-tb" for="ah2-mg" data-type="{ACTION_TAB}" data-content="global">全局</label>'
-        f'<label class="ah2-tb" for="ah2-mp" data-type="{ACTION_TAB}" data-content="project">项目</label>'
-        f'<label class="ah2-tb" for="ah2-md" data-type="{ACTION_TAB}" data-content="daily">日志</label>'
-        f"</span>{_sw_html(on, aid, 'memory', sw_anim)}</div>"
-        f"{pg}{pp}{pd}"
-        f'<div class="ah2-pf">'
-        f'<span class="ah2-b ah2-b-pri context-tag" data-type="{ACTION_ORGANIZE}" data-content="{escape(aid)}|memory" data-tip="生成整理提示词填入输入框，不自动发送">整理记忆</span>'
-        f'<span class="ah2-b context-tag" data-type="{ACTION_OPEN}" data-content="{escape(aid)}|memory">全部记忆</span>'
-        f'<span class="ah2-meta">项目 {_fmt_chars(d["project"]["used"])} / {_fmt_chars(d["project"]["limit"])}</span>'
-        f"</div></section>"
+        '<section class="ah2-pn">'
+        '<div class="ah2-ph"><span class="ah2-pt">记忆</span>'
+        f"{_sw_html(on, aid, 'memory', sw_anim)}</div>"
+        f'<div class="ah2-seg" role="group" aria-label="记忆范围">{tabs}</div>'
+        f"{preview}"
+        '<div class="ah2-pf">'
+        f'{_button("整理记忆", ACTION_ORGANIZE, aid + "|memory", tip="生成整理提示词填入输入框，不自动发送")}'
+        f'{_button("全部记忆 ›", ACTION_OPEN, aid + "|memory", cls="ah2-b ah2-link")}'
+        "</div></section>"
     )
 
 
-def _render_experience_pane(d: Dict[str, Any], aid: str, on: bool, color: str, sw_anim: bool = False) -> str:
+def _render_experience_pane(d: Dict[str, Any], aid: str, on: bool, sw_anim: bool = False) -> str:
     e = d["exp"]
     if e["cats"]:
         rows = "".join(
@@ -444,93 +446,110 @@ def _render_experience_pane(d: Dict[str, Any], aid: str, on: bool, color: str, s
     else:
         rows = '<div class="ah2-empty">暂无经验，对话中会自动沉淀</div>'
     head_stat = f'{e["cat_count"]} 类 · {_fmt_chars(e["total"])} 条'
-    off = "" if on else '<span class="ah2-off">已关闭注入 · 预览照常</span>'
     return (
-        f'<section class="ah2-pn" style="--ah-c:{color}">'
-        f'<div class="ah2-ph"><span class="ah2-pt">经验</span>'
-        f'<span class="ah2-ps">{head_stat}</span>{off}{_sw_html(on, aid, "experience", sw_anim)}</div>'
-        f'<div class="ah2-lst ah2-cats">{rows}</div>'
-        f'<div class="ah2-pf">'
-        f'<span class="ah2-b ah2-b-pri context-tag" data-type="{ACTION_ORGANIZE}" data-content="{escape(aid)}|experience" data-tip="压缩重复条目、合并同类，生成提示词填入输入框">整理经验</span>'
-        f'<span class="ah2-b context-tag" data-type="{ACTION_OPEN}" data-content="{escape(aid)}|experience">全部经验</span>'
-        f'<span class="ah2-meta">模型自主维护</span>'
-        f"</div></section>"
+        '<section class="ah2-pn">'
+        '<div class="ah2-ph"><span class="ah2-pt">经验</span>'
+        f'{_sw_html(on, aid, "experience", sw_anim)}</div>'
+        f'<div class="ah2-stat"><b>{head_stat}</b>{_off_note(on)}</div>'
+        f'<div class="ah2-lst">{rows}</div>'
+        '<div class="ah2-pf">'
+        f'{_button("整理经验", ACTION_ORGANIZE, aid + "|experience", tip="生成整理提示词填入输入框，不自动发送")}'
+        f'{_button("全部经验 ›", ACTION_OPEN, aid + "|experience", cls="ah2-b ah2-link")}'
+        "</div></section>"
+    )
+
+def _button(
+    label: str, action: str, content: str, *, cls: str = "ah2-b", tip: str = ""
+) -> str:
+    tip_attr = f' data-tip="{escape(tip)}"' if tip else ""
+    return (
+        f'<button type="button" class="{cls} context-tag" data-type="{action}" '
+        f'data-content="{escape(content)}"{tip_attr}>{escape(label)}</button>'
     )
 
 
-_ACCESS_LABELS = {
-    "full": "全量",
-    "coding": "编码",
-    "readonly": "只读",
-    "minimal": "极简",
-    "search": "仅搜索",
-    "none": "无工具",
-}
-
-
-def _render_agent_card(mgr, a, selected: bool) -> str:
-    name = a.name or a.id
-    color = a.color or "#7C3AED"
+def _avatar(mgr, a) -> str:
     uri = _avatar_data_uri(a.id, mgr)
-    access = _ACCESS_LABELS.get(getattr(a, "tool_access", "") or "full", "全量")
-    try:
-        tokens = int(mgr.prompt_stats(a.id).get("tokens_est", 0) or 0)
-    except Exception:
-        tokens = 0
-    token_txt = f"{tokens / 1000:.1f}k" if tokens >= 1000 else str(tokens)
     if uri:
-        avatar = f'<img class="ah2-av" src="{uri}" alt="" style="border-color:{color}"/>'
-    else:
-        avatar = (
-            f'<span class="ah2-av ah2-av-fb" style="background:{color}">'
-            f"{(name[:1] or '?').upper()}</span>"
+        return f'<img class="ah2-av" src="{uri}" alt="">'
+    initial = escape(((a.name or a.id)[:1] or "?").upper())
+    return f'<span class="ah2-av ah2-av-fb" aria-hidden="true">{initial}</span>'
+
+
+def _render_picker(mgr, assistants, sel) -> tuple[str, str]:
+    name = escape(sel.name or sel.id)
+    avatar = _avatar(mgr, sel)
+    badge = '<span class="ah2-tag">主助手</span>' if sel.primary else ""
+    if len(assistants) == 1:
+        return f'<div class="ah2-identity">{avatar}<span class="ah2-name">{name}</span>{badge}</div>', ""
+
+    options = []
+    for a in assistants:
+        active = a.id == sel.id
+        status = "当前" if active else "主助手" if a.primary else ""
+        tag = f'<span class="ah2-tag">{status}</span>' if status else ""
+        options.append(
+            f'<button type="button" class="ah2-option context-tag" '
+            f'aria-current="{str(active).lower()}" data-welcome-focus="ah2-picker" '
+            f'data-type="{ACTION_SELECT}" data-content="{escape(a.id)}">'
+            f'<span>{escape(a.name or a.id)}</span>{tag}</button>'
         )
-    badge = '<i class="ah2-tag">主助手</i>' if a.primary else ""
-    # 非主助手时给一个就地提权入口：埋在卡片内部的 .context-tag 先于外层被
-    # _closestTag 命中，点它只提权，不会连带切换上方配置。卡片宽 200px 打底，
-    # 文字按钮会把名字挤没，故收一个星形圆点（悬停有提示）。
-    promote = ""
-    if not a.primary:
-        promote = (
-            f'<span class="ah2-promote context-tag" data-type="{ACTION_PRIMARY}" '
-            f'data-content="{escape(a.id)}" data-tip="设为主助手：不 @ 时的默认身份，全会话生效" '
-            f'role="button" aria-label="设为主助手">★</span>'
-        )
-    cls = "ah2-ag context-tag on" if selected else "ah2-ag context-tag"
-    if promote:
-        cls += " has-promote"
-    return (
-        f'<div class="{cls}" style="--ah-c:{color};--ah-cb:{color}1f;--ah-cbr:{color}7a;'
-        f'--ah-csh:{color}29" data-type="{ACTION_SELECT}" data-content="{escape(a.id)}">'
-        f"{avatar}"
-        f'<span class="ah2-am"><span class="ah2-an"><span class="ah2-nt">{escape(name)}</span>{badge}</span>'
-        f'<span class="ah2-as">{access} · {token_txt} tokens</span></span>'
-        f"{promote}"
-        f"</div>"
+    # 选择器展开时覆盖预览，不改变欢迎卡高度；使用原生 summary 的键盘行为。
+    picker = (
+        '<details class="ah2-picker" name="ah2-assistants">'
+        f'<summary class="ah2-identity" id="ah2-picker" data-welcome-focus="ah2-picker" aria-label="切换助手，当前：{name}">'
+        f'{avatar}<span class="ah2-name">{name}</span>{badge}'
+        '<span class="ah2-arrow" aria-hidden="true">▾</span></summary>'
+        f'<div class="ah2-options" role="group" aria-label="可选助手">{"".join(options)}</div></details>'
+    )
+    return picker, "" if sel.primary else _button(
+        "设为主助手", ACTION_PRIMARY, sel.id, cls="ah2-b ah2-link",
+        tip="未指定助手时使用此助手，适用于所有会话",
     )
 
 
 _CSS = """<style>
-.ah2{position:relative;max-width:100%;color:var(--text);font-family:inherit;font-size:var(--ah-fsn);line-height:1.55}
-.ah2>input{position:absolute;top:0;left:0;width:1px;height:1px;opacity:0;pointer-events:none}
-.ah2-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(380px,1fr));gap:12px}
-.ah2-pn{display:flex;flex-direction:column;padding:10px 14px;border:1px solid var(--border);border-radius:14px;background:var(--panel-elevated);box-sizing:border-box}
-.ah2-ph{display:flex;align-items:center;flex-wrap:wrap;margin:0 0 7px;padding:0}
-.ah2-off{order:2;flex:0 0 100%;margin-top:2px;font-size:var(--ah-fsn);color:var(--text-muted)}
-.ah2-pt{font-size:var(--ah-fs);font-weight:600;letter-spacing:.3px;color:var(--text)}
-.ah2-ps{margin-left:10px;font-size:var(--ah-fsn);color:var(--text-muted)}
-.ah2-seg{display:inline-flex;margin-left:12px;padding:2px;border-radius:999px;background:var(--accent-soft)}
-.ah2-seg .ah2-tb{padding:1px 10px;margin:0;border:0;border-radius:999px;font-size:var(--ah-fsn);line-height:17px;color:var(--text-muted);cursor:pointer}
-#ah2-mg:checked~.ah2-grid label[for="ah2-mg"],
-#ah2-mp:checked~.ah2-grid label[for="ah2-mp"],
-#ah2-md:checked~.ah2-grid label[for="ah2-md"]{background:var(--accent-soft-strong);color:var(--text);font-weight:600}
-.ah2-sw{order:1;position:relative;flex:0 0 auto;margin:0 0 0 auto;padding:0;width:36px;height:20px;border:1px solid var(--border-strong);border-radius:999px;background:var(--row-hover);cursor:pointer;box-sizing:border-box;vertical-align:middle}
+.ah2{max-width:100%;color:var(--text);font-family:inherit;font-size:var(--ah-fss);line-height:1.55;border:1px solid var(--border);border-radius:16px;background:var(--panel)}
+.ah2 button,.ah2 summary{font-family:inherit;box-sizing:border-box}
+.ah2 button:focus-visible,.ah2 summary:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.ah2-top{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px 16px;padding:13px 15px;border-bottom:1px solid var(--border);border-radius:15px 15px 0 0;background:var(--accent-soft)}
+.ah2-current,.ah2-picker{min-width:0;max-width:100%}
+.ah2-caption{display:block;color:var(--text-muted);font-size:var(--ah-fsn);margin:0 0 3px 1px}
+.ah2-picker{position:relative}
+.ah2-identity{display:flex;align-items:center;gap:7px;min-width:0;padding:3px 4px;border-radius:8px;color:var(--text);list-style:none}
+.ah2-picker summary{cursor:pointer}
+.ah2-picker summary:hover,.ah2-picker[open] summary{background:var(--row-hover)}
+.ah2-picker summary::-webkit-details-marker{display:none}
+.ah2-name{min-width:0;overflow-wrap:anywhere;font-size:calc(var(--ah-fs) + 1px);font-weight:650}
+.ah2-tag{flex:none;padding:0 5px;border-radius:5px;background:var(--accent-soft-strong);color:var(--accent-text);font-size:var(--ah-fsn);white-space:nowrap}
+.ah2-arrow{color:var(--text-muted)}
+.ah2-av{flex:none;width:var(--ah-av);height:var(--ah-av);border-radius:9px;object-fit:cover;background:var(--accent-soft-strong)}
+.ah2-av-fb{display:grid;place-items:center;color:var(--accent-text);font-size:var(--ah-fs);font-weight:700}
+.ah2-options{position:absolute;z-index:5;inset-inline-start:0;top:calc(100% + 4px);width:max-content;min-width:100%;max-width:min(280px,calc(100vw - 64px));max-height:min(14em,35vh);overflow:auto;padding:5px;box-sizing:border-box;border:1px solid var(--border-strong);border-radius:10px;background:var(--panel-elevated,var(--panel));box-shadow:0 5px 16px var(--accent-glow)}
+.ah2-option.context-tag{display:flex;align-items:center;justify-content:space-between;gap:6px;width:100%;margin:0;padding:6px 8px;border:0;border-radius:6px;background:transparent;color:var(--text);text-align:left;overflow-wrap:anywhere;font-size:var(--ah-fss)}
+.ah2-option.context-tag:hover,.ah2-option.context-tag[aria-current="true"]{background:var(--row-hover)}
+.ah2-actions,.ah2-tools,.ah2-pf{display:flex;align-items:center;flex-wrap:wrap;gap:6px}
+.ah2-tools{padding:0 11px 9px}
+.ah2-b.context-tag{display:inline-flex;align-items:center;justify-content:center;min-height:28px;max-width:100%;margin:0;padding:3px 9px;border:1px solid var(--border-strong);border-radius:8px;background:var(--panel);color:var(--text-secondary);font-size:var(--ah-fss);line-height:1.35;white-space:normal}
+.ah2-b.context-tag:hover{background:var(--row-hover);color:var(--text)}
+.ah2-top .ah2-b{min-height:32px}
+.ah2-b.ah2-go{background:var(--accent-soft-strong);border-color:var(--accent-border-weak);color:var(--accent-text);font-weight:700}
+.ah2-b.ah2-go:hover{background:var(--accent-soft);color:var(--accent-text)}
+.ah2-b.ah2-link{background:transparent;border-color:transparent;color:var(--accent-text);font-weight:600}
+.ah2-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,270px),1fr));align-items:start;gap:10px;padding:10px}
+.ah2-pn{display:flex;min-width:0;flex-direction:column;gap:6px;padding:10px 12px;border:1px solid var(--border);border-radius:11px;background:var(--panel-soft)}
+.ah2-ph{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.ah2-pt{font-size:calc(var(--ah-fs) + 1px);font-weight:650}
+.ah2-seg{display:flex;align-self:flex-start;flex-wrap:wrap;gap:3px;padding:2px;border-radius:8px;background:var(--accent-soft)}
+.ah2-seg .ah2-tb{min-height:22px;padding:1px 9px;margin:0;border:0;border-radius:6px;background:transparent;color:var(--text-secondary);font-size:var(--ah-fsn);line-height:1.4}
+.ah2-seg .ah2-tb[aria-pressed="true"],.ah2-seg .ah2-tb:hover{background:var(--accent-soft-strong);color:var(--accent-text)}
+.ah2-seg .ah2-tb[aria-pressed="true"]{font-weight:700}
+.ah2-sw{position:relative;flex:0 0 auto;margin:0;padding:0;width:36px;height:20px;border:1px solid var(--border-strong);border-radius:999px;background:var(--row-hover);cursor:pointer;box-sizing:border-box}
+.ah2 .ah2-sw{margin:0;padding:0}
 .ah2-sw::after{content:'';position:absolute;top:1px;left:1px;width:16px;height:16px;border-radius:50%;background:var(--text-muted);opacity:.65;transition:left .16s ease,background .16s ease}
-.ah2-sw.on{background:var(--ah-c);border-color:var(--ah-c)}
+.ah2 .ah2-sw.on{background:var(--ah-c);border-color:var(--ah-c)}
 .ah2-sw.on::after{left:17px;background:#fff;opacity:1}
-/* 开关切换后整块 HTML 会被重渲，新 DOM 没有旧值可过渡 → CSS transition 永远
-   不播放，用户看到的开关是直接跳过去的。用户点击的那一次渲染会给该旋钮打
-   .anim，用 keyframes 把这 160ms 的位移/上色补出来。 */
+/* 开关重渲会替换 DOM，点击后的首次渲染用关键帧补上滑动动画。 */
 @keyframes ah2SwToOff{from{left:17px;background:#fff;opacity:1}}
 @keyframes ah2SwToOn{from{left:1px;background:var(--text-muted);opacity:.65}}
 @keyframes ah2SwTrackToOn{from{background:var(--row-hover)}}
@@ -539,100 +558,32 @@ _CSS = """<style>
 .ah2-sw.anim.on::after{animation:ah2SwToOn .16s ease}
 .ah2-sw.anim.on{animation:ah2SwTrackToOn .16s ease}
 .ah2-sw.anim:not(.on){animation:ah2SwTrackToOff .16s ease}
-.ah2-pane{display:none}
-#ah2-mg:checked~.ah2-grid .ah2-pg,
-#ah2-mp:checked~.ah2-grid .ah2-pp,
-#ah2-md:checked~.ah2-grid .ah2-pd{display:flex;flex-direction:column;flex:1;min-height:0}
-.ah2-stat{display:flex;align-items:baseline;flex-wrap:wrap;margin:0 0 5px;font-size:var(--ah-fsn);color:var(--text-muted)}
-.ah2-stat b{margin-right:8px;font-size:var(--ah-fss);font-weight:600;color:var(--text)}
-.ah2-stat span{margin-right:10px}
+.ah2-stat{display:flex;align-items:baseline;flex-wrap:wrap;gap:0 8px;color:var(--text-muted);font-size:var(--ah-fsn)}
+.ah2-stat b{color:var(--text);font-weight:600}
 .ah2-stat .ah2-warn{color:var(--danger)}
-.ah2-stat .ah2-off{color:var(--text-muted);opacity:.9}
-.ah2-meter{height:4px;margin:0 0 7px;border-radius:999px;background:var(--border);overflow:hidden}
+.ah2-meter{height:3px;margin:5px 0;border-radius:999px;background:var(--border);overflow:hidden}
 .ah2-meter i{display:block;height:100%;border-radius:999px;background:var(--ah-c)}
 .ah2-meter i.over{background:var(--danger)}
-.ah2-seclist{margin:0 0 5px;font-size:var(--ah-fsn);color:var(--text-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.ah2-chip{display:inline-flex;align-items:center;margin:3px 0 3px 7px;padding:2px 8px;border:1px solid var(--border);border-radius:999px;font-size:var(--ah-fsn);color:var(--text-secondary)}
-.ah2-chip b{margin-left:4px;font-weight:600;color:var(--text)}
-.ah2-dot{display:inline-block;flex:none;width:6px;height:6px;margin-right:6px;border-radius:50%}
-.ah2-dot.rational{background:var(--ah-c)}
+.ah2-seclist{margin:3px 0;color:var(--text-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:var(--ah-fsn)}
+.ah2-it,.ah2-cat{display:grid;align-items:baseline;gap:5px;padding:2px 0;min-width:0}
+.ah2-it{grid-template-columns:6px minmax(0,1fr) auto}
+.ah2-it-log{grid-template-columns:auto minmax(0,1fr)}
+.ah2-dot{align-self:center;width:5px;height:5px;border-radius:50%;background:var(--ah-c)}
 .ah2-dot.emotional{background:var(--accent-warm)}
-.ah2-lst{flex:1 1 auto;min-height:0;overflow:hidden;margin:0 -5px}
-.ah2-it{display:grid;grid-template-columns:8px minmax(0,1fr) auto;align-items:baseline;padding:2px 5px;border-radius:7px}
-.ah2-it-log{grid-template-columns:42px minmax(0,1fr)}
-.ah2-it:hover{background:var(--row-hover)}
-.ah2-tx{margin-left:2px;font-size:var(--ah-fss);color:var(--text-secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.ah2-id{margin-left:10px;font-size:9.5px;color:var(--text-muted)}
-.ah2-tm{font-size:9.5px;color:var(--text-muted)}
-.ah2-day{margin:5px 0 1px;padding-left:5px;font-size:9.5px;letter-spacing:.05em;color:var(--text-muted)}
-.ah2-cat{display:grid;grid-template-columns:96px 26px minmax(0,1fr);align-items:center;padding:2px 5px;border-radius:7px}
-.ah2-cat:hover{background:var(--row-hover)}
-.ah2-cn{font-size:var(--ah-fss);font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.ah2-cc{justify-self:start;padding:0 6px;border-radius:999px;background:var(--accent-soft-strong);color:var(--accent-text);font-size:9.5px;line-height:15px}
-.ah2-cs{margin-left:8px;font-size:var(--ah-fsn);color:var(--text-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.ah2-empty{padding:6px 5px;font-size:var(--ah-fsn);color:var(--text-muted)}
-.ah2-note{display:flex;align-items:center;flex-wrap:wrap;margin:4px 0 10px;padding-top:8px;border-top:1px dashed var(--border);font-size:var(--ah-fsn);color:var(--text-muted)}
-.ah2-note b{margin-right:6px;font-weight:600;color:var(--text-secondary)}
-.ah2-pf{display:flex;align-items:center;flex-wrap:wrap;row-gap:6px;margin-top:auto;padding-top:5px}
-.ah2-b{display:inline-flex;align-items:center;height:26px;white-space:nowrap;padding:0 12px;margin:0 8px 0 0;border:1px solid var(--border);border-radius:9px;font-size:var(--ah-fss);color:var(--text-secondary);cursor:pointer;box-sizing:border-box;vertical-align:middle}
-.ah2-b:hover{background:var(--row-hover);color:var(--text)}
-.ah2-b-pri{border-color:var(--ah-c);background:var(--ah-c);color:#fff;font-weight:500}
-.ah2-b-pri:hover{background:var(--ah-c);color:#fff;opacity:.88}
-.ah2-meta{margin-left:auto;font-size:var(--ah-fsn);color:var(--text-muted);white-space:nowrap}
-.ah2-bar{display:flex;align-items:center;flex-wrap:wrap;row-gap:6px;margin:8px 0 5px}
-.ah2-bt{font-size:calc(var(--ah-fs) + 1px);font-weight:600;letter-spacing:.3px;white-space:nowrap}
-.ah2-bn{margin-left:9px;font-size:calc(var(--ah-fsn) + 1px);color:var(--text-muted);white-space:nowrap}
-.ah2-sp{flex:1}
-.ah2-more{display:inline-flex;align-items:center;height:26px;white-space:nowrap;padding:0 10px;margin:0 8px 0 0;border:0;border-radius:7px;font-size:var(--ah-fsn);color:var(--text-muted);cursor:pointer}
-.ah2-more:hover{background:var(--row-hover);color:var(--text)}
-.ah2-go{display:inline-flex;align-items:center;height:28px;white-space:nowrap;padding:0 14px;margin:0;border:0;border-radius:9px;background:var(--ah-c);color:#fff;font-size:var(--ah-fss);font-weight:500;cursor:pointer}
-.ah2-go:hover{opacity:.88}
-.ah2-ags{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:8px}
-.ah2-ag{display:flex;align-items:center;min-width:0;padding:6px 10px;margin:0;border:1px solid var(--border);border-radius:12px;background:var(--panel-elevated);cursor:pointer;box-sizing:border-box;transition:background .16s ease,border-color .16s ease,box-shadow .16s ease,transform .16s ease}
-.ah2-ag:hover{background:var(--row-hover);border-color:var(--border-strong);transform:translateY(-1px);z-index:20}
-.ah2-ag-new{border-style:dashed;background:transparent;color:var(--text-muted)}
-.ah2-ag-new:hover{border-color:var(--ah-c);color:var(--text)}
-.ah2-plus{flex:0 0 auto;width:var(--ah-av);height:var(--ah-av);margin-right:10px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:var(--ah-fs);line-height:1;border:1px dashed var(--border-strong);box-sizing:border-box;color:var(--text-muted)}
-.ah2-ag-new:hover .ah2-plus{border-color:var(--ah-c);color:var(--ah-c)}
-.ah2-ag.on{background:var(--ah-cb);border-color:var(--ah-cbr);box-shadow:0 3px 14px var(--ah-csh)}
-/* 就地提权星标：平时隐藏，悬停卡片才出现（不抢「单击切配置」的主语义）。
-   尺寸 22px/字号 14px 保证出现时看得清，竖向居中。 */
-.ah2-ag{position:relative}
-.ah2-promote{position:absolute;top:50%;right:12px;display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;margin:0;padding:0;border:0;border-radius:50%;background:var(--ah-cb);font-size:14px;line-height:1;color:var(--ah-c);cursor:pointer;opacity:0;transform:translateY(-50%);transition:opacity .16s ease,transform .16s ease,box-shadow .16s ease}
-.ah2-ag:hover .ah2-promote{opacity:1}
-.ah2-promote:hover{transform:translateY(-50%) scale(1.12);box-shadow:0 2px 8px var(--ah-csh)}
-/* 自绘 hover 提示：不用 title —— WebEngine 的原生 title 气泡在浅色主题下仍是
-   黑底白字，Qt 主题管不到它。宽度必须用 width:max-content：绝对定位元素宽度为
-   auto 时按 shrink-to-fit 收窄到父容器宽（卡片里只剩几十像素），中文会被逐字
-   折成竖排。
-   ⚠ 必须排除 .ah2-promote：它自身就是 absolute（靠 top:50% + translateY 在卡
-   片内居中），本规则的 position:relative 与 .ah2-promote 同权重且写在其后，
-   会把它降级回 flex item —— 于是它挤占卡片右侧宽度、top:50% 改成相对自身偏移，
-   整颗星掉到卡片下沿之外（实测 centerOffset=26px）。 */
-.ah2 [data-tip]:not(.ah2-promote){position:relative}
-.ah2 [data-tip]:hover::before{content:attr(data-tip);position:absolute;left:0;top:calc(100% + 6px);z-index:30;width:max-content;max-width:260px;padding:5px 9px;border:1px solid var(--border-strong);border-radius:8px;background:var(--panel-elevated);color:var(--text);font-size:var(--ah-fsn);font-weight:400;line-height:1.45;letter-spacing:0;white-space:normal;text-align:left;box-shadow:0 8px 22px rgba(0,0,0,.18);pointer-events:none}
-/* 助手条上的提示向上展开：卡片位于页面中下部，向下展开会顶到
-   body.welcome-page 的 overflow 边界被裁掉。向上则落在记忆面板的留白上。 */
-.ah2-ag [data-tip]:hover::before{top:auto;bottom:calc(100% + 6px)}
-/* 开关与星标都贴在面板/卡片右端，左对齐的提示会横出容器 → 右对齐（权重需高过
-   带 [data-tip] 的通用规则） */
-.ah2 .ah2-sw[data-tip]:hover::before,
-.ah2 .ah2-promote[data-tip]:hover::before{left:auto;right:0;max-width:240px}
-.ah2-av{flex:0 0 auto;width:var(--ah-av);height:var(--ah-av);margin-right:10px;border-radius:50%;object-fit:cover;border:2px solid transparent;box-sizing:border-box;background:var(--accent-soft-strong)}
-.ah2-av-fb{display:flex;align-items:center;justify-content:center;font-size:var(--ah-fs);font-weight:700;color:#fff;border:0}
-.ah2-am{flex:1;min-width:0}
-/* 有提权星标的卡才给右侧让位（星标绝对定位，否则会压在名字/副标末端） */
-.ah2-ag.has-promote .ah2-am{padding-right:26px}
-.ah2-an{display:flex;align-items:center;min-width:0;font-size:calc(var(--ah-fs) + 1px);font-weight:600;color:var(--text)}
-.ah2-nt{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.ah2-tag{flex:none;margin-left:6px;padding:0 6px;border-radius:999px;font-style:normal;font-size:calc(var(--ah-fsn) - 1px);font-weight:500;line-height:16px;border:1px solid var(--ah-cbr);color:var(--ah-c)}
-.ah2-as{display:block;margin-top:2px;font-size:calc(var(--ah-fsn) + 1px);color:var(--text-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-@media (max-width:720px){.ah2-bn{display:none}.ah2-ps{margin-left:8px}}
+.ah2-tx,.ah2-cn,.ah2-cs{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text-secondary)}
+.ah2-cat{grid-template-columns:minmax(0,auto) auto minmax(0,1fr)}
+.ah2-id,.ah2-tm,.ah2-day,.ah2-empty{color:var(--text-muted);font-size:var(--ah-fsn)}
+.ah2-day{margin-top:3px}
+.ah2-cc{padding:0 5px;border-radius:6px;background:var(--accent-soft-strong);color:var(--accent-text);font-size:var(--ah-fsn)}
+.ah2-pf{padding-top:6px;border-top:1px solid var(--border)}
+.ah2 [data-tip]{position:relative}
+.ah2 [data-tip]:hover::before{content:attr(data-tip);position:absolute;left:0;bottom:calc(100% + 4px);z-index:3;width:max-content;max-width:200px;padding:4px 7px;border:1px solid var(--border-strong);border-radius:7px;background:var(--panel-elevated,var(--panel));color:var(--text);font-size:var(--ah-fsn);font-weight:400;line-height:1.45;white-space:normal;text-align:left;pointer-events:none}
+.ah2 .ah2-sw[data-tip]:hover::before{top:calc(100% + 4px);bottom:auto;left:auto;right:0}
 </style>"""
 
 
 def render_welcome_panel(ctx: Optional[dict] = None) -> str:
-    """欢迎卡片「助手」tab 的完整 HTML（上预览、下助手条）。"""
+    """欢迎卡片「助手」tab 的完整 HTML。"""
     try:
         from assistant_hub_manager import AssistantManager
 
@@ -678,51 +629,24 @@ def render_welcome_panel(ctx: Optional[dict] = None) -> str:
     exp_on = bool(getattr(sel, "experience_enabled", False))
 
     mem_pane = _render_memory_pane(
-        data, sel.id, mem_on, color, _take_toggle_anim(window_id, sel.id, "memory")
+        data, sel.id, mem_on, selected_tab(window_id),
+        _take_toggle_anim(window_id, sel.id, "memory"),
     )
     exp_pane = _render_experience_pane(
-        data, sel.id, exp_on, color, _take_toggle_anim(window_id, sel.id, "experience")
+        data, sel.id, exp_on, _take_toggle_anim(window_id, sel.id, "experience")
     )
-    shown = assistants[:_MAX_AGENTS]
-    extra = len(assistants) - len(shown)
-    cards = "".join(_render_agent_card(mgr, a, a.id == sel.id) for a in shown)
-    if extra > 0:
-        cards += (
-            f'<div class="ah2-ag ah2-ag-more context-tag" data-type="{ACTION_OPEN}" '
-            f'data-content="{escape(sel.id)}"><span class="ah2-am">'
-            f'<span class="ah2-an"><span class="ah2-nt">还有 {extra} 个助手</span></span>'
-            f'<span class="ah2-as">进助手中心查看全部</span></span></div>'
-        )
-    cards += (
-        f'<div class="ah2-ag ah2-ag-new context-tag" data-type="{ACTION_NEW}" data-content="" '
-        f'data-tip="用对话描述你要的助手，创建提示词会填进输入框">'
-        f'<span class="ah2-plus">+</span>'
-        f'<span class="ah2-am"><span class="ah2-an"><span class="ah2-nt">新建助手</span></span>'
-        f'<span class="ah2-as">描述人设与用途，自动落配置</span></span></div>'
-    )
-    sel_name = escape(sel.name or sel.id)
-    tab = selected_tab(window_id)
-
-    bar = (
-        '<div class="ah2-bar">'
-        '<span class="ah2-bt">助手</span>'
-        '<span class="ah2-bn">单击切换上方配置 · 开关只影响注入</span>'
-        '<span class="ah2-sp"></span>'
-        f'<span class="ah2-more context-tag" data-type="{ACTION_OPEN}" data-content="{escape(sel.id)}" data-tip="在助手中心编辑这个助手">编辑助手 ›</span>'
-        f'<span class="ah2-go context-tag" data-type="{ACTION_INSERT}" data-content="{sel_name}">'
-        f"用 {sel_name} 对话 ›</span>"
-        "</div>"
-    )
-
+    picker, promote = _render_picker(mgr, assistants, sel)
+    edit = _button("编辑助手", ACTION_OPEN, sel.id)
+    chat = _button("用此助手对话 ›", ACTION_INSERT, sel.name or sel.id, cls="ah2-b ah2-go")
+    create = _button("＋ 新建助手", ACTION_NEW, "", cls="ah2-b ah2-link")
+    manage = _button("助手中心 ›", ACTION_OPEN, sel.id, cls="ah2-b ah2-link")
     return (
         f'<div class="ah2" style="--ah-fs:{fs}px;--ah-fss:{fss}px;--ah-fsn:{fsn}px;'
-        f'--ah-av:{av}px;--ah-c:{color}">'
-        f'<input type="radio" name="ah2-memtab" id="ah2-mg"{" checked" if tab == "global" else ""}>'
-        f'<input type="radio" name="ah2-memtab" id="ah2-mp"{" checked" if tab == "project" else ""}>'
-        f'<input type="radio" name="ah2-memtab" id="ah2-md"{" checked" if tab == "daily" else ""}>'
+        f'--ah-av:{av}px;--ah-c:{escape(color)}">'
+        '<div class="ah2-top"><div class="ah2-current">'
+        f'<span class="ah2-caption">当前助手</span>{picker}</div>'
+        f'<div class="ah2-actions">{edit}{chat}</div></div>'
         f'<div class="ah2-grid">{mem_pane}{exp_pane}</div>'
-        f"{bar}"
-        f'<div class="ah2-ags">{cards}</div>'
-        f"{_CSS}"
-        "</div>"
+        f'<div class="ah2-tools">{create}{manage}{promote}</div>'
+        f"{_CSS}</div>"
     )

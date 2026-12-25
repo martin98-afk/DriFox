@@ -905,6 +905,7 @@ def register(registry):
         group=_GROUP,
         description="读取助手长期记忆（全局/项目/日志）",
         aliases=["读记忆", "查看记忆"],
+        metadata={"discovery_intent": "memory_read"},
     )
     registry.register(
         "memory_write",
@@ -916,4 +917,5 @@ def register(registry):
         group=_GROUP,
         description="写入助手长期记忆（日志追加/项目笔记/全局记忆）",
         aliases=["写记忆", "记笔记"],
+        metadata={"discovery_intent": "memory_write"},
     )

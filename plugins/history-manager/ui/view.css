@@ -65,7 +65,7 @@ html, body { overflow: hidden; }
     gap: 0;
     border: none;
     box-shadow: none;
-    border-radius: var(--r-md);
+    border-radius: 8px;
     overflow: hidden;
     user-select: none;
     -webkit-user-select: none;
@@ -73,8 +73,16 @@ html, body { overflow: hidden; }
     transition: none;
 }
 .tree-body .list-item + .list-item { border-top: none; }
-.tree-body .current { background: var(--selected); font-weight: 500; }
-.tree-body .label, .tree-body .empty { color: var(--text-secondary); font-size: .91em; padding-left: 6px; font-weight: 500; }
+/* 导航和项目名为第一层，会话标题降半档。高亮绝不改变行高和命中范围。 */
+#root .tree-body .pick { font-size: .94em; font-weight: 400; }
+#root .tree-body .current {
+    background: var(--selected);
+    background: color-mix(in srgb, var(--selected) 68%, transparent);
+}
+#root .tree-body .current .pick { color: var(--text); font-weight: 550; }
+#root .tree-body .project-name { font-weight: 600; }
+#root .tree-body .more button { color: inherit; }
+.tree-body .label, .tree-body .empty { color: var(--text-secondary); font-size: .84em; padding-left: 6px; font-weight: 500; }
 .tree-body .label:hover, .tree-body .empty:hover { background: transparent; }
 .tree-body .label:not(:first-child) { padding-top: 0; }
 /* 分组标题（置顶 / 最近 / 项目）可折叠：整行标题是按钮，CSS 箭头指示展开态 */
@@ -114,7 +122,6 @@ html, body { overflow: hidden; }
     display: flex;
 }
 .tree-body .project-name, .tree-body .pick, .tree-body .indent { flex: 1; min-width: 0; }
-.tree-body .project-name { font-weight: 500; }
 .folder-glyph {
     position: relative;
     box-sizing: border-box;
@@ -223,9 +230,9 @@ html, body { overflow: hidden; }
 #root .tree-body .project:focus-within > .project-state-counts { display: none; }
 /* 折叠/展开的几何动画只在非虚拟行生效（见上）；虚拟列表只做透明度淡入。 */
 #root .tree-body .indent { padding-left: 24px; }
-.tree-body .more { color: var(--text-muted); font-size: .857em; font-weight: 400; }
+.tree-body .more { color: var(--text-muted); font-size: .82em; font-weight: 400; }
 .tree-body .more:hover { color: var(--accent); }
-.tree-body .caption { text-align: left; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: clip; }
+.tree-body .caption { text-align: left; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 /* 会话/项目标题：右侧渐隐代替省略号（mask 贴在裁切盒上，任何底色都成立）；
    hover 时取消渐隐，内层文本按超出量来回平移展示全文（见 view.js startCaptionSlide） */
 .tree-body .history .caption, .tree-body .archived .caption, .tree-body .project .caption {
@@ -247,7 +254,7 @@ html, body { overflow: hidden; }
 }
 .tree-body .caption-text { display: inline-block; }
 #root .tree-body .chat-side { flex: none; display: flex; align-items: center; justify-content: flex-end; min-width: 0; height: 100%; }
-#root .tree-body .chat-side .time { font-size: .82em; color: var(--text-secondary); font-variant-numeric: tabular-nums; padding-right: 2px; }
+#root .tree-body .chat-side .time { font-size: .78em; color: var(--text-secondary); font-variant-numeric: tabular-nums; padding: 0 4px 0 6px; }
 /* 未读蓝点：对话结束但用户未点击阅读时显示，选中/点击后由 Python 清标记 */
 .tree-body .unread-dot {
     flex: none;

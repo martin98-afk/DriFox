@@ -8,8 +8,9 @@ from collections import OrderedDict
 from app.core.conversation.message_content import content_to_text, user_turn_id
 from app.core.services.capability_learning import offer_hint
 from app.tools.capability_index import CapabilityIndex, remote_action
+from app.tools.capability_semantics import coding_intent
 from app.tools.registry import ToolRegistry
-from app.tools.tool_loading import can_defer
+from app.tools.tool_loading import can_defer, can_discover
 from app.tools.tool_name_mapper import ToolNameMapper
 
 
@@ -96,7 +97,9 @@ def suggest(worker, events):
     if action and re.search(r"不要|不用|禁止|别连|无需|不允许|\b(?:avoid|without|don't)\b", short, re.I):
         return ""
     axes = CapabilityIndex.purposes(short)
-    if not extra and not axes and action != "connect":
+    parts = CapabilityIndex.intents([short])[:8]
+    coding = [(part, purpose) for part in parts if (purpose := coding_intent(part))]
+    if not extra and not axes and not coding and action != "connect":
         return ""
     reg = ToolRegistry.get_instance()
     deferred = can_defer(tools) and getattr(reg.get("tool_search"), "source", None) == "plugin:assistant_hub"
@@ -105,7 +108,9 @@ def suggest(worker, events):
     executor = worker.tool_executor
     denied = executor._denied_tools_for_call(None, events.sid)
     names = []
-    if first and (axes or action == "connect"):
+    matched = []
+    unique_steps = []
+    if first and (axes or coding or action == "connect"):
         local = CapabilityIndex.local(reg.list, reg.version())
         # 首轮只提示命中用途的专用工具，跳过仅由通用动作猜到的工具。
         if action == "connect":
@@ -114,6 +119,14 @@ def suggest(worker, events):
                 for kind, name in local.rank(short, CapabilityIndex(()), use_dense=False)
                 if kind == "tool" and "ssh" in name.lower().split("_")
             ]
+        elif coding:
+            for part, purpose in coding:
+                names.extend(name for _, name in local.phrase_names(part))
+                routes = [name for _, name in local.routes.get(purpose, ())]
+                if len(routes) == 1:
+                    unique_steps.append(routes[0])
+                matched.extend(routes)
+                names.extend(routes)
         else:
             matches = {local.keys[i] for i, similarity in local.intents_index.similar(axes) if similarity >= 0.70}
             if matches:
@@ -132,7 +145,8 @@ def suggest(worker, events):
         entry = reg.get(name)
         if (
             not entry
-            or (action != "connect" and entry.danger != "safe")
+            or (action != "connect" and name not in matched and entry.danger != "safe")
+            or not can_discover(name, events.sid, denied)
             or (entry.team_only and not executor._check_team_member(events.sid))
         ):
             continue
@@ -178,12 +192,16 @@ def suggest(worker, events):
         )
     if not candidates:
         return ""
-    advice = offer_hint(events, executor, denied, list(candidates.values()), [text[:512]])
-    if advice:
+    # 只有每一步都有唯一可见的对应工具时才学习顺序，避免把备选或残缺链条当成组合。
+    serial = len(parts) > 1 and len(parts) == len(unique_steps) and list(candidates) == unique_steps
+    advice = offer_hint(
+        events, executor, denied, list(candidates.values()), parts if serial else [text[:512]], serial=serial
+    )
+    if advice and not serial:
         candidates = sorted(candidates, key=lambda n: -advice.weights[0].get(("tool", n), 0))
     return (
         (advice.reflection if advice else "")
         + "本轮可用的专用工具候选："
-        + "、".join(candidates)
+        + (" → " if serial else "、").join(candidates)
         + "。先用 tool_search 的 tool_names 核对参数，再用 tool_execute 调用，按实际结果核验。"
     )

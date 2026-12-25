@@ -479,7 +479,7 @@ def register(registry):
         aliases=["Skill"],
         preview=_preview_skill,
         summarize=_summarize_skill,
-        metadata={"protect": True, "permission_arg": "name", "no_prune": True, "no_offload": True},  # 技能内容完整保留；权限按技能名；结果小且语义完整
+        metadata={"discovery_intent": "load_skill", "protect": True, "permission_arg": "name", "no_prune": True, "no_offload": True},  # 技能内容完整保留；权限按技能名；结果小且语义完整
     )
     registry.register(
         "manage_skill", _MANAGE_SKILL_SCHEMA, impl=_manage_skill_impl,
@@ -497,5 +497,5 @@ def register(registry):
         aliases=["mcp_list_servers", "McpListServers", "McpManage", "mcp_list"],
         preview=_preview_mcp_manage,
         summarize=make_summarize_from_preview(_preview_mcp_manage),
-        metadata={"no_offload": True},  # 服务器列表小且结构化，落盘无收益
+        metadata={"discovery_intent": "manage_mcp", "no_offload": True},  # 服务器列表小且结构化，落盘无收益
     )

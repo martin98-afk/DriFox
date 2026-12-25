@@ -888,3 +888,35 @@ def test_nested_shell_respects_deadline(worker, tmp_path):
     output = invoke(worker, "return tools.bash({command:'sleep 4; echo late > late',description:'等待'})", timeout=1)
     assert "超时" in output and time.monotonic() - start < 2.5, output
     assert not (tmp_path / "late").exists()
+
+
+def test_handled_control_failures_keep_partial_results(worker, tmp_path, monkeypatch):
+    expose(worker, "write")
+    output = invoke(
+        worker,
+        """
+        const rows = parallel([()=>tools.read({path:'b.py'}),()=>tools.write({path:'bad.txt',content:'x',description:'测试'})]);
+        return [rows[0].text,rows[1].code];
+    """,
+    )
+    assert json.loads(output) == ["x = 42", "parallel_not_allowed"]
+    assert not (tmp_path / "bad.txt").exists()
+    plugin = ToolRegistry.get_instance().get("programmatic")
+    assert plugin and plugin.impl
+    monkeypatch.setitem(plugin.impl.__globals__, "_MAX_CALLS", 1)
+    output = invoke(worker, "const first=tools.list();try{tools.list()}catch(e){emit([first.items.length,e.code])}")
+    assert json.loads(output) == [2, "call_limit"]
+    rows = json.loads(invoke(worker, "return tools.parallel([{name:'list'},{name:'list'}])"))
+    assert rows[0]["ok"] and rows[1]["code"] == "call_limit" and rows[1]["skipped_count"] == 1
+
+
+def test_script_search_ranks_coding_tasks_within_visible_scope(worker):
+    out = invoke(
+        worker,
+        """
+        return [tools.search('正则查找 TODO 注释')[0].name,
+                tools.search('打开 src/main.py')[0].name,
+                tools.search('新建配置文件').some(t=>t.name==='write')];
+    """,
+    )
+    assert json.loads(out) == ["grep", "read", False]

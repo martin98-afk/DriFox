@@ -227,7 +227,9 @@ window._applyMessageGroups = function(groups, streaming, layoutKey) {
             }
         }
         panel.toggleAttribute('data-live', !!streaming);
+        var toolCount = 0;
         for (var i=g[0]; i<g[1]; i++) {
+            if (nodes[i] && nodes[i].dataset.blockKind === 'tool') toolCount++;
             assigned.add(i);
             if (nodes[i] && nodes[i].parentNode !== items) items.insertBefore(nodes[i], items.children[i-g[0]] || null);
         }
@@ -247,21 +249,28 @@ window._applyMessageGroups = function(groups, streaming, layoutKey) {
         }
         var opened = manual.has(key) ? manual.get(key) : g[2];
         var label = g[3], failed = g[4] || '';
-        // 失败文案自带前导标点（describe_group 返回 "，1 次失败"）。整串塞进
-        // .dfx-group-fail 会把逗号一起染红，读起来像"逗号也是失败信息"。
-        // 标点归摘要、数字与「失败」留红字。
-        var lead = '';
-        if (failed && '，,、· '.indexOf(failed.charAt(0)) >= 0) {
-            lead = failed.charAt(0);
-            failed = failed.slice(1);
-            label += lead;
-        }
-        if (b.textContent !== label + failed) {
+        // 摘要由排版插件提供；紧凑时间线可用计数标题，分类详情仍可悬停查看。
+        var detail = label + failed;
+        var overview = toolCount ? '执行过程 · ' + toolCount + ' 次操作' : '';
+        if (b._description !== detail || b._overview !== overview) {
+            b._description = detail;
+            b._overview = overview;
+            b.title = detail;
+            b.textContent = '';
+            if (overview) {
+                var count = document.createElement('span');
+                count.className = 'dfx-group-overview';
+                count.style.display = 'none';
+                count.textContent = overview;
+                b.appendChild(count);
+            }
             var summary = document.createElement('span'); summary.className = 'dfx-group-label';
-            summary.textContent = label; b.textContent = ''; b.appendChild(summary);
+            summary.textContent = label;
+            b.appendChild(summary);
             if (failed) {
                 var badge = document.createElement('span'); badge.className = 'dfx-group-fail';
-                badge.textContent = failed; b.appendChild(badge);
+                badge.textContent = failed.replace(/^[，,、· ]+/, '');
+                b.appendChild(badge);
             }
         }
         var last = b.getAttribute('aria-expanded');

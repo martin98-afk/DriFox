@@ -13,12 +13,26 @@ _SUFFIX = "\n})(); __state = 'fulfilled'; }\ncatch (e) { __state = 'rejected'; _
 _BOOT = """
 'use strict';
 const request = (op, name, args) => JSON.parse(__call(JSON.stringify([op, name, args])));
+// 限额与并行拒绝可以被脚本处理。未查看失败状态且未交付失败行时，不能把后续输出当成功。
+const __uncheckedControls = new Set();
+function __observeControl(row) {
+    if (!['call_limit','query_limit','result_budget_exceeded','parallel_not_allowed'].includes(row.code)) return row;
+    if (__uncheckedControls.size >= 256) throw new Error('未处理的调用失败过多，请检查返回状态');
+    const issue = {message:row.error};
+    __uncheckedControls.add(issue);
+    return new Proxy(row, {
+        get(target, key) {
+            if (['ok','code','error','message','skipped_count','start_index'].includes(key)) __uncheckedControls.delete(issue);
+            return Reflect.get(target,key);
+        },
+    });
+}
 function unwrap(reply) {
-    if (!reply.ok) throw Object.assign(new Error(reply.error), outcome(reply));
+    if (!reply.ok) throw __observeControl(Object.assign(new Error(reply.error), {text:'',data:null,...reply}));
     return reply.value;
 }
 function outcome(reply) {
-    if (!reply.ok) return {text:'', data:null, ...reply};
+    if (!reply.ok) return __observeControl({text:'', data:null, ...reply});
     const value = reply.value;
     const row = {text:'', ...value, ok:true, error:null, data:value.data ?? value};
     // JS 运行时仍保留原数据。最终 JSON 去掉和 text 重复的 data.text，减少 Token。
@@ -40,8 +54,8 @@ let __ptc_query_limit_hit = false;
 let __ptc_result_limit_hit = false;
 function __ptc_limit_reply(code, skipped_count = 1, start_index = 0) {
     const messages = {
-        call_limit: '本次脚本最多调用 128 次工具，已返回已完成结果',
-        query_limit: '本次脚本最多查询 256 次工具目录',
+        call_limit: '本次脚本已达到工具调用上限，已返回已完成结果',
+        query_limit: '本次脚本已达到工具目录查询上限',
         result_budget_exceeded: '累计工具回传预算已用完，请输出已收集结果',
     };
     return {
@@ -280,9 +294,10 @@ function __finish() {
     if (__unhandled.size) {
         throw new Error('未处理的工具失败，请 await 并捕获异常：' + String(__unhandled.values().next().value));
     }
-    if (emitted) return __emittedOutput();
-    if (__result === undefined) throw new Error('脚本返回 undefined，请返回 JSON 值或调用 emit(value)');
-    return serializeOutput(__result);
+    if (!emitted && __result === undefined) throw new Error('脚本返回 undefined，请返回 JSON 值或调用 emit(value)');
+    const result = emitted ? __emittedOutput() : serializeOutput(__result);
+    if (__uncheckedControls.size) throw new Error('有未处理的调用失败：' + __uncheckedControls.values().next().value.message);
+    return result;
 }
 function __settle(id, reply) {
     const item = __pending.get(id);
@@ -448,7 +463,7 @@ function emit(value) {
     emittedParts.push(serialized);
     emitCount++;
     // 硬超时可能直接结束子进程，提前把有限的进度摘要交给父进程。
-    __progress(__progressSnapshot(serialized));
+    if (!__uncheckedControls.size) __progress(__progressSnapshot(serialized));
 }
 function text(value) { emit(String(value)); }
 function image(block) {

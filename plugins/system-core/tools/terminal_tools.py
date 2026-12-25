@@ -662,5 +662,5 @@ def register(registry):
         render=_render_bash_body,
         preview=_desc_preview(_preview_bash),
         summarize=_summarize_bash,
-        metadata={"permission_arg": "command"},
+        metadata={"permission_arg": "command", "discovery_intent": "command"},
     )

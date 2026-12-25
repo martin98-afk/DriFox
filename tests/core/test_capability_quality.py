@@ -63,7 +63,14 @@ def _trial(lab, checks=CHECKS):
 
 
 @pytest.mark.parametrize(
-    "checks,grade", [(None, "仅调用成功"), (["", CHECKS[1]], "仅调用成功"), (CHECKS, "曾通过各步验收")]
+    "checks,grade",
+    [
+        (None, "仅调用成功"),
+        ([], "仅调用成功"),
+        ([""], "仅调用成功"),
+        (["", CHECKS[1]], "仅调用成功"),
+        (CHECKS, "曾通过各步验收"),
+    ],
 )
 def test_three_independent_signals_and_explicit_undo(lab, checks, grade):
     _setup(lab)
@@ -204,7 +211,9 @@ def test_real_write_checks_bytes_even_if_write_reports_success(lab, tmp_path, mo
     assert (tmp_path / "good.txt").read_bytes() == "内容\n".encode()
 
 
-@pytest.mark.parametrize("bad", [["verified"], [True], [], ["contains:"], ["contains:" + "a" * 161], ["json:/x={}"]])
+@pytest.mark.parametrize(
+    "bad", [["verified"], [True], [None], ["written", ""], ["contains:"], ["contains:" + "a" * 161], ["json:/x={}"]]
+)
 def test_model_cannot_supply_a_verdict(lab, bad):
     lab.add("fetch", QUERIES[0])
     assert not lab.call("tool_search", mode="discover", queries=[QUERIES[0]], checks=bad).success

@@ -996,15 +996,17 @@ def test_preset_discovery_searches_full_catalog_before_paging(manager):
     from app.plugins.registries.context_policy_registry import ContextPolicyRegistry
 
     tiers = ContextPolicyRegistry()
-    for name in ("tool_normalize", "tool_offload", "tool_shape", "tool_prune"):
+    for name in ("tool_normalize", "tool_offload", "tool_shape", "codex_tool_output"):
         import_module(f"plugins.system-context.context_tiers.{name}").register(tiers)
     pipeline = ContextPipeline(tiers)
 
     def project(payload):
         msg = {"role": "tool", "name": "subagent_list", "tool_call_id": "list",
                "content": json.dumps(payload, ensure_ascii=False)}
-        ingested = pipeline.ingest_tool_results([msg], {})
-        return pipeline.project_for_send(ingested, {}).messages[0]["content"]
+        # 窗口较小时整份目录会被裁剪，检索必须在裁剪前完成。
+        config = {"context_limit": 8192}
+        ingested = pipeline.ingest_tool_results([msg], config)
+        return pipeline.project_for_send(ingested, config).messages[0]["content"]
 
     assert "role-020" not in project(manager.list_profiles())
     found = tools._list_impl(ctx, query="故障审阅员").content

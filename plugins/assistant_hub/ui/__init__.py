@@ -333,11 +333,15 @@ def _on_welcome_new(content: str, ctx: dict) -> None:
 
 
 def _on_welcome_tab(content: str, ctx: dict) -> None:
-    """记忆分段切换：只记状态供重渲复用（radio 的即时切换由 CSS 完成）。"""
+    """切换当前窗口的记忆预览范围。"""
     mod = _welcome_panel_module()
     if mod is None:
         return
-    mod.remember_tab(str((ctx or {}).get("window_id") or ""), (content or "").strip())
+    window_id = str((ctx or {}).get("window_id") or "")
+    previous = mod.selected_tab(window_id)
+    mod.remember_tab(window_id, (content or "").strip())
+    if mod.selected_tab(window_id) != previous:
+        _notify_welcome_refresh()
 
 
 def _on_welcome_toggle(content: str, ctx: dict) -> None:

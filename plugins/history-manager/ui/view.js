@@ -677,12 +677,12 @@ function pushProjectRows(result, project, rows, counts) {
 }
 
 let rowHeightRevision = -1;
-let rowHeightPx = 24;
+let rowHeightPx = 32;
 // 行高只在主题/字号变更（visualRevision 递增）时重算；每次 draw 读 getComputedStyle 会强制样式解析
 function rowHeight() {
     if (rowHeightRevision !== visualRevision) {
         rowHeightRevision = visualRevision;
-        rowHeightPx = Math.max(24, Math.round(parseFloat(getComputedStyle(root).fontSize) * 1.55));
+        rowHeightPx = Math.max(32, Math.round(parseFloat(getComputedStyle(root).fontSize) * 1.72));
         host.style.setProperty('--row-height', rowHeightPx + 'px');
     }
     return rowHeightPx;

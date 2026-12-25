@@ -59,6 +59,9 @@ def filter_tools_schema(schemas: List[Dict[str, Any]], ctx: Dict[str, Any]) -> L
         # 编排按需查询不占初始工具快照；readonly / minimal / none 仍按原档位过滤。
         if (ctx or {}).get("nested_call"):
             return schemas
+        # 缺少任一检索或中转入口时不可延后加载，保留已获准的定义。
+        if not {"tool_search", "tool_execute"}.issubset(s.get("function", {}).get("name") for s in schemas):
+            return schemas
         # 快照仅列服务名，让模型知道应搜什么；具体工具和参数按需取。
         servers = sorted({
             name.split("__", 2)[1]

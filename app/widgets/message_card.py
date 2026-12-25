@@ -2187,7 +2187,13 @@ class MessageCard(SimpleCardWidget):
             # 一次替换不需要跨帧锁高，否则短面板会沿用旧面板的高度和滚动范围。
             page.runJavaScript(
                 "var _r=document.getElementById('welcome-plugin-root');"
-                f"if(_r){{_r.innerHTML={payload};}}"
+                "if(_r){"
+                "const active=document.activeElement;"
+                "const focusId=_r.contains(active) && active.dataset.welcomeFocus;"
+                f"_r.innerHTML={payload};"
+                "if(focusId){const el=document.getElementById(focusId);"
+                "if(el && _r.contains(el))el.focus({preventScroll:true});}"
+                "}"
             )
             return True
         except Exception as e:  # noqa: BLE001

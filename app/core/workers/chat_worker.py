@@ -5237,6 +5237,17 @@ class OpenAIChatWorker(QThread):
         for call in tool_calls:
             resolved = registry.resolve_forwarded_call(call)
             if resolved is not call:
+                from app.tools.tool_loading import can_discover
+
+                target = resolved["function"]["name"]
+                sid = getattr(self, "session_id", "")
+                blocked = self.tool_executor._denied_tools_for_call(None, sid)
+                if not can_discover(target, sid, blocked):
+                    denied.append({
+                        "role": "tool", "tool_call_id": call["id"], "name": target, "success": False,
+                        "content": "当前角色或助手档位不允许调用该工具。", "round_id": f"round_{id(call)}",
+                    })
+                    continue
                 fn = call["function"]
                 args = fn["arguments"]
                 if isinstance(args, str):
@@ -5246,6 +5257,8 @@ class OpenAIChatWorker(QThread):
                 if denied and denied[-1].get("tool_call_id") == call["id"]:
                     continue
             approved_calls.append(resolved)
+        if not approved_calls:
+            return denied
         tool_calls = approved_calls
         names = [tc["function"]["name"] for tc in tool_calls]
         try:

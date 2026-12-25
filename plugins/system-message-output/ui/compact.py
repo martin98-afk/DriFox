@@ -34,10 +34,11 @@ CSS = '''
  background:var(--dfx-group-icon, url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23333333' stroke-width='1.8' stroke-linejoin='round'%3E%3Cpath d='M21 11.5a8.4 8.4 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.4 8.4 0 0 1-3.8-.9L3 21l1.9-5.7a8.4 8.4 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.4 8.4 0 0 1 3.8-.9h.5a8.5 8.5 0 0 1 8 8v.5z'/%3E%3C/svg%3E")) center / contain no-repeat;
 }
 /* 摘要按内容宽，失败计数紧跟其后；不设 flex:1 —— 撑满会把「N 次失败」推到行尾。 */
-.dfx-group-button .dfx-group-label {
+.dfx-group-button .dfx-group-overview, .dfx-group-button .dfx-group-label {
  min-width:0; margin:0 6px; overflow:hidden; white-space:nowrap;
  text-overflow:ellipsis;
 }
+.dfx-group-button:hover .dfx-group-overview,
 .dfx-group-button[data-group-complete]:hover .dfx-group-label,
 body.dfx-key-focus .dfx-group-button[data-group-complete]:focus .dfx-group-label { color:var(--text); }
 .dfx-group-button[data-group-complete]::before { opacity:.8; }
@@ -46,7 +47,59 @@ html.chart-dark .dfx-group-button[data-group-complete]::before { filter:brightne
    转 #333）；组标题背景图不经过那个 img，浅色模式须同样反色，否则白图标贴在浅底上
    几乎看不见。 */
 html:not(.chart-dark) .dfx-group-button[data-group-complete][data-group-icon-mono]::before { filter:invert(.8); }
+body.dfx-key-focus .dfx-group-button:focus .dfx-group-overview,
 body.dfx-key-focus .dfx-group-button:focus .dfx-group-label { text-decoration:underline; }
-.dfx-group-button .dfx-group-fail { flex:none; color:var(--danger); }
+/* 仅时间线模式显示短标题。明细挂在按钮 title 上。 */
+html:not(.chart-dark) .dfx-group-button .dfx-group-fail,
+html:not(.chart-dark) .dfx-group-items .tool-block[data-tool-success=false] .tool-status-badge {
+ color:color-mix(in srgb, var(--danger) 68%, var(--text));
+}
+.dfx-group-button .dfx-group-overview { display:block !important; color:var(--text-secondary); }
+.dfx-group-button .dfx-group-overview + .dfx-group-label { display:none; }
+.dfx-group-button .dfx-group-fail {
+ flex:none; color:var(--danger); font-size:.94em; line-height:1.55;
+ margin-left:3px; padding:0 6px; border-radius:5px; background:rgba(225,68,68,.09);
+}
+.dfx-group-items .tool-block {
+ position:relative; border-left:none !important; margin:2px 0 !important;
+ --dfx-tool-title:var(--text); --dfx-tool-title-mcp:var(--text); --dfx-tool-title-subagent:var(--text);
+}
+.dfx-group-items .tool-result-title, .dfx-group-items .tool-progress-title {
+ font-size:.94em !important; font-weight:400 !important; color:var(--text) !important;
+}
+.dfx-group-items .tool-block__summary, .dfx-group-items .tool-block__header {
+ position:relative; color:var(--text-secondary) !important;
+}
+.dfx-group-items .tool-result-icon { position:static !important; }
+.dfx-group-items .tool-result-icon img { opacity:.76; }
+.dfx-group-items .tool-block__summary .cm-collapsible__chevron { margin-left:26px !important; opacity:.72; }
+.dfx-group-items .tool-block__header, .dfx-group-items .tool-block:not(.cm-collapsible):not(.tool-block--no-collapse) {
+ padding-right:52px !important;
+}
+/* 图标只表示工具种类。状态对齐右侧，折叠箭头留在最外侧。 */
+.dfx-group-items .tool-status-badge {
+ top:8px !important; right:31px !important; width:14px !important; height:14px !important;
+ background:transparent !important; box-shadow:none !important; pointer-events:none; color:var(--text-muted);
+}
+.dfx-group-items .tool-status-badge::after {
+ content:''; display:block; width:4px; height:8px; margin:1px 0 0 5px;
+ border:solid currentColor; border-width:0 1.5px 1.5px 0; transform:rotate(45deg);
+}
+.dfx-group-items .tool-block[data-tool-success=false] .tool-status-badge {
+ color:var(--danger); border:1.4px solid currentColor; box-sizing:border-box;
+}
+.dfx-group-items .tool-block[data-tool-success=false] .tool-status-badge::after {
+ content:'!'; width:auto; height:auto; margin:0; border:0; transform:none; text-align:center;
+ font:600 10px/11px sans-serif;
+}
+.dfx-group-items .tool-streaming-block[data-streaming=true] .tool-progress-title { color:var(--accent) !important; }
+.dfx-group-items .tool-streaming-block[data-streaming=true]::after {
+ content:''; position:absolute; right:32px; top:9px; width:12px; height:12px; box-sizing:border-box;
+ border-radius:50%; border:1.5px solid var(--border); border-top-color:var(--accent);
+}
+@media(prefers-reduced-motion:no-preference) {
+ body[data-tool-activity] .dfx-group-items .tool-streaming-block[data-streaming=true]::after { animation:dfx-status-spin .95s linear infinite; }
+}
+@keyframes dfx-status-spin { to { transform:rotate(360deg); } }
 @media(prefers-reduced-motion:reduce){.dfx-group-button::before,.dfx-group-button::after {transition:none;}}
 '''

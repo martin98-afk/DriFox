@@ -162,6 +162,7 @@ def register(registry):
         summarize=_summarize,
         metadata={
             "permission_arg": "command",
+            "discovery_intent": "background_process",
             "preview_target": _preview_target,
             "open_preview": _open_preview,
             "on_plugin_unload": manager.shutdown,

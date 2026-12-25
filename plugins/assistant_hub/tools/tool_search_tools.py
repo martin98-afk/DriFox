@@ -57,7 +57,8 @@ def _as_str_list(v) -> list:
                 v = json.loads(v)
             except Exception:
                 return [v]
-        return [v] if isinstance(v, str) else [str(x) for x in v]
+        if isinstance(v, str):
+            return [v]
     return [str(x).strip() for x in v if str(x).strip()] if isinstance(v, list) else []
 
 
@@ -83,15 +84,16 @@ def _denied_hit(name: str, denied: frozenset) -> bool:
     return native in denied or ("mcp" in denied and native.startswith("mcp__"))
 
 
-def _visible(entry, denied, in_team):
+def _visible(entry, denied, in_team, allow=None):
     return (
         entry.name not in (_SELF_NAME, "tool_execute")
         and (in_team or not getattr(entry, "team_only", False))
         and not _denied_hit(entry.name, denied)
+        and (not allow or allow(entry.name))
     )
 
 
-def _exact_local(api, names, denied, in_team):
+def _exact_local(api, names, denied, in_team, allow):
     """原生名直接走注册表，只有缺失或别名才遍历一次，禁止模糊替换。"""
     found = {}
     if not api:
@@ -107,12 +109,12 @@ def _exact_local(api, names, denied, in_team):
             entry = None
         if entry is None:
             missing[name.casefold()] = name
-        elif _visible(entry, denied, in_team):
+        elif _visible(entry, denied, in_team, allow):
             found[name] = entry.schema
     if missing:
         aliases = {}
         for entry in api["list"]():
-            if not _visible(entry, denied, in_team):
+            if not _visible(entry, denied, in_team, allow):
                 continue
             if not get and entry.name in names:
                 found[entry.name] = entry.schema
@@ -144,11 +146,11 @@ def _search_sources(ctx, schemas, denied, in_team, discover):
     else:
         entries = {entry.name: entry for entry in read()}
         get = entries.get
-        local = CapabilityIndex(CapabilityIndex.registry_rows(entries.values()))
+        local = CapabilityIndex.from_entries(entries.values())
 
     def allowed(name):
         entry = get(name)
-        return entry is not None and _visible(entry, denied, in_team)
+        return entry is not None and _visible(entry, denied, in_team, ctx.get("allow_deferred"))
 
     rows = []
     items = {}
@@ -247,7 +249,7 @@ def _ranked_page(ctx, schemas, steps, denied, in_team, discover, skip, page, siz
         kind, name = key
         if kind == "tool":
             entry = get(name)
-            if entry is None or not _visible(entry, denied, in_team):
+            if entry is None or not _visible(entry, denied, in_team, ctx.get("allow_deferred")):
                 return None
             return getattr(entry, "source", ""), entry.description, entry.schema.get("function")
         if kind in ("mcp", "agent", "skill") and key in items:
@@ -286,7 +288,7 @@ def _ranked_page(ctx, schemas, steps, denied, in_team, discover, skip, page, siz
                     continue
                 if kind == "tool":
                     entry = get(name)
-                    if entry is None or not _visible(entry, denied, in_team):
+                    if entry is None or not _visible(entry, denied, in_team, ctx.get("allow_deferred")):
                         continue
                     schema = entry.schema
                 else:
@@ -339,7 +341,11 @@ def _discover_result(matches, more, page, steps, advice=None):
     return ToolResult(True, content="\n".join(lines))
 
 
-def _mcp_schemas(services: dict) -> list:
+def _mcp_schemas(services: dict, allow=None) -> list:
+    return [s for s in _connected_schemas(services) if not allow or allow(_fname(s))]
+
+
+def _connected_schemas(services: dict) -> list:
     """查询当前连接（含临时开启）的工具快照，兼容旧 MCP 服务接口。"""
     mcp = services.get("mcp")
     if mcp is None:
@@ -431,14 +437,14 @@ def _mcp_server_of(name: str) -> str:
     return name.split("__", 2)[1] if name.startswith("mcp__") else "mcp"
 
 
-def _list_impl(services: dict, denied: frozenset = frozenset(), group="", page=1, in_team=False) -> str:
+def _list_impl(services: dict, denied: frozenset = frozenset(), group="", page=1, in_team=False, allow=None) -> str:
     """mode=list：列出全部可用工具名录（分组 + 名称 + 一句话描述，不含参数）。"""
     _api = _tool_api("read")
-    entries = [r for r in (_api["list"]() if _api else []) if _visible(r, denied, in_team)]
+    entries = [r for r in (_api["list"]() if _api else []) if _visible(r, denied, in_team, allow)]
     mcp_schemas = (
         []
         if "mcp" in denied
-        else [s for s in _mcp_schemas(services) if _fname(s) and not _denied_hit(_fname(s), denied)]
+        else [s for s in _mcp_schemas(services, allow) if _fname(s) and not _denied_hit(_fname(s), denied)]
     )
     if group:
         entries = [r for r in entries if (r.group or "未分组") == group]
@@ -537,26 +543,44 @@ def _search_impl(tool_ctx=None, **kw):
     # 避免「搜到但调不动」的误导（MCP 以 "mcp" 代表全体）。
     denied = frozenset((tool_ctx or {}).get("denied_tools") or ())
     in_team = bool((tool_ctx or {}).get("team_window_id"))
+    allow = (tool_ctx or {}).get("allow_deferred")
+    if allow and not allow("mcp_manage"):
+        denied |= {"mcp_manage"}
     mode = str(kw.get("mode") or "search").strip().lower()
     try:
         page = max(1, int(kw.get("page") or 1))
     except TypeError, ValueError, OverflowError:
         return ToolResult(False, error="page 必须是正整数")
     discover = mode == "discover"
-    if kw.get("checks") is not None and not discover:
+    # 部分模型会补齐所有可选字段。全空占位等同省略，混合数组必须保留原始步骤下标。
+    checks = kw.get("checks")
+    if isinstance(checks, str):
+        if not checks.strip():
+            checks = None
+        elif checks.lstrip().startswith("["):
+            try:
+                checks = json.loads(checks)
+            except ValueError:
+                pass  # 非法格式交给原有校验，不能当作省略
+    if isinstance(checks, list) and all(isinstance(item, str) and not item.strip() for item in checks):
+        checks = None
+    if checks is not None and not discover:
         return ToolResult(False, error="checks 仅用于 discover。")
-    if discover and (kw.get("tool_names") or kw.get("schema_path")):
+    tool_names = _as_str_list(kw.get("tool_names"))
+    path = kw.get("schema_path") or ""
+    if isinstance(path, str) and not path.strip():
+        path = ""
+    if discover and (tool_names or path):
         return ToolResult(False, error="discover 用 queries 描述任务，精确查询请使用 search。")
     if mode == "list":
         group = str(kw.get("group") or "")
         services = (tool_ctx or {}).get("services") or {}
-        listing = _list_impl(services, denied, group, page, in_team)
+        listing = _list_impl(services, denied, group, page, in_team, allow)
         hint = "" if group or page > 1 else _offline_hint(services, [], denied)
         return ToolResult(True, content=listing + ("\n\n" + hint if hint else ""))
     queries = _as_str_list(kw.get("queries"))
     if len(queries) > 8 or any(len(q) > 512 for q in queries):
         return ToolResult(False, error="每次最多 8 条查询，每条不超过 512 字符，请分批搜索。")
-    tool_names = _as_str_list(kw.get("tool_names"))
     top_k = _clamp_top_k(kw.get("top_k"))
     if discover and not queries:
         return ToolResult(False, error="请用 queries 描述任务，多个步骤按顺序填写。")
@@ -569,7 +593,6 @@ def _search_impl(tool_ctx=None, **kw):
             ),
         )
     services = (tool_ctx or {}).get("services") or {}
-    path = kw.get("schema_path") or ""
     if path and (not isinstance(path, str) or len(tool_names) != 1 or queries):
         return ToolResult(False, error="schema_path 仅用于单个 tool_names 精确查询。")
     names = list(dict.fromkeys(n.strip() for n in tool_names if n.strip()))
@@ -577,11 +600,11 @@ def _search_impl(tool_ctx=None, **kw):
         return ToolResult(False, error="每次最多查询 20 个名称，请分批查询。")
     mcp_schemas = []
     if "mcp" not in denied and (queries or any(n.startswith("mcp__") for n in names)):
-        mcp_schemas = [s for s in _mcp_schemas(services) if not _denied_hit(_fname(s), denied)]
+        mcp_schemas = [s for s in _mcp_schemas(services, allow) if not _denied_hit(_fname(s), denied)]
     results: list = []
     candidates: list = []
     if names:
-        found = _exact_local(_tool_api("read"), names, denied, in_team)
+        found = _exact_local(_tool_api("read"), names, denied, in_team, allow)
         found.update({_fname(s): s for s in mcp_schemas if _fname(s) in names})
         seen = set()
         for name in names:
@@ -612,7 +635,7 @@ def _search_impl(tool_ctx=None, **kw):
                 {_fname(x) for x in results},
                 page,
                 min(top_k, 8) if discover else top_k,
-                kw.get("checks"),
+                checks,
             )
         except ValueError as exc:
             return ToolResult(False, error=str(exc))
@@ -723,7 +746,7 @@ _SCHEMA = {
                 "checks": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": '接管时 discover 按用户目标逐步预设验收。contains:文本、json:/status="ready"、answer:/total（回复需包含该公开字段原值）、bash 用 exit_zero、write 用 written，无条件填空串。失败时修正复核。',
+                    "description": '仅接管时 discover 可选验收。contains:文本、json:/status="ready"、answer:/total（回复需包含该公开字段原值）、bash 用 exit_zero、write 用 written，无条件省略，部分留空串。',
                 },
                 "tool_names": {
                     "type": "array",
