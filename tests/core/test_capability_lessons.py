@@ -241,3 +241,113 @@ def test_preference_does_not_override_denial_or_other_task(direct):
         notes = []
         events.before_request(worker, notes)
         assert "人工优先" not in str(notes)
+
+
+def test_auxiliary_failure_does_not_change_read_lesson_or_history(direct, tmp_path):
+    from app.core.services import capability_learning as learning
+
+    (tmp_path / "input.txt").write_bytes(b"setup")
+    direct.start("读取 input.txt")
+    direct.invoke("read", path="input.txt")
+    direct.deliver()
+    (original,) = page()["rows"]
+    direct.start("新建 a.txt 内容为“ok”")
+    direct.invoke("read", path="missing.txt")
+    assert direct.latest_sample()["auxiliary"]
+    direct.invoke("write", path="a.txt", content="ok", description="创建")
+    direct.deliver()
+    pending = page(stage="待验证")
+    assert pending["counts"] == {"已验证": 1, "待验证": 1, "待修正": 0}
+    assert pending["rows"] == [original]
+    (verified,) = page(stage="已验证")["rows"]
+    assert verified["tools"] == ["write"] and verified["verified"] == 1
+    assert page("process", lesson=original["id"])["total"] == 1
+    (path,) = page("process", lesson=verified["id"])["rows"]
+    assert [step["name"] for step in path["steps"]] == ["write"]
+    rows = page("records", group=path["trace"], lesson=verified["id"])["rows"]
+    assert [row["auxiliary"] for row in rows] == [False, True]
+    assert len(learning._history(direct.events._direct_run.scope)) == 2
+
+
+@pytest.mark.parametrize("reply", ["继续", "可以", "好的", "continue"])
+def test_bare_followup_never_becomes_a_lesson_even_for_legacy_rows(direct, reply):
+    from app.core.services import capability_learning as learning
+
+    direct.add("lookup", "查询发票")
+    direct.start(reply)
+    direct.invoke("lookup")
+    sample = direct.deliver()
+    assert sample["auxiliary"] and not sample.get("delivered")
+    scope = direct.events._direct_run.scope
+    # 旧版把简短确认语的特征与一次调用失败绑定。
+    legacy = dict(sample, features=learning._vector(reply, scope), auxiliary=False, ok=False, check="error")
+    learning._store(scope, legacy)
+    before = direct.path.read_bytes()
+    assert page()["total"] == page("process")["total"] == 0
+    assert learning._history(scope) == []
+    assert page("records")["total"] == 2
+    assert direct.path.read_bytes() == before
+    direct.start("继续查询发票")
+    direct.invoke("lookup")
+    assert not direct.deliver()["auxiliary"]
+    assert page()["total"] == 1
+
+
+def test_late_verification_survives_many_setup_reads_and_trailing_admin(direct, tmp_path):
+    (tmp_path / "input.txt").write_bytes(b"setup")
+    direct.add("todowrite", "更新待办")
+    direct.start("新建 a.txt 内容为“ok”")
+    for _ in range(24):
+        direct.invoke("read", path="input.txt")
+    assert page("records")["total"] == 16
+    direct.invoke("write", path="a.txt", content="ok", description="创建")
+    direct.invoke("todowrite")
+    direct.deliver()
+    assert page("records")["total"] == 17
+    (card,) = page(stage="已验证")["rows"]
+    assert card["tools"] == ["write"] and card["calls"] == 1
+    assert page("process")["total"] == 1
+
+
+def test_auxiliary_after_verified_attempt_does_not_take_delivery(direct):
+    direct.add("todowrite", "更新待办")
+    direct.start("新建 a.txt 内容为“ok”")
+    direct.invoke("write", path="a.txt", content="ok", description="创建")
+    direct.invoke("todowrite")
+    assert not direct.deliver().get("delivered")
+    assert page(stage="已验证")["total"] == 1
+    assert page()["total"] == 1
+    assert page("records")["total"] == 2
+
+
+def test_last_unverified_call_cannot_erase_prior_proof_in_card(direct):
+    from app.core.services import capability_learning as learning
+
+    direct.start("新建 a.txt 内容为“ok”")
+    direct.invoke("write", path="a.txt", content="ok", description="创建")
+    sample = direct.deliver()
+    learning._store(direct.events._direct_run.scope, dict(sample, complete=False, delivered=False, check="observed"))
+    (card,) = page(stage="已验证")["rows"]
+    assert card["calls"] == 2 and card["verified"] == card["attempts"] == 1
+
+
+def test_diagnostics_cannot_evict_proof_from_recommendation_window(direct):
+    import sqlite3
+    from contextlib import closing
+
+    from app.core.services import capability_learning as learning
+
+    direct.start("新建 a.txt 内容为“ok”")
+    direct.invoke("write", path="a.txt", content="ok", description="创建")
+    direct.deliver()
+    direct.start("新建 b.txt 内容为“ok”")
+    direct.invoke("read", path="a.txt")
+    with closing(sqlite3.connect(direct.path)) as db, db:
+        db.executemany(
+            "INSERT INTO observations(scope,stamp,sample) SELECT scope,stamp,sample FROM observations WHERE id=?",
+            [(2,)] * 256,
+        )
+    ((_, event),) = learning._history(direct.events._direct_run.scope)
+    assert event["complete"] and event["delivered"]
+    assert page("records")["total"] == 258
+    assert page(stage="已验证")["total"] == 1

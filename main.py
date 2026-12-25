@@ -48,6 +48,14 @@ def _startup_mark_stderr(label: str) -> None:
 
 _startup_mark_stderr("shell_core_import")
 
+# 动画进程只运行独立 Qt 绘制循环，必须在数据迁移、单实例锁和服务初始化前分流。
+if __name__ == "__main__" and len(sys.argv) == 3 and sys.argv[1] == "--drifox-startup-animation":
+    os.environ.pop("QT_PLUGIN_PATH", None)
+    from app.plugins.startup_animation import play
+
+    sys.exit(play(sys.argv[2]))
+
+
 # ========== 开机自启提权 helper（最早处理，不加载 Qt）==========
 # 拨动自启开关时主进程通过 runas 以管理员身份把本进程再次拉起，
 # 命令行携带 --configure-auto-start=on|off。helper 写完 HKLM 注册表
@@ -653,6 +661,8 @@ def main():
 
             QTimer.singleShot(30000, _expire_pending)
             return
+        if animation is not None:
+            animation.reveal()
         _activate_window(win)
 
     # 离屏进程的 IPC 名称独立，避免把用户正在使用的窗口唤到前台。
@@ -666,6 +676,14 @@ def main():
 
     # [T24 R2] 锁就绪 → 立即接上 show 请求入口，覆盖后续 import 窗口期
     _guard.show_requested.connect(_on_show_requested)
+
+    animation = None
+    try:
+        from app.plugins.startup_animation import start_animation
+
+        animation = start_animation(app, Settings.get_instance())
+    except Exception:
+        logger.exception("[Startup] 启动动画不可用，继续显示原有占位")
 
     # 外观模式（自动跟随系统）对齐，必须在首次 setTheme 之前：
     # 界面控件首帧深浅由当前主题决定，晚了对不上会先渲染一帧旧配色
@@ -780,7 +798,10 @@ def main():
         # 必须在 ensure_started 之后构造——若先构造首窗，其 _load_all_ui_plugins
         # 会因 pm 未就绪静默 return 且无人重试，主窗口插件内容（卡片/侧边栏/
         # 输入按钮）全部缺失。
-        tm.show()
+        if animation is None:
+            tm.show()
+        else:
+            animation.show_after_playback(tm.show)
         tm.show_boot_placeholder()
         # MCP 非内置源确认条：插件工具直连 MCPClientManager 触发 need_confirm 时
         # 不走设置卡，这里建立全局信号桥让确认条在任何来源下都能弹出。
@@ -809,7 +830,7 @@ def main():
         _smark("early_forensics")
         # [T29 C1] 关键分界点：壳可见 + 日志/崩溃捕获已就绪（import 盲窗已消除）。
         # info 级别：普通用户日志即可看到「壳可见 → 首窗就绪」的耗时分布。
-        _smark("shell_visible_after_logging", level="info")
+        _smark("shell_visible_after_logging" if tm.isVisible() else "shell_prepared_after_logging", level="info")
         from app.utils.preheat import open_session_store_async
 
         def _open_database():
@@ -822,6 +843,8 @@ def main():
 
             if not tm._opening_database:
                 return
+            if animation is not None:
+                animation.reveal()
             tm.set_boot_status("会话数据库打开失败")
             choice = QMessageBox.warning(
                 tm,
@@ -937,6 +960,8 @@ def main():
         # （_on_show_requested 记了 pending），此处立即补激活，不再静默丢失。
         _show_window_state["window"] = tm
         if _show_window_state["wanted"]:
+            if animation is not None:
+                animation.reveal()
             _show_window_state["wanted"] = False
             _activate_window(tm)
         logger.info("DriFox 以 Tab 管理器模式启动（壳先行 + 进程级预热）")

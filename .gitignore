@@ -40,6 +40,7 @@ docs/plugins/*
 !docs/plugins/gateway-platforms.md
 !docs/plugins/runtime-engines.md
 !docs/plugins/ui-modules.md
+!docs/plugins/startup-animation.md
 !docs/plugins/ui-slots.md
 !docs/plugins/ui-workspace.md
 !docs/plugins/mcp-oauth.md

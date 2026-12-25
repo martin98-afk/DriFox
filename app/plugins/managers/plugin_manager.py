@@ -66,7 +66,7 @@ from app.core.services.mcp_sdk_bootstrap import (
 _PLUGIN_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 
 # [T26/H2] 插件发现缓存 schema 版本：缓存结构变化时递增（整体失效）
-_DISCOVERY_CACHE_SCHEMA_VERSION = 2
+_DISCOVERY_CACHE_SCHEMA_VERSION = 3
 
 # [T25] config_schema 解析结果缓存：key = (plugin_name, manifest_mtime_ns, size)，
 # value = parse_config_schema() 的返回值（None 也缓存，表示"无合法 schema"）。
@@ -158,6 +158,7 @@ _COMPONENT_PROBES: Dict[str, Callable[[Path], bool]] = {
     "hooks": lambda d: (d / "hooks").exists() and (d / "hooks" / "hooks.json").exists(),
     "mcp": lambda d: (d / ".mcp.json").exists(),
     "lsp": lambda d: (d / ".lsp.json").exists(),
+    "startup_animation": lambda d: (d / "startup_animation" / "__init__.py").is_file(),
     "ui": lambda d: (d / "ui").exists() and (d / "ui" / "__init__.py").exists(),
     "tools": lambda d: _has_tool_register(d / "tools"),
     "providers": lambda d: (d / "providers").exists() and any((d / "providers").glob("*.py")),

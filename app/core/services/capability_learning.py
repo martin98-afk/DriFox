@@ -54,6 +54,39 @@ def excluded_traces(db):
     }
 
 
+@lru_cache(maxsize=64)
+def _followups(scope):
+    # 固定的短确认语没有独立目标。只比较已知特征，不还原历史任务。
+    words = (
+        "继续",
+        "继续优化",
+        "继续改进",
+        "继续修复",
+        "可以",
+        "好的",
+        "同意",
+        "确认",
+        "接着",
+        "继续吧",
+        "好吧",
+        "go ahead",
+        "continue",
+        "ok",
+        "yes",
+    )
+    return tuple(_vector(word, scope) for word in words)
+
+
+def is_auxiliary(scope, event):
+    """旧版把简短确认语下的操作当作主任务。读取时统一处理，不修改原始证据。"""
+    return bool(event.get("auxiliary")) or (
+        event.get("origin") == "direct"
+        and not event.get("chain")
+        and not event.get("complete")
+        and event.get("features") in _followups(scope)
+    )
+
+
 def _history(scope):
     path = _db_path()
     if not path.is_file():
@@ -61,13 +94,18 @@ def _history(scope):
     with closing(sqlite3.connect(path, timeout=0.1)) as db:
         excluded = excluded_traces(db)
         rows = db.execute(
-            "SELECT stamp, sample FROM observations WHERE scope=? AND stamp>=? ORDER BY id DESC LIMIT 256",
+            "SELECT stamp, sample FROM observations WHERE scope=? AND stamp>=? "
+            "AND json_extract(CAST(sample AS TEXT), '$.auxiliary') IS NOT 1 ORDER BY id DESC LIMIT 256",
             (scope, time.time() - 30 * _DAY),
         )
         from app.core.services.capability_lessons import modes, paths
 
         settings = modes(db, scope)
-        samples = [(stamp, event) for stamp, raw in rows if (event := orjson.loads(raw)).get("trace") not in excluded]
+        samples = [
+            (stamp, event)
+            for stamp, raw in rows
+            if (event := orjson.loads(raw)).get("trace") not in excluded and not is_auxiliary(scope, event)
+        ]
         for (_, event), (lesson, _) in zip(samples, paths(scope, [e for _, e in samples])):
             event["_mode"] = settings.get(lesson, "auto")
             event["_lesson"] = lesson
@@ -138,8 +176,6 @@ def _recommend(scope, vectors, revision):
     best = 0.0
     advice = Advice()
     for stamp, event in _history(scope):
-        if event.get("auxiliary"):
-            continue
         key = tuple(event["key"])
         age = 0.5 ** (max(0, now - stamp) / (7 * _DAY))
         matches = [_similarity(vector, event["features"]) for vector in vectors]
@@ -168,7 +204,7 @@ def _recommend(scope, vectors, revision):
             if not reason:
                 if priority:
                     preferred.add((i, key))
-                if not chain and not event.get("auxiliary") and score >= 0.76:
+                if not chain and score >= 0.76:
                     lesson = event["_lesson"]
                     if grade == "verified":
                         wins[i, key, lesson].add(event["trace"])
@@ -323,6 +359,9 @@ class Attempt:
     start: float
     automatic: acceptance.Condition | None = None
     auxiliary: bool = False
+    suite: str = ""
+    test_edit: bool = False
+    artifact: str = ""
 
     def finish(self, result, events, call_id):
         from app.core.services import capability_quality as quality
@@ -371,6 +410,22 @@ class Attempt:
             ms=int((time.monotonic() - self.start) * 1000),
             size=len(content) if isinstance(content, str) else 0,
         )
+        task = getattr(events, "_task_path", None)
+        if task and call_id and task.scope == run.scope:
+            task.tag(event, events._learning_turn, call_id, self.start)
+            if self.artifact:
+                event["artifact"] = self.artifact
+            if self.test_edit:
+                event["test_edit"] = True
+            if quality.negative(event):
+                from app.core.services.capability_methods import cause
+
+                if category := cause(result):
+                    event["cause"] = category
+            if self.suite:
+                event["suite"] = self.suite
+            if self.automatic and not declared and check == "verified":
+                event["automatic_proof"] = True
         # 探活失败后，连续执行本地诊断时提醒一次。只跟踪同一轮，不重试或启动程序。
         problem = getattr(events, "_mcp_problem", None)
         if check == "mcp_unavailable":
@@ -406,8 +461,15 @@ class Attempt:
                     event["chain"] = run.completed
                     event["reuse"] = tuple(part["key"] for part in run.completed) == run.suggested_recipe
         rowid = _store(run.scope, event)
-        if not (self.auxiliary and run.last and len(run.completed) == len(run.vectors) and not quality.negative(event)):
+        if task and rowid and "link" in event:
+            task.rows.append((rowid, event))
+            del task.rows[:-64]
+        if not self.auxiliary:
             run.last = (rowid, run.trace, _digest(call_id)) if rowid and call_id else None
+        elif quality.negative(event):
+            run.last = None
+        if not self.auxiliary or quality.negative(event):
+            events._quality_latest = run
         return rowid
 
 
@@ -536,12 +598,16 @@ def bind_task(events, worker):
     if getattr(events, "_learning_turn", None):
         events._capability_discovery = events._direct_run = events._quality_pending = events._quality_latest = None
     events._learning_turn = turn
+    events._task_path = None
     events._mcp_problem = None
     events._prior_choice = None
     events._direct_task = None
     if not _enabled({"session_id": events.sid}, events):
         return
-    text = content_to_text(message["content"], include_image_placeholder=False).strip()
+    from app.core.services import capability_methods as methods
+
+    source = methods.goal_source(active, message)
+    text = content_to_text(source["content"], include_image_placeholder=False).strip()
     if not text:
         return
     steps = acceptance.task_steps(text)
@@ -553,6 +619,7 @@ def bind_task(events, worker):
         r"\x60{3}|不要|禁止|不用|无需|只解释|别执行|\b(?:avoid|without|don't|do not|explain)\b", text, re.I
     ):
         return
+    methods.bind(events, worker.tool_executor, message, source, text, steps, active)
     if not events.steering and _db_path().is_file():
         return _prior_advice(events, worker.tool_executor, steps, visible)
 
@@ -575,6 +642,8 @@ def _prior_advice(events, executor, steps, visible):
         kind, name = key
         if kind != "tool" or name.lower() in denied or not (entry := registry.get(name)):
             return None
+        if entry.team_only and not executor._check_team_member(events.sid):
+            return None
         if name not in visible and (
             not deferred or entry.danger != "safe" or entry.team_only or not can_discover(name, events.sid, denied)
         ):
@@ -593,6 +662,11 @@ def _prior_advice(events, executor, steps, visible):
         return note
 
     scope = _scope(context)
+    from app.core.services import capability_methods as methods
+
+    if not any(remote_action(step) for step in steps):
+        if note := methods.advise(events, revision, visible):
+            return note
     advice = _recommend(scope, [_vector(step, scope) for step in steps], revision)
     if advice.reflection:
         return "同类任务上次未通过核验。" + advice.reflection
@@ -639,14 +713,22 @@ def _prior_advice(events, executor, steps, visible):
     return ""
 
 
-def _direct_attempt(context, events, key, entry):
+def _direct_attempt(context, events, key, entry, args):
     task = getattr(events, "_direct_task", None)
     if not task or key[0] not in ("tool", "mcp"):
         return None
     steps, visible, started = task
     name = key[1]
-    if name not in visible and key not in (getattr(events, "_prior_choice", None) or ()) and key[0] != "mcp":
-        return None
+    method = getattr(events, "_task_path", None)
+    if name not in visible and key[0] != "mcp" and key not in (getattr(events, "_prior_choice", None) or ()):
+        if not method or key not in method.offered:
+            return None
+        from app.tools.tool_loading import can_defer, can_discover
+
+        if not entry or entry.danger != "safe" or entry.team_only or not can_defer(visible):
+            return None
+        if not can_discover(name, events.sid, context["tool_executor"]._denied_tools_for_call(None, events.sid)):
+            return None
     if name in ("tool_search", "tool_execute", "manage_capabilities", "question", "mcp_manage"):
         return None
     if time.monotonic() - started > 900 or getattr(events, "allowed_tools", None) is not None:
@@ -679,38 +761,52 @@ def _direct_attempt(context, events, key, entry):
                 run.suggested_recipe = choice
             else:
                 run.suggested.add(choice[0])
-    if run.scope != _scope(context) or key in run.pending or run.attempts >= 16:
+    if run.scope != _scope(context) or key in run.pending or run.attempts >= 32:
         return None
     if key in run.offered:
         if run.offered[key][1] != revision:
             return None
         return run.begin(key)
     matches = [i for i, goal in enumerate(run.goals) if (intent and goal.intent == intent) or name in steps[i].split()]
+    if len(matches) > 1 and name == "write" and args.get("path"):
+        # 同种工具可能对应多个目标。按路径定位本次条件，不能重放上一轮的成功。
+        def normalized(path):
+            return os.path.normcase(os.path.normpath(os.path.join(context["workdir"], path)))
+
+        actual = normalized(str(args["path"]))
+        exact = [i for i in matches if run.goals[i].path and normalized(run.goals[i].path) == actual]
+        if len(exact) == 1:
+            matches = exact
     index = next((i for i in matches if i >= len(run.completed)), None)
     if index is None:
-        if key in run.retried:
+        if key in run.retried and not (name == "bash" and acceptance.is_test_command(str(args.get("command") or ""))):
             return None
         index = matches[-1] if matches else 0
-    if not run.vectors[index]:
-        return None
-    run.offered[key] = (index, revision)
-    attempt = run.begin(key)
-    if (
-        attempt
-        and not matches
-        and (
-            len(steps) > 1
-            or (
-                intent
-                and (
-                    run.goals[index].intent
-                    or run.goals[index].answer
-                    or name in ("bash", "write", "edit", "multi_edit")
+    auxiliary = (
+        not run.vectors[index]
+        or run.vectors[index] in _followups(run.scope)
+        or (
+            not matches
+            and (
+                len(steps) > 1
+                or name in ("todowrite", "update_handoff")
+                or (
+                    intent
+                    and (run.goals[index].intent or run.goals[index].answer or entry.source == "plugin:system-core")
                 )
             )
         )
-    ):
-        # 辅助调用、乱序调用不能拼成依赖链。
+    )
+    # 长任务中保留后半段预算给主操作、落盘和测试，避免前置排查耗尽观察机会。
+    if run.attempts >= 16:
+        if name == "bash" and (auxiliary or run.goals[index].tests):
+            if not acceptance.is_test_command(str(args.get("command") or "")):
+                return None
+        elif auxiliary and name not in ("write", "edit", "multi_edit") and key[0] != "mcp":
+            return None
+    run.offered[key] = (index, revision)
+    attempt = run.begin(key)
+    if attempt and auxiliary:
         attempt.serial = False
         attempt.auxiliary = True
     return attempt
@@ -733,7 +829,7 @@ def begin(tool, args, *, entry=None):
         with _LOCK:
             attempt = run.begin(key) if run else None
             if not attempt and not (run and key in run.seen):
-                attempt = _direct_attempt(context, events, key, entry)
+                attempt = _direct_attempt(context, events, key, entry, args)
             if attempt:
                 plan = attempt.discovery
                 target = plan.goals[attempt.step]
@@ -759,10 +855,23 @@ def begin(tool, args, *, entry=None):
                         # 准备命令不能占掉同一步真正的测试调用。
                         attempt.serial = False
                         attempt.auxiliary = True
+                    if attempt.automatic.kind in ("write", "read") and args.get("path"):
+                        path = os.path.normcase(os.path.normpath(os.path.join(context["workdir"], str(args["path"]))))
+                        attempt.artifact = _digest((plan.scope, path))
                     if attempt.automatic.kind == "write":
                         context["verification"] = "verify_write"
+                        attempt.test_edit = bool(
+                            re.search(
+                                r"(?:^|[/\\])(?:tests?[/\\]|test_|conftest\.py|pytest\.ini)|_test\.py$",
+                                str(args.get("path") or ""),
+                                re.I,
+                            )
+                        )
                     elif attempt.automatic.kind == "test":
                         context["verification"] = "verify_tests"
+                        command = str(args.get("command") or "").strip()
+                        if acceptance.simple_test(command):
+                            attempt.suite = _digest((plan.scope, command))
                 return events, attempt
     except Exception as exc:
         logger.debug(f"[能力检索] 无法关联执行 {type(exc).__name__}")
@@ -782,7 +891,6 @@ def finish(ticket, result):
             run: Discovery = attempt.discovery
             if run is getattr(events, "_capability_discovery", None) or run is getattr(events, "_direct_run", None):
                 rowid = attempt.finish(result, events, context.get("call_id"))
-                events._quality_latest = attempt.discovery
                 if rowid and attempt.key[0] in ("tool", "skill"):
                     history = vars(context["tool_executor"]).setdefault("_quality_refs", deque(maxlen=128))
                     history.append((events.sid, rowid, run.trace))

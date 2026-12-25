@@ -77,6 +77,15 @@ def _patch_window_class(monkeypatch):
     return created
 
 
+def test_adopting_draft_does_not_reveal_window_during_intro(tm):
+    tm.show_boot_placeholder()
+    tm.adopt_draft_window(_DummyWindow())
+    assert not tm.isVisible()
+    tm.remove_boot_placeholder()
+    tm.show()
+    assert tm.isVisible()
+
+
 def test_enter_new_chat_reuses_single_view(tm, monkeypatch):
     """单窗口化：多次点击新建对话都在唯一视图上就地新建会话，不再创建新窗口/草稿窗口。"""
     created = _patch_window_class(monkeypatch)

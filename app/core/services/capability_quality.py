@@ -174,8 +174,21 @@ def _link(messages, turn, call_hash):
 
 def deliver(events, messages, response):
     """仅在正常交付最终回复时调用。错误、取消、中间输出、工具要求提前停止均不走此路径。"""
+    if events.closed or not isinstance(response, str) or not response.strip():
+        return
+    _mark_delivery(events, messages, response)
+    if getattr(events, "_task_path", None):
+        try:
+            from app.core.services.capability_methods import seal
+
+            seal(events, messages)
+        except Exception as exc:
+            logger.debug(f"[能力验收] 跳过方法归纳 {type(exc).__name__}")
+
+
+def _mark_delivery(events, messages, response):
     run = getattr(events, "_quality_latest", None)
-    if not run or not run.last or not isinstance(response, str) or not response.strip():
+    if not run or not run.last:
         return
     try:
         if not _enabled() or events.closed:

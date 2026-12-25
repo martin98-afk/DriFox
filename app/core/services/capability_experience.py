@@ -11,6 +11,7 @@ import orjson
 from app.core.services import capability_learning as learning
 from app.core.services import capability_quality as quality
 from app.core.services import capability_lessons as lessons
+from app.core.services import capability_methods as methods
 
 _PAGE_SIZE = 8
 _CRITERIA = {
@@ -53,16 +54,17 @@ def _summary(stamp, scope, event, trace, excluded):
         chain=[part["key"][1] for part in event.get("chain", [])],
         ok=bool(event["ok"]),
         excluded=trace in excluded,
+        auxiliary=learning.is_auxiliary(scope, event),
     )
 
 
-def _timeline(group):
+def _timeline(group, method=False):
     """单次路径按实际执行顺序展示。改选和复核只从同一步的有序证据推导。"""
     failed = {}
     rows = []
     for stamp, scope, event in reversed(group):
         reason = quality.negative(event)
-        step = event.get("step")
+        step = event.get("criterion") if method else event.get("step")
         prior = failed.get(step)
         name = event["key"][1]
         if prior and step is not None:
@@ -95,7 +97,9 @@ def _outcome(entries):
     proof = None
     for _, _, event, _, _ in entries:
         trace = event["trace"]
-        traces.setdefault(trace, event)
+        # 同组末尾可能另有一次普通调用，不能覆盖已经交付的证据或推荐使用标记。
+        verified, reused = traces.get(trace, (False, False))
+        traces[trace] = (verified or quality.evidence(event) == "verified", reused or bool(event.get("reuse")))
         if proof is not None or issue:
             continue
         if quality.operation_recovered(event, recovered[trace, event.get("step"), tuple(event["key"])]):
@@ -107,11 +111,11 @@ def _outcome(entries):
     return traces, issue, proof
 
 
-def _card(entries, mode):
+def _card(entries, mode) -> dict:
     stamp, scope, _, lesson, items = entries[0]
     traces, issue, proof = _outcome(entries)
-    verified = sum(quality.evidence(e) == "verified" for e in traces.values())
-    reused = sum(bool(e.get("reuse")) for e in traces.values())
+    verified = sum(ok for ok, _ in traces.values())
+    reused = sum(used for _, used in traces.values())
     failures = sum(bool(quality.negative(e)) for _, _, e, _, _ in entries)
     status = "待修正" if issue else "已验证" if proof else "待验证"
     rules = list(dict.fromkeys(lessons.instruction(item) for item in items))
@@ -163,7 +167,16 @@ def _project(db, req, cutoff, excluded, page):
         by_scope[scope].append((stamp, event))
     settings = lessons.modes(db)
     all_rows = []
+    show_methods = req.get("methods") is True
+    task_groups = {}
+    task_traces = set()
     for scope, rows in by_scope.items():
+        if show_methods:
+            hidden = set() if view == "records" else excluded
+            for key, history in methods.groups(scope, rows, hidden).items():
+                task_groups[key] = (scope, history)
+                if key == target:
+                    task_traces.update(trace for _, item in history for trace in item["traces"])
         routes = lessons.paths(scope, [ev for _, ev in rows])
         for (stamp, event), (lesson, items) in zip(rows, routes):
             all_rows.append((stamp, scope, event, lesson, items))
@@ -172,24 +185,49 @@ def _project(db, req, cutoff, excluded, page):
     by_trace = defaultdict(list)
     for row in all_rows:
         stamp, scope, event, lesson, items = row
-        if event["trace"] not in excluded:
+        if event["trace"] not in excluded and (
+            event["trace"] in task_traces or not learning.is_auxiliary(scope, event)
+        ):
             by_lesson[lesson].append(row)
-        by_trace[event["trace"]].append((stamp, scope, event))
+            by_trace[event["trace"]].append((stamp, scope, event))
     if "mode" in req:
-        if view != "results" or target not in by_lesson or req["mode"] not in ("auto", "prefer", "pause"):
+        if (
+            view != "results"
+            or target not in (task_groups if show_methods else by_lesson)
+            or req["mode"] not in ("auto", "prefer", "pause")
+        ):
             return {"error": "经验已变化，请刷新后重试"}
-        lessons.set_mode(db, by_lesson[target][0][1], target, req["mode"])
+        scope = task_groups[target][0] if show_methods else by_lesson[target][0][1]
+        lessons.set_mode(db, scope, target, req["mode"])
         settings[target] = req["mode"]
+    counts = {"已验证": 0, "待验证": 0, "待修正": 0}
     if view == "results":
-        groups = [lesson for lesson, group in by_lesson.items() if any(not row[2].get("auxiliary") for row in group)]
+        groups = []
+        if show_methods:
+            cards = [
+                methods.card(scope, key, history, settings.get(key, "auto"))
+                for key, (scope, history) in task_groups.items()
+            ]
+            cards.sort(key=lambda c: task_groups[c["id"]][1][0][0], reverse=True)
+        else:
+            cards = [_card(entries, settings.get(key, "auto")) for key, entries in by_lesson.items()]
+        for card in cards:
+            counts[card["stage"]] += 1
+            if not req.get("stage") or req["stage"] == card["stage"]:
+                groups.append(card)
     else:
         relevant = {
             event["trace"]
-            for _, _, event, key, _ in all_rows
-            if (not target or key == target) and (not req.get("group") or event["trace"] == req["group"])
+            for _, scope, event, key, _ in all_rows
+            if (
+                not target
+                or event["trace"] in task_traces
+                or (key == target and not learning.is_auxiliary(scope, event))
+            )
+            and (not req.get("group") or event["trace"] == req["group"])
         }
         if view == "process":
-            groups = [trace for trace in by_trace if trace in relevant and trace not in excluded]
+            groups = [trace for trace in by_trace if trace in relevant]
         else:
             groups = [row for row in all_rows if row[2]["trace"] in relevant]
     total = len(groups)
@@ -197,7 +235,7 @@ def _project(db, req, cutoff, excluded, page):
     rows = []
     for key in groups[(page - 1) * _PAGE_SIZE : page * _PAGE_SIZE]:
         if view == "results":
-            rows.append(_card(by_lesson[key], settings.get(key, "auto")))
+            rows.append(key)
         elif view == "process":
             path = by_trace[key]
             stamp, scope, event = path[0]
@@ -205,14 +243,17 @@ def _project(db, req, cutoff, excluded, page):
                 dict(
                     time=time.strftime("%m-%d %H:%M", time.localtime(stamp)),
                     title=lessons.title(scope, event),
-                    steps=_timeline(path),
+                    steps=_timeline(path, show_methods),
                     trace=key,
                 )
             )
         else:
             stamp, scope, event, _, _ = key
             rows.append(_summary(stamp, scope, event, event["trace"], excluded))
-    return {"rows": rows, "page": page, "more": page * _PAGE_SIZE < total, "total": total}
+    result = {"rows": rows, "page": page, "more": page * _PAGE_SIZE < total, "total": total}
+    if view == "results":
+        result["counts"] = counts
+    return result
 
 
 def records(raw: str) -> dict:

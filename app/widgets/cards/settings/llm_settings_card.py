@@ -2454,7 +2454,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         "provider": "模型 API Key 供应商 刷新模型缓存 模型目录 添加供应商 接口地址",
         "context": "预算 截断 压缩 落盘",
         "plugins": "plugin 配置 权限",
-        "appearance": "外观模式 主题风格 深色 浅色 界面字体 对话字体 界面字号 对话区宽度 音乐 始终播放动效",
+        "appearance": "外观模式 主题风格 深色 浅色 界面字体 对话字体 界面字号 对话区宽度 音乐 启动动画 始终播放动效",
         "render": "Servo 网页内核 桌面图形 OpenGL",
         "common": (
             "开机自启 单实例 通知 提示音 锁屏远程 消息身份 繁忙时 Enter 键行为 回车发送 插话发送 排队发送 "
@@ -4335,6 +4335,9 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
 
     def _appearance_schema(self) -> dict:
         """外观页完整 schema（主题与曲目随当前主题变化，构建期生成）"""
+        from app.plugins.startup_animation import animation_options
+
+        self._animation_options = animation_options()
         sections = [
             {
                 "title": "界面",
@@ -4412,6 +4415,13 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             {
                 "title": "动效",
                 "rows": [
+                    {
+                        "type": "select",
+                        "key": "startup_animation",
+                        "title": "启动动画",
+                        "desc": "从已启用的动画插件中选择，下次启动时生效",
+                        "options": self._animation_options,
+                    },
                     {
                         "type": "switch",
                         "key": "motion",
@@ -4501,6 +4511,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             "ui_font": lambda v: self._write_font(self.cfg.ui_font_family, v),
             "llm_font": lambda v: self._write_font(self.cfg.llm_font_family, v),
             "chat_width": lambda v: self._write_appearance_option(self.cfg.ui_chat_width, v),
+            "startup_animation": lambda v: self._write_appearance_option(self.cfg.ui_startup_animation, v),
             "motion": self._write_motion,
             "music_volume": self._write_music_volume,
         }
@@ -4676,6 +4687,10 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             "ui_font": str(self.cfg.ui_font_family.value or ""),
             "llm_font": str(self.cfg.llm_font_family.value or ""),
             "chat_width": str(self.cfg.ui_chat_width.value or "standard"),
+            "startup_animation": next(
+                (o["value"] for o in self._animation_options if o["value"] == self.cfg.ui_startup_animation.value),
+                "off",
+            ),
             "motion": bool(self.cfg.ui_motion_always_on.value),
             "music_volume": int(self.cfg.ui_music_volume.value or 0),
             **self._track_values(),
@@ -5431,6 +5446,10 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         self._current_tab = tab_id
         self._pages_stack.setCurrentWidget(self._ensure_page_container(tab_id))
         if tab_id == "appearance":
+            from app.plugins.startup_animation import animation_options
+
+            if animation_options() != getattr(self, "_animation_options", None):
+                self._rebuild_theme_swatches()
             # 播放器可能在本页构建之后才加载曲目，进页时补一次「正在播放」
             self._sync_music_playing()
         self._update_nav_styles()

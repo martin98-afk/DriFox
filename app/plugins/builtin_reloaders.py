@@ -449,6 +449,8 @@ def register_builtin_reloaders(registry: ComponentReloaderRegistry) -> None:
         "engines": _reload_engines,
         "context_tiers": _reload_context_policies,
         "budget_resolvers": _reload_context_policies,
+        # 发现结果已由 PluginManager 刷新。绘制入口只在下次启动的独立进程加载。
+        "startup_animation": lambda ctx: True,
     }
     for comp, fn in mapping.items():
         registry.register(comp, fn)

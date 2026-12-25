@@ -144,6 +144,14 @@ def _connection_status(text):
     return "unchecked"
 
 
+def simple_test(command: str) -> bool:
+    return len(command) <= 2048 and not re.search(r"[;&|\x60$<>\r\n]", command)
+
+
+def is_test_command(command: str) -> bool:
+    return bool(_TEST_COMMAND.search(command))
+
+
 def infer(target, key, args, source, workdir):
     if key[0] not in ("tool", "mcp"):
         return None
@@ -151,8 +159,8 @@ def infer(target, key, args, source, workdir):
     if source == "plugin:system-core":
         if name == "bash":
             command = str(args.get("command") or "")
-            if _TEST_COMMAND.search(command):
-                simple = len(command) <= 2048 and not re.search(r"[;&|\x60$<>\r\n]", command)
+            if is_test_command(command):
+                simple = simple_test(command)
                 scope_matches = not target.path or target.path in command.split()
                 return Condition("test", targeted=target.tests and simple and scope_matches)
             return Condition("exit")

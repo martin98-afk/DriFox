@@ -7456,7 +7456,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             pass
         with self._suppress_fade_activation():
             self._apply_active_window_switch(draft, -1)
-        if not self.isVisible():
+        # 启动占位期间由 main 决定何时揭示主窗口，避免挂载草稿时抢在动画前显示。
+        if not self.isVisible() and getattr(self, "_boot_placeholder", None) is None:
             self.show()
 
     def promote_draft(self, window) -> int:
