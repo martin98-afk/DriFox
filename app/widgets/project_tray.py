@@ -95,12 +95,6 @@ def position_tray_menu(menu, anchor, items, row_height, width, host=None):
     menu.setFixedHeight(height)
 
     x = point.x()
-    if not down and isinstance(host, QWidget):
-        title = host.findChild(QLabel, "welcomeEmptyTitle")
-        if title is not None and title.isVisible():
-            text_width = title.fontMetrics().horizontalAdvance(title.text())
-            left = title.mapToGlobal(title.rect().center()).x() - text_width // 2
-            x = min(x, max(x + anchor.width(), left - 12) - menu.width())
     y = below if down else point.y() - height - 4
     x = min(max(x, bounds.left()), bounds.right() - menu.width() + 1)
     y = min(max(y, bounds.top()), bounds.bottom() - height + 1)
