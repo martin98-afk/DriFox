@@ -801,6 +801,12 @@ class MCPServerConnection:
         return self.config.get("enabled", True)
 
 
+def _mcp_enabled() -> bool:
+    from app.utils.config import Settings
+
+    return bool(Settings.get_instance().mcp_enabled.value)
+
+
 class MCPClientManager:
     """
     MCP 客户端管理器（全局单例）
@@ -1076,7 +1082,9 @@ class MCPClientManager:
                 latest is None
                 or latest.get("_source") != source
                 or latest.get("type", "stdio") != conn.server_type
+                or not _mcp_enabled()
                 or latest.get("enabled", True) != conn.enabled
+                or latest.get("onDemand", False) != conn.config.get("onDemand", False)
                 or derive_gate_key("mcp", conn.name, latest) != key
             ):
                 raise PermissionError("等待确认期间 MCP 配置已变更，请按当前配置重新开启")
@@ -1867,6 +1875,16 @@ class MCPClientManager:
                 current = self.nested_target(prefixed_name)
                 if not current or session is not expected[1] or current[1][1] is not session or current[1][2] is not expected[2]:
                     return ToolResult(False, error="审批期间 MCP 工具已变更")
+            if not _mcp_enabled():
+                return ToolResult(False, error="MCP 总开关已关闭")
+            # 已冻结的工具列表、排队调用都不能越过用户后来关闭的服务。
+            if conn.config.get("_source"):
+                current_cfg = next((s for s in self._configured_servers() if s.get("name") == server_name), None)
+                if not current_cfg or current_cfg.get("_source") != conn.config["_source"] or not (
+                    current_cfg.get("enabled", True)
+                    or (current_cfg.get("onDemand") is True and server_name in self.ephemeral_names())
+                ):
+                    return ToolResult(False, error="MCP 服务已关闭或配置已变更")
             result = await session.call_tool(tool_name, arguments)
             output, images = self._split_tool_content(result)
 
@@ -1939,7 +1957,7 @@ class MCPClientManager:
             return set(self._ephemeral)
 
     def enable_ephemeral(self, name: str) -> Tuple[bool, object]:
-        """临时开启一个已配置但关闭的服务器（阻塞到连上或失败）
+        """临时开启按需服务器，或重试连接已启用的服务器（阻塞到连上或失败）
 
         与 UI 开关的区别：**不写 config.enabled**，只在内存连接表里建立连接，
         并登记进 _ephemeral。因此：
@@ -1962,15 +1980,18 @@ class MCPClientManager:
         if config is None:
             return False, f"未找到名为 '{name}' 的 MCP 服务器配置（用 action=\"list\" 查看可用服务器名）"
 
+        if not _mcp_enabled():
+            return False, "MCP 总开关已关闭，请在能力管理中启用。"
         already_enabled = bool(config.get("enabled", True))
+        if not already_enabled and config.get("onDemand") is not True:
+            return False, f"服务器 '{name}' 已关闭。请在能力管理中选择「按需」或「常连」。"
         with self._lock:
             conn = self._connections.get(name)
             connected = conn is not None and conn.session is not None and conn.state == MCPState.CONNECTED
-            tools = list(conn.tools) if conn is not None else []
         if connected:
             if already_enabled:
                 return False, (
-                    f"'{name}' 已是常驻开启状态，它的工具已在当前工具列表中，直接调用即可（无需临时开启）。"
+                    f"'{name}' 已是常驻开启状态。未列出的工具可按服务名用 tool_search 查询。"
                 )
             with self._lock:
                 self._ephemeral.add(name)
@@ -2179,8 +2200,8 @@ class MCPClientManager:
                 }
             )
         # 配置有、连接表无 → 从未建连（多为 enabled=false 被 _connect_all 跳过）
-        for cfg in self._configured_servers():
-            name = cfg.get("name", "")
+        configured = {s["name"]: s for s in self._configured_servers() if s.get("name")}
+        for name, cfg in configured.items():
             if not name or name in seen:
                 continue
             status.append(
@@ -2202,6 +2223,10 @@ class MCPClientManager:
         with self._lock:
             probes = dict(self._probes)
         for item in status:
+            current = configured.get(item["name"])
+            if current:
+                item["enabled"] = bool(current.get("enabled", True))
+            item["onDemand"] = bool(current and not item["enabled"] and current.get("onDemand") is True)
             probe = probes.get(item["name"]) or {}
             item["probe_state"] = probe.get("state", "")
             item["probe_error"] = probe.get("detail", "")

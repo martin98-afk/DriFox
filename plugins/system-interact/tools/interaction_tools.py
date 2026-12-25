@@ -283,8 +283,8 @@ _MCP_MANAGE_SCHEMA = {
         "description": (
             "管理 MCP 服务器。list(默认)=全部(含关闭)与状态；enable=临时开启并返回工具定义，"
             "用 tool_execute(tool_name=\"mcp__服务__工具\", arguments=...) 调用；disable=关闭临时服务器。"
-            "只有常驻开启的会注入工具列表，临时的用完必须 disable(不自动超时)。"
-            "只能开启已配置且关闭的服务器，新增由用户在设置里加。"
+            "常连服务未列出的工具请用 tool_search 搜索。按需服务用完必须 disable（不自动超时）。"
+            "已关闭的服务不可启动。"
         ),
         "parameters": {
             "type": "object",
@@ -318,7 +318,7 @@ def _mcp_render_list(status: list) -> str:
     """把 get_status() 的结构渲染成模型可读文本（避免裸 dict 白烧 token）"""
     if not status:
         return (
-            "没有任何 MCP 服务器配置。需要新增请让用户在「设置 → MCP 连接器」中配置。"
+            "没有任何 MCP 服务器配置。需要新增请让用户在「能力管理 → MCP」中配置。"
         )
     lines = [f"MCP 服务器共 {len(status)} 个："]
     for item in status:
@@ -327,17 +327,21 @@ def _mcp_render_list(status: list) -> str:
             tag = "临时开启"
         elif item.get("enabled"):
             tag = "常驻开启"
+        elif item.get("onDemand"):
+            tag = "按需"
         else:
             tag = "关闭"
         state = _MCP_STATE_CN.get(item.get("state", ""), item.get("state", ""))
         tools = item.get("tools") or []
+        if tag == "按需" and state == "已关闭":
+            state = "待连接"
         line = f"- {name}（{tag}·{state}，{len(tools)} 个工具）"
-        if tag == "关闭":
+        if tag == "按需":
             line += f" → 可临时开启：action=\"enable\", name=\"{name}\""
         elif item.get("ephemeral"):
             line += f" → 用完请关闭：action=\"disable\", name=\"{name}\""
         if item.get("state") == "auth_expired":
-            line += " → 授权已失效，需在「设置 → MCP 连接器」重新授权"
+            line += " → 授权已失效，需在「能力管理 → MCP」重新授权"
         lines.append(line)
         if item.get("error"):
             lines.append(f"    错误：{item['error']}")
@@ -345,7 +349,7 @@ def _mcp_render_list(status: list) -> str:
             lines.append(f"    工具：{', '.join(tools)}")
     lines.append("")
     lines.append(
-        "说明：只有「常驻开启」的服务器工具在常驻工具列表里，可直接调用；"
+        "说明：已列出的工具可直接调用，其余用 tool_search 查询后用 tool_execute 调用。"
         "「临时开启」的工具需经 tool_execute(tool_name=..., arguments={...}) 中转调用。"
     )
     return "\n".join(lines)

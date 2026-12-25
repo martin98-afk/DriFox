@@ -67,7 +67,7 @@ class _FakeTool:
 
 @pytest.fixture
 def patch_pm(monkeypatch):
-    """把 PluginManager.get_instance 换成返回给定 servers 的替身"""
+    """把 PluginManager.get_instance 换成返回按需服务的替身（关闭场景显式传 onDemand=False）"""
 
     def _apply(servers):
         import app.plugins.managers.plugin_manager as pm_mod
@@ -80,7 +80,7 @@ def patch_pm(monkeypatch):
                 return True
 
             def get_mcp_servers(self):
-                return list(servers)
+                return [{"onDemand": True, **s} for s in servers]
 
         monkeypatch.setattr(pm_mod.PluginManager, "get_instance", lambda: _PM())
 
@@ -189,6 +189,19 @@ class TestEnableEphemeral:
         assert reconnects == [], "已连接的服务器重复 enable 必须复用连接"
         assert [s["function"]["name"] for s in payload] == ["mcp__temp__q"]
 
+    def test_disabled_cannot_start(self, mgr, patch_pm):
+        patch_pm([{"name": "blocked", "enabled": False, "onDemand": False}])
+        ok, error = mgr.enable_ephemeral("blocked")
+        assert not ok and "已关闭" in error
+        assert not mgr.ephemeral_names()
+
+    def test_global_off_blocks_launch(self, mgr, patch_pm, monkeypatch):
+        patch_pm([{"name": "wiki", "enabled": False}])
+        monkeypatch.setattr("app.tools.mcp_tools._mcp_enabled", lambda: False)
+        ok, error = mgr.enable_ephemeral("wiki")
+        assert not ok and "总开关" in error
+        assert not mgr.ephemeral_names()
+
     def test_enable_unknown_server_reports_list_hint(self, mgr, patch_pm):
         patch_pm([{"name": "other", "enabled": False}])
         ok, err = mgr.enable_ephemeral("nope")
@@ -224,7 +237,7 @@ class TestEnableEphemeral:
         if decision == "timeout":
             cfg["timeout"] = 0.05
         patch_pm([cfg])
-        latest = dict(cfg)
+        latest = dict(cfg, onDemand=True)
         mgr._configured_servers = lambda: [latest]
         settings = Settings.get_instance()
         monkeypatch.setattr(settings.confirmed_plugin_servers, "value", [])

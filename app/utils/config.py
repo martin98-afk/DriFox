@@ -1172,6 +1172,10 @@ class Settings(QConfig):
     # 仅本机：缓存中的合并基准必须属于当前 app.config 的这一次落盘。
     preferences_base_hash = ConfigItem("System", "PreferencesBaseHash", "")
 
+    # 主对话工具定义的加载偏好，不改变插件开关和执行审批。
+    tool_loading = OptionsConfigItem("Tools", "Loading", "auto", OptionsValidator(["auto", "full"]))
+    pinned_tools = ConfigItem("Tools", "Pinned", [])
+
     # ========== MCP 服务器配置 ==========
     mcp_servers = ConfigItem("MCP", "Servers", [], ListDictValidator())
     mcp_enabled = ConfigItem("MCP", "Enabled", True, BoolValidator())

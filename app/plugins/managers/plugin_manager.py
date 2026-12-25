@@ -2599,6 +2599,7 @@ class PluginManager:
             "name": name,
             "type": cfg.get("type", "stdio"),
             "enabled": cfg.get("enabled", True),
+            "onDemand": cfg.get("onDemand") is True,
             "command": PluginManager._expand_mcp_vars(cfg.get("command", ""), plugin_root),
             "args": PluginManager._expand_mcp_vars(cfg.get("args", []), plugin_root),
             "env": PluginManager._expand_mcp_vars(cfg.get("env", {}), plugin_root),

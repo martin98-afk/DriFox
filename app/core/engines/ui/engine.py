@@ -527,7 +527,9 @@ class UIEngine(BaseEngine):
             snap = getattr(self, "_tools_snapshot", None)
             if snap is not None and snap.get("key") == key:
                 return snap
-            tools = self._aggregate_tools(session_id)
+            from app.tools.tool_loading import conversation_tools
+
+            tools = conversation_tools(self._aggregate_tools(session_id))
             snap = {"key": key, "tools": tools, "hash": _tools_schema_hash(tools)}
             self._tools_snapshot = snap
             logger.info(

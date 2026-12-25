@@ -96,9 +96,43 @@ def test_empty_and_narrow_footer(qtbot, registry):
     stats["value"] = {"text": "60 tok/s", "tooltip": "会话平均"}
     card.resize(330, 200)
     card.set_model_name("DeepSeek-V3.2-Speciale-Long-Context")
-    card.set_meta_info(elapsed=5)
+    card.set_meta_info(elapsed=73)
     qtbot.waitUntil(lambda: "…" in card._footer_model_label.text())
+    elapsed = card._footer_elapsed_label
+    assert elapsed.text() == "1m 13s"
+    assert elapsed.width() >= elapsed.sizeHint().width()
     assert label.toolTip() == "会话平均"
     assert label.geometry().right() < card._footer_bar.width()
     assert card._assistant_action_btns.isVisible()
     assert card._footer_model_label.toolTip().startswith("DeepSeek-V3.2-Speciale-Long-Context")
+
+
+def test_footer_shortens_only_repeated_namespace(qtbot, registry):
+    full_id = "deepseek/deepseek-v4.1-flash"
+    card = _card(qtbot, full_id)
+    model = card._footer_model_label
+    assert model.text() == "deepseek-v4.1-flash"
+    assert model.toolTip().startswith(full_id)
+    assert not model.font().bold()
+    with qtbot.waitSignal(card.modelLabelClicked) as signal:
+        qtbot.mouseClick(model, Qt.LeftButton)
+    assert signal.args[0] == full_id
+    card.set_model_name("team-a/deepseek-v4.1-flash")
+    qtbot.waitUntil(lambda: model.text() == "team-a/deepseek-v4.1-flash", timeout=1000)
+    card.set_model_name("Qwen/qwen-3")
+    assert model.text() == "qwen-3"
+    assert model.toolTip().startswith("Qwen/qwen-3")
+
+
+def test_footer_large_text_keeps_small_icons_and_full_hit_area(qtbot, registry, monkeypatch):
+    from app.utils import design_tokens
+
+    card = _card(qtbot)
+    monkeypatch.setattr(design_tokens, "_cached_font_size_key", "7")
+    monkeypatch.setattr(design_tokens, "_cached_font_size_delta", 7)
+    card.refresh_theme()
+    for i in range(2):
+        button = card._assistant_action_btns.layout().itemAt(i).widget()
+        assert button.iconSize().width() == 15
+        assert button.width() == button.height() == 35
+    assert card._footer_model_label.font().pixelSize() == 15

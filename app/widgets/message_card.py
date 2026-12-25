@@ -121,7 +121,7 @@ from app.widgets.flow_layout import FlowLayout
 from app.widgets.height_commit_batch import SELF_WRITE_GUARD_S as _SELF_WRITE_GUARD_S
 from app.widgets.height_commit_batch import write_viewer_height
 from app.widgets.inline_disclosure import InlinePanelSection
-from app.widgets.message_footer import FooterActions
+from app.widgets.message_footer import FooterActions, footer_font_size
 from app.widgets.modules.identity_header import _qcolor
 from app.widgets.modules.message_bubble import MessageBubble, ensure_bubble_contrast
 from app.widgets.render_helpers import (
@@ -989,6 +989,8 @@ class MessageCard(SimpleCardWidget):
         if self._footer_bar is not None:
             self._apply_footer_style()
             self._assistant_action_btns.refresh_style()
+            self._footer_divider.setFixedHeight(footer_font_size() - 2)
+            self._footer_bar.setMinimumHeight(self._assistant_action_btns.sizeHint().height() + 6)
         if self._error_card is not None:
             self._error_card.refresh_theme()
         # 更新头像
@@ -1102,8 +1104,12 @@ class MessageCard(SimpleCardWidget):
         return QColor(0, 0, 0, 0)
 
     def _get_footer_model_text(self) -> str:
-        """根据 model_name 生成页脚显示文本（服务商名已隐藏，仅显示模型名）"""
-        return self.model_name or ""
+        """仅省略与模型名开头重复的命名空间，切换配置仍使用完整 ID。"""
+        full_name = self.model_name or ""
+        namespace, _, model = full_name.partition("/")
+        if namespace and "/" not in model and model.casefold().startswith(namespace.casefold() + "-"):
+            return model
+        return full_name
 
     def set_model_name(self, model_name: str, provider_name: str = None, config_id: str = None):
         """设置模型名称显示（用于助手卡片）
@@ -1159,7 +1165,7 @@ class MessageCard(SimpleCardWidget):
             install_hover_tooltip(label)
         else:
             label.setText(text)
-        label.setToolTip(f"{text}\n点击切换到目标模型配置")
+        label.setToolTip(f"{self.model_name}\n点击切换到目标模型配置")
         label.show()
 
     def _ensure_footer_value(self, index: int) -> QLabel:
@@ -1170,7 +1176,6 @@ class MessageCard(SimpleCardWidget):
             label.setTextFormat(Qt.PlainText)
             if index == 1:
                 label.setAlignment(Qt.AlignCenter)
-                label.setMinimumWidth(label.fontMetrics().horizontalAdvance("00s"))
                 install_hover_tooltip(label)
             pos = sum(w is not None for pair in self._footer_left_items[:index] for w in pair)
             self._footer_meta.insertWidget(pos, label)
@@ -1181,9 +1186,8 @@ class MessageCard(SimpleCardWidget):
         set_style_sheet_if_changed(
             self._footer_bar,
             "QWidget#messageFooter { background: transparent; }"
-            f"QLabel {{ {get_font_family_css()} font-size: {scale_font_size(10)}px; "
+            f"QLabel {{ {get_font_family_css()} font-size: {footer_font_size()}px; font-weight: normal; "
             f"color: {Colors.TEXT_SECONDARY}; background: transparent; border: none; padding: 0; }}"
-            f"QLabel#footerModel {{ color: {Colors.TEXT_PRIMARY}; font-weight: 500; }}"
             f"QLabel#footerModel:hover {{ color: {Colors.TEXT_ACCENT}; }}"
             f"QFrame#footerDivider {{ background: {Colors.BORDER}; border: none; }}",
         )
@@ -1198,7 +1202,7 @@ class MessageCard(SimpleCardWidget):
         bar.setSizePolicy(policy)
         self._apply_footer_style()
         layout = QHBoxLayout(bar)
-        layout.setContentsMargins(15, 0, 14, 6)
+        layout.setContentsMargins(16, 0, 14, 6)
         layout.setSpacing(0)
         actions = self._assistant_action_btns = FooterActions(bar)
         layout.addWidget(actions, 0, Qt.AlignVCenter)
@@ -1207,14 +1211,14 @@ class MessageCard(SimpleCardWidget):
         branch_btn = actions.add_button(get_icon("分支"), "从此条分支新对话")
         branch_btn.clicked.connect(lambda: self._emit_branch_requested())
 
-        layout.addSpacing(9)
+        layout.addSpacing(3)
         self._footer_divider = QFrame(bar)
         self._footer_divider.setObjectName("footerDivider")
-        self._footer_divider.setFixedSize(1, scale_font_size(11))
+        self._footer_divider.setFixedSize(1, footer_font_size() - 2)
         layout.addWidget(self._footer_divider, 0, Qt.AlignVCenter)
-        layout.addSpacing(14)
+        layout.addSpacing(10)
         meta = QHBoxLayout()
-        meta.setSpacing(7)
+        meta.setSpacing(6)
         layout.addLayout(meta)
         layout.addStretch(1)
 
@@ -1270,6 +1274,8 @@ class MessageCard(SimpleCardWidget):
     def _set_footer_elapsed(self, elapsed):
         label = self._footer_elapsed_label
         label.setText(_format_elapsed(elapsed))
+        # 个位秒预留两位宽度，长耗时交给 QLabel 按完整文本计算最小宽度。
+        label.setMinimumWidth(label.fontMetrics().horizontalAdvance("00s") if elapsed < 10 else 0)
         label.setToolTip(f"回复耗时 {elapsed:.2f} 秒")
 
     def _copy_footer_text(self, button):
