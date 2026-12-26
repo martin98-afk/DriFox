@@ -31,6 +31,7 @@ import time
 from typing import Any, Callable
 
 from PyQt5.QtCore import QEvent, QObject, QPoint, QRect, Qt, QTimer, pyqtSignal, pyqtSlot
+from PyQt5.QtGui import QColor, QPainter
 from PyQt5.QtWebChannel import QWebChannel
 from PyQt5.QtWidgets import QAbstractScrollArea, QVBoxLayout, QWidget
 from loguru import logger
@@ -364,6 +365,9 @@ class SettingsWebPage(QWidget):
         self._suspended = False
         # resume 占位：切回时先保持上次高度，避免首帧（空文档）把布局抽扁
         self._placeholder_height = 0
+        self._placeholder_timer = QTimer(self)
+        self._placeholder_timer.setSingleShot(True)
+        self._placeholder_timer.timeout.connect(self._finish_placeholder)
         self._resume_until = 0.0
         self._watched_scroll_area: QAbstractScrollArea | None = None
         self._suspend_timer = QTimer(self)
@@ -390,7 +394,13 @@ class SettingsWebPage(QWidget):
         # 复用全应用共享的 Servo 宿主（与聊天正文同一个进程），不再为设置页
         # 单开进程。chat_servo_owner 在 DRIFOX_SHARED_SERVO=0 时返回 None，
         # 此时 ServoView 自动退回独立进程。
+        # 冷启动和未测高就挂起的页面都需要非零首屏，避免合成 1px 的空帧。
+        # _apply_height 后续会同时替换上下限，短页仍可缩小。
+        if not self._placeholder_height:
+            self.setMinimumHeight(320)
+        self._waiting_for_content = True
         self._view = ServoView(self, transparent=True, chat_owner=chat_servo_owner(self))
+        self._view.framePresented.connect(self._on_initial_frame)
         self._layout.addWidget(self._view, 1)
         self._wheel_forwarder = _WheelForwarder(self._view, self)
         self._view.installEventFilter(self._wheel_forwarder)
@@ -402,6 +412,37 @@ class SettingsWebPage(QWidget):
         self._transport = LocalDocumentTransport(self._view, self._channel, self._CONNECT_FUNCTION)
         self._view.loadFinished.connect(self._on_load_finished)
 
+    def _on_initial_frame(self) -> None:
+        # 空文档也会发帧。等 JS 测到内容且合成帧已到达再撤掉占位。
+        if self._content_height and self.sender() is self._view:
+            self._finish_placeholder()
+
+    def _finish_placeholder(self) -> None:
+        if self._waiting_for_content and self._view is not None:
+            self._placeholder_timer.stop()
+            self._waiting_for_content = False
+            self._view.framePresented.disconnect(self._on_initial_frame)
+            self.update()
+
+    def paintEvent(self, event):  # noqa: N802 - Qt 回调
+        super().paintEvent(event)
+        if not self._waiting_for_content or self._suspended or self.width() < 160:
+            return
+        # 在透明网页下绘制静态占位，不加控件、动效计时器或额外的布局。
+        ink = QColor("#ffffff" if _is_dark() else "#0f172a")
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(Qt.NoPen)
+        for i, y in enumerate((34, 114, 194)):
+            ink.setAlpha(13)
+            painter.setBrush(ink)
+            painter.drawRoundedRect(8, y, self.width() - 16, 70, 10, 10)
+            ink.setAlpha(27)
+            painter.setBrush(ink)
+            painter.drawRoundedRect(24, y + 16, min(94 + i * 18, self.width() // 3), 12, 6, 6)
+            painter.drawRoundedRect(24, y + 40, min(200 - i * 16, self.width() // 2), 9, 4, 4)
+        painter.end()
+
     def _suspend_view(self) -> None:
         """保留期结束后销毁 Servo view，只留 schema 与回调
 
@@ -412,6 +453,7 @@ class SettingsWebPage(QWidget):
         if self._suspended or self._view is None:
             return
         self._suspend_timer.stop()
+        self._placeholder_timer.stop()
         self._suspended = True
         self._loading = False
         self._pending_load = False
@@ -568,6 +610,8 @@ class SettingsWebPage(QWidget):
             self._pending_load = False
             self.load()
             return
+        if not ok:
+            self._finish_placeholder()
         self.documentLoaded.emit(bool(ok))
 
     def reload(self) -> None:
@@ -770,6 +814,9 @@ class SettingsWebPage(QWidget):
         self._commit_measurement(content)
 
     def _commit_measurement(self, content: int) -> None:
+        if not self._content_height and self._waiting_for_content:
+            # 静态页偶尔先送达最终帧、后回报高度，此后不再重绘。
+            self._placeholder_timer.start(500)
         self._placeholder_height = 0
         self._content_height = content
         self._content_width = self.width()

@@ -4822,6 +4822,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
     def _collapse_workbench_by_squeeze(self) -> None:
         """挤压协调第一步：瞬切收起工作台并打标记（animate=False 避开动画互打断）"""
         self._wb_squeeze_width = sum(self._splitter.sizes())
+        self._wb_squeeze_scope = self._wb_scope_key()
         self._wb_collapsed_by_squeeze = True
         self._apply_workbench_visible(False, animate=False)
 
@@ -5054,6 +5055,12 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         3. 左栏占位后，聊天区和工作台仍能并排。
         """
         if not getattr(self, "_wb_collapsed_by_squeeze", False):
+            return
+        # 左卡退场或延迟重试期间可能已新建会话。旧会话的恢复请求不能
+        # 把新会话的工作台弹出来，挤窄刚显示的欢迎页和输入框。
+        owner = getattr(self, "_wb_squeeze_scope", None)
+        if owner is not None and owner != self._wb_scope_key():
+            self._wb_collapsed_by_squeeze = False
             return
         frame = getattr(self, "_workbench_frame", None)
         if frame is None or getattr(self, "workbench_panel", None) is None:
@@ -6891,6 +6898,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 wanted = self._wb_visible_for_scope(self._wb_scope_key())
                 self._wb_collapsed_by_squeeze = wanted and not self._workbench_fits()
                 if self._wb_collapsed_by_squeeze:
+                    self._wb_squeeze_scope = self._wb_scope_key()
                     self._wb_squeeze_width = sum(self._splitter.sizes())
                 visible = wanted and not self._wb_collapsed_by_squeeze
                 if visible != self.is_workbench_visible() or (

@@ -421,10 +421,15 @@ def _check_tibo_reset() -> None:
     if not _tibo_acquire_check_slot():
         return
 
-    status, data = _usage().http_json(
-        _TIBO_FEED_URL,
-        headers={"Accept": "application/json", "User-Agent": "drifox-codex-oauth/1.0"},
-    )
+    # 公告无需登录，复用现有 JSON 客户端，避免空载轮询引入额外的 requests 依赖树。
+    headers = {"Accept": "application/json", "User-Agent": "drifox-codex-oauth/1.0"}
+    try:
+        status, data = _shared().request_json(
+            _TIBO_FEED_URL, method="GET", headers=headers, timeout=10.0, allow_error=True
+        )
+    except RuntimeError:
+        # 自定义代理、证书等环境保留原请求路径。
+        status, data = _usage().http_json(_TIBO_FEED_URL, headers=headers)
     if status != 200 or not isinstance(data, dict):
         return
     tweets = data.get("tweets")

@@ -2421,7 +2421,10 @@ class ToolCardWidget(_CollapsibleHeightAnimMixin, QFrame):
         """右侧预览文字：插件给了点击目标就整段包成链接（点击 → open_preview）。
         无目标时退回纯文本交互态，与改动前完全一致。
         """
-        if target and text.strip():
+        if target:
+            # 与网页卡片一致，说明占据标题时也能打开无路径的插件目标。
+            if not text.strip():
+                text = "查看详情"
             self._preview_label.setTextFormat(Qt.RichText)
             self._preview_label.setTextInteractionFlags(Qt.LinksAccessibleByMouse)
             self._preview_label.setText(

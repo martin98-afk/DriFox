@@ -1204,11 +1204,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         "toggle-workbench": "_handle_toggle_workbench_command",
     }
     # git 分支缓存已随工作树插件化迁入 plugins/worktree-manager（WorktreeService._branch_cache）
-    # models.dev 动态数据缓存：类级共享（DynamicModelsResult）。
-    # 多窗口只发一路网络请求，结果广播到全部活跃窗口。
-    _models_dev_cache: Optional[object] = None
-    # 同上 inflight 守卫：避免并发重复发起；首请求完成后再被广播唤醒。
-    _models_dev_fetch_inflight: bool = False
     # perf: (#6a-fix2) waiting/force_pass 两标记已移入 __init__ 实例化：
     # 类级作用域会让 A 窗的 pend 被 B 窗装配置抹掉（跨窗互踩，review #8c）
     # 与 _valid_configs 的多窗口隔离口径对齐
@@ -8257,55 +8252,27 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     # models.dev 动态数据后台预热
     # ──────────────────────────────────────────────
     def _start_models_dev_sync(self):
-        """后台预热 models.dev 动态模型数据（内存缓存未填充时）。
+        """各窗口共用模块级目录。若后台仍在加载，订阅同一轮结果，不额外持有旧目录。"""
+        from weakref import ref
 
-        主线程只读内存/文件缓存（毫秒级），零阻塞；仅当本进程尚未加载过
-        动态数据且本地缓存不可用时，才经 refresh_dynamic_models_async 在
-        后台线程发起网络拉取（30s + 15s 超时全部落在后台），完成后经
-        _models_dev_ready 信号回主线程刷新 UI。
-
-        多窗口并发：类级缓存命中直接 emit 给本窗口；inflight 期间直接返回
-        （首个请求的 on_done 回调会广播所有窗口）；首个发起者负责置 inflight
-        并把结果写类级缓存、清 inflight、广播所有活跃窗口。
-        """
         from app.core.modelmeta.models_dev_sync import get_dynamic_models, refresh_dynamic_models_async
 
-        # 类级内存缓存命中（多窗口已加载过）→ 直接 emit 给本窗口，无需发请求
-        cached = OpenAIChatToolWindow._models_dev_cache
-        if cached is not None:
-            self._models_dev_ready.emit(cached)
-            return
-
-        # 模块级缓存命中（单窗口预热已成功）→ 写类级缓存并 emit
         cached = get_dynamic_models()
         if cached.provider_models or cached.model_capabilities:
-            OpenAIChatToolWindow._models_dev_cache = cached
             self._models_dev_ready.emit(cached)
             return
 
-        # inflight 中：跳过（首个请求完成回调会广播所有窗口）
-        if OpenAIChatToolWindow._models_dev_fetch_inflight:
-            return
+        window = ref(self)
 
-        # 首个发起者：置 inflight、发请求，on_done 写类级缓存并广播
-        OpenAIChatToolWindow._models_dev_fetch_inflight = True
+        def _on_done(result):
+            target = window()
+            if target is not None and not getattr(target, "_is_destroyed", False):
+                try:
+                    target._models_dev_ready.emit(result)
+                except RuntimeError:
+                    pass  # Qt 窗口已销毁
 
-        def _on_done(_r):
-            try:
-                OpenAIChatToolWindow._models_dev_cache = _r
-                # 遍历活跃窗口逐个 emit；跳过已销毁/无该信号的窗口
-                for win in window_registry.alive_window_instances():
-                    try:
-                        if getattr(win, "_is_destroyed", False):
-                            continue
-                        win._models_dev_ready.emit(_r)
-                    except RuntimeError:
-                        # C++ 对象已销毁（弱引用来不及过滤）→ 跳过
-                        continue
-            finally:
-                OpenAIChatToolWindow._models_dev_fetch_inflight = False
-
-        refresh_dynamic_models_async(on_done=_on_done)
+        refresh_dynamic_models_async(on_done=_on_done, join_if_busy=True)
 
     @pyqtSlot(object)
     def _on_models_dev_ready(self, _result):
@@ -17918,6 +17885,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     return
                 self._unload_batch(source)
                 return
+        # 整组都在途时，远端预取等一拍再试，避免为第九页新建物理画布。
+        # 到达一屏内、减速或停滚即解除限制，视口内的建卡从不等待名额。
+        if fast and self.chat_container.__dict__.get("_frame_budget"):
+            gap = max(card.y() - top - height, top - card.y() - card.height())
+            if gap > height and self._rendered_card_count >= min(8, self._effective_max_rendered_cards()):
+                return False
 
     def _process_next_lazy_batch(self):
         """滚动期间给输入与绘制留出时间，首屏加载沿用较大的渲染预算。"""
@@ -17945,6 +17918,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 从队列消失并永久停留在空白占位态。
         pending_this_tick = len(self._pending_lazy_cards)
         processed_this_tick = 0
+        retry_history = False
         while self._pending_lazy_cards and processed_this_tick < pending_this_tick:
             card = self._pending_lazy_cards.pop(0)
             processed_this_tick += 1
@@ -17961,7 +17935,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                         if replay_while_moving(self, card, cover):
                             card._scene_replayed = True
                             continue
-                    self._reuse_distant_history_page(card)
+                    if self._reuse_distant_history_page(card) is False:
+                        retry_history = True
+                        self._pending_lazy_cards.append(card)
+                        continue
                 card.ensure_rendered()
                 if not getattr(card, "_lazy_rendered", False) and getattr(card, "_render_deferred", False) is True:
                     self._pending_lazy_cards.append(card)
@@ -18017,7 +17994,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             # 已经有进展时尽快续建；全部因隐藏而推迟时保留退避。
             delay = 12 if scrolling else 16
             progressed = len(self._pending_lazy_cards) < pending_this_tick
-            QTimer.singleShot(delay if progressed else 80, self._process_next_lazy_batch)
+            QTimer.singleShot(delay if progressed or retry_history else 80, self._process_next_lazy_batch)
         else:
             finished_initial_load = self._loading_session
             self._loading_session = False
@@ -22084,6 +22061,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         last, speed = self.__dict__.get("_history_motion", (0, 0))
         if direction * speed >= 0 or time.monotonic() - last > 0.1:
             return 2 * height
+        body = self.__dict__.get("chat_container")
+        watch = getattr(body, "_servo_scroll_watch", None)
+        cost = getattr(watch, "_frame_cost", None)
+        if isinstance(cost, float) and abs(speed) * 0.24 > 2 * height:
+            # 从实际卡片创建到正文像素验收，额外留一屏反应空间。
+            return min(4 * height, max(2 * height + 1, height + int(abs(speed) * cost)))
         return min(4 * height, max(2 * height, int(abs(speed) * 0.24)))
 
     def _expand_history_at_viewport(self):

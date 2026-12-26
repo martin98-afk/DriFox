@@ -312,6 +312,8 @@ uv sync --all-groups       # 全部安装
 python main.py
 ```
 
+macOS 直接运行 `python main.py` 时，默认使用 `MallocSpaceEfficient=1`。首次进入脚本时会用同一 PID 重新执行一次 Python，让分配器在初始化时读取配置。调试器或外部启动器接管时跳过自动重启。可用 `MallocSpaceEfficient=0 python main.py` 关闭，显式设置的值会保留。
+
 > 通讯平台（企业微信 / 钉钉 / Telegram / Discord / 飞书 / Slack 等）的平台适配器已迁至社区插件仓
 > [`drifox-plugins2`](https://github.com/martin98-afk/drifox-plugins2)，SDK vendor 在插件 `deps/` 内，主程序不携带。
 

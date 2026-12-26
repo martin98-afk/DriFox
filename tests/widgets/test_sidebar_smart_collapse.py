@@ -456,6 +456,18 @@ def test_wb_squeezed_reopens_when_space_enough(qapp):
     assert win._wb_collapsed_by_squeeze is False
 
 
+def test_delayed_workbench_restore_cannot_open_another_session(qapp):
+    from app.widgets.tab_manager_window import TabManagerWindow
+
+    win = _Win(left=250, total=1200, wb_visible=True, wb_width=264)
+    win._wb_scope_key = lambda: "original"
+    TabManagerWindow._collapse_workbench_by_squeeze(win)
+    assert not win._wb_visible_target and win._wb_collapsed_by_squeeze
+    win._wb_scope_key = lambda: "new"
+    TabManagerWindow._maybe_restore_workbench_after_squeeze(win, growth_required=False)
+    assert not win._wb_visible_target and not win._wb_collapsed_by_squeeze
+
+
 def test_wb_stays_collapsed_when_space_not_enough(qapp):
     """窗口只比折叠时宽 10（<80 增长门槛）→ 工作台保持折叠"""
     from app.widgets.tab_manager_window import TabManagerWindow

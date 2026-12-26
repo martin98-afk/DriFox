@@ -44,7 +44,7 @@ def test_prewarm_skips_without_model_name():
 def test_prewarm_thread_after_models_dev_sync():
     """时序红线：预热线程派发位于 models.dev 后台同步线程之后，不改变启动顺序。"""
     src = _deferred_startup_src()
-    i_sync = src.find("target=_sync_models_dev")
+    i_sync = src.find("refresh_dynamic_models_async(on_done=")
     i_prewarm = src.find("target=_prewarm_context_limit")
     assert i_sync != -1 and i_prewarm != -1, "两个后台线程都应存在"
     assert i_sync < i_prewarm, "预热必须排在 models.dev 同步之后（不改变现有时序）"

@@ -377,6 +377,10 @@ def test_guide_precedes_home_and_plugin_round_trip(ui_app, qtbot, monkeypatch, u
         def click_tab(mode):
             qtbot.mouseClick(card._welcome_tab_buttons[card._welcome_tab_ids.index(mode)], Qt.LeftButton)
 
+        # 左侧卡片退场时对话区宽度仍在变化，以完成后的首页为往返基准。
+        left_motion = ui_app["tm"]._left_card_anim
+        if left_motion is not None:
+            qtbot.waitUntil(lambda: left_motion.state() == left_motion.Stopped)
         check_position()
         home = composer.geometry()
         assert abs(home.center().x() - window.rect().center().x()) <= 1

@@ -25,7 +25,7 @@ def registry(monkeypatch):
 
 def add_compression(registry, monkeypatch):
     for name in ("context_tiers.codex_compact", "context_tiers.codex_normalize", "budget_resolvers.codex"):
-        module = import_module(f"plugins.codex-context.{name}")
+        module = import_module(f"plugins.system-context.{name}")
         if hasattr(module, "caps_for"):
             monkeypatch.setattr(module, "caps_for", lambda *a, **kw: lambda: {"codex_model_summary": True})
         module.register(registry)
@@ -302,7 +302,7 @@ def test_existing_steps_have_working_samples(registry, monkeypatch, tmp_path):
     from app.widgets.cards.settings.context_pipeline_page import ContextPipelinePage
 
     add_compression(registry, monkeypatch)
-    for name in ("tool_offload", "tool_shape", "tool_prune"):
+    for name in ("tool_offload", "tool_shape"):
         import_module(f"plugins.system-context.context_tiers.{name}").register(registry)
     page = ContextPipelinePage.__new__(ContextPipelinePage)
     page.__dict__.update(
@@ -314,9 +314,9 @@ def test_existing_steps_have_working_samples(registry, monkeypatch, tmp_path):
         _llm_config=lambda: {"context_limit": 200000},
         _new_preview_artifact_root=lambda: tmp_path,
     )
-    for key in ["tool_result_shape", "tool_prune", "codex_tool_output", "codex_compact"]:
+    for key in ["tool_result_shape", "codex_tool_output", "codex_compact"]:
         if key == "codex_tool_output":
-            import_module("plugins.codex-context.context_tiers.codex_tool_output").register(registry)
+            import_module("plugins.system-context.context_tiers.codex_tool_output").register(registry)
         page.stage = "send" if key == "codex_compact" else "ingest"
         page.selected_tier = key
         preview = page._project_sample(registry.describe(page.stage))
@@ -341,10 +341,10 @@ def test_log_excerpt_can_move_after_join_and_persist_order(registry, monkeypatch
     from app.plugins.managers.plugin_config_store import PluginConfigStore
     from app.widgets.cards.settings.context_pipeline_page import ContextPipelinePage
 
-    for name in ("tool_normalize", "tool_prune", "tool_shape", "tool_offload"):
+    for name in ("tool_normalize", "tool_shape", "tool_offload"):
         import_module(f"plugins.system-context.context_tiers.{name}").register(registry)
-    import_module("plugins.codex-context.context_tiers.codex_tool_output").register(registry)
-    others = ("tool_prune", "codex_tool_output", "tool_result_shape", "tool_normalize", "tool_offload")
+    import_module("plugins.system-context.context_tiers.codex_tool_output").register(registry)
+    others = ("codex_tool_output", "tool_result_shape", "tool_normalize", "tool_offload")
     page = ContextPipelinePage.__new__(ContextPipelinePage)
     page.__dict__.update(
         registry=registry,

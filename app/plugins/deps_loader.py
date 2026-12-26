@@ -518,34 +518,15 @@ def remove_deps_from_path(plugin_dir: Path) -> List[str]:
 
 
 def _host_core_copies(dep_dir: Path) -> List[str]:
-    """返回 dep_dir 里与「宿主已加载核心包」同名的顶层包名。
+    """按实际导入规则查找插件携带的核心包，包含单文件模块和平台扩展。"""
+    from importlib.machinery import PathFinder
 
-    这些包一旦被插件 deps 目录抢先命中，进程里就会出现两份同名模块：一侧的
-    对象交给另一侧的类型判断必然 isinstance 失配（见 HOST_CORE_PACKAGES 注释里
-    的 httpx.Timeout 事故）。故这类目录不能排在 sys.path 前部。
-    """
-    loaded = set(host_core_versions())
-    if not loaded:
-        return []
-    hits: List[str] = []
-    try:
-        for entry in dep_dir.iterdir():
-            name = entry.name
-            if entry.is_dir():
-                if not (entry / "__init__.py").exists():
-                    continue
-            elif entry.is_file() and entry.suffix == ".py":
-                name = entry.stem
-            else:
-                continue
-            if canonical_pkg_name(name) in loaded:
-                hits.append(name)
-    except OSError:
-        pass
-    return sorted(set(hits))
+    # 不依赖 sys.modules：尚未使用的宿主 SDK 也不能被插件同名包抢占。
+    path = [str(dep_dir)]
+    return [name for name in HOST_CORE_PACKAGES if PathFinder.find_spec(name, path) is not None]
 
 
-def _preload_host_core_before_injection() -> None:
+def _preload_host_core_before_injection(names: tuple[str, ...] = HOST_CORE_PACKAGES) -> None:
     """注入插件 deps 之前，先把宿主自己的核心包 import 进 sys.modules。
 
     为什么必须先占位：deps 一旦进入 sys.path，插件代码里的 ``import httpx``
@@ -553,11 +534,11 @@ def _preload_host_core_before_injection() -> None:
     后续所有 ``import httpx`` 都拿到插件版本，两类对象互传即失配（2026-12-07
     httpx.Timeout 事故）。
 
-    本函数在每次注入前调用，成本是几次字典查表（已加载时直接返回）。
+    仅提前加载存在同名副本的包，避免纯资源目录也拉起整个模型 SDK。
     """
     import importlib
 
-    for name in HOST_CORE_PACKAGES:
+    for name in names:
         if name in sys.modules:
             continue
         try:
@@ -581,26 +562,30 @@ def ensure_deps_on_path(plugin_dir: Path) -> List[str]:
     paths = deps_paths(plugin_dir)
     if not paths:
         return []
-    _preload_host_core_before_injection()
+    copies = {p: _host_core_copies(p) for p in paths}
+    # 整批检查完成后再注入第一个目录，防止平台目录与公共目录互相遮蔽。
+    required = {name for hits in copies.values() for name in hits}
+    if required:
+        _preload_host_core_before_injection(tuple(name for name in HOST_CORE_PACKAGES if name in required))
     injected: List[str] = []
     for p in reversed(paths):
         s = str(p)
         if s in sys.path:
             # 可能在更早的注入里排在前面：核心包副本目录要确保落到末尾
-            if _host_core_copies(p) and sys.path.index(s) < len(sys.path) - 1:
+            if copies[p] and sys.path.index(s) < len(sys.path) - 1:
                 sys.path.remove(s)
                 sys.path.append(s)
                 logger.warning(
                     f"[deps_loader] {plugin_dir.name} 的 {p.name} 含宿主核心包副本 "
-                    f"{_host_core_copies(p)}，已降级到 sys.path 末尾（防同名双份模块）"
+                    f"{copies[p]}，已降级到 sys.path 末尾（防同名双份模块）"
                 )
             continue
-        if _host_core_copies(p):
+        if copies[p]:
             # 附在末尾：宿主已 import 的核心包仍然优先命中
             sys.path.append(s)
             logger.warning(
                 f"[deps_loader] {plugin_dir.name} 的 {p.name} 含宿主核心包副本 "
-                f"{_host_core_copies(p)}，注入到 sys.path 末尾（防同名双份模块）"
+                f"{copies[p]}，注入到 sys.path 末尾（防同名双份模块）"
             )
         else:
             # 倒序插入（先 deps/ 后 deps/<platform>/）：后插者排 sys.path 更前，

@@ -1054,9 +1054,9 @@ def _wrap_code_blocks_with_copy_button_web(
         return (
             f'<div class="dfx-code" style="font-size:{_font_size}px">'
             f'<div class="dfx-code-bar"><span class="{label_class}">{label}</span>'
-            f'<button type="button" class="code-btn" data-action="save_file" data-lang="{escape(lang)}" '
+            f'<button type="button" class="code-btn ci-save" data-action="save_file" data-lang="{escape(lang)}" '
             f'data-copy="{b64_copy}" data-tooltip="保存本地文件" aria-label="保存本地文件"></button>'
-            f'<button type="button" class="code-btn" data-action="copy" data-copy="{b64_copy}" '
+            f'<button type="button" class="code-btn ci-copy" data-action="copy" data-copy="{b64_copy}" '
             'data-tooltip="复制代码" aria-label="复制代码"></button></div>'
             f'<div class="code-container"><div class="line-numbers">{line_numbers_text}</div>'
             f'<div class="code-content"><pre>{inner_code_html}</pre></div></div></div>'

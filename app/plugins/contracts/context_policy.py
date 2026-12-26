@@ -70,6 +70,8 @@ def prefix_digest(messages: list[dict], count: int) -> str:
             (msg.get("name") or "tool") if msg.get("role") == "tool" else msg.get("name"),
             msg.get("reasoning_content") or "",
         )
+        if msg.get("role") == "tool" and msg.get("success") is False:
+            fields += ("failed",)
         # params 会被 chat 序列化器拼接到用户原文，按发送顺序校验。无附加参数的旧指纹仍有效。
         params = msg.get("params")
         if msg.get("role") == "user" and isinstance(params, dict) and params:

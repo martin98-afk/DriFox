@@ -122,6 +122,7 @@ class CanvasVisibility(QObject):
                         body._servo_history_frames = True
                         body._servo_paired_surface = self._view().__dict__.get("_paired_surface", False)
                         body._scene_replay = self._view().__dict__.get("_scene_replay", False)
+                        body._frame_budget = self._view().__dict__.get("_frame_budget", False)
                         ready = body.__dict__.pop("_servo_seed_ready", None)
                         if ready and body._servo_paired_surface:
                             ready()
@@ -170,13 +171,15 @@ class CanvasVisibility(QObject):
         image = view._image
         if (
             self not in _SNAPSHOTS
-            # 只有虚拟列表能将压缩帧直接交给历史占位。常驻卡片反复解码会额外分配整帧。
-            or not view.__dict__.get("_paired_surface")
+            # 紧凑画布仅在宿主支持按需提交时冻结。复用同一行带资源，不保留双份像素。
+            or not (view.__dict__.get("_paired_surface") or view.__dict__.get("_frame_budget"))
             or not view.__dict__.get("_retained_scene")
             or image.format() != QImage.Format_RGBA8888_Premultiplied
             or view.__dict__.get("_has_charts")
             or view.__dict__.get("_image_y")
             or not view.visibleRegion().isEmpty()
+            or view.__dict__.get("_history_frame_verified") is False
+            or view.__dict__.get("_reserve_rows")
         ):
             return
         from app.widgets.history_frame import HistoryFrame
@@ -194,6 +197,7 @@ class CanvasVisibility(QObject):
             image.isNull()
             or image.width() != round(view.width() * ratio)
             or image.height() != round(view.height() * ratio)
+            or view.__dict__.get("_history_frame_verified") is False
             or view._image_generation != view._frame_generation
             or image.sizeInBytes() > 3 * 1024 * 1024
         ):
@@ -229,6 +233,14 @@ class CanvasVisibility(QObject):
             or view.__dict__.get("_image_export")
         )
         if park and not view._frames_paused:
+            # 短正文正按同一个物理槽连续交接，中途停放会使整组几何失效。
+            # 只保护有行数配额的活跃滚动，停下后仍按真实距离回收。
+            if (
+                view.__dict__.get("_frame_budget") and view.__dict__.get("_reserve_rows")
+                and self._scroll is not None and self._scroll._idle.isActive()
+                and self._scroll.__dict__.get("_mixed_rows")
+            ):
+                return
             # 高度是历史会话滚动锚点。骨架就绪与正文实际落高之间不能冻结。
             card = self._card() if self._card else None
             if card is None or sip.isdeleted(card) or not card.is_layout_height_settled():

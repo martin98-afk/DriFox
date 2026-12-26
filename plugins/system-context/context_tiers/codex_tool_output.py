@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import json
+
 from app.core.tools.tool_result_persister import ToolResultPersister
 from app.plugins.contracts.context_policy import CACHE_NONE, STAGE_INGEST, TierOutcome, needs_tool_projection
 from app.plugins.contracts.plugin_config import PluginConfigValues
@@ -15,12 +17,6 @@ _DEFAULT_TOOL_TOKENS = 10_000
 _MIN_TOOL_TOKENS = 512
 _MAX_TOOL_SHARE = 0.10
 _OUTPUT_RESERVE = 4_096
-
-
-def _needs_clip(text: str, tokens: int) -> bool:
-    if len(text) <= tokens:
-        return False
-    return len(text.encode("utf-8")) > tokens * 4
 
 
 def truncate_middle(text: str, tokens: int, path: str = "") -> str:
@@ -53,6 +49,7 @@ def _truncate_content(content, tokens: int, path: str = ""):
             continue
         text = str(part.get("text") or "")
         if not text:
+            result.append(part)
             continue
         if tokens <= 0:
             omitted += 1
@@ -118,17 +115,30 @@ class CodexToolOutputTier:
             content = msg.get("content")
             if needs_tool_projection(msg) and name not in skip and not (name and exempt and exempt(name)):
                 if not (isinstance(content, str) and "<persisted-output>" in content):
-                    path = ""
-                    if isinstance(content, str) and _needs_clip(content, tokens):
-                        if persister is None:
-                            persister = _make_persister(view)
-                        if persister is not None:
+                    text = _truncate_content(content, tokens)
+                    if text != content:
+                        # 无会话的样例允许纯预览。真实会话先确保原文可回读，写失败时保留原消息。
+                        if getattr(view, "session_id", "") or getattr(view, "artifact_root", None) is not None:
+                            if persister is None:
+                                persister = _make_persister(view)
+                            original = content
+                            if isinstance(content, list):
+                                original = json.dumps(
+                                    [part for part in content if isinstance(part, dict)
+                                     and part.get("type") in ("text", "input_text", "output_text")],
+                                    ensure_ascii=False,
+                                )
                             try:
-                                path = persister.persist_original(msg, content)
+                                path = persister.persist_original(msg, original) if persister else ""
                             except Exception:
                                 path = ""
-                    text = _truncate_content(content, tokens, path)
-                    if text != content:
+                            if not path:
+                                result.append(msg)
+                                continue
+                            if isinstance(content, str):
+                                text = truncate_middle(content, tokens, path)
+                            else:
+                                text.append({"type": "text", "text": f"（完整内容：{path}，可用 read 分段读取）"})
                         msg = {**msg, "content": text, "_context_ingested": True}
                         changed += 1
             result.append(msg)

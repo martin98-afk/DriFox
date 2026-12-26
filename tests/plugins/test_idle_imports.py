@@ -20,7 +20,18 @@ from pathlib import Path
 
 from app.plugins.deps_loader import ensure_deps_on_path
 
-assert ensure_deps_on_path(Path(os.environ["DRIFOX_DATA_DIR"])) == []
+root = Path(os.environ["DRIFOX_DATA_DIR"])
+assert ensure_deps_on_path(root) == []
+(root / "deps" / sys.platform).mkdir(parents=True)
+assert ensure_deps_on_path(root)
+assert "openai" not in sys.modules and "httpx" not in sys.modules
+
+plugin = root / "overlap"
+(plugin / "deps").mkdir(parents=True)
+(plugin / "deps" / "httpx.py").touch()
+assert ensure_deps_on_path(plugin)
+assert "httpx" in sys.modules
+assert not Path(sys.modules["httpx"].__file__).is_relative_to(plugin)
 assert "openai" not in sys.modules
 from app.tools.mcp_tools import discover_and_merge
 import app.tools.mcp_tools as tools

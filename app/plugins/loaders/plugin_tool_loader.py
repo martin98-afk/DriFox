@@ -264,8 +264,7 @@ def _load_module(plugin_name: str, path: Path, root_kind: str = "", *, strict=Fa
     from app.plugins.loaders import _code_cache
 
     code, _hit = _code_cache.get_code(source, str(path))
-    if not _hit:
-        _code_cache.schedule_flush()
+    _code_cache.schedule_flush()
     try:
         exec(code, module.__dict__)
     except Exception:

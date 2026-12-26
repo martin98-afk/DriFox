@@ -33,6 +33,7 @@ class CodexBudgetResolver:
             config.get_int("codex_user_tokens", 20000),
             config.get_int("codex_summary_tokens", 2048),
             config.get_int("codex_summary_parts", 3),
+            str(config.get("codex_model_summary", False)).lower() in ("1", "true", "yes", "on"),
         )
 
     def resolve(self, llm_config: dict[str, Any], system_content: str = "") -> BudgetResult:

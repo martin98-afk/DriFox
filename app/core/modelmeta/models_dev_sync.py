@@ -550,13 +550,16 @@ def get_dynamic_models(force: bool = False) -> DynamicModelsResult:
 # 后台异步刷新（单飞去重）
 # ----------------------------
 _REFRESH_LOCK = threading.Lock()
-# in-flight 标记：None=无在途刷新；Event 对象=已有刷新在途（忽略新请求）
-_REFRESH_INFLIGHT: Optional[threading.Event] = None
+# 仅显式要求合并的调用方订阅同一轮结果，手动强制刷新仍保留忙时返回 False 的语义。
+_RefreshCallback = Callable[[Optional[DynamicModelsResult]], None]
+_REFRESH_INFLIGHT: Optional[list[_RefreshCallback]] = None
 
 
 def refresh_dynamic_models_async(
     force: bool = False,
-    on_done: Optional[Callable[[Optional[DynamicModelsResult]], None]] = None,
+    on_done: Optional[_RefreshCallback] = None,
+    *,
+    join_if_busy: bool = False,
 ) -> bool:
     """后台线程刷新 models.dev 动态数据，完成后回调。
 
@@ -564,6 +567,7 @@ def refresh_dynamic_models_async(
       无效/过期才网络拉取——适合启动预热，冷启动不浪费一次网络。
     - force=True：总是向 models.dev 网络拉取——适合手动"立即刷新"。
     - 单飞去重：已有刷新在途时忽略新请求（多窗口/多触发点安全，只发一路网络）。
+    - join_if_busy=True 时挂接当前刷新结果，未新建线程仍返回 False。
     - on_done 在后台线程回调；UI 调用方需自行转回主线程（如 Qt 跨线程信号）。
     - 刷新成功后自动填充 get_dynamic_models 的内存缓存。
     - 网络失败不外抛：按 load_dynamic_models 语义回退到过期缓存/空数据。
@@ -573,8 +577,11 @@ def refresh_dynamic_models_async(
     global _REFRESH_INFLIGHT
     with _REFRESH_LOCK:
         if _REFRESH_INFLIGHT is not None:
+            if join_if_busy and on_done is not None:
+                _REFRESH_INFLIGHT.append(on_done)
             return False
-        _REFRESH_INFLIGHT = threading.Event()
+        callbacks = [on_done] if on_done is not None else []
+        _REFRESH_INFLIGHT = callbacks
 
     def _worker() -> None:
         global _dynamic_models_cache, _REFRESH_INFLIGHT
@@ -588,13 +595,18 @@ def refresh_dynamic_models_async(
         finally:
             with _REFRESH_LOCK:
                 _REFRESH_INFLIGHT = None
-        if on_done is not None:
+        for callback in callbacks:
             try:
-                on_done(result)
+                callback(result)
             except Exception:
                 logger.exception("[models.dev] 刷新完成回调异常")
 
-    threading.Thread(target=_worker, daemon=True).start()
+    try:
+        threading.Thread(target=_worker, daemon=True).start()
+    except Exception:
+        with _REFRESH_LOCK:
+            _REFRESH_INFLIGHT = None
+        raise
     return True
 
 

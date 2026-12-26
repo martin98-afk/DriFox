@@ -1,6 +1,8 @@
 """长会话的等高空白占位与网页首帧遮罩。"""
 
 from itertools import count
+from time import monotonic
+from weakref import ref
 
 from PyQt5 import sip
 from PyQt5.QtCore import QEvent, Qt
@@ -36,6 +38,7 @@ class HistoryCardCover(QWidget):
         )
         tint = card._base_bg
         self.background = opaque_surface_color(tint, _rgba_to_qcolor(tint).alpha(), backdrop)
+        self._started = monotonic()
         self._stamp = None
         self._frame = None
         self._image = None
@@ -100,6 +103,18 @@ class HistoryCardCover(QWidget):
 
     def attach_viewer(self, viewer):
         # 首次合成就使用遮罩所在正文区的尺寸，避免从 40px 空页再拉伸一次。
+        visibility = viewer.__dict__.get("_canvas_visibility")
+        scroll = getattr(visibility, "_scroll", None)
+        if scroll is not None and viewer.__dict__.get("_frame_budget") and self._frame is None:
+            self._cost_target = ref(scroll)
+        if scroll is not None and scroll.__dict__.get("_mixed_rows") and viewer.__dict__.get("_frame_budget"):
+            from app.widgets.history_scene import can_reserve
+
+            card = visibility._card() if visibility._card else None
+            if card is not None and can_reserve(card._source_message or {}):
+                self._reserve_rows = scroll._mixed_rows
+        if self.__dict__.get("_reserve_rows") and viewer.__dict__.get("_frame_budget"):
+            viewer._reserve_rows = self._reserve_rows
         viewer.setFixedHeight(viewer.clamp_surface_height(self.initial_height()))
         self.hold_surface(viewer.__dict__.get("_surface_widget") or viewer.focusProxy())
         page = viewer.page()
@@ -172,6 +187,17 @@ class HistoryCardCover(QWidget):
                 page.runJavaScript(f"document.getElementById('dfx-history-{self.token}')?.remove();")
             if self._web_surface is not None:
                 page.runJavaScript(f"document.getElementById('dfx-history-backdrop-{self.token}')?.remove();")
+        target = self.__dict__.pop("_cost_target", None)
+        if target and page is not None and not sip.isdeleted(page) and self._stamp is not None:
+            watch = target()
+            elapsed = monotonic() - self._started
+            if (
+                watch is not None and not sip.isdeleted(watch) and 0 < elapsed < 0.5
+                and getattr(page.parent(), "_history_frame_verified", False)
+            ):
+                # 只从真实交接采样。突发压力立即扩展前瞻，低负荷逐次释放。
+                old = watch.__dict__.get("_frame_cost", elapsed)
+                watch._frame_cost = max(elapsed, 0.75 * old + 0.25 * elapsed)
         self._web_surface = None
         self.hide()
         self.deleteLater()

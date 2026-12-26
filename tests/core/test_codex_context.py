@@ -559,7 +559,10 @@ def test_worker_passes_measured_checkpoint_to_next_turn(settings, monkeypatch):
     def stream(config, messages, **kwargs):
         if "最大输出" in config:
             summaries.append(messages)
-            return iter([SimpleNamespace(type="content_delta", text="summary")])
+            return iter([
+                SimpleNamespace(type="content_delta", text="summary"),
+                SimpleNamespace(type="finish", finish_reason="stop"),
+            ])
         requests.append(messages)
         return iter([])
 

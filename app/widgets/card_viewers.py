@@ -1609,6 +1609,11 @@ class CodeWebViewer(ServoView):
             self._paired_surface = bool(event.get("paired_canvas") and self._shared_script_thread)
             self._retained_scene = bool(event.get("retained_scene") and self._shared_script_thread)
             self._scene_replay = bool(event.get("scene_replay") and self._retained_scene)
+            self._frame_budget = bool(event.get("frame_budget") and self._scene_replay)
+            if self._frame_budget:
+                cover = self.page().__dict__.get("_history_cover")
+                if cover is not None and cover.__dict__.get("_reserve_rows"):
+                    self._reserve_rows = cover._reserve_rows
             if not self._scene_replay:
                 self._dense_canvas = False
             self._composite_band = bool(event.get("composite_band") and event.get("canvas"))
@@ -2083,10 +2088,12 @@ class CodeWebViewer(ServoView):
     def setHtml(self, html, baseUrl=QUrl()):
         self._console_prefix = secrets.token_hex(24) + ":"
         self._page._selected_text = ""
+        self.__dict__.pop("_reset_installed", None)
         # 只给顶层骨架打上本次导航的标记。沙箱 iframe 的 console 仍是独立对象。
         bootstrap = (
             "<script>(()=>{const emit=console.log.bind(console), prefix='" + self._console_prefix + "';"
             f"window._dfxGeometryEpoch={self._geometry_epoch};"
+            f"window._dfxFrameBudget={str(bool(self.__dict__.get('_frame_budget'))).lower()};"
             "console.log=(...args)=>{if(typeof args[0]==='string' && args[0].startsWith('pywebview_'))"
             " emit(prefix+args[0]); else emit(...args);};"
             "document.addEventListener('selectionchange',()=>emit(prefix+'selection:'+String(getSelection())));"
@@ -2153,7 +2160,15 @@ class CodeWebViewer(ServoView):
         self._tool_body_pending = {}
         try:
             if self.page() and self._is_js_ready:
-                self.page().runJavaScript(_RESET_CONTENT_FOR_REUSE_JS)
+                if self.__dict__.get("_frame_budget"):
+                    # 只在第一次池化时编译清理函数，清理逻辑与兼容路径共源。
+                    define = ""
+                    if not self.__dict__.get("_reset_installed"):
+                        define = "window._dfxResetSlot=function(){" + _RESET_CONTENT_FOR_REUSE_JS + "};"
+                    self.page().runJavaScript(define + "window._dfxResetSlot();")
+                    self._reset_installed = True
+                else:
+                    self.page().runJavaScript(_RESET_CONTENT_FOR_REUSE_JS)
         except RuntimeError:
             pass
         # 骨架仍在 → JS 就绪态保持 True（复用方无需重载骨架）。
@@ -2640,11 +2655,11 @@ class CodeWebViewer(ServoView):
         "var t=document.getElementById('tool-content');"
         # children：图片/图表/fence 这类块正文文本为 0 但有子节点，不能算空；
         # textContent 而非 innerText：折叠/隐藏的块也要算内容（innerText 返回空）
-        "return [c?c.children.length:-1,"
-        "t?t.children.length:-1,"
-        "c?c.textContent.length:-1,"
-        "t?t.textContent.length:-1,"
-        "document.body?document.body.scrollHeight:-1].join('|');})()"
+        # 已有子节点即落地。长历史不再拼接整页 textContent 或强制同步布局。
+        "var a=c?c.children.length:-1,b=t?t.children.length:-1;"
+        "if(a>0||b>0)return [a,b,-1,-1,-1].join('|');"
+        "var x=c?c.textContent.length:-1,y=t?t.textContent.length:-1;"
+        "return [a,b,x,y,x>0||y>0||!document.body?-1:document.body.scrollHeight].join('|');})()"
     )
 
     def _arm_render_watchdog(self, restart: bool = False) -> None:
@@ -3960,11 +3975,10 @@ class CodeWebViewer(ServoView):
                 .dfx-code-bar .code-btn {{
                     position: absolute; top: 6px; right: 14px;
                     width: 30px; height: 30px; padding: 0; border: 0; border-radius: 6px;
-                    background: transparent var(--dfx-icon-copy) center / 22px 22px no-repeat; cursor: pointer;
+                    background-color: transparent; background-position: center;
+                    background-size: 22px 22px; background-repeat: no-repeat; cursor: pointer;
                 }}
-                .dfx-code-bar .code-btn[data-action="save_file"] {{
-                    right: 56px; background-image: var(--dfx-icon-save);
-                }}
+                .dfx-code-bar .ci-save {{ right: 56px; }}
                 @media (prefers-reduced-motion: no-preference) {{
                     .dfx-code-bar .code-btn {{
                         transition: background-color {Animations.HOVER_MS}ms ease-out;
@@ -7069,7 +7083,10 @@ class CodeWebViewer(ServoView):
                         if (!target.remaining) targets.pop();
                     }}
                     if (!text) return true;
-                    var live = node.querySelector(':scope > .v2-live-text');
+                    var live = window._v2tw.live;
+                    if (!live || live.parentNode !== node || !live.classList.contains('v2-live-text')) {{
+                        live = node.querySelector(':scope > .v2-live-text');
+                    }}
                     if (!live) {{
                         // 正式化后的节点只有 markdown 产物：新建 live 尾接在其后，
                         // 后续增量继续追加（视觉上等同段落续写）。字符统计占位
@@ -7079,6 +7096,7 @@ class CodeWebViewer(ServoView):
                         var cnt = node.querySelector(':scope > #char-count');
                         if (cnt) node.insertBefore(live, cnt); else node.appendChild(live);
                     }}
+                    if (window._dfxFrameBudget) window._v2tw.live = live;
                     // 续写落在最后一个正文段内。strong / a 等行内格式在原边界结束。
                     let dest = live;
                     if (live.classList.contains('v2-live-html')) {{
@@ -7171,7 +7189,7 @@ class CodeWebViewer(ServoView):
                     st.credit = 0;
                     st.arrival = 0;
                     st.richTargets = [];
-                    st.node = null;
+                    st.live = st.node = null;
                 }};
                 // Python 侧入口：增量进缓冲，由 _v2LiveStep 按帧揭示
                 window._v2LiveAppend = function (containerId, key, text, reasoning) {{
@@ -12467,10 +12485,12 @@ class CodeWebViewer(ServoView):
             page = self.page()
             if page is None:
                 return
+            # 空工具区没有可过渡的高度，不为每次历史交接启动定时器及事件监听。
+            transition = "_ts.style.display!=='none'&&" if self.__dict__.get("_frame_budget") else ""
             page.runJavaScript(
                 "var _ts=document.getElementById('tool-section');"
                 "var _sep=document.getElementById('tool-separator');"
-                "if(_ts){if(typeof _beginToolSectionTransition==='function')_beginToolSectionTransition();"
+                "if(_ts){if(" + transition + "typeof _beginToolSectionTransition==='function')_beginToolSectionTransition();"
                 "_ts.setAttribute('data-collapsed','true');}"
                 "if(_sep)_sep.setAttribute('aria-expanded','false');"
             )

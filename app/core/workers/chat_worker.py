@@ -38,6 +38,7 @@ from app.tools.result import as_image_list
 
 from app.plugins.contracts.stream_sink import StreamInterruptedError  # noqa: F401  契约层定义，此处兼容 re-export
 from app.utils.thread_guard import mark_thread_active
+from app.core.workers.tool_progress import ToolProgress
 
 # 插件编程错误类型集（G3）：transport/sink 抛出这些异常 = 插件代码 bug，
 # 快速失败不重试（使用点：_make_api_call 异常分类、_handle_error 文案分支）
@@ -365,7 +366,7 @@ def _normalize_json_whitespace(s: str) -> str:
     """
     try:
         obj = stdjson.loads(s)
-        return stdjson.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+        return stdjson.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     except Exception:
         # 退化：去掉所有空白（包括换行/制表）
         return re.sub(r"\s+", "", s)
@@ -413,9 +414,7 @@ class OpenAIChatWorker(QThread):
 
     # ========== Worker 硬性寿命守卫（防 Stop hook / hook 队列注入无限续命）==========
     # Stop hook CONTINUE 与退出前 hook 队列注入反复 continue 会让 run() 永不返回：
-    # finished 不发、T6-A 收尾（executor.py）与残留回收（engine_session）不触发，
-    # 实测单 worker 最长存活 4511s。超限必须走正常完成路径（emit finished 两组
-    # 信号 + _clear_pending_response_state），禁止直接 return 跳过收尾。
+    # 超限时先发消息快照，再走错误终态，确保收尾且不把未完成任务当作成功。
     # 总寿命默认**关闭**（0）：墙钟不该截断正常对话，多小时的重构/编码任务是
     # 正当场景（原 3600s 默认值实测把用户的连续对话切断）。防挂死改由
     # MAX_CONTINUATIONS 独立承担——它只拦「hook 反复续命」这条异常路径，正常
@@ -2294,7 +2293,7 @@ class OpenAIChatWorker(QThread):
         SDK 的 timeout 是整次 read 的上限（600s），不表达「空闲」。
         故只能在外侧计时，到点复用 P0 修好的 socket 通道做唤醒。
         """
-        if self._stream_idle_seconds() <= 0:
+        if self._stream_idle_seconds() <= 0 and not self.MAX_WORKER_LIFETIME_S:
             return
         stop_event = threading.Event()
         self._stream_watchdog_stop = stop_event
@@ -2305,9 +2304,17 @@ class OpenAIChatWorker(QThread):
             while not stop_event.wait(worker._STREAM_IDLE_POLL_S):
                 if worker._is_cancelled or worker._stream_abort_pending:
                     return
+                if worker._lifetime_expired():
+                    with worker._stream_lock:
+                        if stop_event.is_set():
+                            return
+                        response = worker._current_response
+                    if response is not None:
+                        worker._shutdown_stream_socket(response)
+                    return
                 limit = worker._stream_idle_seconds()
                 if limit <= 0:
-                    return
+                    continue
                 # 仍在收包：刷新基线，不算空闲
                 current = worker._stream_last_chunk_ts
                 if current != last_seen:
@@ -2375,7 +2382,7 @@ class OpenAIChatWorker(QThread):
         try:
             it = iter(response)
             while True:
-                if self._stream_abort_pending:
+                if self._stream_abort_pending or self._lifetime_expired():
                     return
                 self._stream_in_read = True
                 try:
@@ -2603,13 +2610,15 @@ class OpenAIChatWorker(QThread):
         for tc in tool_calls:
             func = tc.get("function") or {}
             name = (func.get("name") or "").strip()
-            args = (func.get("arguments") or "").strip()
+            raw = func.get("arguments") or ""
+            args = raw.strip() if isinstance(raw, str) else stdjson.dumps(raw, sort_keys=True, default=str)
             cached = _TOOL_ARGS_NORM_CACHE.get(args)
             if cached is None:
                 cached = _normalize_json_whitespace(args)
-                if len(_TOOL_ARGS_NORM_CACHE) >= _TOOL_ARGS_NORM_CACHE_MAX:
-                    _TOOL_ARGS_NORM_CACHE.clear()
-                _TOOL_ARGS_NORM_CACHE[args] = cached
+                if len(args) <= 8192:
+                    if len(_TOOL_ARGS_NORM_CACHE) >= _TOOL_ARGS_NORM_CACHE_MAX:
+                        _TOOL_ARGS_NORM_CACHE.clear()
+                    _TOOL_ARGS_NORM_CACHE[args] = cached
             parts.append(f"{name}|{cached}")
         parts.sort()
         canonical = "\n".join(parts)
@@ -2630,6 +2639,9 @@ class OpenAIChatWorker(QThread):
         彻底清理 worker 的所有缓存数据，防止内存泄漏。
         应该在对话结束后调用。
         """
+        # worker 退出后不再复用压缩检查点和投影副本。
+        self.__dict__.pop("_request_context", None)
+        self._partial_content_backup = None
         # 清理消息引用（非 state 管理的）
         self.messages = []
         self.session_messages = []
@@ -2929,12 +2941,8 @@ class OpenAIChatWorker(QThread):
         from app.core.workers.stream_sink_context import StreamSinkContext
 
         sink = self._get_stream_sink(transport)
-        # __dict__ 直取：未初始化 PyQt 对象（测试 __new__ 构造）上 getattr/属性访问会抛
-        # RuntimeError: super-class __init__() was never called
-        ctx = self.__dict__.get("_stream_sink_ctx")
-        if ctx is None:
-            ctx = StreamSinkContext(self)
-            self._stream_sink_ctx = ctx
+        # 每次请求独立持有，避免 worker → ctx → worker/末次响应环留住连接池和历史。
+        ctx = StreamSinkContext(self)
         ctx.bind(
             response=response,
             stream=bool(self.__dict__.get("stream", True)),
@@ -3040,6 +3048,7 @@ class OpenAIChatWorker(QThread):
             # [WorkerLifetime] 总寿命起点与续轮计数（守卫见 _worker_lifetime_reason）
             self._run_started_at = time.monotonic()
             self._continuation_count = 0
+            progress = ToolProgress()
 
             while not self._is_cancelled:
                 # [ThreadGuard] 每轮开头打活动点：主循环推进 = 线程在干活（不是卡死），
@@ -3055,30 +3064,10 @@ class OpenAIChatWorker(QThread):
 
                 # LoopPolicy：轮数上限（默认策略不限 → 零行为变化）
                 if self._check_loop_round_limit():
-                    # 对齐正常完成路径（约 :1850-1857）的四行式信号序列：
-                    # 先发 finished_with_messages(current_session_messages) →
-                    # 存 final_response=self.full_response →
-                    # _clear_pending_response_state()（清理 state 防覆盖）→
-                    # 再发 finished_with_content(final_response)
-                    self._emit_with_callback(
-                        "finished_with_messages", self.finished_with_messages, current_session_messages
-                    )
-                    final_response = self.full_response
-                    self._clear_pending_response_state()
-                    self._emit_with_callback("finished_with_content", self.finished_with_content, final_response)
+                    self._fail_limit(current_session_messages, "budget_exhausted", "已达到最大循环轮数")
                     return
 
-                # [WorkerLifetime] 总寿命/续轮超限：走与 LoopPolicy 相同的完成序列，
-                # finished 正常发出 → T6-A 收尾被触发
-                _lt_reason = self._worker_lifetime_reason()
-                if _lt_reason:
-                    logger.warning(f"[WorkerLifetime] {_lt_reason}，拒绝继续续命循环，走正常完成路径")
-                    self._emit_with_callback(
-                        "finished_with_messages", self.finished_with_messages, current_session_messages
-                    )
-                    final_response = self.full_response
-                    self._clear_pending_response_state()
-                    self._emit_with_callback("finished_with_content", self.finished_with_content, final_response)
+                if self._stop_if_over_limit(current_session_messages):
                     return
 
                 # 每次 API 调用前：1. 清理中间状态  2. 检查压缩
@@ -3105,21 +3094,18 @@ class OpenAIChatWorker(QThread):
 
                     try:
                         _lp_decision = self._loop_policy().should_continue(
-                            LoopState(round_count=self._loop_round_count, repetitive_loop_detected=True)
+                            LoopState(
+                                round_count=self._loop_round_count,
+                                repetitive_loop_detected=True,
+                                unchanged_tool_rounds=progress.rounds,
+                            )
                         )
                     except Exception as exc:
                         # 异常安全：策略 should_continue 拖异常时回退 CONTINUE 维持现状
                         logger.warning(f"[LoopPolicy] should_continue 调用异常（重复循环门控），回退 CONTINUE: {exc!r}")
                         _lp_decision = LoopDecision.CONTINUE
                     if _lp_decision is LoopDecision.STOP:
-                        logger.warning("[LoopPolicy] 策略要求终止重复工具循环")
-                        # 对齐正常完成路径（约 :1850-1857）的四行式信号序列
-                        self._emit_with_callback(
-                            "finished_with_messages", self.finished_with_messages, current_session_messages
-                        )
-                        final_response = self.full_response
-                        self._clear_pending_response_state()
-                        self._emit_with_callback("finished_with_content", self.finished_with_content, final_response)
+                        self._fail_limit(current_session_messages, "loop_stalled", "循环策略已停止重复工具调用")
                         return
                     # CONTINUE：历史完整保留，不裁剪不改写（[A34] 静默清理已拆除）
 
@@ -3150,6 +3136,9 @@ class OpenAIChatWorker(QThread):
                 self._last_llm_elapsed_ms = round((time.monotonic() - _llm_t0) * 1000, 1)
                 if self._is_cancelled:
                     self._cancel_with_stop_hook(current_messages, current_session_messages)
+                    return
+                # 请求返回时再次核对预算，过期后不再启动有副作用的工具。
+                if self._stop_if_over_limit(current_session_messages):
                     return
                 # 请求进行期间用户可能插话。当前响应即便返回了工具调用，也不再
                 # 启动新一轮工具执行，而是补齐取消结果后由下一轮请求响应插话。
@@ -3241,6 +3230,7 @@ class OpenAIChatWorker(QThread):
                 self.output_phase_finished.emit(phase)
 
                 if not tool_calls_found:
+                    progress.record([])
                     response_sequence = self._build_response_message_sequence()
                     current_messages.extend(response_sequence)
                     current_session_messages.extend(self._display_sequence(response_sequence, phase))
@@ -3356,18 +3346,10 @@ class OpenAIChatWorker(QThread):
                     # include_team_mail=False 兜底消费，TeamMail 保持 pending。
                     if self._drain_pending_hooks_before_exit(current_session_messages):
                         self._continuation_count = getattr(self, "_continuation_count", 0) + 1
-                        if self._worker_lifetime_reason():
-                            # [WorkerLifetime] hook 队列请求续命但已超限：不 continue，
-                            # 落穿到下方正常完成路径（emit finished + 收尾）
-                            logger.warning(
-                                f"[WorkerLifetime] hook 队列续命被拒（{self._worker_lifetime_reason()}），走正常完成路径"
-                            )
-                        else:
-                            # 对齐 Stop hook 续命路径：清 pending state 后回 while 顶部
-                            # 重跑 API；本轮 full_response 已随 response_sequence 落入
-                            # 消息列表与 API 缓存，清空当轮缓冲不丢内容
-                            self._clear_pending_response_state()
-                            continue
+                        if self._stop_if_over_limit(current_session_messages):
+                            return
+                        self._clear_pending_response_state()
+                        continue
 
                     if not self._is_cancelled and (
                         getattr(self._session_events, "_quality_latest", None)
@@ -3406,6 +3388,9 @@ class OpenAIChatWorker(QThread):
                 self._inject_pending_pretool_messages(session_messages_target=current_session_messages)
 
                 if tool_results is None:
+                    progress.record([])
+                    if self._stop_if_over_limit(current_session_messages):
+                        return
                     # 提前捕获 _question_pending，避免 cancel+cleanup 竞态导致丢失引用
                     q = self._question_pending
                     self._answer_event.clear()
@@ -3415,6 +3400,10 @@ class OpenAIChatWorker(QThread):
                     self._guard_exempt = True
                     try:
                         while self._pending_answer is None and not self._is_cancelled:
+                            if self._lifetime_expired():
+                                self._question_pending = None
+                                self._stop_if_over_limit(current_session_messages)
+                                return
                             if self._answer_event.wait(timeout=1.0):
                                 break
                     finally:
@@ -3460,6 +3449,7 @@ class OpenAIChatWorker(QThread):
                     self._answer_event.clear()
                     continue
 
+                progress.record(tool_results if interject_tool_results is None else [])
                 # [MEM] 工具执行完成
                 result_count = len(tool_results) if tool_results else 0
                 tool_names = [r.get("name", "?") for r in (tool_results or [])[:3]]
@@ -4570,8 +4560,28 @@ class OpenAIChatWorker(QThread):
             return True
         return False
 
+    def _fail_limit(self, messages: list, code: str, reason: str) -> None:
+        """保留已完成的工具结果，错误终态同时驱动引擎收尾与 CLI 非零退出。"""
+        logger.warning(f"[WorkerLimit] {code} {reason}")
+        self._emit_with_callback("finished_with_messages", self.finished_with_messages, messages)
+        self._clear_pending_response_state()
+        self._emit_with_callback("error_occurred", self.error_occurred, f"[{code}] {reason}")
+
+    def _lifetime_expired(self) -> bool:
+        started = self.__dict__.get("_run_started_at")
+        limit = self.MAX_WORKER_LIFETIME_S
+        return started is not None and limit > 0 and time.monotonic() - started > limit
+
+    def _stop_if_over_limit(self, messages: list) -> bool:
+        reason = self._worker_lifetime_reason()
+        if not reason:
+            return False
+        code = "timeout" if self._lifetime_expired() else "budget_exhausted"
+        self._fail_limit(messages, code, reason)
+        return True
+
     def _worker_lifetime_reason(self) -> str:
-        """[WorkerLifetime] 返回超限原因（空串=未超限），调用方必须走正常完成路径。
+        """[WorkerLifetime] 返回超限原因（空串=未超限），调用方须保存快照并报告失败。
 
         总寿命：run() 起点起算的 monotonic 时长 > MAX_WORKER_LIFETIME_S；
         续轮：Stop hook / hook 队列注入导致的 continue 次数 > MAX_CONTINUATIONS。
@@ -4601,7 +4611,7 @@ class OpenAIChatWorker(QThread):
         elif lifetime_s is not None:
             elapsed = time.monotonic() - started
             if elapsed > lifetime_s:
-                return f"总寿命 {elapsed:.0f}s 超过上限 {lifetime_s:.0f}s"
+                return f"总寿命 {elapsed:.2f}s 超过上限 {lifetime_s:g}s"
         # 续轮检查独立执行：寿命设 0 关闭不得连带关闭续轮守卫（P0 单边耦合回归）
         try:
             max_cont = int(self.MAX_CONTINUATIONS)
@@ -4674,6 +4684,9 @@ class OpenAIChatWorker(QThread):
         with self._stream_lock:
             self._current_response = None
 
+        if self._is_cancelled:
+            return None, None
+
         # 在重试前保存部分接收到的内容备份，用于协议错误重试失败后恢复
         # 协议错误（如 RemoteProtocolError）重试前会清空 _response_chunks 等中间状态，
         # 但如果所有重试都失败，这些内容需要用于异常路径的 _build_response_message_sequence 构建 partial 消息。
@@ -4704,13 +4717,13 @@ class OpenAIChatWorker(QThread):
                     request,
                     self.llm_config,
                     transport,
-                    lambda: self._is_cancelled,
+                    lambda: self._is_cancelled or self._lifetime_expired(),
                     auth_headers=self._build_auth_headers(),
                 )
 
             projected = ctx.project(messages, self.llm_config, self.tools, summarize, install)
-            if self._is_cancelled:
-                return False, False
+            if self._is_cancelled or self._lifetime_expired():
+                return None, None
             if projected is not messages:
                 messages = projected
                 use_cache = False
@@ -4780,8 +4793,8 @@ class OpenAIChatWorker(QThread):
         payload_too_large_retried = False
 
         for attempt in range(max_retries):
-            # 用户取消时立即退出重试循环
-            if self._is_cancelled:
+            # 用户取消或运行预算耗尽时立即退出重试循环
+            if self._is_cancelled or self._lifetime_expired():
                 logger.info("[API] 重试被用户取消")
                 return None, None
             # 用户插话在循环顶部消费后，可能恰好在请求发出前到达。
@@ -4827,7 +4840,7 @@ class OpenAIChatWorker(QThread):
                     # 主循环 `if not tool_calls_found:` 会误走「正常完成」路径，
                     # 工具迭代静默中断且无报错弹窗、无重试。
                     if self._is_cancelled:
-                        return False, False
+                        return None, None
                     # 真实网络错误：备份已接收内容并清除中间状态，
                     # 交给外层通用网络重试逻辑（is_retryable_network=True）接管。
                     # 不清除的话，重试成功后 _response_chunks 会累积两段内容（重复文本）。
@@ -4841,6 +4854,8 @@ class OpenAIChatWorker(QThread):
                     # 🛡️ 同线程收尾：任何路径（正常/取消/异常/重试前丢弃）都关闭响应
                     self._finish_stream_response(response)
             except Exception as e:
+                if self._lifetime_expired():
+                    return None, None
                 # [T16-B1] 原 except BadRequestError 独立子句合并至此：BadRequestError
                 # 是 APIError 子类，原结构从不流入 Exception 子句，守卫后语义等价。
                 # 2013 顺序修复 / Missing required arguments 恢复命中即 continue 重试，
@@ -5097,8 +5112,8 @@ class OpenAIChatWorker(QThread):
                         if self._has_pending_interject():
                             logger.info(f"[API] 重试等待被用户插话打断（attempt={attempt + 1}）")
                             return self._abort_retry_for_interject()
-                        if self._is_cancelled:
-                            logger.info("[API] 重试等待被用户取消")
+                        if self._is_cancelled or self._lifetime_expired():
+                            logger.info("[API] 重试等待已终止")
                             # 🛡️ 恢复备份：协议错误重试清空了 _response_content_blocks，
                             # 取消路径后续会通过 _cancel_with_stop_hook 调用
                             # _build_response_message_sequence 构建 partial 消息，
@@ -5828,6 +5843,9 @@ class OpenAIChatWorker(QThread):
                         self._permission_pending is not None and not self._is_cancelled and not self._tool_execution_cancelled
                     ):
                         wait_s = 1.0 if deadline is None else min(1.0, deadline - time.monotonic())
+                        if self._lifetime_expired():
+                            self._permission_pending = None
+                            return False
                         if wait_s <= 0:
                             self._permission_pending = None
                             raise TimeoutError(f"等待子工具 {tool_name} 审批超时")

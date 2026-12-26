@@ -575,23 +575,20 @@ def main():
             logger.exception("[DeferredStartup] prewarm_markdown_block_viewer 失败")
 
         # 后台同步 models.dev 最新模型元数据（不阻塞 UI）
-        def _sync_models_dev():
-            try:
-                from app.core.modelmeta.models_dev_sync import load_dynamic_models
-
-                result = load_dynamic_models()
-                dynamic_count = sum(len(v) for v in result.provider_models.values())
-                logger.info(
-                    f"[DeferredStartup] models.dev 同步完成: {dynamic_count} 个动态模型, "
-                    f"from_cache={result.from_cache}, fetched_at={result.fetched_at}"
-                )
-            except Exception:
-                logger.exception("[DeferredStartup] models.dev 同步失败")
+        def _log_models_dev(result):
+            if result is None:
+                return
+            dynamic_count = sum(len(v) for v in result.provider_models.values())
+            logger.info(
+                f"[DeferredStartup] models.dev 同步完成: {dynamic_count} 个动态模型, "
+                f"from_cache={result.from_cache}, fetched_at={result.fetched_at}"
+            )
 
         try:
-            import threading
+            from app.core.modelmeta.models_dev_sync import refresh_dynamic_models_async
 
-            threading.Thread(target=_sync_models_dev, daemon=True).start()
+            # 和窗口共用一次后台刷新，避免重复下载、解析和持有整份目录。
+            refresh_dynamic_models_async(on_done=_log_models_dev, join_if_busy=True)
         except Exception:
             logger.exception("[DeferredStartup] 启动 models.dev 后台同步线程失败")
 

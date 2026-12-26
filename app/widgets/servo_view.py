@@ -1020,6 +1020,10 @@ class ServoView(QWidget):
         self.update()
 
     def runJavaScript(self, script: str, callback: Callable | None = None):
+        if callback is None and self.__dict__.get("_frame_budget"):
+            # 独立请求保持脚本顺序和异常边界。没有调用者等待时省去返回值。
+            self._send("evaluate", id=0, script=script, silent=True)
+            return
         self._request("evaluate", callback, script=script)
 
     def setUserContent(self, scripts, styles):

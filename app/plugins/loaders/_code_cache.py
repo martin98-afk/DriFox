@@ -76,6 +76,7 @@ _state: Dict[str, Any] = {
     "entries": {},
 }
 _lock = threading.Lock()
+_write_lock = threading.Lock()
 
 
 def _cache_path() -> Optional[Path]:
@@ -89,7 +90,7 @@ def _cache_path() -> Optional[Path]:
 
 
 def _load() -> Dict[str, Any]:
-    """惰性载入（进程内一次）。任何异常 → 空表，退化为即时编译。"""
+    """按工具加载批次载入。任何异常 → 空表，退化为即时编译。"""
     st = _state
     if st["loaded"]:
         return st["entries"]
@@ -101,8 +102,9 @@ def _load() -> Dict[str, Any]:
         st["enabled"] = False
         return st["entries"]
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            payload = json.load(f)
+        import msgspec
+
+        payload = msgspec.json.decode(path.read_bytes())
         if not isinstance(payload, dict):
             return st["entries"]
         # 版本/解释器不匹配 → 整份作废，不做逐条判断
@@ -179,6 +181,12 @@ def get_code(source: str, filename: str) -> Tuple[Any, bool]:
     if not st["enabled"]:
         return compile(source, filename, "exec"), False
     k = _key(source, filename)
+    with _lock:
+        return _get_or_compile(source, filename, k)
+
+
+def _get_or_compile(source: str, filename: str, k: str) -> Tuple[Any, bool]:
+    st = _state
     entries = _load()
     raw = entries.get(k)
     if raw is not None:
@@ -200,43 +208,66 @@ def get_code(source: str, filename: str) -> Tuple[Any, bool]:
 
 def flush() -> None:
     """原子落盘。仅在非启动关键路径择机调用。"""
-    st = _state
-    # 无论是否写入，调度标志都要复位，否则后续新条目永不落盘
-    st["scheduled"] = False
-    if not st["dirty"] or not st["enabled"]:
-        return
+    _flush(release=False)
+
+
+def _finish_batch() -> None:
+    """模块已执行，运行期无需常驻序列化字节码。写入失败保留未保存条目。"""
+    _flush(release=True)
+
+
+def _flush(*, release: bool) -> None:
+    # 写盘期间仍允许热重载读取和新增条目。快照只复制索引，字节码字符串共享。
+    with _write_lock:
+        with _lock:
+            st = _state
+            st["scheduled"] = False
+            if not st["enabled"]:
+                return
+            entries = st["entries"].copy() if st["dirty"] else None
+        if entries is not None and not _write_entries(entries):
+            return
+        with _lock:
+            if entries is not None and st["entries"] == entries:
+                st["dirty"] = False
+            if release and not st["dirty"] and not st["scheduled"]:
+                st["entries"] = {}
+                st["loaded"] = False
+
+
+def _write_entries(entries: dict) -> bool:
     path = _cache_path()
     if path is None:
-        return
+        return False
     # tmp 必须每进程唯一：固定名会让多个实例的写入交错到同一个临时文件，
     # 产物是两个 JSON 文档的混合体（实测双实例并发复现率 60%，报
     # "Extra data"），随后 os.replace 把损坏内容扶正。加 pid 后各写各的。
     tmp = path.with_suffix(f".{os.getpid()}.tmp")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        with _lock:
-            payload = {"schema": _SCHEMA, "pyver": sys.version, "entries": st["entries"]}
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(payload, f)
-            os.replace(tmp, path)
-            st["dirty"] = False
+        payload = {"schema": _SCHEMA, "pyver": sys.version, "entries": entries}
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f)
+        os.replace(tmp, path)
+        return True
     except Exception as e:
         logger.debug(f"[CodeCache] 写入失败（不影响加载）: {e}")
         try:
             os.unlink(tmp)
         except OSError:
             pass
+        return False
 
 
 def schedule_flush(delay: float = _FLUSH_DELAY) -> None:
-    """非阻塞落盘：daemon Timer 延时写一次，不占启动路径。"""
-    st = _state
-    if st["scheduled"]:
-        return
-    try:
-        timer = threading.Timer(delay, flush)
-        timer.daemon = True
-        timer.start()
-        st["scheduled"] = True
-    except Exception:
-        pass
+    """同一批工具共用一次落盘与回收，全命中时仅回收内存。"""
+    with _lock:
+        if _state["scheduled"] or not _state["enabled"]:
+            return
+        _state["scheduled"] = True
+        try:
+            timer = threading.Timer(delay, _finish_batch)
+            timer.daemon = True
+            timer.start()
+        except Exception:
+            _state["scheduled"] = False

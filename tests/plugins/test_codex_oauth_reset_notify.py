@@ -27,12 +27,14 @@ def _load():
     return mod
 
 
-class _FakeUsage:
+class _FakeFeed:
     def __init__(self, payload):
         self.payload = payload
         self.calls = []
 
-    def http_json(self, url, headers=None):
+    def request_json(self, url, *, method, headers, timeout, allow_error):
+        assert method == "GET" and timeout == 10.0 and allow_error
+        assert set(headers) == {"Accept", "User-Agent"}
         self.calls.append((url, headers))
         if self.payload is None:
             return 0, None
@@ -52,8 +54,8 @@ def env(monkeypatch, tmp_path):
     lock_file = tmp_path / "feed.lock"
     monkeypatch.setattr(mod, "_tibo_state_path", lambda: state_file)
     monkeypatch.setattr(mod, "_tibo_lock_path", lambda: lock_file)
-    fake = _FakeUsage({"tweets": [_tweet("1", "signal")]})
-    monkeypatch.setattr(mod, "_usage", lambda: fake)
+    fake = _FakeFeed({"tweets": [_tweet("1", "signal")]})
+    monkeypatch.setattr(mod, "_shared", lambda: fake)
     mod._test_sent = sent
     mod._test_fake = fake
     mod._test_state_file = state_file

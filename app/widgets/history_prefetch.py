@@ -14,6 +14,8 @@ def seed_history(chat):
 
     def advance(remaining, retries=45):
         window = owner()
+        if window is not None and not sip.isdeleted(window) and window.chat_container.__dict__.get("_frame_budget"):
+            print("预建调度", retries, remaining, window._rendered_card_count, window._loading_session, len(window._pending_lazy_cards), window._is_jump_in_flight(),window._is_view_at_bottom(),window._history_first_paint_gate().is_waiting, window._viewport_batch_range(), flush=True)
         if (
             window is None
             or sip.isdeleted(window)
@@ -37,7 +39,9 @@ def seed_history(chat):
             or window._history_first_paint_gate().is_waiting
         ):
             if retries:
-                QTimer.singleShot(64, lambda: advance(remaining, retries - 1))
+                # 配额耗尽或交互取消时仍由上面的守卫退出。等候本轮懒队列交回页面。
+                delay = 16 if window.chat_container.__dict__.get("_frame_budget") and window._pending_lazy_cards else 64
+                QTimer.singleShot(delay, lambda: advance(remaining, retries - 1))
             return
         batches = window._message_batch
         # 短正文混排时再多准备一个网页，不跨越两个四页脚本组。
@@ -69,9 +73,14 @@ def seed_history(chat):
                 window._expand_history_at(idx - 1)
                 anchor = window.chat_layout.indexOf(ph)
             window._restore_pending_placeholder_batches([(idx, anchor)])
-            remaining -= int(batches[idx][0].get("role") == "assistant")
+            webpage = batches[idx][0].get("role") == "assistant"
+            remaining -= int(webpage)
             if remaining:
-                QTimer.singleShot(16, lambda: advance(remaining, retries))
+                # 原生用户气泡不占网页名额，同一拍可继续准备相邻的回复。
+                if not webpage and window.chat_container.__dict__.get("_frame_budget"):
+                    QTimer.singleShot(0, lambda: advance(remaining, retries))
+                else:
+                    QTimer.singleShot(16, lambda: advance(remaining, retries))
             break
 
     # 等真正的画布能力事件，避免在旧宿主和后台会话上轮询。

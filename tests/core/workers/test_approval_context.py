@@ -9,13 +9,6 @@
 5. 内部数据结构异常时不抛（上下文是增强项，不得阻断审批链）
 """
 
-from pathlib import Path
-import sys
-
-_REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-if str(_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT))
-
 
 def _make_worker(session_messages=None, tool_calls=None):
     """构造 worker 并预置上下文源（不启动线程）"""

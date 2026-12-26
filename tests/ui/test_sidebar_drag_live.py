@@ -109,7 +109,11 @@ def test_title_follows_sidebar_animation_frames(ui_app, qtbot, monkeypatch, side
     def expanded():
         return not tm._tab_panel._collapsed if side == "left" else tm.is_workbench_visible()
 
+    from app.utils.config import Settings
+
     original = expanded()
+    pref = Settings.get_instance().ui_workbench_visible
+    saved_pref = pref.value
     try:
         for target in (not original, original):
             button.click()
@@ -127,6 +131,9 @@ def test_title_follows_sidebar_animation_frames(ui_app, qtbot, monkeypatch, side
     finally:
         if expanded() != original:
             button.click()
+        # 按钮点击会持久化展开偏好，测试开始时程序展开的状态可能与偏好不同。
+        if side == "right":
+            pref.value = saved_pref
         header.set_welcome_mode(was_welcome)
 
 

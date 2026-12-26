@@ -1,8 +1,7 @@
 # -*- coding: utf-8 -*-
 """默认循环策略 — 系统插件实现（id="default"）。
 
-行为零变化原则：与现有 chat_worker.run() 行为逐点等价。
-- repetitive_loop_detected → CONTINUE（静默清理后继续）
+- repetitive_loop_detected → 仅连续相同调用和结果达到阈值才停止，保留完整历史
 - tool_calls_found        → CONTINUE
 - stop_hook_injected      → CONTINUE（Stop hook 续命一轮）
 - 其它                   → STOP
@@ -10,20 +9,29 @@
 
 from __future__ import annotations
 
+import os
 from typing import Any, Dict, Optional
 
 from app.plugins.contracts.loop_policy import LoopDecision, LoopState
 
 
 class DefaultLoopPolicy:
-    """默认循环策略 — 与现有 chat_worker.run() 行为逐点等价（主智能体域）"""
+    """默认主智能体策略，正常推进不限制总轮数。"""
 
     id = "default"
     scope = "main"
 
     def should_continue(self, state: LoopState) -> LoopDecision:
         if state.repetitive_loop_detected:
-            return LoopDecision.CONTINUE  # 现状：静默清理后继续
+            try:
+                limit = int(os.getenv("DRIFOX_MAX_STALLED_ROUNDS", "8"))
+            except ValueError:
+                limit = 8
+            if limit < 0:
+                limit = 8
+            if limit and state.unchanged_tool_rounds >= max(3, limit):
+                return LoopDecision.STOP
+            return LoopDecision.CONTINUE
         if state.tool_calls_found:
             return LoopDecision.CONTINUE
         if state.stop_hook_injected:

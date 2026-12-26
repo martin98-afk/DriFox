@@ -75,6 +75,7 @@ def collect_summary(
         stream = transport.create_stream(params, request.messages, tools=None, api_messages=request.messages, **options)
         try:
             parts = []
+            finished = False
             for event in stream:
                 if cancelled():
                     return ""
@@ -82,8 +83,12 @@ def collect_summary(
                     raise RuntimeError("摘要响应包含错误或工具调用")
                 if event.type == "content_delta" and event.text:
                     parts.append(event.text)
-                if event.type == "finish" and event.finish_reason in ("content_filter", "length", "error"):
-                    raise RuntimeError(f"摘要未完整生成: {event.finish_reason}")
+                if event.type == "finish":
+                    if event.finish_reason not in ("stop", "end_turn", "completed"):
+                        raise RuntimeError(f"摘要未完整生成: {event.finish_reason}")
+                    finished = True
+            if not finished:
+                raise RuntimeError("摘要流提前结束")
             return "".join(parts).strip()
         finally:
             close = getattr(stream, "close", None)
@@ -207,7 +212,9 @@ class RequestContext:
                 logger.warning(f"[Context] 摘要调用失败，使用本地投影 ({type(exc).__name__})")
             else:
                 if summary:
-                    view = project(summary)
+                    candidate = project(summary)
+                    if candidate.used_tokens <= candidate.budget:
+                        view = candidate
         if view.used_tokens > view.budget:
             raise ContextBudgetError(
                 f"[上下文超限] 保留当前请求和必要工具后仍需 {view.used_tokens} Token，"

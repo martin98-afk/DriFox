@@ -1327,6 +1327,9 @@ def render_tool_block(
     preview_target = ""
     if _sub_reg and success is not False:
         preview_target = ToolRegistry.get_instance().preview_target(_native, tool_args, result) or ""
+    if preview_target and not preview_text.strip():
+        # 有意图描述、无文件路径时仍保留插件入口，避免把内部载荷当文案展示。
+        preview_text = "查看详情"
     preview_span = ""
     # 只有编辑类工具（edit / multi_edit / write）的路径才带 tool_call_id：宿主据此
     # 反查该次调用的 diff 交给接管方渲染差异。其余工具带 call_id 只会让宿主白查一遍。

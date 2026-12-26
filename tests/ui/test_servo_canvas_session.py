@@ -234,6 +234,9 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
             groups=replies[0].get("canvas_count"),
             surfaces=replies[0].get("surface_count"),
             retained=[slot.get("retained_scene") for slot in slots[:1]],
+            frames=[slot.get("script_frames") for slot in slots if slot.get("surface_owner") == slot["view_id"]],
+            budget=body.__dict__.get("_frame_budget"),
+            reserve=body.__dict__.get("_seed_reserve"),
             members=len(slots),
             paused=sum(slot["paused"] for slot in slots),
             recycling=sum(slot.get("canvas_admission_limit", 4) < slot.get("canvas_capacity", 4) for slot in slots),
@@ -251,6 +254,8 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
             [i for i, batch in enumerate(chat._batch_cards) if batch],
             flush=True,
         )
+    if os.getenv("DRIFOX_CANVAS_VERIFY_READ"):
+        assert "画布逐字节一致" in view._process.stderr
     scroll = run_wheel()
     print("画布分组", initial_canvas, "滚动后", canvas_stats(), flush=True)
     card = chat._append_assistant_message()
@@ -286,6 +291,7 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
         bottom_gap=bar.maximum() - bar.value(),
     )
     assert stream["bottom_gap"] <= 2
+    print("流式后画布", canvas_stats(), flush=True)
     card.finish_streaming()
     assert not view._error
     print("WINDOW_RESULT", json.dumps(dict(shared=enabled, scroll=scroll, stream=stream)), flush=True)

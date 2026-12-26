@@ -127,6 +127,19 @@ class TestRenderWatchdog:
         CodeWebViewer._on_live_probe_result(w, -1, "0|0|0|0|47")
         assert w.calls == []
 
+    def test_probe_avoids_layout_and_text_scan_for_populated_history(self, qtbot):
+        view = CodeWebViewer(light=True)
+        qtbot.addWidget(view)
+        view.show()
+        qtbot.waitUntil(lambda: view._is_js_ready, timeout=10000)
+        # 读取正文或布局会抛错，只有确实走短路才能返回预期数字。
+        js = (
+            "(function(document){return " + view._LIVE_WATCH_PROBE_JS
+            + "})({getElementById: () => ({children:[1], get textContent(){throw Error()}}),"
+            "body:{get scrollHeight(){throw Error()}}})"
+        )
+        assert view._run_js_sync(js) == "1|1|-1|-1|-1"
+
     def test_card_stays_transparent_across_reparent_and_reload(self, qtbot):
         from PyQt5.QtCore import Qt
         from PyQt5.QtWidgets import QWidget
