@@ -26,6 +26,8 @@ import json
 import logging
 import re
 import socket
+import time
+from io import BytesIO
 from typing import Any, Dict, Iterator, List, Optional
 
 from app.plugins.contracts.stream_sink import StreamEvent
@@ -604,6 +606,65 @@ def _usage_from_anthropic(usage: Dict[str, Any], output_key: str = "output_token
     }
 
 
+def _encode_body(body: Dict[str, Any]) -> bytes:
+    # requests 的 json= 默认把汉字转成六字节转义。直接发送紧凑 UTF-8，保留非法浮点检查。
+    return json.dumps(body, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+
+def _post_messages(url: str, headers: Dict[str, str], body: Dict[str, Any], request_observer: Any) -> Any:
+    """首次发送和缓存降级共用一次网络重试，成功后由流接管响应。"""
+    import requests
+
+    payload = _encode_body(body)
+    retried = False
+    # urllib3 写请求体时仍使用连接超时，写完才切换到 180 秒的响应读取超时。
+    connect_timeout = 30
+    while True:
+        if request_observer is not None:
+            request_observer(body)
+        try:
+            # 文件流让 urllib3 分块写 TLS，同时 requests 仍能计算 Content-Length。
+            # 每次从零开始读，避免失败后的重发只送出残余内容。
+            resp = requests.post(
+                url, headers=headers, data=BytesIO(payload), stream=True, timeout=(connect_timeout, 180)
+            )
+        except (requests.RequestException, TimeoutError) as exc:
+            # TLS 写超时会被 urllib3 / requests 包成 ConnectionError，不能只判断 Timeout。
+            write_timeout = "write operation timed out" in str(exc).lower()
+            if retried:
+                if write_timeout:
+                    raise TimeoutError(
+                        f"Anthropic 通道上传超时（请求体 {len(payload) / 1024:.1f} KiB）。"
+                        "已重试一次，请检查网络或代理连接。"
+                    ) from exc
+                if isinstance(exc, (requests.Timeout, TimeoutError)):
+                    raise TimeoutError(f"Anthropic 通道请求超时，已重试一次。{exc}") from exc
+                raise RuntimeError(f"Anthropic 通道请求失败: {type(exc).__name__}: {exc}") from exc
+            retried = True
+            if write_timeout:
+                logger.warning("[Anthropic] 上传超时，重试一次 bytes=%d timeout=%ds", len(payload), connect_timeout)
+                connect_timeout = 60
+            time.sleep(1.0)
+            continue
+
+        status = resp.status_code
+        if status == 200:
+            return resp
+        try:
+            detail = (resp.text or "")[:500]
+        except Exception:
+            detail = ""
+        finally:
+            resp.close()
+
+        # 仅在确实移除了断点时重发。第二次 400 已无断点，不会循环。
+        if status == 400 and "cache_control" in detail and strip_cache_markers(body):
+            logger.warning("[AnthropicCache] 端点拒绝 cache_control，去掉缓存断点重试")
+            payload = _encode_body(body)
+            continue
+        raise RuntimeError(f"Anthropic 通道 HTTP {status}: {detail}")
+
+
 class AnthropicMessagesTransport:
     """Anthropic Messages 协议传输器（无状态，进程级共享实例）。"""
 
@@ -681,8 +742,6 @@ class AnthropicMessagesTransport:
         client 入参（worker 的 OpenAI 客户端）本协议用不上——Anthropic 形态
         与 OpenAI SDK 的请求体不兼容，这里自建 requests 连接。
         """
-        import requests
-
         cfg = llm_config or {}
         model = str(cfg.get("模型名称", "") or "").strip()
         if not model:
@@ -747,83 +806,7 @@ class AnthropicMessagesTransport:
                     continue
                 headers[key] = value
 
-        resp = None
-        last_error: Optional[Exception] = None
-        # 首次连接偶发 ProxyError/RemoteDisconnected（本机代理到站点的首连不稳），
-        # 重试一次即可，不叠加到 worker 的重试链（那会整轮重发消息）
-        for attempt in range(2):
-            try:
-                if request_observer is not None:
-                    request_observer(body)
-                resp = requests.post(
-                    url,
-                    headers=headers,
-                    json=body,
-                    stream=True,
-                    # 等响应头阶段与 worker 首字空闲阈值（180s）同源：
-                    # 600s 会让卡死的请求把重试计数钉在上一 attempt。
-                    timeout=(30, 180),
-                )
-                break
-            except Exception as exc:
-                last_error = exc
-                if attempt == 0:
-                    import time as _time
-
-                    _time.sleep(1.0)
-        if resp is None:
-            raise RuntimeError(
-                f"Anthropic 通道请求失败: {type(last_error).__name__}: {last_error}"
-            ) from last_error
-
-        if resp.status_code != 200:
-            detail = ""
-            try:
-                detail = (resp.text or "")[:500]
-            except Exception:
-                pass
-            status = resp.status_code
-            try:
-                resp.close()
-            except Exception:
-                pass
-            # 400 且错误点名 cache_control：该端点不认断点（部分中转直接拒绝
-            # 未知字段）。剥掉断点重发一次，并提示可永久关闭「提示缓存」。
-            if status == 400 and "cache_control" in detail and breakpoints:
-                removed = strip_cache_markers(body)
-                logger.warning(
-                    f"[AnthropicCache] 端点拒绝 cache_control（去掉 {removed} 个断点重试）: "
-                    f"{detail[:160]}"
-                )
-                try:
-                    if request_observer is not None:
-                        request_observer(body)
-                    resp = requests.post(
-                        url,
-                        headers=headers,
-                        json=body,
-                        stream=True,
-                        timeout=(30, 180),
-                    )
-                except Exception as exc:
-                    raise RuntimeError(
-                        f"Anthropic 通道降级重发失败: {type(exc).__name__}: {exc}"
-                    ) from exc
-                if resp.status_code == 200:
-                    return AnthropicMessagesStream(
-                        resp, supports_thinking=cfg.get("思考模式") is True
-                    )
-                status = resp.status_code
-                try:
-                    detail = (resp.text or "")[:500]
-                except Exception:
-                    detail = ""
-                try:
-                    resp.close()
-                except Exception:
-                    pass
-            raise RuntimeError(f"Anthropic 通道 HTTP {status}: {detail}")
-
+        resp = _post_messages(url, headers, body, request_observer)
         return AnthropicMessagesStream(resp, supports_thinking=cfg.get("思考模式") is True)
 
     # ---------- 错误映射 ----------

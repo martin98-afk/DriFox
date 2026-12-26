@@ -48,31 +48,18 @@ class _FakeClient:
 
 
 def _make_worker(fake_client, monkeypatch):
-    """最小可用 worker（绕过 __init__），经 adapter flags 通道直挂 fake transport。
-
-    不走 TransportRegistry 注入：真插件 warmup 时序会晚于 fake 注册并覆盖
-    （_test_fake source 优先级低于 plugin:system），实测注册表路径在部分
-    运行次序下拿回真 openai_chat 发真网络请求。flags 通道零时序依赖。
-    """
+    """初始化真实 worker，直接注入假传输器，避免插件加载顺序触发真实请求。"""
     from types import SimpleNamespace
 
-    worker = OpenAIChatWorker.__new__(OpenAIChatWorker)
-    worker.llm_config = {"API_KEY": "k", "API_URL": "https://api.example/v1", "模型名称": "gpt-4o"}
-    worker._supports_vision = False
-    worker._api_messages_cache = None
-    worker._api_messages_built = False
-    worker._current_response = None
-    worker._partial_content_backup = None
-    worker.session_id = None
-    worker.tools = None
-    worker._is_cancelled = False
-    worker._model_adapter = None
+    cfg = {"API_KEY": "k", "API_URL": "https://api.example/v1", "模型名称": "gpt-4o"}
+    worker = OpenAIChatWorker(messages=[], session_messages=[], llm_config=cfg)
     worker.retry_resolved = _SignalStub()
     worker.retry_status = _SignalStub()
     worker._http_client = None
     fake_transport = FakeChatTransport(fake_client)
-    # flags stub：__getattr__ 兜底（use_responses_api 等字段按需消费，全部给假值）；
-    # extra.transport 直挂 fake transport（flags 通道零注册表时序依赖）
+    worker._chat_transport = fake_transport
+
+    # 未指定的协议标记按关闭处理。
     class _FlagsStub:
         extra = {"transport": fake_transport}
         serializer_id = "openai"

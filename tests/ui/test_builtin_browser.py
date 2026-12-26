@@ -103,14 +103,26 @@ def test_workbench_recent_page_and_nonadjacent_browser_opener(ui_app, qtbot, mon
         start = panel.open_start_tab()
         page = panel._start_tabs[start]
         qtbot.waitUntil(lambda: page._ready and len(page._web_pages) == 3 and not page._push_pending, timeout=15000)
+        assert _run_js_sync(page._view, "document.querySelectorAll('.pop-item').length") == 0
+
+        def click_start_page(selector):
+            x, y = _run_js_sync(
+                page._view,
+                """(() => {
+                    const row = document.querySelector('%s').getBoundingClientRect();
+                    return [row.left + row.width/2, row.top + row.height/2];
+                })()"""
+                % selector,
+            )
+            pos = page._view.mapTo(window, QPoint(round(x), round(y)))
+            qtbot.waitUntil(lambda: window.childAt(pos) is page._view.focusProxy())
+            QTest.mouseClick(window.windowHandle(), Qt.LeftButton, pos=pos)
+
+        ui_capture(panel, "workbench-idle")
+        click_start_page("#q")
+        qtbot.waitUntil(lambda: _run_js_sync(page._view, "document.querySelectorAll('.recents .pop-item').length") >= 4)
         ui_capture(panel, "workbench-recent")
-        x, y = _run_js_sync(page._view, """(() => {
-            const row = document.querySelector('.recents .pop-item').getBoundingClientRect();
-            return [row.left + row.width/2, row.top + row.height/2];
-        })()""")
-        pos = page._view.mapTo(window, QPoint(round(x), round(y)))
-        qtbot.waitUntil(lambda: window.childAt(pos) is page._view.focusProxy())
-        QTest.mouseClick(window.windowHandle(), Qt.LeftButton, pos=pos)
+        click_start_page(".recents .pop-item")
         qtbot.waitUntil(lambda: target in opened)
         recent = browser_window._get_current_card()
         assert recent not in (first, other)

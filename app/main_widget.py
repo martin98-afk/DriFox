@@ -14735,6 +14735,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 continue
             if ahead and (ph.__dict__.get("_history_span") or ph.y() >= low + distance or ph.y() + ph.height() <= low):
                 break
+            scene = self.chat_container.__dict__.get("_session_scene")
+            if scene is not None and scene.defer(self, batch_idx, ph):
+                continue
             anchor = self.chat_layout.indexOf(ph)
             if anchor < 0:
                 continue
@@ -15272,6 +15275,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         frame = HistoryFrame.capture(cards, self._message_batch[batch_idx])
         if frame is not None:
             frame.store(self._batch_placeholders[batch_idx])
+            if os.environ.get("DRIFOX_SESSION_SCENE") == "1":
+                from app.widgets.session_scene import capture_card, remember_card
+
+                remember_card(self, batch_idx, capture_card(self, batch_idx, cards, frame))
 
     def _unload_batch(self, batch_idx: int, force: bool = False) -> int:
         """卸载一个批次的 UI（释放 WebEngine renderer），保留 _message_batch 数据。
@@ -15355,6 +15362,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             from app.widgets.history_frame import HistoryFrame
 
             frame = HistoryFrame.capture(alive_cards, self._message_batch[batch_idx])
+        scene_item = None
+        if frame is not None and os.environ.get("DRIFOX_SESSION_SCENE") == "1":
+            from app.widgets.session_scene import capture_card, remember_card
+
+            scene_item = capture_card(self, batch_idx, alive_cards, frame)
         # ── 第二步：高度已记录，安全摘下 WebView 归还复用池 ──
         for card in alive_cards:
             self._try_detach_card_viewer(card)
@@ -15367,6 +15379,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             placeholder_ok = self._install_batch_placeholder(batch_idx, removed_h, first_index, overhead)
             if placeholder_ok and frame is not None:
                 frame.store(self._batch_placeholders[batch_idx])
+                if scene_item is not None:
+                    remember_card(self, batch_idx, scene_item)
         # 估算占位比实测高：仅当批次在视口**上方**时补 value（否则下方内容
         # 会整体下移）。视口下方留高不影响当前阅读，滚到时再自然落位。
         extra_h = removed_h - measured_h

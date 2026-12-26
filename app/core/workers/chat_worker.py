@@ -6385,6 +6385,11 @@ class OpenAIChatWorker(QThread):
             self._emit_with_callback("error_occurred", self.error_occurred, str(error))
             return
 
+        # 部分传输器在内部完成有限重试后抛出 Python 原生超时，保留具体阶段提示。
+        if isinstance(error, TimeoutError):
+            self._emit_with_callback("error_occurred", self.error_occurred, f"[超时] {error_msg}")
+            return
+
         if "peer closed connection" in error_msg.lower() or "incomplete chunked read" in error_msg.lower():
             self._emit_with_callback(
                 "error_occurred",

@@ -45,22 +45,15 @@ class _InterruptingTransport:
     def classify_error(self, error_str):
         return None
 
+
 def _make_worker(transport, monkeypatch):
-    """构造最小可用 worker（绕过 __init__），驱动 _make_api_call 重试路径。"""
-    worker = OpenAIChatWorker.__new__(OpenAIChatWorker)
-    worker.llm_config = {
+    """构造最小可用 worker，驱动 _make_api_call 重试路径。"""
+    cfg = {
         "API_KEY": "test-key",
         "API_URL": "https://api.openai.com/v1",
         "模型名称": "gpt-4o",
     }
-    worker._supports_vision = False
-    worker._api_messages_cache = None
-    worker._api_messages_built = False
-    worker._current_response = None
-    worker._partial_content_backup = None
-    worker.session_id = None
-    worker.tools = None
-    worker._is_cancelled = False
+    worker = OpenAIChatWorker(messages=[], session_messages=[], llm_config=cfg)
     worker.retry_resolved = _SignalStub()
     worker.retry_status = _SignalStub()
     worker._http_client = None
@@ -69,6 +62,7 @@ def _make_worker(transport, monkeypatch):
     # 加速：重试等待不真睡（真实逻辑中每 0.5s 检查一次取消标志）
     monkeypatch.setattr("app.core.workers.chat_worker.time.sleep", lambda s: None)
     return worker
+
 
 def test_retries_transient_stream_error(monkeypatch):
     """upstream_error（retryable=True）→ 自动重试并成功，原因上报 ServerOverload。"""

@@ -116,16 +116,21 @@ def test_empty_search_recent_pages_and_plugins(start_page, qtbot, monkeypatch, t
     assert js("!panel.classList.contains('recents') && panel.querySelectorAll('.pop-item').length===120")
     js("box.value='  '; box.dispatchEvent(new Event('input'))")
     assert js("panel.classList.contains('recents') && panel.querySelectorAll('.pop-item').length===6")
-    assert js("!panel.querySelector('img') && !panel.innerHTML.includes('test=hidden') && !panel.innerHTML.includes('应当过滤')")
+    assert js(
+        "!panel.querySelector('img') && !panel.innerHTML.includes('test=hidden') && !panel.innerHTML.includes('应当过滤')"
+    )
     assert js("panel.querySelector('.pop-sub').textContent") == "example.org"
-    assert js("Array.from(panel.querySelectorAll('.recent-plugins button'), b=>b.title)") == ["工具 4", "工具 0", "浏览器"]
+    assert js("Array.from(panel.querySelectorAll('button'), b=>b.title).slice(3)") == ["工具 4", "工具 0", "浏览器"]
     assert js("document.getElementById('view').scrollWidth <= innerWidth")
     with qtbot.waitSignal(page.webSearchRequested, timeout=3000) as opened:
         js("panel.querySelector('.pop-item').click()")
     assert opened.args == ["https://example.org/3?test=hidden"]
+    assert js("!panel.classList.contains('open')")
+    js("box.click()")
     with qtbot.waitSignal(page.pluginRequested, timeout=3000) as plugin:
         js("key('ArrowUp'); key('Enter')")
     assert plugin.args == ["card", "browser"]
+    js("box.click()")
     data.clear_history()
     page.refresh_data()
     qtbot.waitUntil(lambda: not page._web_pages and not page._push_pending)
@@ -134,10 +139,10 @@ def test_empty_search_recent_pages_and_plugins(start_page, qtbot, monkeypatch, t
     with qtbot.waitSignal(page.webSearchRequested, timeout=3000) as search:
         js("key('Enter')")
     assert search.args == ["网页查询"]
-    assert js("panel.classList.contains('recents')")
+    assert js("!panel.classList.contains('open')")
 
 
-def test_empty_search_keeps_search_box_stationary_when_typing(start_page, qtbot, monkeypatch):
+def test_only_focused_empty_search_shows_recent_dropdown(start_page, qtbot, monkeypatch):
     from app.widgets import workbench_start_page as start
 
     page, entries, js = start_page
@@ -145,9 +150,49 @@ def test_empty_search_keeps_search_box_stationary_when_typing(start_page, qtbot,
     page.resize(480, 740)
     page.set_entries(entries[:2])
     qtbot.waitUntil(lambda: not page._push_pending)
-    js("box.value='';box.dispatchEvent(new Event('input'))")
+    js("key('Escape'); box.blur()")
+    assert js("!panel.childElementCount && box.getAttribute('aria-expanded')==='false'")
     before = js("box.getBoundingClientRect().top")
+    grid_top = js("document.getElementById('grid').getBoundingClientRect().top")
+    js("box.focus()")
+    assert js("panel.classList.contains('recents') && getComputedStyle(panel).position==='absolute'")
+    assert js("panel.getBoundingClientRect().top > box.getBoundingClientRect().bottom")
+    assert js("document.getElementById('grid').getBoundingClientRect().top") == grid_top
     js("box.value='工';box.dispatchEvent(new Event('input'))")
     assert js("box.getBoundingClientRect().top") == pytest.approx(before, abs=1)
+    assert js("!panel.classList.contains('recents')")
+    js("box.value='';box.dispatchEvent(new Event('input'))")
+    assert js("panel.classList.contains('recents')")
     js("key('Escape')")
+    assert js("!panel.childElementCount && !panel.classList.contains('open')")
     assert js("box.getBoundingClientRect().top") == pytest.approx(before, abs=1)
+    js("document.dispatchEvent(new KeyboardEvent('keydown',{key:'k',metaKey:true,bubbles:true}))")
+    assert js("panel.classList.contains('recents')")
+    js("box.blur()")
+    assert js("!panel.childElementCount && !panel.classList.contains('open')")
+
+
+@pytest.mark.parametrize(
+    "dismiss", ["key('Escape')", "box.blur()", "tile.dispatchEvent(new MouseEvent('mousedown', {bubbles:true}))"]
+)
+def test_late_history_does_not_reopen_dismissed_dropdown(start_page, qtbot, monkeypatch, dismiss):
+    from types import SimpleNamespace
+
+    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from app.widgets import workbench_start_page as start
+
+    page, _, js = start_page
+    pending = []
+    browser = SimpleNamespace(metadata={"recent_web_pages": lambda owner, done: pending.append(done)})
+    monkeypatch.setattr(UIPluginRegistry, "get_floating_cards", lambda self: {"browser": browser})
+    monkeypatch.setattr(start, "_recent_plugins", lambda: [])
+    page.set_entries([dict(key="card:browser", kind="card", id="browser", title="浏览器")])
+    qtbot.waitUntil(lambda: not page._push_pending)
+    js("box.value='';box.dispatchEvent(new Event('input'));window.tile=document.querySelector('.pcard')")
+    assert js("!panel.childElementCount")
+    js(dismiss)
+    pending.pop()([{"url": "https://example.org", "title": "迟到的历史"}])
+    qtbot.waitUntil(lambda: not page._push_pending)
+    assert js("!panel.childElementCount && box.getAttribute('aria-expanded')==='false'")
+    js("box.blur(); box.focus()")
+    assert js("panel.classList.contains('recents') && panel.querySelector('.pop-item').title==='迟到的历史'")

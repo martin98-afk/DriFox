@@ -214,7 +214,7 @@ def theme_snapshot() -> Tuple[str, bool]:
 _START_HTML = """
 <div id="app" class="start">
   <div class="view" id="view">
-    <div class="content" id="content">
+    <div class="content">
       <div class="search-wrap">
         <div class="search-box">
           <span class="s-ic"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg></span>
@@ -225,7 +225,7 @@ _START_HTML = """
         <div class="pop" id="pop" role="listbox"></div>
       </div>
       <div class="sec-head">
-        <span class="sec-title" id="catalogLabel">插件</span>
+        <span class="sec-title">插件</span>
         <button type="button" class="ghost-btn" id="manageBtn">
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h9"/><path d="M17 6h3"/><circle cx="15" cy="6" r="2"/><path d="M4 12h3"/><path d="M11 12h9"/><circle cx="9" cy="12" r="2"/><path d="M4 18h9"/><path d="M17 18h3"/><circle cx="15" cy="18" r="2"/></svg>
           <span>管理</span>
@@ -285,20 +285,13 @@ button{font-family:inherit}
   background:var(--surface);border:1px solid var(--border);border-radius:10px;
   box-shadow:0 12px 30px rgba(0,0,0,.22);padding:5px}
 .pop.open{display:block}
-.pop.recents{display:block;position:static;background:transparent;box-shadow:none;border:0;padding:0}
-.recents .pop-label{margin:16px 2px 6px;padding:0;color:var(--text-2);font-size:var(--fs-12);font-weight:600}
-.recents .pop-item{padding:7px 8px;min-width:0}
-.recents .pop-sub{flex-shrink:0;max-width:42%;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
-.recent-plugins{display:flex;gap:6px;flex-wrap:wrap}
-.recent-plugins .pop-item{width:auto;max-width:100%;border:1px solid var(--divider);border-radius:9px}
-.recents .pop-item:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
 .pop-results{position:relative;max-height:min(360px,40vh);overflow-y:auto;overscroll-behavior:contain}
 .pop-label{font-size:var(--fs-10-5);color:var(--text-3);padding:5px 8px 3px}
 .pop-item{appearance:none;border:0;background:transparent;width:100%;text-align:left;
   display:flex;align-items:center;gap:8px;padding:6px 8px;border-radius:7px;
   font-size:var(--fs-12-5);color:var(--text);cursor:pointer}
 .pop-item:hover{background:var(--hover)}
-.pop.open .pop-item.sel,.search-box:focus-within + .recents .pop-item.sel{background:var(--selected);box-shadow:inset 3px 0 var(--accent)}
+.pop-item.sel{background:var(--selected);box-shadow:inset 3px 0 var(--accent)}
 .pop-item>span:nth-child(2){min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .pop-item,.ghost-btn{transition:background-color var(--feedback,120ms) ease-out}
 .pcard:focus-visible,.ghost-btn:focus-visible,.eye:focus-visible,.done-btn:focus-visible{
@@ -306,7 +299,8 @@ button{font-family:inherit}
 .pop-ic{display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;
   color:var(--text-2);flex:0 0 auto}
 .pop-ic img.ic{width:15px;height:15px}
-.pop-sub{margin-left:auto;font-size:var(--fs-10-5);color:var(--text-3)}
+.pop-sub{margin-left:auto;flex-shrink:0;max-width:42%;overflow:hidden;white-space:nowrap;
+  text-overflow:ellipsis;font-size:var(--fs-10-5);color:var(--text-3)}
 .pop-divider{height:1px;background:var(--divider);margin:4px 6px}
 .pop-foot{padding:4px 8px 2px;font-size:var(--fs-10-5);color:var(--text-3)}
 
@@ -367,6 +361,7 @@ _START_JS = r"""
 
   var entries = [];
   var recentPlugins = [], recentPages = [];
+  var popRequested = false;
   var query = '';
   var sel = 0;
   var hits = [];
@@ -416,14 +411,14 @@ _START_JS = r"""
   window.__startApplyRecent = function (keys, pages) {
     recentPlugins = keys;
     recentPages = pages;
-    if (!query.trim() && !$('app').classList.contains('managing')) renderPop();
+    if (popRequested && !query.trim()) renderPop();
   };
 
   window.__startApplyTheme = function (css, dark) {
     var style = $('theme');
     if (style) style.textContent = css;
     document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
-    if (!query.trim() || $('pop').classList.contains('open')) renderPop();
+    if (popRequested) renderPop();
   };
 
   function send(action) {
@@ -494,67 +489,67 @@ _START_JS = r"""
 
   function hitHtml(e, index) {
     var web = !!e.host;
-    return '<button type="button" class="pop-item" role="option" id="hit-' + index +
+    return '<button type="button" class="pop-item" role="option" tabindex="-1" id="hit-' + index +
       '" data-pick="' + index + '" title="' + esc(e.title) + '">' +
       '<span class="pop-ic">' + (web ? ICON_GLOBE : popIcon(e)) + '</span>' +
       '<span>' + esc(e.title) + '</span>' +
       (web ? '<span class="pop-sub">' + esc(e.host) + '</span>' : '') + '</button>';
   }
 
-  function renderRecent(pop) {
-    $('content').style.minHeight = '';
-    var plugins = recentPlugins.map(findEntry).filter(function (e) { return e && !e.hidden; }).slice(0, 3);
-    $('catalogLabel').textContent = plugins.length ? '全部插件' : '插件';
-    var previous = hits[sel];
-    hits = recentPages.concat(plugins);
-    if (!hits.length) { hidePop(); return; }
-    var html = '';
+  function recentHtml() {
+    var html = '<div class="pop-results" id="popResults">';
     if (recentPages.length) {
       html += '<div class="pop-label">最近访问</div>' + recentPages.map(hitHtml).join('');
     }
-    if (plugins.length) {
-      html += '<div class="pop-label">最近使用的插件</div><div class="recent-plugins">' +
-        plugins.map(function (e, i) { return hitHtml(e, recentPages.length + i); }).join('') + '</div>';
+    if (hits.length > recentPages.length) {
+      if (recentPages.length) html += '<div class="pop-divider"></div>';
+      html += '<div class="pop-label">最近使用的插件</div>';
+      for (var i = recentPages.length; i < hits.length; i++) html += hitHtml(hits[i], i);
     }
-    pop.innerHTML = html;
-    pop.className = 'pop recents';
-    options = pop.querySelectorAll('.pop-item');
-    $('q').setAttribute('aria-expanded', 'true');
-    var active = previous && document.activeElement === $('q') ? previous.key : '';
-    selectHit(Math.max(0, hits.findIndex(function (e) { return e.key === active; })));
+    return html + '</div>';
   }
 
-  function renderPop() {
-    var pop = $('pop');
-    var q = query.trim();
-    if (!q) { renderRecent(pop); return; }
-    // 推荐区在文档流内，搜索结果悬浮。首字输入时保持居中区域高度，避免输入框跳位。
-    if (pop.classList.contains('recents')) {
-      var content = $('content');
-      content.style.minHeight = content.offsetHeight + 'px';
-    }
-    // 清单热更新时跟随原条目，避免索引变化后回车打开无关插件或网页。
-    var previous = hits[sel], web = options.length && sel === hits.length;
-    hits = matchEntries();
-    if (previous) sel = Math.max(0, hits.findIndex(function (e) { return e.key === previous.key; }));
-    else if (web) sel = hits.length;
+  function searchHtml(q) {
     var html = '';
-    var idx = hits.length;
     if (hits.length) {
       html += '<div class="pop-label">插件</div><div class="pop-results" id="popResults">';
       html += hits.map(hitHtml).join('');
       html += '</div><div class="pop-divider"></div>';
     }
-    html += '<div class="pop-label">网页</div>' +
-      '<button type="button" class="pop-item" role="option" id="hit-' + idx + '" data-pick="' + idx + '">' +
+    return html + '<div class="pop-label">网页</div>' +
+      '<button type="button" class="pop-item" role="option" tabindex="-1" id="hit-' + hits.length +
+      '" data-pick="' + hits.length + '">' +
         '<span class="pop-ic">' + ICON_GLOBE + '</span>' +
         '<span>在浏览器中搜索“' + esc(q) + '”</span>' +
-      '</button>' +
+      '</button>';
+  }
+
+  function fitRecentList() {
+    if (!$('pop').classList.contains('recents')) return;
+    var list = $('popResults'), foot = $('pop').querySelector('.pop-foot');
+    var available = window.innerHeight - list.getBoundingClientRect().top - foot.offsetHeight - 14;
+    list.style.maxHeight = Math.max(48, Math.min(360, available)) + 'px';
+  }
+
+  function renderPop() {
+    var pop = $('pop'), q = query.trim();
+    // 清单热更新跟随已选条目。空输入没有「网页搜索」兜底项。
+    var previous = hits[sel], web = options.length && sel === hits.length;
+    if (q) {
+      hits = matchEntries();
+    } else {
+      var plugins = recentPlugins.map(findEntry).filter(function (e) { return e && !e.hidden; });
+      hits = recentPages.concat(plugins.slice(0, 3));
+      if (!hits.length) { hidePop(true); return; }
+    }
+    if (previous) sel = Math.max(0, hits.findIndex(function (e) { return e.key === previous.key; }));
+    else if (web) sel = hits.length;
+    pop.innerHTML = (q ? searchHtml(q) : recentHtml()) +
       '<div class="pop-foot">↑↓ 选择 · ↵ 打开 · Esc 关闭</div>';
-    pop.innerHTML = html;
-    pop.className = 'pop open';
+    pop.className = q ? 'pop open' : 'pop open recents';
     options = pop.querySelectorAll('.pop-item');
     $('q').setAttribute('aria-expanded', 'true');
+    if (!q) fitRecentList();
     selectHit(sel);
   }
 
@@ -570,30 +565,25 @@ _START_JS = r"""
     row.classList.add('sel');
     row.setAttribute('aria-selected', 'true');
     $('q').setAttribute('aria-activedescendant', row.id);
-    // 仅插件结果滚动，网页搜索和底部键盘提示始终留在原位。
-    if (!query.trim()) {
-      if (document.activeElement === $('q')) {
-        var rect = row.getBoundingClientRect();
-        if (rect.bottom > window.innerHeight) $('view').scrollTop += rect.bottom - window.innerHeight + 4;
-        else if (rect.top < 0) $('view').scrollTop = 0;
-      }
-      return;
-    }
+    // 推荐和搜索共用键盘导航。网页搜索操作和键盘提示始终在滚动区域外。
     if (index === hits.length) return;
     var list = $('popResults'), top = row.offsetTop, end = top + row.offsetHeight;
-    if (top < list.scrollTop) list.scrollTop = top;
+    if (index === 0) list.scrollTop = 0;
+    else if (top < list.scrollTop) list.scrollTop = top;
     else if (end > list.scrollTop + list.clientHeight) list.scrollTop = end - list.clientHeight;
   }
 
   function renderAll() {
     if ($('app').classList.contains('managing')) { renderManager(); return; }
     renderGrid();
-    if (!query.trim() || $('pop').classList.contains('open')) renderPop();
+    if (popRequested) renderPop();
   }
 
   // ── 交互 ──
 
-  function hidePop() {
+  function hidePop(waiting) {
+    // 历史异步返回前可能没有任何推荐。失焦或 Esc 后的迟到结果不能重新展开。
+    popRequested = waiting === true;
     sel = 0;
     hits = [];
     options = [];
@@ -607,7 +597,6 @@ _START_JS = r"""
     query = '';
     $('q').value = '';
     hidePop();
-    renderRecent($('pop'));
   }
 
   function openEntry(e) {
@@ -618,6 +607,7 @@ _START_JS = r"""
     if (idx < hits.length) {
       if (hits[idx].host) send({ type: 'recentWeb', key: hits[idx].key });
       else openEntry(hits[idx]);
+      hidePop();
       return;
     }
     var q = query.trim();
@@ -627,19 +617,32 @@ _START_JS = r"""
 
   function bind() {
     var input = $('q');
+    function requestPop() {
+      if (popRequested || document.activeElement !== input) return;
+      popRequested = true;
+      renderPop();
+    }
     input.addEventListener('input', function () {
       query = input.value;
       sel = 0;
       hits = [];
       options = [];
-      renderPop();
+      if (document.activeElement === input) {
+        popRequested = true;
+        renderPop();
+      }
     });
-    input.addEventListener('focus', function () {
-      if (query.trim()) renderPop();
-    });
+    input.addEventListener('focus', requestPop);
+    input.addEventListener('click', requestPop);
+    input.addEventListener('blur', function () { hidePop(); });
+    window.addEventListener('blur', function () { hidePop(); });
+    window.addEventListener('resize', fitRecentList);
     input.addEventListener('keydown', function (ev) {
       if (ev.isComposing || ev.keyCode === 229) return;
-      if (!options.length && query.trim()) renderPop();
+      if (ev.key === 'Escape') {
+        ev.preventDefault(); closePop(); return;
+      }
+      if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp' || (ev.key === 'Enter' && query.trim())) requestPop();
       if (!options.length) return;
       if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
         ev.preventDefault();
@@ -647,8 +650,6 @@ _START_JS = r"""
         selectHit((sel + step + options.length) % options.length);
       } else if (ev.key === 'Enter') {
         ev.preventDefault(); pick(sel);
-      } else if (ev.key === 'Escape') {
-        ev.preventDefault(); closePop();
       }
     });
 
@@ -663,8 +664,7 @@ _START_JS = r"""
     document.addEventListener('mousedown', function (ev) {
       var wrap = document.querySelector('.search-wrap');
       if (wrap && wrap.contains(ev.target)) return;
-      var pop = $('pop');
-      if (pop && pop.classList.contains('open')) hidePop();
+      if (popRequested) hidePop();
     });
 
     $('grid').addEventListener('click', function (ev) {
@@ -722,6 +722,7 @@ _START_JS = r"""
         ev.preventDefault();
         input.focus();
         input.select();
+        requestPop();
       }
     });
   }

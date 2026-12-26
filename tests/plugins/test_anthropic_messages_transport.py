@@ -12,9 +12,11 @@
 """
 
 import importlib.util
+import json
 from pathlib import Path
 
 import pytest
+import requests
 
 _PLUGIN = Path(__file__).resolve().parent.parent.parent / "plugins" / "system-transports"
 _MODULE_PATH = _PLUGIN / "transports" / "anthropic_messages.py"
@@ -215,25 +217,28 @@ class _FakeResp:
     def close(self):
         self.closed = True
 
+
 def _capture_post(monkeypatch, responses):
-    """替换 requests.post：记录请求体，按序返回预置响应。
-
-    记录必须深拷贝：400 降级路径会原地剥掉 body 里的 cache_control，
-    持引用会让第一次请求的取证被第二次请求覆盖。
-    """
-    import copy
-
-    import requests
-
+    """按 requests 实际准备的字节流取证，消费文件指针以检查重发是否从头开始。"""
     calls = []
-    seq = list(responses)
+    seq = iter(responses)
 
-    def fake_post(url, headers=None, json=None, stream=None, timeout=None):
-        calls.append({"url": url, "json": copy.deepcopy(json), "headers": headers})
-        return seq.pop(0) if seq else _FakeResp()
+    def fake_post(url, *, headers, data, stream, timeout):
+        assert stream is True
+        req = requests.Request("POST", url, headers=headers, data=data).prepare()
+        raw = req.body.read()
+        assert req.headers["Content-Length"] == str(len(raw))
+        assert "Transfer-Encoding" not in req.headers
+        calls.append({"url": url, "json": json.loads(raw), "raw": raw, "headers": req.headers, "timeout": timeout})
+        result = next(seq)
+        if isinstance(result, Exception):
+            raise result
+        return result
 
     monkeypatch.setattr(requests, "post", fake_post)
+    monkeypatch.setattr("time.sleep", lambda _: None)
     return calls
+
 
 _CACHE_CFG = {
     "模型名称": "claude-sonnet-5-5",
@@ -325,3 +330,90 @@ def test_prompt_cache_enabled_defaults_true_and_reads_off_values(mod):
     assert mod._prompt_cache_enabled({"提示缓存": True}) is True
     assert mod._prompt_cache_enabled({"提示缓存": False}) is False
     assert mod._prompt_cache_enabled({"提示缓存": "false"}) is False
+
+
+# ---------- 7. 请求体写入超时与重发 ----------
+
+
+def _write_timeout():
+    return requests.ConnectionError("Connection aborted.", TimeoutError("The write operation timed out"))
+
+
+def test_upload_streams_compact_utf8_with_length(transport, monkeypatch):
+    # 真正经过 requests 的请求准备和 urllib3 的分块逻辑，仅替换底层 send，不建网络连接。
+    from urllib3.connection import HTTPConnection
+
+    writes = []
+
+    def send(_session, request, **kwargs):
+        assert request.headers["Content-Type"] == "application/json"
+        assert "Transfer-Encoding" not in request.headers
+        conn = HTTPConnection("example.invalid")
+        monkeypatch.setattr(conn, "send", writes.append)
+        conn.request(request.method, request.path_url, body=request.body, headers=request.headers)
+        assert int(request.headers["Content-Length"]) == sum(map(len, writes[1:]))
+        return _FakeResp()
+
+    monkeypatch.setattr(requests.Session, "send", send)
+    text = "上传测试🦊" * 10000
+    cfg = {**_CACHE_CFG, "API_URL": "https://example.invalid"}
+    transport.create_stream(cfg, [{"role": "user", "content": text}]).close()
+    assert writes[0].startswith(b"POST /v1/messages ")
+    assert len(writes[1:]) > 1
+    raw = b"".join(writes[1:])
+    assert json.loads(raw)["messages"][0]["content"][0]["text"] == text
+    assert text.encode("utf-8") in raw
+    assert len(raw) < len(text.encode("utf-8")) + 512
+
+
+def test_write_timeout_replays_full_body_once(transport, monkeypatch):
+    calls = _capture_post(monkeypatch, [_write_timeout(), _FakeResp()])
+    observed = []
+    transport.create_stream(_CACHE_CFG, _CACHE_MESSAGES, tools=_CACHE_TOOLS, request_observer=observed.append).close()
+    assert [c["timeout"] for c in calls] == [(30, 180), (60, 180)]
+    assert calls[0]["raw"] == calls[1]["raw"]
+    assert [c["json"] for c in calls] == observed
+
+
+def test_cache_fallback_retries_only_the_unmarked_payload(transport, monkeypatch):
+    rejected = _FakeResp(400, "cache_control: unsupported")
+    calls = _capture_post(monkeypatch, [rejected, _write_timeout(), _FakeResp()])
+    transport.create_stream(_CACHE_CFG, _CACHE_MESSAGES, tools=_CACHE_TOOLS).close()
+    assert rejected.closed
+    assert b"cache_control" in calls[0]["raw"]
+    assert b"cache_control" not in calls[1]["raw"]
+    assert calls[1]["raw"] == calls[2]["raw"]
+
+
+def test_write_timeout_retry_budget_survives_cache_fallback(transport, monkeypatch):
+    calls = _capture_post(monkeypatch, [_write_timeout(), _FakeResp(400, "cache_control"), _write_timeout()])
+    with pytest.raises(TimeoutError, match="上传超时"):
+        transport.create_stream(_CACHE_CFG, _CACHE_MESSAGES)
+    assert len(calls) == 3
+
+
+def test_worker_reports_write_timeout_without_outer_replays(transport, monkeypatch, qapp):
+    from app.core.workers.chat_worker import OpenAIChatWorker
+
+    calls = _capture_post(monkeypatch, [_write_timeout(), _write_timeout()])
+    cfg = {**_CACHE_CFG, "协议入口": "transport:anthropic_messages", "API_URL": "https://example.invalid"}
+    worker = OpenAIChatWorker(messages=[], session_messages=[], llm_config=cfg)
+    monkeypatch.setattr(worker, "_get_chat_transport", lambda _: transport)
+    errors = []
+    worker.error_occurred.connect(errors.append)
+    with pytest.raises(TimeoutError) as caught:
+        worker._make_api_call(_CACHE_MESSAGES, use_cache=False)
+    worker._handle_error(caught.value)
+    assert len(calls) == 2
+    assert isinstance(caught.value.__cause__, requests.ConnectionError)
+    assert len(errors) == 1
+    assert errors[0].startswith("[超时] Anthropic 通道上传超时")
+    assert "KiB" in errors[0] and "代理" in errors[0]
+    assert "sk-test" not in errors[0] and "你好" not in errors[0]
+
+
+def test_read_timeout_does_not_increase_upload_timeout(transport, monkeypatch):
+    calls = _capture_post(monkeypatch, [requests.ReadTimeout(), requests.ReadTimeout()])
+    with pytest.raises(TimeoutError, match="请求超时"):
+        transport.create_stream(_CACHE_CFG, _CACHE_MESSAGES)
+    assert [c["timeout"] for c in calls] == [(30, 180), (30, 180)]

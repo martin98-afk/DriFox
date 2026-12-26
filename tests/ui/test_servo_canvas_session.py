@@ -362,6 +362,8 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
     if os.getenv("DRIFOX_CANVAS_VERIFY_READ"):
         assert "画布逐字节一致" in view._process.stderr
     scroll = run_wheel()
+    if scene := body.__dict__.get("_session_scene"):
+        scroll["session_scene"] = [scene.saved, scene.hits, scene.paints, scene.store.used]
     print("画布分组", initial_canvas, "滚动后", canvas_stats(), flush=True)
     card = chat._append_assistant_message()
     card.start_streaming_anim()

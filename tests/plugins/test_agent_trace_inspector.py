@@ -1,5 +1,6 @@
 """模型输入采集、字段检查与投影更新的回归测试。"""
 
+import json
 from importlib import import_module
 from types import SimpleNamespace
 
@@ -54,7 +55,7 @@ def test_worker_captures_submitted_input(qapp, monkeypatch, protocol, impl, inpu
     )
 
     def post(_url, **kwargs):
-        submitted.append(kwargs["json"])
+        submitted.append(json.load(kwargs["data"]))
         return SimpleNamespace(status_code=200, close=lambda: None)
 
     monkeypatch.setattr("requests.post", post)
