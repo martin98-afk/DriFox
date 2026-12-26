@@ -145,6 +145,15 @@
         "description": "单条结果上限按模型窗口动态收缩，配置值作为上限；截断时把完整原文落盘并在标记中写回路径。"
       },
       {
+        "key": "codex_diagnostic_percent",
+        "label": "长工具结果中间诊断行预算（%）",
+        "type": "number",
+        "default": "25",
+        "min": 0,
+        "max": 50,
+        "description": "从原有单条限额中分配给中间的错误行，保留行号与回读路径。0 关闭。"
+      },
+      {
         "key": "codex_recent_tokens",
         "label": "保留近期完整回合（Token）",
         "type": "number",

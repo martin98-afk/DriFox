@@ -10,6 +10,7 @@
 
 import json
 import os
+import re
 import tempfile
 import time
 from pathlib import Path
@@ -71,7 +72,9 @@ _UPDATE_HANDOFF_SCHEMA = {
         "description": (
             "更新会话交接文档供新会话接手。功能落地、方案定案、遇阻塞、切任务前、上下文将满时调用。"
             "必含六节：## 任务目标 / ## 已完成 / ## 关键上下文 / ## 未决问题 / ## 剩余任务与下一步 / ## 用户偏好与约束。"
-            "已完成每条带路径或函数名，剩余任务写成可执行步骤。只写文档，不复述对话。全文 ≤1500 字。"
+            "任务目标写最终有效编号，标明被取代项。已完成每条带路径或函数名。"
+            "保留失败码及文件行号、已提交操作的回执与禁止重复事项、下一步的精确编号和权限限制。"
+            "未验证的结论注明待核实。剩余任务写成可执行步骤。只写文档，不复述对话。全文 ≤1500 字。"
         ),
         "parameters": {
             "type": "object",
@@ -148,23 +151,66 @@ def _cap(tool_ctx: Dict, cap_id: str):
     return caps_for(cap_id)
 
 
-def _source_session_title(tool_ctx: Dict) -> str:
-    """当前（源）会话的标题，拿不到返回空串"""
+# 只检查用户明确给出的带编号更正与提交回执。不要把源会话原文复制到文档或错误消息。
+_REFERENCE = r"([A-Za-z][A-Za-z0-9_]*-\d+)(?![A-Za-z0-9_-])"
+_TARGET = re.compile(r"(?:改为|改用|改查|改成|换成|只看|切换到|switch to|use instead)\s*[:：]?\s*" + _REFERENCE, re.I)
+_RECEIPT = re.compile(r"(?:回执(?:编号)?|receipt(?: id)?)\s*[:：]?\s*" + _REFERENCE, re.I)
+
+
+def _source_snapshot(tool_ctx: Dict) -> dict:
     read = _cap(tool_ctx, "session.read")
-    if read is None:
-        return ""
+    if not callable(read):
+        return {}
     try:
-        return str((read() or {}).get("name") or "")
+        snapshot = read()
     except Exception:
+        return {}
+    if not isinstance(snapshot, dict) or snapshot.get("session_id") not in (None, tool_ctx["session_id"]):
+        return {}
+    return snapshot
+
+
+def _check_references(snapshot: dict, body: str) -> str:
+    fields = {}
+    for msg in reversed(snapshot.get("messages") or []):
+        if not isinstance(msg, dict) or msg.get("role") != "user" or msg.get("_hook_event") or msg.get("_compaction_summary"):
+            continue
+        if not isinstance(content := msg.get("content"), str):
+            continue
+        fence = ""
+        current = {}
+        for line in content.splitlines():
+            line = line.strip()
+            if line.startswith(("```", "~~~")):
+                if not fence or line.startswith(fence):
+                    fence = "" if fence else line[:3]
+                continue
+            if fence or line.startswith(">"):
+                continue
+            for key, pattern in (("最新目标编号", _TARGET), ("提交回执", _RECEIPT)):
+                for match in pattern.finditer(line):
+                    before = line[:match.start()].rstrip()
+                    if re.search(r"(?:不要|禁止|不再|不能|不得|无需|不|do not|never)$", before, re.I):
+                        continue
+                    current[key] = match[1]
+        for key, value in current.items():
+            fields.setdefault(key, value)
+        if len(fields) == 2:
+            break
+    missing = [key for key, value in fields.items()
+               if not re.search(r"(?<![A-Za-z0-9_-])" + re.escape(value) + r"(?![A-Za-z0-9_-])", body)]
+    if not missing:
         return ""
+    return "交接正文缺少源会话中的" + "、".join(missing) + "。请核对用户原文后补齐；无法核实时暂存草稿，不要猜测。"
 
 
-def _arm_handoff(tool_ctx: Dict, path: Path, body: str) -> str:
+def _arm_handoff(tool_ctx: Dict, path: Path, body: str, title: str | None = None) -> str:
     """一次入队，正文只随目标会话启动上下文传递，不写全局待领取文件。"""
     submit = _cap(tool_ctx, "session.handoff")
     if not callable(submit):
         return "session.handoff 不可用（能力池缺失或未授权）"
-    title = _source_session_title(tool_ctx)
+    if title is None:
+        title = str(_source_snapshot(tool_ctx).get("name") or "")
     try:
         accepted = submit(
             source_session_id=str(tool_ctx["session_id"]),
@@ -249,6 +295,9 @@ def _update_handoff_impl(content: str = "", switch: bool = True, tool_ctx: Optio
         return ToolResult(False, error="会话 ID 非法，交接文档未写入")
     if switch and (error := _validate_transfer(text)):
         return ToolResult(False, error=error)
+    snapshot = _source_snapshot(ctx) if switch else {}
+    if switch and (error := _check_references(snapshot, text)):
+        return ToolResult(False, error=error)
     path = _handoff_dir(ctx) / f"{session_id}.md"
 
     old_meta: Dict = {}
@@ -276,7 +325,7 @@ def _update_handoff_impl(content: str = "", switch: bool = True, tool_ctx: Optio
         return ToolResult(False, error=f"交接文档写入失败: {e}")
 
     if switch:
-        reason = _arm_handoff(ctx, path, text)
+        reason = _arm_handoff(ctx, path, text, str(snapshot.get("name") or ""))
         if reason:
             # 入队失败：不能报「随后开新会话」也不能 end_turn —— 那会让本轮静默
             # 结束而会话仍停在原地（用户只看到对话停住）。交回模型，由它决定

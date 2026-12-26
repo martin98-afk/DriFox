@@ -17883,12 +17883,19 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 cover = card.__dict__.get("_history_cover")
                 if cover is not None and view.__dict__.get("_scene_replay") and not view._frames_paused:
                     cover.prepare_transfer(candidate, card)
+                    batched = view.__dict__.get("_script_batch") and cover.__dict__.get("_reserve_rows")
+                    if batched:
+                        view._history_scripts = []
                     view._history_transfer = True
                     try:
                         self._unload_batch(source)
+                    except BaseException:
+                        if batched:
+                            view._finish_history_transfer()
+                        raise
                     finally:
                         view.__dict__.pop("_history_transfer", None)
-                    return
+                    return view if batched else None
                 self._unload_batch(source)
                 return
         # 整组都在途时，远端预取等一拍再试，避免为第九页新建物理画布。
@@ -17930,6 +17937,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             processed_this_tick += 1
             if self._is_widget_alive(card) and not getattr(card, "_lazy_rendered", False):
                 attempted = True
+                transfer = None
                 if scrolling and self.__dict__.get("_history_drag_full") and not self.__dict__.get("_thumb_dragging"):
                     cover = card.__dict__.get("_history_cover")
                     if (
@@ -17941,11 +17949,16 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                         if replay_while_moving(self, card, cover):
                             card._scene_replayed = True
                             continue
-                    if self._reuse_distant_history_page(card) is False:
+                    transfer = self._reuse_distant_history_page(card)
+                    if transfer is False:
                         retry_history = True
                         self._pending_lazy_cards.append(card)
                         continue
-                card.ensure_rendered()
+                try:
+                    card.ensure_rendered()
+                finally:
+                    if transfer is not None:
+                        transfer._finish_history_transfer()
                 if not getattr(card, "_lazy_rendered", False) and getattr(card, "_render_deferred", False) is True:
                     self._pending_lazy_cards.append(card)
                     if time.perf_counter() >= deadline:

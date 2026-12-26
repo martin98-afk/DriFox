@@ -85,14 +85,6 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
         waiting_pixels = 0
         shifts = []
 
-        def trace_anchor():
-            a = chat.__dict__.get("_viewport_reading_anchor")
-            return (bar.value(), bar.maximum(), a and (a[0]._message_index, a[0].y(), a[1]),
-                    [(i, c[0].y(), c[0].height(), c[0].is_layout_height_settled(),
-                      c[0].viewer and c[0].viewer.__dict__.get("_frame_budget"))
-                     for i, c in enumerate(chat._batch_cards) if c and c[0].role == "assistant"
-                     and abs(c[0].y() - bar.value()) < 700])
-
         def anchors():
             positions = {}
             for i, batch in enumerate(chat._batch_cards):
@@ -168,7 +160,6 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
             before = time.perf_counter()
             _wheel(chat, dy)
             pinned = anchors() if probe == "all" else None
-            prev_trace = trace_anchor() if pinned else None
             qtbot.wait(16)
             if pinned:
                 # 不计滚轮本身的位移。只看仍然可见且尺寸未变的同一张已验收卡。
@@ -178,7 +169,7 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
                         shifts.append(abs(y - old[2]))
                         if shifts[-1] > 1:
                             print("锚点漂移", len(gaps) + 1, index, old[2], y, height, bar.value(), bar.maximum(),
-                                  chat._viewport_batch_range(), prev_trace, trace_anchor(), flush=True)
+                                  chat._viewport_batch_range(), flush=True)
             gaps.append((time.perf_counter() - before) * 1000)
             offsets.append(bar.maximum() - bar.value())
             if probe == "trace" and os.getenv("DRIFOX_CANVAS_TIMELINE") and len(gaps) <= 90:

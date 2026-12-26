@@ -262,6 +262,20 @@ class TestL1HeightCommitBatch:
         offset_after = anchor.mapTo(h.container, QPoint(0, 0)).y() - sb.value()
         assert abs(offset_after - offset_before) <= 2
 
+    def test_mixed_anchor_survives_estimate_expansion(self, harness):
+        """上沿回复从估高落到正文真实高度，已经显示的下一条回复应留在原位。"""
+        h = harness([295, 238, 400], viewport_height=300, scroll_to=210)
+        first, reading = h.cards[:2]
+        bar = h.scroll_area.verticalScrollBar()
+        offset = reading.y() - bar.value()
+        first.heightChanged.connect(first.setFixedHeight)
+        batch = HeightCommitBatch(h.scroll_area, h.container, lambda: False, reading_card_fn=lambda: reading)
+        batch.begin()
+        batch.submit(first, 434)
+        batch.flush()
+        assert first.height() == 434
+        assert reading.y() - bar.value() == offset
+
     def test_follow_bottom_goes_to_maximum(self, harness, qapp):
         """跟随态：flush 后滚到新的底部"""
         h = harness([100, 100], viewport_height=200)

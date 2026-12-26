@@ -1019,11 +1019,26 @@ class ServoView(QWidget):
         self._discard_surface_widget()
         self.update()
 
+    def _flush_history_scripts(self):
+        # 只跨同一次同步交接。异步回调、导航、尺寸和其他协议命令都是边界。
+        if scripts := self.__dict__.pop("_history_scripts", None):
+            self._send("evaluate_batch", scripts=scripts)
+
+    def _finish_history_transfer(self):
+        self._flush_history_scripts()
+        if self.__dict__.pop("_history_palette_changed", False) and self._ready:
+            self._send_theme()
+
     def runJavaScript(self, script: str, callback: Callable | None = None):
         if callback is None and self.__dict__.get("_frame_budget"):
-            # 独立请求保持脚本顺序和异常边界。没有调用者等待时省去返回值。
+            if (scripts := self.__dict__.get("_history_scripts")) is not None:
+                scripts.append(script)
+                return
+            # 没有调用者等待时省去返回值。
             self._send("evaluate", id=0, script=script, silent=True)
             return
+        if "_history_scripts" in self.__dict__:
+            self._flush_history_scripts()
         self._request("evaluate", callback, script=script)
 
     def setUserContent(self, scripts, styles):
@@ -1102,6 +1117,8 @@ class ServoView(QWidget):
         self._send(command, id=self._request_id, **fields)
 
     def _send(self, command: str, **fields):
+        if "_history_scripts" in self.__dict__:
+            self._flush_history_scripts()
         if not self._closed and not sip.isdeleted(self._process) and not self._process.retiring and self._process.state() == QProcess.Running:
             if self._view_id:
                 fields["view_id"] = self._view_id
@@ -1488,6 +1505,10 @@ class ServoView(QWidget):
         event.accept()
 
     def _send_theme(self):
+        if "_history_scripts" in self.__dict__:
+            # 入池和出池时父控件的调色板不同，只发布交接落定后的主题。
+            self._history_palette_changed = True
+            return
         dark = self.palette().color(QPalette.Window).lightness() < 128
         self._send("set_theme", dark=dark)
 

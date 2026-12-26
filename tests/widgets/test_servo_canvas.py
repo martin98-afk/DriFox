@@ -7,6 +7,28 @@ import pytest
 from app.widgets import servo_canvas
 
 
+def test_history_batch_keeps_script_boundaries_and_flushes_before_callback():
+    """复用交接只聚合无返回值的脚本，同步查询前必须先发出此前的写入。"""
+    from app.widgets.servo_view import ServoView
+
+    view = ServoView.__new__(ServoView)
+    view._frame_budget = True
+    view._history_scripts = []
+    calls = []
+    view._send = lambda cmd, **fields: calls.append((cmd, fields))
+    view._request = lambda cmd, cb, **fields: calls.append((cmd, fields))
+    view.runJavaScript("reset()")
+    view.runJavaScript("paint()")
+    assert calls == []
+    view.runJavaScript("height()", lambda _: None)
+    view._finish_history_transfer()
+    assert calls == [
+        ("evaluate_batch", {"scripts": ["reset()", "paint()"]}),
+        ("evaluate", {"script": "height()"}),
+    ]
+    assert "_history_scripts" not in view.__dict__
+
+
 class Page(QWidget):
     _is_js_ready = True
     _shared_canvas = True

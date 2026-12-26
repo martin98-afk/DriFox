@@ -94,13 +94,17 @@ class TaskStateTier:
                 return TierOutcome.skip()
             header = "\n".join([_TITLE, *state]) + "\n"
             budget = count_messages_tokens([msg])
+            # 压缩插件已从原文保留的部分不可再次从中间剪断，避免丢失否定词或最新更正。
+            protected = msg.get("_excerpt_length", 0)
+            prefix, body = body[:protected], body[protected:]
             lo, hi = 0, len(body)
             best = None
             while lo <= hi:
                 mid = (lo + hi) // 2
                 tail = mid // 2
                 excerpt = body[: mid - tail] + "…" + body[len(body) - tail :]
-                candidate = {**msg, "content": header + excerpt}
+                candidate = {**msg, "content": header + prefix + excerpt,
+                             "_excerpt_length": len(header) + len(prefix)}
                 if count_messages_tokens([candidate]) <= budget:
                     best = candidate
                     lo = mid + 1

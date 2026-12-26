@@ -1610,6 +1610,7 @@ class CodeWebViewer(ServoView):
             self._retained_scene = bool(event.get("retained_scene") and self._shared_script_thread)
             self._scene_replay = bool(event.get("scene_replay") and self._retained_scene)
             self._frame_budget = bool(event.get("frame_budget") and self._scene_replay)
+            self._script_batch = bool(event.get("script_batch") and self._frame_budget)
             if self._frame_budget:
                 cover = self.page().__dict__.get("_history_cover")
                 if cover is not None and cover.__dict__.get("_reserve_rows"):
@@ -2899,6 +2900,9 @@ class CodeWebViewer(ServoView):
         self._geom_poll_timer.start()
 
     def _request_body_geometry(self):
+        # 复用中的旧正文没有参考价值。新正文会主动报告，轮询兜底仍然有效。
+        if "_history_scripts" in self.__dict__:
+            return
         cycle = self._geom_cycle
         if cycle is None or not self.isVisible():
             # [T-022] 不可见卡片不派 JS：几何读不回来，还白占主线程 IPC。
