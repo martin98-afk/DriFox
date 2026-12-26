@@ -47,10 +47,13 @@ def test_manual_drag_keeps_viewer_live_until_release(ui_app, qtbot, side):
         assert mw._sidebar_drag_live, "按住停顿不能被当成松手"
         assert tm._tab_panel._dragging_splitter == (side == "left"), "右侧拖动不能接管左侧折叠"
         splitter.moveSplitter(origin + direction * 36, index)
+        # 最后一次移动和 release 之间没有定时器机会。
         assert card.viewer.isVisible() and not card.resize_placeholder.isVisible()
     finally:
         qtbot.mouseRelease(handle, Qt.LeftButton)
         header.set_welcome_mode(was_welcome)
+    target = max(4, mw.chat_scroll_area.viewport().width() - 20) & ~3
+    assert card.width() == target, "松手不能取消最后一拍并把可见卡片留到百毫秒后的全量恢复"
     qtbot.waitUntil(lambda: not mw._sidebar_drag_live and not tm._tab_panel._dragging_splitter)
     qtbot.wait(300)
     assert card.viewer.isVisible() and not card.resize_placeholder.isVisible()

@@ -4109,6 +4109,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self._apply_theme_stylesheet()
         if self._splitter_corners is not None:
             self._splitter_corners.dragStarted.connect(self._global_bottom_container.prepare_dock_drag)
+            self._splitter_corners.cornerDragChanged.connect(self._set_chat_splitter_drag)
 
         # 工作区页面宿主（Phase G）：插件 register_workspace_page 注册的主页面
         from app.widgets.workspace_page_host import WorkspacePageHost
@@ -6118,6 +6119,19 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             return
         panel._collapsed_by_squeeze = False
         panel._toggle_sidebar()
+
+    def _set_chat_splitter_drag(self, splitter, active: bool) -> None:
+        # 交点联动由应用级过滤器接管，不会再向把手派发按下和释放。
+        if splitter is not self._splitter:
+            return
+        if active:
+            owner = self._content_area.currentWidget()
+            self._sidebar_drag_owner = owner if hasattr(owner, "_set_sidebar_drag_live") else None
+        owner = getattr(self, "_sidebar_drag_owner", None)
+        if not active:
+            self._sidebar_drag_owner = None
+        if owner is not None and not _sip.isdeleted(owner):
+            owner._set_sidebar_drag_live(active)
 
     def _on_splitter_idle(self):
         """splitter 拖拽防抖超时：落定折叠态 + 恢复内容区绘制 + 解除节流
@@ -8759,25 +8773,20 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 self._sidebar_drag_handle = obj
                 if is_left:
                     self._splitter_idle_timer.stop()
-                mw = self._content_area.currentWidget()
-                self._sidebar_drag_owner = mw if hasattr(mw, "_set_sidebar_drag_live") else None
-                if self._sidebar_drag_owner is not None:
-                    self._sidebar_drag_owner._set_sidebar_drag_live(True)
+                self._set_chat_splitter_drag(self._splitter, True)
             elif getattr(self, "_sidebar_drag_handle", None) is obj and (
                 (kind == QEvent.MouseButtonRelease and event.button() == Qt.LeftButton)
                 or kind in (QEvent.UngrabMouse, QEvent.Hide, QEvent.WindowDeactivate)
             ):
                 self._sidebar_drag_handle = None
                 owner = self._sidebar_drag_owner
-                self._sidebar_drag_owner = None
                 try:
                     if is_left and self._tab_panel._dragging_splitter:
                         self._on_splitter_idle()
                 finally:
-                    if owner is not None and not _sip.isdeleted(owner):
-                        owner._set_sidebar_drag_live(False)
-                        if not is_left:
-                            owner._guard_workbench_relayout()
+                    self._set_chat_splitter_drag(self._splitter, False)
+                    if not is_left and owner is not None and not _sip.isdeleted(owner):
+                        owner._guard_workbench_relayout()
             elif is_left and kind == QEvent.MouseButtonDblClick and event.button() == Qt.LeftButton:
                 self._toggle_sidebar_from_handle()
                 return True

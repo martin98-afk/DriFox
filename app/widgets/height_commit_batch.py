@@ -177,14 +177,13 @@ class HeightCommitBatch:
                         confirmed = viewer.__dict__.get("_confirmed_toggle_height") == height
                         previous_height = viewer.height() if confirmed and follow else None
                         write_viewer_height(card, height)
-                        # 混排首帧的子控件已改高，父卡还可能持有上一拍的占位尺寸。
-                        # 先从内到外传播，再统一激活列表，避免露出被截断的正文。
-                        if viewer.__dict__.get("_frame_budget") and viewer.__dict__.get("_reserve_rows"):
+                        # 换行或折叠后子控件已变矮，父卡若仍占旧高度，视口会落在正文下方。
+                        # 和混排首帧一样，先从内到外传播，再统一激活列表并恢复阅读位置。
+                        reserved = viewer.__dict__.get("_frame_budget") and viewer.__dict__.get("_reserve_rows")
+                        if confirmed or reserved or viewer.__dict__.get("_reflow_frame") is not None:
                             self._activate_card_layouts(viewer.parentWidget())
-                        if confirmed:
-                            self._activate_card_layouts(viewer.parentWidget())
-                            if follow:
-                                viewer.align_fold_frame_to_bottom(previous_height)
+                        if confirmed and follow:
+                            viewer.align_fold_frame_to_bottom(previous_height)
                 if panel is not None:
                     # 面板已改变最大高度，绘制前同步传播到气泡、卡片和外层滚动区。
                     self._activate_card_layouts(panel)

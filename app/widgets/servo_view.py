@@ -41,7 +41,7 @@ from PyQt5.QtCore import (
     pyqtSlot,
 )
 from PyQt5.QtGui import QCursor, QGuiApplication, QKeySequence, QImage, QPainter, QPalette, QRegion, QTouchDevice, QTouchEvent
-from PyQt5.QtWidgets import QWidget
+from PyQt5.QtWidgets import QSplitter, QWidget
 
 from loguru import logger
 
@@ -928,6 +928,7 @@ class _ChatServoProcess(_ServoProcess):
 
 class ServoView(QWidget):
     _manage_hidden_frame_pause = True
+    _preview_splitter_resize = True
     _resize_columns: tuple[tuple[int, int, int], ...] = ()
     _resize_preview: QImage | None = None
     _resize_guard: QTimer | None = None
@@ -1182,6 +1183,9 @@ class ServoView(QWidget):
             self.setUrl(QUrl("about:blank"))
         self._image = QImage()
         self._discard_surface_widget()
+        if self._resize_preview is not None:
+            self._cancel_resize_preview()
+            self._resize_page()
         self.update()
 
     def _flush_history_scripts(self):
@@ -1367,6 +1371,7 @@ class ServoView(QWidget):
         self._reset_controls()
         self.can_go_back = self.can_go_forward = False
         self._error = error
+        self._cancel_resize_preview()
         self._close_surface_stream()
         self._image = QImage()
         callbacks, self._callbacks = self._callbacks, {}
@@ -1961,6 +1966,7 @@ class ServoView(QWidget):
             return
         self._release_pointer()
         self._closed = True
+        self._cancel_resize_preview()
         self._disconnect_display()
         self._reset_controls()
         self._callbacks.clear()
@@ -1981,10 +1987,40 @@ class ServoView(QWidget):
     def setResizeColumns(self, columns: tuple[tuple[int, int, int], ...]) -> None:
         """整页列表可指定随右缘平移的区域，每项为逻辑像素 (上沿, 下沿, 距右边缘宽度)。"""
         self._resize_columns = columns
-        if columns and self._resize_guard is None:
+
+    def _begin_resize_preview(self, width, height, scale):
+        image = self._image
+        if (
+            image.isNull() or self._closed or not self.isVisible() or self._surface_receiver is not None
+            or image.devicePixelRatioF() != scale or (image.width(), image.height()) == (width, height)
+            or self._paint_y or self._image_y or height != round(self.height() * scale)
+            or self.__dict__.get("_band_pending") is not None
+        ):
+            return
+        columns = bool(self._resize_columns) and image.height() == height
+        if not columns:
+            # 只对分栏内的完整页面做临时预览。收起时的占位小图不能拿来放大。
+            if min(width, height, image.width(), image.height()) < 16 * scale:
+                return
+            parent = self.parentWidget()
+            while parent is not None and not isinstance(parent, QSplitter):
+                parent = parent.parentWidget()
+            if parent is None:
+                return
+        if self._resize_guard is None:
             self._resize_guard = QTimer(self)
             self._resize_guard.setSingleShot(True)
             self._resize_guard.timeout.connect(self._finish_resize_preview)
+        # 隐式共享 Qt 已持有的成品帧，旧尺寸迟到的脏区不能改写这份预览。
+        self._resize_preview = QImage(image)
+        # 正常由第二张同尺寸帧交接。静态页可能只有一帧，超时也要提交最新尺寸。
+        self._resize_guard.start(90 if columns else 40)
+        self.update()
+
+    def _cancel_resize_preview(self):
+        self._resize_preview = None
+        if self._resize_guard is not None:
+            self._resize_guard.stop()
 
     def _finish_resize_preview(self):
         self._resize_preview = None
@@ -2019,6 +2055,8 @@ class ServoView(QWidget):
         if paused == self._frames_paused:
             return
         self._frames_paused = paused
+        if paused:
+            self._cancel_resize_preview()
         if self._resize_coalesce_timer is not None:
             self._resize_coalesce_timer.stop()
         if not paused:
@@ -2176,17 +2214,8 @@ class ServoView(QWidget):
                 self._resize_frame_mapping(needed)
         if size == self._last_resize:
             return
-        if (
-            self._resize_columns
-            and self._resize_guard is not None
-            and self.isVisible()
-            and self._image.height() == height
-            and self._image.width() != width
-            and self._image.devicePixelRatioF() == scale
-        ):
-            self._resize_preview = self._image
-            self._resize_guard.start(90)  # 静态页可能只有一帧，超时仍须提交最后一次拖动
-            self.update()
+        if self._last_resize is not None and self._preview_splitter_resize:
+            self._begin_resize_preview(width, height, scale)
         self._last_resize = size
         self._send(
             "resize",
@@ -2223,6 +2252,31 @@ class ServoView(QWidget):
 
     def _frame_draw_y(self):
         return self._image_y
+
+    def _draw_resize_preview(self, painter: QPainter, image: QImage) -> None:
+        ratio = image.devicePixelRatioF()
+        if self._resize_columns and image.height() == round(self.height() * ratio):
+            self._draw_resized_columns(painter, image)
+            return
+
+        # 通用页不知道 DOM 列边界。保留两端按钮、圆角和滚动条的原始比例，
+        # 只在发生变化的轴上伸缩中段。单轴拖动最多画 3 段，交点拖动最多 9 块。
+        def spans(pixels, target):
+            edge = min(64, round(pixels / ratio) // 4, target // 4)
+            if not edge or round(target * ratio) == pixels:
+                return ((0, pixels, 0, target),)
+            border = round(edge * ratio)
+            return (
+                (0, border, 0, edge),
+                (border, pixels - 2 * border, edge, target - 2 * edge),
+                (pixels - border, border, target - edge, edge),
+            )
+
+        columns = spans(image.width(), self.width())
+        painter.setRenderHint(QPainter.SmoothPixmapTransform)
+        for sy, sh, y, h in spans(image.height(), self.height()):
+            for sx, sw, x, w in columns:
+                painter.drawImage(QRectF(x, y, w, h), image, QRectF(sx, sy, sw, sh))
 
     def _draw_resized_columns(self, painter: QPainter, image: QImage) -> None:
         # 原图只裁切和平移。按行取标题与右栏之间的留白，拉宽时补齐选中行的底色。
@@ -2261,7 +2315,7 @@ class ServoView(QWidget):
             painter.drawText(self.rect(), Qt.AlignCenter | Qt.TextWordWrap, self._error)
         elif not self._image.isNull():
             if self._resize_preview is not None:
-                self._draw_resized_columns(painter, self._resize_preview)
+                self._draw_resize_preview(painter, self._resize_preview)
             else:
                 painter.drawImage(QPoint(0, self._frame_draw_y()), self._image)
         painter.end()

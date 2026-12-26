@@ -1068,6 +1068,7 @@ class CodeWebViewer(ServoView):
         self._tail_sha_len = 0
         self._needs_full_render: bool = True
         self._light_skeleton = light  # 轻量骨架标志（去掉 echarts CDN 等）
+        self._preview_splitter_resize = light  # 欢迎页用整页预览，消息按可见绘制带换行。
         # 完整 Markdown 渲染合并间隔；流式正文另走增量更新。
         self._min_render_interval = 80
         self._height_report_pending = False
@@ -1082,6 +1083,7 @@ class CodeWebViewer(ServoView):
         # resize 期间真正生效的防抖只剩下面的 _resize_unlock_timer(150ms)。
         # 性能优化：resize 锁，防止 resize 期间频繁报告高度
         self._resize_locked = False
+        self._reflow_frame: tuple[QImage, int, int] | None = None
         self._resize_unlock_timer = QTimer(self)
         self._resize_unlock_timer.setSingleShot(True)
         self._resize_unlock_timer.setInterval(150)  # resize 结束后 150ms 再报告高度
@@ -2052,6 +2054,36 @@ class CodeWebViewer(ServoView):
             return self._image_y
         return min(visible.top(), max(self._image_y, visible.bottom() + 1 - height))
 
+    def _release_reflow_frame(self) -> None:
+        if self._reflow_frame is not None:
+            self._reflow_frame = None
+            self._reflow_guard.stop()
+            # 这拍可能只更新了局部脏行，旧图退出时还要刷新其余区域。
+            self.update()
+
+    def _paint_during_reflow(self, frame: tuple[QImage, int, int]) -> bool:
+        """正文变宽时，等新高度和对应的绘制带一起到位后再换图。"""
+        visible = self.visibleRegion().boundingRect()
+        target = self.__dict__.get("_last_reported_target")
+        if (
+            target is not None and abs(self.height() - target) <= 2
+            and self._band_pending is None
+            and self._image.width() == round(self.width() * self.devicePixelRatioF())
+            and self._image_y <= visible.top()
+            and self._image_y + round(self._image.height() / self._image.devicePixelRatioF()) > visible.bottom()
+        ):
+            self._release_reflow_frame()
+            return False
+        image, top, old_height = frame
+        rows = round(image.height() / image.devicePixelRatioF())
+        if top + rows == old_height:
+            top = self.height() - rows
+        top = min(visible.top(), max(top, visible.bottom() + 1 - rows))
+        painter = QPainter(self)
+        painter.drawImage(QPoint(0, top), image)
+        painter.end()
+        return True
+
     def paintEvent(self, event):
         if self._image.isNull() and (control := self.__dict__.get("_canvas_visibility")) is not None:
             control.thaw(self)
@@ -2070,6 +2102,8 @@ class CodeWebViewer(ServoView):
                 return
         if (self.__dict__.get("_full_card_height") or self._paint_y) and not self._covers_static_view():
             self._sync_visible_band()
+        if self._reflow_frame is not None and self._paint_during_reflow(self._reflow_frame):
+            return
         # 冷启动超过首屏保护时间时，原有的 40px 正文区域仍可显示短回复。
         # 不写入网页帧、不改变高度，滚动与回收仍以真正的正文回报为准。
         if not self._is_js_ready and self._is_history and (excerpt := self._cold_history_excerpt()):
@@ -2262,6 +2296,7 @@ class CodeWebViewer(ServoView):
             self._page.javaScriptConsoleMessage(0, message, 0, self._url)
 
     def setHtml(self, html, baseUrl=QUrl()):
+        self._release_reflow_frame()
         self._console_prefix = secrets.token_hex(24) + ":"
         self._page._selected_text = ""
         self.__dict__.pop("_reset_installed", None)
@@ -2330,6 +2365,7 @@ class CodeWebViewer(ServoView):
         self._geom_cycle = None
         self._geometry_epoch = self.__dict__.get("_geometry_epoch", 0) + 1
         self._image = QImage()
+        self._release_reflow_frame()
         self._discard_surface_widget()
         self._image_generation = None
         for name in ("_render_timer", "_resize_unlock_timer", "_finish_measure_timer", "_thaw_measure_timer"):
@@ -2684,6 +2720,9 @@ class CodeWebViewer(ServoView):
         final_h = min(h + 2, cap)
         previous = self.__dict__.get("_last_reported_target")
         self._last_reported_target = final_h
+        if self.__dict__.get("_reflow_frame") is not None and abs(vh_now - final_h) <= 2:
+            # 换行前后等高时不会触发 Qt resize，仍须用新宽度的图像替换旧图。
+            self.update()
         if previous != final_h:
             self.__dict__.pop("_confirmed_toggle_height", None)
         if group_motion:
@@ -3185,6 +3224,7 @@ class CodeWebViewer(ServoView):
     def hideEvent(self, event):
         """[MEM] 隐藏后延迟冻结页面，离屏卡片不再持有 GPU/渲染资源。"""
         super().hideEvent(event)
+        self._release_reflow_frame()
         # [T-022] 几何轮询是独立定时器，渲染路径的 isVisible 早退管不到它：
         # 隐藏后必须立即停，否则离屏卡片每 300ms 继续 runJavaScript 空转
         # （T-013 实测 20 view 里 12 个 timer 仍 active，约 6.3s 才到上限归零：
@@ -14061,6 +14101,27 @@ class CodeWebViewer(ServoView):
         # 内容落高只改变视口高度；文档的宽度没有变化，无需冻结或再排一次复测。
         if event.oldSize().width() == event.size().width():
             return
+        # 右栏收起后，Servo 会先按新宽度换行，再异步回报变矮的正文高度。
+        # 此时仍按旧高度取到的下半屏可能已全空。只保留正在阅读的这一张卡，
+        # QImage 隐式共享原像素，后续合成和切带照常进行，不阻塞渲染进程。
+        if (
+            self._full_card_height
+            and self._reflow_frame is None
+            and 0 < event.oldSize().width() < event.size().width()
+            and not self._image.isNull()
+            and not self.__dict__.get("_exporting_image")
+            and self.visibleRegion().boundingRect().top() > 0
+        ):
+            self._reflow_frame = QImage(self._image), self._image_y, self.height()
+        if self._reflow_frame is not None:
+            # 高度回报已校验页面代次和宽度。连续调宽时只认最新一次，不能拿
+            # 150ms 防抖解锁当作排版完成。仅在网页失去响应时才超时释放。
+            self.__dict__.pop("_last_reported_target", None)
+            if "_reflow_guard" not in self.__dict__:
+                self._reflow_guard = QTimer(self)
+                self._reflow_guard.setSingleShot(True)
+                self._reflow_guard.timeout.connect(self._release_reflow_frame)
+            self._reflow_guard.start(2000)
         self._set_doc_resizing(True)
         self._doc_resize_quiet_timer.start()
         self.sync_body_max_height()

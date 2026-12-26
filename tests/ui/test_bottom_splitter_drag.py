@@ -80,6 +80,8 @@ def test_bottom_drag_tracks_pointer(ui_app, qtbot, monkeypatch, corner, opening)
         _send(handle, QEvent.MouseButtonPress, start)
         try:
             assert dock._is_expanded()
+            if corner:
+                assert ui_app["chat_window"]._sidebar_drag_live, "交点会接管鼠标，仍需实时同步聊天区宽度"
             for dy in (-8, -24, 0, 12, 36, -40):
                 card.heights.clear()
                 pos = start + QPoint(0, dy)
@@ -91,6 +93,7 @@ def test_bottom_drag_tracks_pointer(ui_app, qtbot, monkeypatch, corner, opening)
                 assert splitter.sizes()[1] == dock.height() == dock._dock_card_sizes[cid] == expected
         finally:
             _send(handle, QEvent.MouseButtonRelease, pos)
+        assert not ui_app["chat_window"]._sidebar_drag_live
         qtbot.wait(180)
         assert dock.height() == card.height() == initial + 40
     finally:

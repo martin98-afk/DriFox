@@ -82,6 +82,7 @@ class SplitterCornerController(QObject):
     """全局角点拖动 + handle 延迟高亮控制器（每进程一个）"""
 
     dragStarted = pyqtSignal(QSplitter)
+    cornerDragChanged = pyqtSignal(object, bool)  # 横向分栏，是否正在联动
 
     HOVER_DELAY_MS = 140
     HIT_PAD = 5  # 角点命中方块的外扩（像素）
@@ -126,6 +127,9 @@ class SplitterCornerController(QObject):
     def eventFilter(self, obj, event):  # noqa: N802 (Qt 命名)
         et = event.type()
         if et not in _CORNER_EVENTS:
+            if self._drag is not None and et in (QEvent.UngrabMouse, QEvent.WindowDeactivate, QEvent.Hide):
+                if obj is self._drag["grab"] or obj is self._drag["window"]:
+                    self._end_drag()
             return False
 
         # 拖动中：全局接管鼠标（grabMouse 保证事件都落到抓取控件上）
@@ -398,6 +402,7 @@ class SplitterCornerController(QObject):
             self.dragStarted.emit(vertical)
             self._drag = {
                 "grab": obj,
+                "window": obj.window(),
                 "handle_a": handle_a,
                 "handle_b": handle_b,
                 "origin": global_pos,
@@ -412,6 +417,7 @@ class SplitterCornerController(QObject):
         except RuntimeError:
             self._drag = None
             return False
+        self.cornerDragChanged.emit(horizontal, True)
         # 拖动期间两条分割线一起点亮（用户能看到正在联动哪两条）
         self._set_hot(handle_a, True)
         self._set_hot(handle_b, True)
@@ -459,6 +465,7 @@ class SplitterCornerController(QObject):
         if drag is None:
             return
         self._drag = None
+        self.cornerDragChanged.emit(drag["h_sp"], False)
         grab = drag.get("grab")
         try:
             if grab is not None:

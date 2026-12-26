@@ -10572,9 +10572,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 if self._resize_preview_active:
                     self._resize_preview_active = False
                     self._release_leftover_preview_placeholders()
-            # 节流而非防抖：计时中只保留最新视口尺寸，不推迟下一拍。
+            # 同一轮布局只同步一次，等滚动区分配好视口就更新可见卡片。
             if not self._resize_debounce_timer.isActive():
-                self._resize_debounce_timer.start(16)
+                self._resize_debounce_timer.start(0)
             self._position_bottom_toolbar()
             return
         # 动画期间宿主会抑制预览模式：中间对话区原样实时显示（#31）
@@ -10611,7 +10611,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._sidebar_drag_live = enabled
         if not enabled and self._sidebar_drag_resized:
             self._sidebar_drag_resized = False
-            self._resize_debounce_timer.stop()
+            if self._resize_debounce_timer.isActive():
+                # 最后一次 move 和 release 可能在同一轮事件里，不能丢掉末次宽度。
+                self._resize_debounce_timer.stop()
+                self._do_debounced_resize()
             self._resize_debounce_timer.setInterval(self._RESIZE_DEBOUNCE_MS)
             self._resize_complete_timer.start()
 

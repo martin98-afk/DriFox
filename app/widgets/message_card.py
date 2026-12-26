@@ -3407,6 +3407,16 @@ class MessageCard(SimpleCardWidget):
         abnormal_collapse = _is_abnormal_collapse(target_height, self._collapse_reference_height(current_height))
         if not abnormal_collapse and self._collapsed_report_height is not None:
             self._reset_collapse_guard()
+        # 右栏收起后，新宽度的换行已由网页重新测量。沿用流式收缩的 500ms
+        # 等待窗或结束动画会让视口仍停在正文末尾之外。异常塌缩仍走原复核。
+        if (
+            target_height < current_height - 2
+            and not abnormal_collapse
+            and self.viewer.__dict__.get("_reflow_frame") is not None
+            and self.viewer.__dict__.get("_last_reported_target") == target_height
+        ):
+            self._snap_viewer_height(target_height)
+            return
         # 🆕 [自写回环抑制] 本次 setFixedHeight 引起的 Chromium 视口变化，会在
         # 20~60ms 内以「与已应用值几乎相同」的高度经 ResizeObserver 回传。流式期
         # 这条回传会重启 16ms 防抖 timer、再排一次追踪，形成「写 → 回传 → 重排 →
@@ -3868,6 +3878,9 @@ class MessageCard(SimpleCardWidget):
             confirm.start(_COLLAPSE_GUARD_RECHECK_MS)
             return
         # 第二阶段：复测后仍为塌缩值 → 落地
+        self._snap_viewer_height(target)
+
+    def _snap_viewer_height(self, target: int) -> None:
         # 与常规大变化路径同口径：先停掉会写回旧高度的动画/追踪/挂起，
         # 再跳过容器动画落地（避免下一帧被 FINISH 缓动弹回）。
         if self._height_anim.state() == QVariantAnimation.Running:
@@ -4135,7 +4148,8 @@ class MessageCard(SimpleCardWidget):
             restoring_history = self.__dict__.get("_layout_height_pinned") and not self.__dict__.get("_streaming")
             # 自动收起没有点击信号，确认的分组高度也要与父布局、滚动位置一起提交。
             grouped = self.viewer.__dict__.get("_confirmed_toggle_height") == height
-            if restoring_history or grouped or _height_commit_batch_enabled():
+            reflowing = self.viewer.__dict__.get("_reflow_frame") is not None
+            if restoring_history or grouped or reflowing or _height_commit_batch_enabled():
                 batch.begin()
         if batch is not None and batch.active:
             batch.submit(self, height)
