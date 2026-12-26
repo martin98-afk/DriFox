@@ -13,6 +13,8 @@ key window，搜索框组词会失效）、搜索框 + 列表，底部并排显�
 from __future__ import annotations
 
 import os
+from types import MethodType
+from weakref import WeakMethod, ref
 
 from loguru import logger
 from PyQt5.QtCore import QEvent, QSize, Qt, pyqtSlot
@@ -253,9 +255,12 @@ class WorktreeMenu(QWidget):
 
     def __init__(self, anchor: QWidget, host=None, *, on_manage=None):
         super().__init__(anchor, Qt.Tool | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint)
-        self._anchor = anchor
-        self._host = host
-        self._on_manage = on_manage
+        # Qt 已由父控件持有菜单。反向强引用会在延迟销毁菜单时触发父控件的嵌套析构。
+        self._host_ref = ref(host) if isinstance(host, QWidget) else lambda: host
+        if isinstance(on_manage, MethodType) and on_manage.__self__ is anchor:
+            self._manage_ref = WeakMethod(on_manage)
+        else:
+            self._manage_ref = lambda: on_manage
         self._row_height = max(34, scale_font_size(13) + 18)
         self.setObjectName("branchMenuPopup")
         self.setAttribute(Qt.WA_TranslucentBackground)
@@ -340,6 +345,14 @@ class WorktreeMenu(QWidget):
         self.search.installEventFilter(self)
         self.list.itemClicked.connect(self._choose)
         self.list.itemActivated.connect(self._choose)
+
+    @property
+    def _anchor(self):
+        return self.parentWidget()
+
+    @property
+    def _host(self):
+        return self._host_ref()
 
     def _load_workspace(self):
         current = self._workspace.currentData() or ""
@@ -493,7 +506,7 @@ class WorktreeMenu(QWidget):
         self.close()
         if len(self._workspace.paths) > 1 and self._anchor is not None:
             self._anchor.pending_workspace = (self._workspace.project, self._workdir)
-        cb = self._on_manage
+        cb = self._manage_ref()
         if callable(cb):
             try:
                 cb()

@@ -919,14 +919,16 @@ def ensure_plugin_tool_watcher() -> Optional[PluginToolWatcher]:
     builtin_reloaders._reload_tools），本函数仅负责单例构造。
     """
     global _plugin_watcher
-    if _plugin_watcher is not None:
+    if _plugin_watcher is not None and _plugin_watcher._registry is ToolRegistry.get_instance():
         return _plugin_watcher
     with _plugin_watcher_lock:
-        if _plugin_watcher is not None:
+        registry = ToolRegistry.get_instance()
+        if _plugin_watcher is not None and _plugin_watcher._registry is registry:
             return _plugin_watcher
         try:
-            _plugin_watcher = PluginToolWatcher()
+            _plugin_watcher = PluginToolWatcher(registry=registry)
             logger.debug("[PluginToolWatcher] watcher 单例已创建（事件驱动，无线程）")
         except Exception as e:
             logger.warning(f"[PluginToolWatcher] watcher 创建失败: {e}")
+            return None
     return _plugin_watcher

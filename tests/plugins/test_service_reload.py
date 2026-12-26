@@ -61,14 +61,17 @@ def test_sdk_service_reload(plugin_reload_host, monkeypatch, component):
 
     loader = ui if component == "ui" else watcher
     try:
-        assert load("reader", """
+        assert load(
+            "reader",
+            """
     def start(ready):
         record = ready['session.read']
         n = ready[cid]()
         record(n)
         return lambda: record(-n)
     pool.inject([cid, 'session.read'], start)
-""")
+""",
+        )
         assert not calls
         assert publish(1)
         reader = reg.build_pool(plugin="reader", host=None, surface=surface)

@@ -37,8 +37,9 @@
 
 ### 支持通配
 
-- `"tool.*"`：`tool` 组全部能力
-- `"*"`：全部能力（审核时一眼看出"这插件要一切"，慎用）
+- `"tool.*"` 包含 `tool` 组的全部宿主能力。
+- `"*"` 包含宿主静态目录中的全部能力，请谨慎使用。
+- [跨插件服务](#plugin-services)要求精确 ID。任何通配符都不会授予服务。
 
 ### 裁剪规则
 
@@ -47,7 +48,7 @@
 | `capabilities` 是数组 | 按清单和通配符裁剪 |
 | `capabilities` 存在但不是数组，含 `null` | 记录警告，按空清单处理 |
 | `"capabilities": []` | 只剩 `state.kv` 与 `plugin.log` |
-| 无该字段，`api_version <= 1`（含缺省） | 兼容期：全量放行 + 一行 warning |
+| 无该字段，`api_version <= 1`（含缺省） | 放行当前入口的宿主能力，排除跨插件服务并记录警告 |
 | 无该字段，`api_version >= 2` | 等同 `[]` |
 
 新插件使用 `"api_version": 2` 并显式声明能力。旧版全量兼容仅适用于省略清单的旧插件。插件索引就绪后，未知、已停用或被门禁拦截的插件按空清单处理。宿主查询异常时优先沿用上次有效结果，没有缓存时按空清单处理。
@@ -138,13 +139,15 @@ def bind_session(ctx, render_snapshot, on_event):
 ```
 
 - 两个提供者均可用才调用 `start`。任一提供者下线时先清理，依赖重新齐备后再启动。更换无关能力、另一个入口的同名能力或旧服务别名不会触发重建。
-- 未授权、能力名无效或入口不支持时抛出 `CapabilityDenied`。等待只适用于已授权且尚无实现的能力。撤权、卸载或调用返回的停止函数后，本次登记永久结束。重新授权需要新池和新登记。
+- 必需项未授权、能力名无效或入口不支持时抛出 `CapabilityDenied`。等待只适用于已授权且尚无实现的能力。撤权、卸载或调用返回的停止函数后，本次登记永久结束。重新授权需要新池和新登记。
 - 在 UI 主线程登记。后台连续更换提供者时，主线程合并处理，以执行时的有效绑定为准。初始化函数返回同步清理函数或 `None`。每拿到一项资源即可调用 `ready.on_dispose(close)`。本轮初始化抛错、依赖重新绑定或插件卸载时，已登记的清理函数按逆序执行。未登记的资源仍由插件自行清理。
 - `optional` 可列出增强功能使用的能力。未授权的可选项会被忽略，已声明的可选项上线或下线会重新绑定。用 `ready.get(id)` 读取。返回的句柄可直接调用以停止功能，`handle.snapshot()` 查看状态，`handle.retry()` 仅重试失败的绑定。直接登记时同步抛出的异常仍由调用方处理。
 - 在 UI 加载或工具定向试载期间，宿主延后执行依赖初始化。UI 注册完成并退出加载锁，或新工具表发布且旧资源释放后，仍然有效的登记才会启动。直接写在模块顶层或注册函数内的插件代码仍会立即执行。
 - 只需要一次性取值时用 `require`。只需要随卸载释放资源时用 `on_dispose`。一次取多个值时，如果后一个提供者替换了前一个，宿主会拒绝返回这组值。
 
-### 可选依赖与批量更新
+### 可选依赖与跨插件服务
+
+插件可在自己的命名空间发布可调用操作。双端清单、组合服务、依赖诊断和局部重试见[跨插件服务指南](#plugin-services)。
 
 若会话事件只用于实时刷新，可以先展示快照，再等事件能力上线。
 
@@ -164,9 +167,99 @@ def bind_preview(ctx, render_snapshot, on_event):
 - 返回的句柄可直接调用以停止本功能。`handle.snapshot()` 可查看等待中的必需项与失败类型。延迟初始化失败时可用 `handle.retry()` 重试。同步首次初始化抛错时，调用方会直接收到异常。
 - 工具入口请求 UI 能力，或 UI 入口请求工具能力时，目标入口决定可见的实现，发起调用的加载实例决定池和资源的寿命。UI 相关的依赖仍要在主线程登记。
 
-宿主可以使用 `with registry.registration_batch() as batch` 连续调用 `batch.register(...)`。主实现和旧键一起提交。准备抛错、注册表清空或待写条目被并发替换时整批取消。一次提交只通知同一依赖一次，通知在注册表锁外执行。此接口供宿主安装提供者使用，插件通过 SDK 声明和消费服务。
-
 内置示例见 [子代理档案选项](../../plugins/system-subagent/ui/profile_choices.py) 和 [助手中心](../../plugins/assistant_hub/ui/subagent_page.py)。双方在清单中精确声明 `service.system-subagent:profile_choices`。子代理用自己的 `plugin.config.read` 读取档案，通过 `ready.provide` 共享只返回 ID 和显示名的函数。助手中心打开编辑器时用 `caps_for` 取当前服务。服务缺席时保留内置档位及已保存的自定义 ID，不必向助手中心开放子代理的配置。
+
+<a id="plugin-services"></a>
+
+### 跨插件服务的发布、重绑与排障
+
+一个插件可以发布一个可调用操作，另一个插件用现有的能力池接入。服务可以晚于使用方加载。上游退出时，使用方只停止依赖它的功能。若整个插件都必须等待另一个插件安装且版本合适，仍应使用清单的 `dependencies.plugins`。
+
+#### 从两个插件开始
+
+提供方的 `.drifox-plugin/plugin.json` 如下。
+
+```json
+{
+  "name": "data-store",
+  "api_version": 2,
+  "capabilities": ["service.data-store:read"]
+}
+```
+
+在 `ui/__init__.py` 中发布。返回的撤销函数允许提前停用，重复调用安全。只需随插件卸载时自动撤销的服务可以忽略它。
+
+```python
+from app.plugins.sdk import pool_for
+
+
+def register_ui(registry):
+    caps = pool_for()
+    if caps is not None:
+        caps.provide("service.data-store:read", lambda: "DriFox")
+```
+
+使用方同样在 `capabilities` 数组中声明 `"service.data-store:read"`。下面是使用方的完整 UI 入口，提供方到达时打印一次读取结果。用于页面时，可以在创建页面时登记，再在页面关闭时调用返回的句柄。
+
+```python
+from app.plugins.sdk import pool_for
+
+
+def register_ui(registry):
+    caps = pool_for()
+    if caps is None:
+        return
+
+    def start(ready):
+        read = ready["service.data-store:read"]
+        print(read())
+        return lambda: print("已停止读取")
+
+    caps.inject("service.data-store:read", start)
+```
+
+- ID 格式为 `service.<清单名>:<操作名>`。操作名以小写字母开头，后接小写字母、数字或下划线，总长不超过 64 个字符。带点的插件名以冒号为界。相同入口中同一个 ID 只能有一个生效的实现。先撤销旧实现才能再次登记。
+- 只有清单名匹配的插件可以发布。双方都要写精确 ID。`*`、`service.*`、旧版省略清单均不授予插件服务。安装审查把服务列为高风险，审查时应核对发布者、接收者和具体数据。
+- UI 和工具入口分开解析。服务按当前进程和入口共享，不按会话自动分区。调用不会自动传递消费方的窗口、授权或执行器，也不会切换调用线程。访问 Qt 对象时须在其所属线程执行。
+- 同一进程内只加载可信插件。优先返回必要的数据，避免返回宿主对象、原始配置或可继续执行的嵌套函数。已经返回的数据和已经开始的操作无法统一撤回。
+
+#### 服务依赖另一个服务
+
+中间插件 `renderer` 声明 `service.data-store:read` 和 `service.renderer:format`。在 `register_ui` 取得能力池后调用下面的函数。
+
+```python
+def bind_renderer(caps):
+    def start(ready):
+        read = ready["service.data-store:read"]
+        ready.provide("service.renderer:format", lambda: read().upper())
+
+    return caps.inject("service.data-store:read", start)
+```
+
+`ready.provide` 只在本轮同步初始化中有效。一次初始化声明的多个操作在回调成功返回后一起发布。若有名称冲突或初始化失败，整组不发布。上游失效时先撤回该组，再清理本轮通过 `ready.on_dispose` 或返回值登记的资源。需要随依赖重建的服务应使用 `ready.provide`。直接调用 `caps.provide` 则跟随整个入口的生命周期。
+
+服务通知在发布锁外执行。同步链按层合并新增依赖，撤销时先处理下游，再恢复上游清理。UI 加载锁内的通知和后台发往 UI 的任务会延后，同步返回时主线程回调可能还未执行。程序对反复改变自身依赖的功能设置了保护，触发后停止该功能并写入日志。两个插件若相互等待必需服务，均会保持等待，需去掉其中一条硬依赖或把独立部分先发布。
+
+试载与切换遵循[插件热重载](plugin-reload.md)的规则。工具试载失败不会替换原服务。UI 入口执行失败后恢复旧模块时会重新登记，旧函数引用已失效。调用方请在每次 `setup` 中重新读取服务。
+
+#### 查明功能为何没有启动
+
+`handle = caps.inject(...)` 返回可调用句柄。`handle()` 停止本次登记。`handle.snapshot()` 返回独立的状态字典，包含状态、必需项、可选项、缺失的必需项和异常类型。已销毁的句柄只返回 `{"status": "disposed"}`。
+
+| 状态 | 含义和操作 |
+|---|---|
+| `pending` | 等待入口注册或试载提交 |
+| `waiting` | 查看 `missing`，检查提供方的清单名、启用状态和入口 |
+| `updating` | 更新中，或等待主线程执行 |
+| `active` | 当前这一轮已经启动 |
+| `failed` | 根据 `error_type` 检查日志。修复临时故障后可调用 `handle.retry()` |
+| `disposed` | 登记已结束，重试不会复活它 |
+
+`retry()` 返回是否接受重试。执行完成后通过快照查看结果。直接登记时首次同步初始化抛错会原样传给调用方，并释放该次登记。延迟初始化或后续重绑失败时保留句柄，允许重试，其他功能继续运行。
+
+已有 `plugin.control` 权限的管理界面可用 `caps["plugin.control"]()["dependencies"]("renderer")` 检查该插件的发布项和绑定。省略插件名可查看全局快照。结果不包含服务对象、调用参数、异常消息或回溯。普通插件检查自身句柄无需申请管理权限。
+
+可运行[真实入口回归](../../tests/plugins/test_service_reload.py)、[依赖与资源回归](../../tests/plugins/test_plugin_services.py)和[三级服务基准](../perf/perf-ledger.md#service-chain-20261226)。
 
 ### 给子功能传递最少能力
 
@@ -207,7 +300,7 @@ def bind_preview(ctx, render):
 
 相同入口和声明集合的池可共享只读的提供者索引。插件身份、窗口、有效授权、已构造的值和释放回调仍归各自的池或作用域。提供者变化时，宿主仅让相关索引失效，旧池下次访问时更新。即使索引被移出 512 项常用缓存，只要有池引用它，仍会收到更新。无声明的兼容池不会因需要显式授权的跨插件服务变动而刷新。
 
-宿主可用 `CapabilityRegistry.registration_batch()` 一次提交多个提供者。依赖回调看到完整提交的结果，准备失败时不发布。清空或替换注册表后，UI 和工具入口首次取用会分别重新注册内置提供者。相关测量见[能力重绑实测](../perf/plugin-reload-isolation.md)。
+宿主可用 `with registry.registration_batch() as batch` 连续调用 `batch.register(...)`。主实现和旧键一起提交。准备抛错、注册表清空或待写条目被并发替换时整批取消。一次提交只通知同一依赖一次，通知在注册表锁外执行。清空或替换注册表后，UI 和工具入口首次取用会分别重新注册内置提供者。相关测量见[能力重绑实测](../perf/perf-ledger.md#plugin-reload-scope-20261226)。
 
 - 宿主按插件作用域跟踪依赖和托管资源。复核一份清单时，只通知相关作用域内的登记。清理一条订阅失败会记录异常，其余资源继续释放。旧服务键重新指向别的实现时，通过旧键建立的托管订阅会失效，使用未变主实现的功能继续运行。
 - 清单收紧后，旧池下次访问会重新检查权限。新增权限需从宿主重新取池。替换能力实现后，受影响的池会在访问时更新，未变的实例继续复用。

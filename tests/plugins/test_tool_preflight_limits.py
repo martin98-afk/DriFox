@@ -53,6 +53,7 @@ def test_module_key_collision_and_foreign_replacement(entries):
     try:
         first = loader._load_module(left, entries[0], strict=True)
         second = loader._load_module(right, peer, strict=True)
+        assert first is not None and second is not None
         assert first.__name__ != second.__name__
         assert sys.modules[first.__name__] is first
         external = ModuleType(second.__name__)
@@ -73,9 +74,95 @@ def test_failed_module_exec_restores_previous_object(entries):
     path = entries[0]
     try:
         original = loader._load_module(plugin, path, strict=True)
+        assert original is not None
         write(path, ENTRY + "raise RuntimeError('failed')\n")
         with pytest.raises(RuntimeError):
             loader._load_module(plugin, path, strict=True)
         assert sys.modules.get(original.__name__) is original
     finally:
         loader._purge_tool_modules(plugin)
+
+
+@pytest.mark.parametrize("ui", [False, True])
+def test_large_entry_isolated_analysis_matches_host_and_checks_current_policy(entries, ui):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from app.plugins.loaders import _ast_guard as guard
+
+    path = entries[0]
+    entry = "register_ui" if ui else "register"
+    if ui:
+        path = path.parent.parent / "ui" / "__init__.py"
+        path.parent.mkdir()
+    prefix = "import sys, socket\nsys.modules['temporary_example'] = None\n"
+    source = prefix + f"def {entry}(registry: int): pass\n" + "# filler\n" * 4300
+
+    def prepare(text):
+        write(path, text)
+        prep.prepare_changes([(2, str(path))], ui=ui)
+        return getattr(prep._compiler, "instance", None)
+
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        try:
+            instance = worker.submit(prepare, source).result(timeout=5)
+            assert instance is not None
+            assert "temporary_example" not in sys.modules
+            assert not instance.call(_imported_host_ui)
+            code = prep.take_code(path, source)
+            assert code is not None and code.co_filename == str(path)
+            assert not guard.guard_plugin_module(source, path, entry_names=(entry,))
+            assert guard.guard_plugin_module(
+                source, path, entry_names=(entry,), allowed_sys_modules=["temporary_example"]
+            )
+            # 更换策略后仍要重新裁决，不能缓存一次允许的结论。
+            assert not guard.guard_plugin_module(source, path, entry_names=(entry,))
+            clean = source.removeprefix(prefix)
+            assert worker.submit(prepare, clean).result(timeout=5) is instance
+            result = {}
+            clean_code = prep.take_code(path, clean)
+            assert clean_code is not None
+            exec(clean_code, result)
+            assert result[entry].__annotations__["registry"] == (int if ui else "int")
+            worker.submit(prepare, clean).result(timeout=5)
+            assert prep.take_code(path, clean.replace("filler", "change")) is None
+            compile_error = clean + "\nreturn 1"
+            assert worker.submit(prepare, compile_error).result(timeout=5) is instance
+            assert prep.take_code(path, compile_error) is None
+            invalid = clean + "\ndef broken(:"
+            assert worker.submit(prepare, invalid).result(timeout=5) is instance
+            assert prep.take_code(path, invalid) is None
+            assert not guard.guard_plugin_module(invalid, path, entry_names=(entry,))
+        finally:
+            worker.submit(prep.close_compiler).result(timeout=5)
+
+
+def _imported_host_ui():
+    import sys
+
+    return "app" in sys.modules or "PyQt5" in sys.modules or "loguru" in sys.modules
+
+
+@pytest.mark.parametrize("frozen", [False, True])
+def test_large_entry_falls_back_to_host_analysis_without_losing_checks(entries, monkeypatch, frozen):
+    from concurrent import interpreters
+    from concurrent.futures import ThreadPoolExecutor
+
+    from app.plugins.loaders import _ast_guard as guard
+
+    attempts = []
+
+    def unavailable():
+        attempts.append(1)
+        raise RuntimeError("interpreter unavailable")
+
+    monkeypatch.setattr(sys, "frozen", frozen, raising=False)
+    monkeypatch.setattr(interpreters, "create", unavailable)
+    path = entries[0]
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        for i in range(2):
+            source = f"import sys\nsys.modules['temporary_example'] = {i}\n" + ENTRY + "#" + "x" * 33000
+            write(path, source)
+            worker.submit(prep.prepare_changes, [(2, str(path))]).result(timeout=5)
+            assert prep.take_code(path, source) is not None
+            assert not guard.guard_plugin_module(source, path)
+    assert attempts == ([] if frozen else [1])

@@ -80,6 +80,11 @@ def _same_callable(pair_cb, callback) -> bool:
     cb_self = getattr(callback, "__self__", None)
     if cb_self is None:
         return False
+    # 内建方法没有 __func__。同一对象上的 append 和 extend 必须分别退订。
+    if inspect.isbuiltin(callback):
+        return inspect.isbuiltin(cur) and cur == callback
+    if not inspect.ismethod(callback):
+        return False
     return (
         getattr(cur, "__self__", None) is cb_self
         and getattr(cur, "__func__", None) is getattr(callback, "__func__", None)
@@ -115,9 +120,8 @@ class UIEventBus:
         lambda / 闭包不可安全弱引用（会提前失效），维持强持有，生命周期仍由
         unsubscribe_plugin / unsubscribe 手动通道管理。
         """
-        if inspect.ismethod(callback):
-            callback = weakref.WeakMethod(callback)
-        self._subs.setdefault(event, []).append((plugin_name, callback))
+        target = weakref.WeakMethod(callback) if inspect.ismethod(callback) else callback
+        self._subs.setdefault(event, []).append((plugin_name, target))
 
     def unsubscribe(self, event: str, callback: _Callback) -> None:
         """按 callback 退订（主程序对象生命周期管理：widget 销毁时释放悬挂回调）
@@ -160,7 +164,7 @@ class UIEventBus:
             if cb is None:
                 continue  # 弱引用宿主已销毁：不投递，顺带惰性清理
             live.append(pair)
-            deliverable.append((pair[0], cb))
+            deliverable.append((pair, cb))
         if len(live) != len(pairs):
             # 死引用清出订阅表（纯列表维护，不改变投递/异常语义）
             if live:
@@ -168,7 +172,18 @@ class UIEventBus:
             else:
                 del self._subs[event]
 
-        for plugin_name, callback in deliverable:
+        # 回调内部可能卸载并立即重装另一个插件。退订会替换列表，只有这时才
+        # 核对原登记的身份。相同回调的新登记留到下一次发布，避免旧实例继续收消息。
+        active = self._subs.get(event)
+        retained = None
+        for pair, callback in deliverable:
+            current = self._subs.get(event)
+            if current is not active:
+                active = current
+                retained = {id(item) for item in current or ()}
+            if retained is not None and id(pair) not in retained:
+                continue
+            plugin_name = pair[0]
             _t0 = perf_counter()
             try:
                 callback(payload)

@@ -741,12 +741,6 @@ def register_ui(registry) -> None:
     store, _ = sys.modules[_SHARED_MANAGER_MODULE].AssistantManager.get_instance().subagent_store()
     for profile in store.list():
         store.publish(profile)
-    # 热重载兼容
-    prefix = "ui_plugin_assistant_hub."
-    stale = [k for k in sys.modules if k.startswith(prefix)]
-    for k in stale:
-        del sys.modules[k]
-
     # 延迟 import — 卡片依赖 PyQt5
     from .assistant_card import AssistantCardWidget
 

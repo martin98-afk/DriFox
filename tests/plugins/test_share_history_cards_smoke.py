@@ -8,8 +8,8 @@
 - 主题刷新不抛异常（浅色 + 深色）
 """
 
+import importlib
 import os
-import sys
 from pathlib import Path
 
 import pytest
@@ -27,11 +27,8 @@ def qt_app():
     return app
 
 
-@pytest.fixture(scope="module", autouse=True)
-def _sys_path():
-    sys.path.insert(0, str(PLUGIN_DIR))
-    yield
-    sys.path.remove(str(PLUGIN_DIR))
+def _cards():
+    return importlib.import_module("plugins.share-history.ui.cards")
 
 
 def _theme():
@@ -54,12 +51,12 @@ def test_type_icons_are_app_icons(qt_app):
     """类型图标应支持 Fluent 图标接口，不再是 emoji 字符串"""
     from app.ui import ThemeIcon
 
-    from ui.cards import _TYPE_ICONS, _TYPE_ICON_FALLBACK
+    cards = _cards()
 
-    assert set(_TYPE_ICONS) == {"session", "project"}
-    for icon in _TYPE_ICONS.values():
+    assert set(cards._TYPE_ICONS) == {"session", "project"}
+    for icon in cards._TYPE_ICONS.values():
         assert isinstance(icon, ThemeIcon)
-    assert isinstance(_TYPE_ICON_FALLBACK, ThemeIcon)
+    assert isinstance(cards._TYPE_ICON_FALLBACK, ThemeIcon)
 
 
 def test_no_emoji_in_source():
@@ -80,7 +77,7 @@ def test_record_item_with_local_file(qt_app, tmp_path):
     """
     from PyQt5.QtWidgets import QPushButton, QToolButton
 
-    from ui.cards import _RecordItem
+    _RecordItem = _cards()._RecordItem
 
     f = tmp_path / "a.json"
     f.write_text("{}", encoding="utf-8")
@@ -115,7 +112,7 @@ def test_record_item_with_local_file(qt_app, tmp_path):
 
 def test_record_item_url_only(qt_app):
     """仅有链接时应构建下载按钮"""
-    from ui.cards import _RecordItem
+    _RecordItem = _cards()._RecordItem
 
     rec = {
         "id": 2,
@@ -136,7 +133,7 @@ def test_record_item_url_only(qt_app):
 
 def test_record_item_missing_file(qt_app):
     """文件与链接都无时应构建禁用的缺失按钮"""
-    from ui.cards import _RecordItem
+    _RecordItem = _cards()._RecordItem
 
     rec = {
         "id": 3,
@@ -156,7 +153,7 @@ def test_record_item_missing_file(qt_app):
 
 def test_project_info_has_no_emoji_prefix(qt_app, tmp_path):
     """project 信息不应再带 emoji 前缀"""
-    from ui.cards import _RecordItem
+    _RecordItem = _cards()._RecordItem
 
     f = tmp_path / "a.json"
     f.write_text("{}", encoding="utf-8")
@@ -180,7 +177,7 @@ def test_refresh_theme_light_dark(qt_app):
     """主题刷新（浅/深）不应抛异常"""
     from app.ui import Theme, setTheme
 
-    from ui.cards import _RecordItem
+    _RecordItem = _cards()._RecordItem
 
     rec = {
         "id": 5,
@@ -203,7 +200,7 @@ def test_full_card_renders(qt_app):
     """完整卡片渲染 + 搜索图标为 IconWidget（头部不再重复页面标题）"""
     from app.ui import IconWidget
 
-    from ui.cards import ShareHistoryCard
+    ShareHistoryCard = _cards().ShareHistoryCard
 
     card = ShareHistoryCard()
     card.set_context_provider(
@@ -235,7 +232,7 @@ def _url_rec(rid, rtype, fmt):
 
 def test_json_session_url_only_has_import_btn(qt_app):
     """json 会话仅链接时应同时有下载 + 导入按钮"""
-    from ui.cards import _RecordItem
+    _RecordItem = _cards()._RecordItem
 
     item = _RecordItem(_url_rec(10, "session", "json"), theme=_theme())
     assert item._download_btn is not None and item._download_btn.text() == "下载"
@@ -243,7 +240,7 @@ def test_json_session_url_only_has_import_btn(qt_app):
 
 def test_md_session_url_only_no_import_btn(qt_app):
     """md 会话仅链接时无导入按钮（宿主 import_from_json 只认 json）"""
-    from ui.cards import _RecordItem
+    _RecordItem = _cards()._RecordItem
 
     item = _RecordItem(_url_rec(11, "session", "md"), theme=_theme())
     assert item._download_btn is not None
@@ -251,7 +248,7 @@ def test_md_session_url_only_no_import_btn(qt_app):
 
 def test_project_url_only_has_import_btn(qt_app):
     """drifox_project 仅链接时有导入按钮"""
-    from ui.cards import _RecordItem
+    _RecordItem = _cards()._RecordItem
 
     item = _RecordItem(_url_rec(12, "project", "drifox_project"), theme=_theme())
     assert item._download_btn is not None
@@ -259,8 +256,8 @@ def test_project_url_only_has_import_btn(qt_app):
 
 def test_download_done_rebuilds_row_inline(qt_app, tmp_path, monkeypatch):
     """下载完成回调应行内刷新按钮（下载 → 打开）并发出 downloaded 信号"""
-    from ui import cards as cards_mod
-    from ui.cards import _RecordItem
+    cards_mod = _cards()
+    _RecordItem = _cards()._RecordItem
 
     monkeypatch.setattr(cards_mod, "update_record_file_path", lambda rid, fp: None)
     f = tmp_path / "a.json"
@@ -279,8 +276,8 @@ def test_download_done_rebuilds_row_inline(qt_app, tmp_path, monkeypatch):
 
 def test_import_done_emits_imported_not_downloaded(qt_app, tmp_path, monkeypatch):
     """导入模式完成应发 imported 信号（不发 downloaded）且行内刷新"""
-    from ui import cards as cards_mod
-    from ui.cards import _RecordItem
+    cards_mod = _cards()
+    _RecordItem = _cards()._RecordItem
 
     monkeypatch.setattr(cards_mod, "update_record_file_path", lambda rid, fp: None)
     f = tmp_path / "a.json"
@@ -298,7 +295,7 @@ def test_import_done_emits_imported_not_downloaded(qt_app, tmp_path, monkeypatch
 
 def test_card_import_dispatches_by_type(qt_app):
     """父卡片按记录类型经能力池分派：session → import，project → drop_file"""
-    from ui.cards import ShareHistoryCard
+    ShareHistoryCard = _cards().ShareHistoryCard
 
     card = ShareHistoryCard()
     calls = []
@@ -326,7 +323,7 @@ def test_card_import_dispatches_by_type(qt_app):
 
 def test_card_import_missing_capability_degrades(qt_app):
     """能力不可用（ctx 无 capabilities）时应降级提示，不抛异常"""
-    from ui.cards import ShareHistoryCard
+    ShareHistoryCard = _cards().ShareHistoryCard
 
     card = ShareHistoryCard()
     card.set_context_provider(lambda: {"capabilities": None})

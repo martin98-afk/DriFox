@@ -30,6 +30,7 @@ Qt 会在 styleMask 不变时把 titlebarAppearsTransparent 改为 False，旧�
 """
 from __future__ import annotations
 
+import os
 import sys
 
 from loguru import logger
@@ -42,6 +43,27 @@ def patch_qframelesswindow_mac() -> None:
     try:
         from qframelesswindow.mac import MacFramelessWindow
     except Exception:  # noqa: BLE001 - 非 macOS 或库结构变化，不装补丁
+        return
+
+    if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+        # 离屏后端的 winId 是虚拟序号，交给 AppKit 会在 objc_object 中直接崩溃。
+        from PyQt5.QtCore import Qt
+        from qframelesswindow.mac.window_effect import MacWindowEffect
+
+        def skip_native(*_args, **_kwargs):
+            return None
+
+        def use_qt_frame(window):
+            window.setWindowFlag(Qt.WindowType.FramelessWindowHint)
+
+        def set_visibility(window, visible):
+            window._isSystemButtonVisible = visible
+
+        MacFramelessWindow.updateFrameless = use_qt_frame
+        MacFramelessWindow._hideSystemTitleBar = skip_native
+        MacFramelessWindow._updateSystemButtonRect = skip_native
+        MacFramelessWindow.setSystemTitleBarButtonVisible = set_visibility
+        MacWindowEffect.setAcrylicEffect = skip_native
         return
 
     original = MacFramelessWindow._hideSystemTitleBar

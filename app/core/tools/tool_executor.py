@@ -1436,7 +1436,7 @@ class ToolExecutor:
         evidence = getattr(events, "evidence", None) if events and events.sid == session_id else None
 
         def _run():
-            if evidence and evidence.blocked(reg.source, reg.name, args):
+            if evidence and evidence.blocked(reg.source, reg.name, args, call_id):
                 return ToolResult(False, error="该请求已执行但结果未确认，已跳过重复操作。请按已有结果答复。")
             if batch := (hook_context or {}).get("_explicit_read"):
                 if not batch.matches(reg, ctx, call_id, args):

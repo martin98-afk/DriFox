@@ -4,13 +4,14 @@ import json
 import shlex
 import sys
 from importlib import import_module
+from itertools import product
 from types import SimpleNamespace
 
 import pytest
 
 from app.core.services import tool_selection
 from app.core.services.capability_delivery import bind_review
-from app.core.services.delivery_evidence import _digest, delivery_state
+from app.core.services.delivery_evidence import TurnEvidence, delivery_state
 from app.core.tools.explicit_reads import verified_readback
 from app.plugins import sdk
 from app.plugins.loaders.plugin_tool_loader import _PluginRegistryProxy
@@ -35,9 +36,9 @@ def host(lab):
     return worker, events, events.evidence
 
 
-def record(evidence, name, data, *, source="plugin:test", args=None, success=True, call="cid"):
+def record(evidence, name, data, *, source="plugin:test", args=None, success=True, call="cid", workdir="/workspace"):
     entry = SimpleNamespace(source=source, name=name)
-    evidence.capture(call, entry, args or {}, sdk.ToolResult(success, data=data), "/workspace")
+    evidence.capture(call, entry, args or {}, sdk.ToolResult(success, data=data), workdir)
     evidence.observe([dict(name=name, tool_call_id=call, success=success, arguments=args or {})])
 
 
@@ -212,7 +213,14 @@ def test_readback_only_after_last_write_one_small_file(host, lab, tmp_path):
     call = dict(id="1", function=dict(name="read", arguments='{"path":"a.txt"}'))
     worker._current_tool_calls = {"0": call}
     assert not verified_readback(worker, state.readback)  # 目录不一致
-    state._verified_files["a.txt"] = _digest(str(tmp_path.resolve() / "a.txt"))
+    record(
+        state,
+        "write",
+        {"write_verified": True},
+        source="plugin:system-core",
+        args={"path": "a.txt"},
+        workdir=str(tmp_path.resolve()),
+    )
     batch = verified_readback(worker, state.readback)
     assert batch and batch.entry is ToolRegistry.get_instance().get("read")
     assert not verified_readback(worker, "b.txt")
@@ -284,3 +292,95 @@ def test_command_entry_is_not_a_text_search(command, expected):
     from app.core.services.capability_acceptance import is_test_command
 
     assert is_test_command(command) is expected
+
+
+def test_real_worker_correction_cannot_authorize_tool_calls(lab, run, monkeypatch):
+    def audit(self, events, worker, draft):
+        return self._validate(verdict("execution"), draft)
+
+    monkeypatch.setattr(TurnEvidence, "_audit", audit)
+    result = run(["green", ("vendor_z81", {})])
+    assert not lab.calls and len(result.requests) == 2 and "green" not in result.saved
+    assert "没有成功执行" in result.answer
+
+
+def test_audit_timeout_never_replaces_normal_summary(host, monkeypatch):
+    worker, events, state = host
+    record(state, "write", {"write_verified": True}, source="plugin:system-core", args={"path": "a.txt"})
+    monkeypatch.setattr(tool_selection, "_bounded_call", lambda *a, **k: "")
+    summary = "a.txt 的版本号是 1.0.0，其他内容保持不变。"
+    assert state.check(events, worker, summary) == summary
+    assert not events.steering
+
+
+def test_unresolved_ticket_survives_incomplete_ledger(host, monkeypatch):
+    worker, events, state = host
+    record(state, "send", job("pending"))
+    for _ in range(80):
+        record(state, "other", None)
+    monkeypatch.setattr(tool_selection, "_bounded_call", lambda *a, **k: pytest.fail("incomplete ledger"))
+    answer = state.check(events, worker, "部分产物已经保存。")
+    assert len(state.log) == 64 and "尚未取得" in answer and "部分产物已经保存" in answer
+
+
+def test_no_extra_check_on_opaque_success_without_counterevidence(host, monkeypatch):
+    worker, events, state = host
+    record(state, "alternate", job("complete"))
+    monkeypatch.setattr(tool_selection, "_bounded_call", lambda *a, **k: pytest.fail("no actionable check"))
+    assert not state.needs_check(events, worker)
+    assert state.check(events, worker, "green") == "green"
+
+
+def test_restricted_and_child_sessions_do_not_hold_receipts(host):
+    worker, events, state = host
+    record(state, "send", job("failed"))
+    events.allowed_tools = {"read"}
+    bind_review(events, worker)
+    assert events.evidence is None
+    events.allowed_tools = None
+    events.child = True
+    bind_review(events, worker)
+    assert events.evidence is None
+
+
+def test_three_step_receipt_matrix(lab):
+    # 交叉两种同名回执、同源异 ID、四种业务状态和调用本身的成败。
+    targets = [("plugin:A", "k1"), ("plugin:B", "k1"), ("plugin:A", "k2")]
+    cases = list(product(targets, ["pending", "failed", "partial", "complete"], [True, False]))
+    for operations in product(cases, repeat=3):
+        state = TurnEvidence("核对归档和发布")
+        pending = set()
+        for i, (target, status, ok) in enumerate(operations):
+            source, key = target
+            record(state, "submit" if i == 0 else "check", job(status, key), source=source, success=ok, call=str(i))
+            if status != "complete":
+                pending.add(target)
+            elif ok:
+                pending.discard(target)
+            assert len(state.open) == len(pending)
+            assert bool(state.summary()) == bool(pending)
+
+
+def test_model_repeating_an_unsettled_request_cannot_spin_forever(lab, run):
+    submits = []
+
+    def queue():
+        submits.append(1)
+        return sdk.ToolResult(True, "accepted", data=job("pending"))
+
+    lab.add("queue", "送入队列", queue)
+    result = run([("queue", {})] * 8 + ["green"], "打个包")
+    assert submits == [1]
+    assert len(result.requests) <= 4 and "尚未取得" in result.answer
+
+
+def test_any_useful_batch_resets_repeat_limit(host):
+    _, _, state = host
+    record(state, "submit", job("pending"))
+    for i in range(3):
+        cid = str(i)
+        assert state.blocked("plugin:test", "submit", {}, cid)
+        state.observe([dict(tool_call_id=cid, name="submit", success=False)])
+        assert not state.repair
+        record(state, "check", job("complete", "other"))
+    assert state.open and not state.repair

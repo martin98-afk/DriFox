@@ -141,6 +141,28 @@ def test_workspace_ignores_late_results_and_switches_only_selected_repo(open_men
     host._replace_additional_workspace.assert_not_called()
 
 
+def test_closed_menu_does_not_own_its_parent_or_callback(qapp, tmp_path):
+    import gc
+    from weakref import ref
+
+    from PyQt5 import sip
+
+    class Anchor(QWidget):
+        def manage(self):
+            pass
+
+    anchor = Anchor()
+    owner = ref(anchor)
+    menu = menu_mod.WorktreeMenu(anchor, _host(tmp_path), on_manage=anchor.manage)
+    menu.open()
+    menu.close()
+    # 在下一次事件循环处理 DeferredDelete 之前释放父控件。
+    del anchor
+    gc.collect()
+    assert owner() is None
+    assert sip.isdeleted(menu)
+
+
 def test_deleted_menu_does_not_receive_pending_branches(open_menu, tmp_path, monkeypatch):
     from PyQt5 import sip
 

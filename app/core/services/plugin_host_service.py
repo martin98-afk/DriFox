@@ -2270,7 +2270,13 @@ class PluginHostService(QObject):
             pending.add((work.name, "__manifest__"))
         if (work.name, "__manifest__") in pending or (self._NEW_PLUGIN_SENTINEL, work.name) in pending:
             return False
-        current = PluginManager.get_instance().get_plugin(work.name)
+        pm = PluginManager.get_instance()
+        # 同步设置可能先于下一次文件通知到达，前置被停用时也不能继续执行剩余入口。
+        if pm.sync_disabled_gates():
+            self._apply_gate_changes(pm, "")
+            if self._reload_batch is not batch:
+                return False
+        current = pm.get_plugin(work.name)
         if current is None or current.disabled_by_user or not self._load_gate(current):
             return False
         if current is not work.plugin:

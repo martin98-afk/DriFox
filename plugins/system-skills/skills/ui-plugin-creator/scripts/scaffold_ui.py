@@ -28,7 +28,7 @@ def register_ui(registry):
     from .page import PluginPage as Page
 
     settings = Path(__file__).with_name("studio-choice.json")
-    if settings.is_file():
+    if settings.is_file() and callable(getattr(Page, "apply_studio_choice", None)):
         class PluginPage(Page):
             def __init__(self, *args, **kwargs):
                 super().__init__(*args, **kwargs)

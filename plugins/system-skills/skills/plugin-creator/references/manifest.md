@@ -191,9 +191,10 @@ API Set 虚拟名须当系统库排除。
 
 | 状态 | 行为 |
 |---|---|
-| 有 `capabilities` | 按清单裁剪（支持 `"tool.*"` 与 `"*"`） |
+| `capabilities` 为数组 | 按清单裁剪，宿主能力支持 `"tool.*"` 与 `"*"` |
+| 字段值为 `null` 或其他非数组值 | 宿主按空清单处理，离线测试直接报错 |
 | `"capabilities": []` | 只剩 `state.kv` / `plugin.log` |
-| 无该字段且 `api_version <= 1` | 兼容期全量放行 + warning |
+| 无该字段且 `api_version <= 1` | 放行当前入口的宿主能力，排除跨插件服务并记录警告 |
 | 无该字段且 `api_version >= 2` | 等同 `[]` |
 
 ⚠ **静默失效陷阱**：`api_version >= 2` 但漏写某项能力 → 该能力直接消失，无
@@ -201,15 +202,20 @@ API Set 虚拟名须当系统库排除。
 manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 排查手法：
 `plugins.log` 搜 `[CapabilityAudit] plugin=<name>`，看是「全量注入」还是按清单。
 
-**加载期校验**：声明了 CATALOG 不存在的 ID（typo、已删除能力）→ 插件加载即产
-`[CapabilityManifest] 未知能力 ID` warning（manifest_warnings，随 PluginInfo
-可见），不必等运行期撞 `CapabilityDenied`。
+**加载期校验**会把未识别的 ID 写入 `PluginInfo.manifest_warnings`。对照下方公开目录逐项核实宿主能力，只保留实际需要的声明。
 
-对照下方公开目录逐项核实声明，只保留实际需要的能力。
+### 插件间共享服务
+
+双方须显式声明同一个 `service.<提供方清单名>:<操作名>`，例如 `service.data-store:read`。操作名以小写字母开头，只含小写字母、数字和下划线，最多 64 个字符。服务按高风险操作审核。`*`、`service.*` 及旧版兼容清单均不授予服务。UI 和工具入口各自独立。
+
+- 提供方通过 `app.plugins.sdk.pool_for()` 取得能力池，在自己的命名空间调用 `caps.provide(id, fn)` 发布函数。返回值可提前撤销服务，重复调用安全。只返回使用方所需的数据。
+- 使用方调用 `handle = caps.inject(id, setup)`。`setup(ready)` 中的 `ready[id]` 是当前函数。每轮资源用 `ready.on_dispose(close)` 登记。组合服务用 `ready.provide(id, fn)` 在初始化成功后一起发布。
+- `handle.snapshot()` 显示当前状态及缺少的必需项。`handle.retry()` 只重试失败的绑定，`handle()` 停止本次登记。服务撤销后请勿复用旧函数。
+- 离线测试可把服务函数放进 `make_context(..., values={id: fn})`，也可以从 `plugin_testkit` 导入 `CapabilityRegistry`，将同一个实例通过 `registry=` 传给两个插件的 `make_context`，验证晚加载、撤销和恢复。
 
 ### 能力目录全集
 
-唯一真相是能力目录 `CATALOG`（`from app.plugins.capabilities.catalog import CATALOG` 可读）。快照
+下表列出宿主的静态能力目录 `CATALOG`。跨插件服务按精确 ID 动态解析。快照
 随技能分发，新增能力以目标版本公开目录为准。会话操作见 [会话生命周期](session-lifecycle.md)。
 
 > **能替代直连的三条优先用**：读自己的配置走 `plugin.config.read`（别 import

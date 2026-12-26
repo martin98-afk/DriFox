@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import marshal
 import stat
 import sys
@@ -44,30 +43,85 @@ def close_compiler() -> None:
             logger.debug("[PluginHost] 关闭预编译解释器失败: {}", exc)
 
 
-def _compile_child(raw: bytes, filename: str) -> CodeType:
-    # 大模块 compile 在普通后台线程中仍长时间持有 GIL。仅在开发时按需创建，
-    # 打包环境、不可用的运行时及小文件均使用原编译路径。
+def _isolated(size, fn, *args):
+    """大文件的 AST 和编译共用同一个独立解释器。仅传递本进程现场生成的结果。"""
     if (
-        len(raw) >= 32 * 1024
-        and not getattr(sys, "frozen", False)
-        and not getattr(_compiler, "disabled", False)
-        and threading.current_thread() is not threading.main_thread()
+        size < 32 * 1024
+        or getattr(sys, "frozen", False)
+        or getattr(_compiler, "disabled", False)
+        or threading.current_thread() is threading.main_thread()
     ):
-        try:
-            from concurrent import interpreters
+        return None
+    try:
+        from concurrent import interpreters
 
-            if getattr(_compiler, "instance", None) is None:
-                _compiler.instance = interpreters.create()
-            _compiler.expires = time.monotonic() + _MAX_AGE
-            # 只接收当前解释器现场生成的字节码，不读文件或外部缓存。
-            payload = _compiler.instance.call(_compile_bytes, raw, filename, sys.flags.optimize)
-            if payload is not None:
-                return marshal.loads(payload)
-        except Exception as exc:
-            close_compiler()
-            _compiler.disabled = True
-            logger.debug("[PluginHost] 独立编译不可用，回到监听线程: {}", exc)
+        if getattr(_compiler, "instance", None) is None:
+            _compiler.instance = interpreters.create()
+        _compiler.expires = time.monotonic() + _MAX_AGE
+        payload = _compiler.instance.call(fn, *args)
+        if payload is not None:
+            return marshal.loads(payload)
+    except Exception as exc:
+        close_compiler()
+        _compiler.disabled = True
+        logger.debug("[PluginHost] 独立编译不可用，回到监听线程: {}", exc)
+    return None
+
+
+def _compile_child(raw: bytes, filename: str) -> CodeType:
+    code = _isolated(len(raw), _compile_bytes, raw, filename, sys.flags.optimize)
+    if code is not None:
+        return code
     return compile(raw, filename, "exec", dont_inherit=True)
+
+
+def _entry_data(source, filename, ui, optimize, guard_path):
+    """两个解释器共用同一分析与编译路径，只返回语法事实，授权由宿主当场判定。"""
+    import ast
+
+    if guard_path:
+        # 导入 app 会启动 Qt 线程守卫。只从已加载的宿主模块路径载入 AST 检查器。
+        import importlib.util
+        import sys
+
+        key = "_drifox_preflight_analysis"
+        guard = sys.modules.get(key)
+        if guard is None:
+            spec = importlib.util.spec_from_file_location(key, guard_path)
+            if spec is None or spec.loader is None:
+                raise ImportError("无法定位宿主 AST 检查器")
+            guard = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(guard)
+            sys.modules[key] = guard
+    else:
+        from app.plugins.loaders import _ast_guard as guard
+
+    try:
+        tree = ast.parse(source, filename=filename)
+    except SyntaxError:
+        entry = code = None
+        analysis = guard._SourceAnalysis([], False, [], True)
+    else:
+        # Interpreter.call 不接受带闭包变量的函数，遍历不能捕获局部 ast。
+        entry = False
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "register":
+                entry = True
+                break
+        analysis = guard.analyze_tree(tree, {"register_ui" if ui else "register"}, source)
+        # UI 使用源码自身的 future 设置，工具与 _code_cache 保持一致。
+        code = None
+        if analysis.has_register:
+            try:
+                code = compile(tree, filename, "exec", dont_inherit=ui, optimize=optimize)
+            except SyntaxError:
+                # 顶层 return 等错误只能在编译时发现，留给加载器报告，后续保存仍可预编译。
+                pass
+    if guard_path:
+        import marshal
+
+        return marshal.dumps((entry, analysis.to_json(), code))
+    return entry, analysis, code
 
 
 class _Prepared(NamedTuple):
@@ -113,26 +167,17 @@ def _prepare(path: Path, *, ui: bool = False) -> None:
         source = file.read(_MAX_BYTES + 1)
     if len(source) > _MAX_BYTES or version_of(stamp) != version_of(path.stat()):
         return
-    try:
-        tree = ast.parse(source, filename=str(path))
-    except SyntaxError:
-        item = _Prepared(
-            version_of(stamp),
-            source,
-            None,
-            _ast_guard._SourceAnalysis([], False, [], True),
-            None,
-            time.monotonic() + _MAX_AGE,
-        )
-    else:
-        entry = any(
-            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "register" for node in tree.body
-        )
-        analysis = _ast_guard.analyze_tree(tree, {"register_ui" if ui else "register"}, source)
-        # UI 使用源码自身的 future 设置，工具与 _code_cache 保持一致。
-        code = compile(tree, str(path), "exec", dont_inherit=ui) if analysis.has_register else None
-        item = _Prepared(version_of(stamp), source, entry, analysis, code, time.monotonic() + _MAX_AGE)
-    _remember(path, item)
+    filename = str(path)
+    prepared = _isolated(stamp.st_size, _entry_data, source, filename, ui, sys.flags.optimize, _ast_guard.__file__)
+    if prepared is not None:
+        entry, facts, code = prepared
+        analysis = _ast_guard._SourceAnalysis.from_json(facts)
+        if analysis is not None:
+            _remember(path, _Prepared(version_of(stamp), source, entry, analysis, code, time.monotonic() + _MAX_AGE))
+            return
+    local = _entry_data(source, filename, ui, sys.flags.optimize, None)
+    assert isinstance(local, tuple)
+    _remember(path, _Prepared(version_of(stamp), source, *local, time.monotonic() + _MAX_AGE))
 
 
 def _remember(path: Path, item: _Prepared | _PreparedChild) -> None:

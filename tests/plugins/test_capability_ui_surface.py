@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """UI 面：ctx["capabilities"] 注入 / window.* / 未声明时全量 / 声明后按清单裁 / 卸载释放。"""
+
 from types import SimpleNamespace
 
 import pytest

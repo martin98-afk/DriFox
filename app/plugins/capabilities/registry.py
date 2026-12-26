@@ -413,7 +413,7 @@ class CapabilityRegistry:
         """构建某插件在某 surface 的能力池视图。
 
         declared 传 _UNSET（缺省）时按插件 manifest 解析；
-        显式传 None = 兼容期全量放行；传集合 = 按集合裁剪。
+        显式传 None 仅放行当前入口的宿主能力。传集合时按集合裁剪。
         """
         with self._lock:
             decl = self.resolve_declared(plugin) if declared is _UNSET else declared
@@ -513,7 +513,7 @@ class CapabilityRegistry:
     def resolve_declared(self, plugin: str) -> Optional[FrozenSet[str]]:
         """读插件 manifest 的 capabilities 声明。
 
-        返回 None = 兼容期（未声明且 api_version < 2）→ 全量放行
+        返回 None = 兼容期（未声明且 api_version < 2），放行宿主能力，排除插件服务
         返回集合 = 按清单裁剪（空集即只剩 UNGATED）
 
         PluginManager 查询异常时沿用上次缓存；无缓存则按最严口径（空清单）
@@ -566,7 +566,9 @@ class CapabilityRegistry:
             logger.warning(f"[CapabilityAudit] plugin={plugin} api_version>=2 但未写 capabilities，按空清单处理")
         else:
             resolved = None
-            logger.warning(f"[CapabilityAudit] plugin={plugin} 未声明能力清单，按旧语义全量注入")
+            logger.warning(
+                f"[CapabilityAudit] plugin={plugin} 未声明能力清单，按旧语义全量注入宿主能力，排除跨插件服务"
+            )
         if len(self._declared_cache) >= _CACHE_MAX:
             self._declared_cache.clear()
         self._declared_cache[plugin] = (signature, resolved)

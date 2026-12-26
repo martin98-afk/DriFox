@@ -5,6 +5,7 @@ from functools import cached_property
 from hashlib import sha256
 from importlib.machinery import PathFinder, SourceFileLoader
 from pathlib import Path
+from stat import S_ISREG
 import sys
 from types import CodeType, ModuleType
 from weakref import WeakValueDictionary
@@ -183,6 +184,9 @@ def preflight_children(modules: dict) -> list[CodeType]:
         loader = getattr(child, "__loader__", None)
         if isinstance(loader, _PluginSourceLoader):
             try:
+                # 旧路径可能已变成管道或设备，预检不能在 UI 线程等待特殊文件。
+                if not S_ISREG(Path(loader.path).stat().st_mode):
+                    raise ImportError(f"子模块路径不再是普通文件: {loader.path}")
                 # 使用独立 loader，不能改写当前版本持有的 _code。
                 codes.append(_PluginSourceLoader(key, loader.path).get_code(key))
             except FileNotFoundError:

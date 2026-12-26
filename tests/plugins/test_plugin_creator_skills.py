@@ -349,3 +349,39 @@ def test_preview_cli_real_render_and_revision_history(tmp_path, mode, position):
             assert image.width() == w
             assert image.height() == (220 if position == "completion" else 480)
             assert len({image.pixel(x, y) for x in range(0, 100, 2) for y in range(0, 80, 2)}) > 5
+
+
+def test_offline_service_publish_consume_and_mock(tmp_path):
+    kit = PLUGIN / "assets/offline_testkit"
+    for plugin in ("data-store", "reader"):
+        path = tmp_path / plugin / ".drifox-plugin/plugin.json"
+        path.parent.mkdir(parents=True)
+        write_text_keep_eol(
+            path,
+            json.dumps({"name": plugin, "api_version": 2, "capabilities": ["service.data-store:read"]}),
+        )
+    script = """
+import sys
+sys.path.insert(0, sys.argv[1])
+from plugin_testkit import CapabilityRegistry, make_context
+
+cid = "service.data-store:read"
+standalone = make_context("reader", surface="tool", values={cid: lambda: "mock"})
+assert standalone["capabilities"][cid]() == "mock"
+registry = CapabilityRegistry()
+def pool(plugin):
+    return make_context(plugin, surface="tool", values={}, registry=registry)["capabilities"]
+events = []
+handle = pool("reader").inject(cid, lambda ready: events.append(ready[cid]()))
+assert handle.snapshot()["status"] == "waiting"
+pool("data-store").provide(cid, lambda: "published")
+assert events == ["published"]
+registry.release_plugin("data-store")
+assert handle.snapshot()["status"] == "waiting"
+registry.clear()
+assert handle.snapshot()["status"] == "disposed"
+"""
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", script, str(kit)], cwd=tmp_path, capture_output=True, text=True, timeout=20
+    )
+    assert result.returncode == 0, result.stderr

@@ -123,6 +123,12 @@ class _Entries:
 _CHOICE = Path("ui/studio-choice.json")
 
 
+class StudioChoicePending(ValueError):
+    """选项已经写入，但页面还没有实现切换。保留文件监听，等下一次保存。"""
+
+    studio_pending = True
+
+
 @dataclass
 class StudioChoice:
     question: str
@@ -285,6 +291,9 @@ class UITrial:
             tmp.replace(api)
         if not (self.work / "request.json").exists():
             _studio_write(self.work, "request.json", {"id": self._request_id})
+        # 让首次读取回执也有明确的起点。id 0 不是提交，不能用作加载成功的凭据。
+        if self._request_id == 0 and not (self.folder / "reply.json").exists():
+            _studio_write(self.folder, "reply.json", {"id": 0, "ok": True, "status": "ready"})
 
     @classmethod
     def restore_all(cls) -> list[UITrial]:
@@ -556,7 +565,18 @@ class UITrial:
             if revision.entry not in registry.pages:
                 raise ValueError(f"请指定可试用的卡片、窗口或页面入口，可选 {list(registry.pages)}")
             revision.title, revision.placement = registry.details[revision.entry]
-            widget = registry.pages[revision.entry](parent=parent)
+            factory = registry.pages[revision.entry]
+            # 老版入口在 __init__ 里直接调用回调。先识别未完成的选项，避免运行到一半抛 AttributeError。
+            if (
+                revision.choice
+                and isinstance(factory, type)
+                and not callable(getattr(factory, "apply_studio_choice", None))
+            ):
+                raise StudioChoicePending(
+                    "ui/studio-choice.json 已就位。请在 ui/page.py 的 PluginPage 类中实现 "
+                    "apply_studio_choice(self, value)，让选项改变当前界面。不需要试选时移除该选项文件。"
+                )
+            widget = factory(parent=parent)
             if not isinstance(widget, QWidget):
                 raise TypeError("试用页面必须是 QWidget")
             choice = revision.choice

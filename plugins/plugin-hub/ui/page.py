@@ -482,7 +482,8 @@ class PluginHubPage(WebUIPage):
                     folder = session.revisions[session.liked - 1]
                     context += f"\n我喜欢第 {session.liked} 版。只读参考 {folder} 的外观，在工作副本中继续修改。"
                 if revising and self.trial.error:
-                    context += "\n修复以下加载错误，只修改 work 下的源文件。\n" + self.trial.error
+                    task = "修复以下加载错误" if track.failed else "继续完成以下试选功能"
+                    context += f"\n{task}，只修改 work 下的源文件。\n" + self.trial.error
             except (OSError, ValueError, RuntimeError) as exc:
                 return {"ok": False, "error": str(exc)}
         was_visible = self.isVisible()

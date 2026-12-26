@@ -1,4 +1,4 @@
-"""插件服务作为普通能力参与依赖注入。发布者只收到调用参数，永远拿不到消费方的宿主。"""
+"""插件服务作为普通能力参与依赖注入。宿主只向发布者转发显式调用参数。"""
 
 from __future__ import annotations
 
@@ -39,7 +39,8 @@ class _Publication:
         self.actions = actions
         self.batch = _ProviderBatch()
         for cid, action in actions.items():
-            provider = self._provider(cid, inspect.iscoroutinefunction(action))
+            asynchronous = inspect.iscoroutinefunction(action) or inspect.iscoroutinefunction(type(action).__call__)
+            provider = self._provider(cid, asynchronous)
             self.batch.register(cid, provider, owner=self.plugin, surface=self.surface)
 
     def _provider(self, cid, asynchronous):
@@ -68,7 +69,13 @@ class _Publication:
 
     def start(self):
         with self.registry._lock:
+            if self.scope.service_keys is None:
+                self.scope.service_keys = set()
+            for key in self.batch.entries:
+                if key in self.scope.service_keys:
+                    raise RuntimeError(f"服务 {key[0]} 已注册，须先撤销旧实现")
             self.dispose = self.scope.on_dispose(self._close)
+            self.scope.service_keys.update(self.batch.entries)
             self.scope.effects[self] = None
             if defer_activation(self):
                 return self.dispose
@@ -99,6 +106,7 @@ class _Publication:
         reg = self.registry
         with reg._lock:
             self.scope.effects.pop(self, None)
+            self.scope.service_keys.difference_update(self.batch.entries)
             if self.scope.pending_setups is not None:
                 self.scope.pending_setups.pop(self._activate, None)
             self.actions = {}

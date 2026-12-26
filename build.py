@@ -195,6 +195,7 @@ _hidden_imports = [
     # （插件源文件运行时动态加载，PyInstaller 不分析插件依赖），漏打会导致
     # 插件 import pypinyin 失败、拼音排序静默降级
     "pypinyin",
+    "graphlib",  # system-bot 的恢复流程由插件动态加载，主程序没有静态导入。
 ]
 
 # 打包排除：由插件自包含 deps/ 提供（codegraph-tools / desktop-automation），

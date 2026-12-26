@@ -27,8 +27,6 @@ import threading
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, NamedTuple, Optional, Set, Tuple
 
-from loguru import logger
-
 
 def contains_sys_modules_mutation(
     source: str,
@@ -632,6 +630,8 @@ def _disk_cache_load() -> Dict[str, Any]:
     except FileNotFoundError:
         pass
     except Exception as e:  # 缓存损坏/权限问题：不能影响门禁，安静退化
+        from loguru import logger
+
         logger.debug(f"[ASTGuard] 磁盘缓存读取失败，回落重新解析: {e}")
     return st["entries"]
 
@@ -664,6 +664,8 @@ def flush_disk_cache() -> None:
         os.replace(tmp, path)
         st["dirty"] = False
     except Exception as e:
+        from loguru import logger
+
         logger.debug(f"[ASTGuard] 磁盘缓存写入失败（不影响门禁）: {e}")
         try:
             os.unlink(tmp)
@@ -831,6 +833,9 @@ def _evaluate_analysis(
     同声明下它是重复输出（缓存的存在价值之一就是消除这条噪声）；拒载
     warning 无条件输出，安全审计痕迹不因缓存而丢失。
     """
+    # 独立编译解释器只分析源码，无需初始化日志系统。
+    from loguru import logger
+
     if analysis.syntax_error:
         return GuardResult(
             ok=False, has_register=False, rejected_writes=[], dangerous_imports=[], syntax_error=True

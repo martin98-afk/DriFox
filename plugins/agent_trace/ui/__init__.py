@@ -19,7 +19,6 @@
 
 from __future__ import annotations
 
-import sys
 import time
 from pathlib import Path
 from typing import Dict, List
@@ -274,17 +273,11 @@ def _footer_hub(hub_cls):
 
 def register_ui(registry) -> None:
     """注册 agent_trace 的 UI 组件。"""
-    # 热重载兼容：清理旧子模块缓存（避免 Python 用旧 sys.modules 引用）
     global _FOOTER_HUB
     if _FOOTER_HUB is not None:
         _FOOTER_HUB.dispose()
         _FOOTER_HUB.deleteLater()
         _FOOTER_HUB = None
-    prefix = "ui_plugin_agent_trace."
-    stale = [k for k in sys.modules if k.startswith(prefix)]
-    for k in stale:
-        del sys.modules[k]
-
     # 延迟 import — card widget 依赖 PyQt5，注册期不必即时加载
     from .trace_card import TraceCardWidget
 

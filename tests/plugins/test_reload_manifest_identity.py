@@ -191,3 +191,22 @@ def test_full_scan_after_targeted_settings_change_does_not_skip_reversal(host, m
     disabled.symmetric_difference_update({_NAME})
     svc.reload_plugin_subsystems()
     assert pm.get_plugin(_NAME).disabled_by_user is initially_disabled
+
+
+def test_settings_read_failure_keeps_last_disabled_policy(host, monkeypatch):
+    from app.utils.config import Settings
+
+    pm, _, path, _, _, caps = host
+    write(path, _manifest())
+    with monkeypatch.context() as patch:
+        patch.setattr(pm, "_get_disabled_set", lambda: {_NAME})
+        assert pm.rescan(load_ui=False)["added"]
+    assert pm.get_plugin(_NAME).disabled_by_user
+
+    def unavailable():
+        raise RuntimeError("同步中")
+
+    monkeypatch.setattr(Settings, "get_instance", unavailable)
+    assert not pm.sync_disabled_gates()
+    assert pm.get_plugin(_NAME).disabled_by_user
+    assert caps.resolve_declared(_NAME) == frozenset()

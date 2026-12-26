@@ -249,12 +249,12 @@ _SCHEMA = {"type": "function", "function": {"name": "demo_tool", "description": 
 
 
 @pytest.fixture()
-def tool_registry():
+def tool_registry(monkeypatch):
     from app.tools.registry import ToolRegistry
 
-    ToolRegistry.reset_instance()
-    yield ToolRegistry.get_instance()
-    ToolRegistry.reset_instance()
+    registry = ToolRegistry()
+    monkeypatch.setattr(ToolRegistry, "_instance", registry)
+    return registry
 
 
 def test_tool_register_forces_plugin_source(tool_registry):

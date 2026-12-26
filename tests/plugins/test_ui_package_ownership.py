@@ -1,5 +1,6 @@
 """真实 UI 包的预检、模块归属和失败恢复，不执行磁盘上的半成品。"""
 
+import os
 import sys
 from types import ModuleType
 
@@ -173,3 +174,34 @@ def test_incomplete_registration_or_exit_cannot_replace_working_ui(tmp_path, ui,
     assert reg.is_loaded(name) and sys.modules[package] is old
     assert reg.timeline[-1] == (package, "one")
     assert reg.unload_plugin(name) and package not in sys.modules
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="需要 POSIX 管道")
+@pytest.mark.parametrize("filename", ["ui/__init__.py", "ui/nested/detail.py"])
+def test_special_files_rejected_before_blocking_read(tmp_path, ui, monkeypatch, filename):
+    from pathlib import Path
+
+    from app.plugins.loaders.webview_imports import _PluginSourceLoader
+
+    reg, _ = ui
+    root = make(tmp_path, "one")
+    name = "ownership-pipe"
+    assert reg.load_plugin(name, root)
+    package = reg.timeline[0][0]
+    target = root / filename
+    target.unlink()
+    os.mkfifo(target)
+
+    def prevent_open(get_data):
+        def read(instance, *args, **kwargs):
+            path = Path(args[0]) if isinstance(instance, _PluginSourceLoader) else instance
+            if path == target:
+                pytest.fail("不应读取管道")
+            return get_data(instance, *args, **kwargs)
+
+        return read
+
+    monkeypatch.setattr(Path, "read_text", prevent_open(Path.read_text))
+    monkeypatch.setattr(_PluginSourceLoader, "get_data", prevent_open(_PluginSourceLoader.get_data))
+    assert not reg.reload_plugin(name, root)
+    assert reg.is_loaded(name) and reg.timeline == [(package, "one")]

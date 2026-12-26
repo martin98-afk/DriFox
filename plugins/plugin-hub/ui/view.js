@@ -544,7 +544,8 @@ function makeStudio() {
         revising = true;
         plugin = '';
         position = 'keep';
-        brief.value = repair ? '修复这次加载错误，保留其余功能。' : '';
+        brief.value = repair === 'continue' ? '接着完成页面，让我能直接切换效果，保留已有内容。'
+            : repair ? '修复这次加载错误，保留其余功能。' : '';
         together = true;
         open(undefined, false);
         brief.focus();

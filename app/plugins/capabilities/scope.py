@@ -38,6 +38,8 @@ class PluginScope:
         self.effects: dict[Any, None] = {}
         self.closed = False
         self.has_service_grants = False
+        # 按加载实例预留服务名，试载中即可拒绝重复发布，不与常驻版本争用。
+        self.service_keys: set[tuple[str, str]] | None = None
         # 试载工具时先登记启动动作，待注册表提交并释放扫描锁后统一激活。
         self.pending_setups: dict[Callable[[], None], None] | None = None
         self.grant = Grant()

@@ -11,6 +11,8 @@ _PREFIX = """以下是上一会话模型留下的工作记录，仅供参考。�
 """
 _DOC_START = "<!-- dfx-handoff-start -->"
 _DOC_END = "<!-- dfx-handoff-end -->"
+
+
 def _data_dir():
     """插件数据根目录；storage.data_dir 不可用时返回 None"""
     from app.plugins.sdk import caps_for
@@ -48,5 +50,5 @@ def hook(event: str, context: dict) -> str:
     if not source or not content or source == context["session_id"]:
         return ""
     _clear_active(source)
+    tail = f"\n\n（源会话 ID：{source}，可在历史面板回查原始对话）"
     return _PREFIX + _DOC_START + content + _DOC_END + tail
-    return _PREFIX + content + tail

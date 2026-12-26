@@ -173,3 +173,23 @@ def test_unknown_selected_model_is_marked_unavailable(qapp):
     row.setCurrentData("Command Code:已关闭的模型")
     assert row.currentData() == "Command Code:已关闭的模型"
     assert row.model_combo.currentText() == "已关闭的模型（不在可用列表）"
+
+
+def test_plugin_picker_can_retire_during_theme_refresh(qapp, monkeypatch):
+    """设置卡重建可能恰好在解析主题时释放下拉控件，延迟的回调也不能访问旧对象。"""
+    from PyQt5 import sip
+
+    row = _build_row()
+    combo = row.provider_combo
+    refresh = combo._sync_style
+    style = combo._style
+
+    def retire(colors):
+        sheet = style(colors)
+        sip.delete(row)
+        return sheet
+
+    monkeypatch.setattr(combo, "_style", retire)
+    refresh()
+    assert sip.isdeleted(combo)
+    refresh()

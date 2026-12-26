@@ -1220,7 +1220,7 @@ class PluginManager:
                 + (f"；已摘除 deps 注入 {removed}" if removed else "")
             )
 
-    def _apply_plugin_deps_gate(self, plugins: Dict[str, PluginInfo]) -> None:
+    def _apply_plugin_deps_gate(self, plugins: Dict[str, PluginInfo], *, disabled: set[str] | None = None) -> None:
         """前置插件门禁：依赖不满足的插件不加载任何组件。
 
         必须在 ``_apply_deps_conflict_gate`` 之后调用——依赖冲突的让出方本身
@@ -1246,10 +1246,8 @@ class PluginManager:
             if live is not None and live is not p:
                 live.plugin_deps_reason = ""
 
-        try:
+        if disabled is None:
             disabled = self._get_disabled_set()
-        except Exception:
-            disabled = set()
         blocked = {
             p.name
             for p in plugins.values()
@@ -1407,6 +1405,18 @@ class PluginManager:
                 changes.pop(name)
             self.invalidate_capability_declared(name)
 
+    def sync_disabled_gates(self) -> bool:
+        """分片间同步外部启停。空目标表示没有单独分派的插件，所有状态变化统一交给宿主。"""
+        snapshot = getattr(self, "_gate_snapshot", None)
+        disabled = self._get_disabled_set()
+        if snapshot is None or disabled == snapshot[1]:
+            return False
+        before = self._blocked_names()
+        self._apply_plugin_deps_gate(self._plugins, disabled=disabled)
+        self._record_gate_changes(before, "")
+        self.invalidate_mcp_cache()
+        return True
+
     def take_gate_changes(self, target: str) -> tuple[list[PluginInfo], list[PluginInfo]]:
         """先按依赖逆序移除，再按正序恢复。未改变可用性的插件不重建。"""
         changes = self.__dict__.get("_pending_gate_changes", {}).pop(target, {})
@@ -1440,14 +1450,15 @@ class PluginManager:
         old = self._plugins.get(name)
         selected = self._discover_and_register(name)
         if old is not None and selected is old:
-            if old.disabled_by_user or name not in self._get_disabled_set():
+            disabled = self._get_disabled_set()
+            if old.disabled_by_user or name not in disabled:
                 # 下次启动必须重读清单，避免残留旧版本的发现缓存。
                 self._invalidate_discovery_cache()
                 return False
             # 半写清单不能阻止外部停用。保留宿主手中的旧对象供逆序卸载，禁止试载半成品。
             before = self._blocked_names()
             selected = self._plugins[name] = replace(old, manifest_pending=True)
-            self._apply_plugin_deps_gate(self._plugins)
+            self._apply_plugin_deps_gate(self._plugins, disabled=disabled)
             self._record_gate_changes(before, name)
         if old is not None and selected is None:
             before = self._blocked_names()
@@ -1812,8 +1823,10 @@ class PluginManager:
 
             cfg = Settings.get_instance()
             return set(cfg.disabled_plugins.value or [])
-        except (ImportError, Exception):
-            return set()
+        except Exception:
+            # 运行时读取失败不等于用户清空了停用名单。沿用最近一次依赖裁决的副本。
+            snapshot = getattr(self, "_gate_snapshot", None)
+            return set(snapshot[1]) if snapshot is not None else set()
 
     def _save_disabled_set(self, disabled: set):
         """保存已禁用集合到 Settings（D8：启停持久化）"""

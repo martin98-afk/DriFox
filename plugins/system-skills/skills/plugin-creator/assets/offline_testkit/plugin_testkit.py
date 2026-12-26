@@ -7,20 +7,23 @@ from app.plugins.capabilities import catalog
 from app.plugins.capabilities.registry import CapabilityRegistry
 
 
-def make_context(plugin_dir, *, surface, values):
-    """values 是插件从池中取得的最终值；调用形态应与该能力的公开契约一致。"""
+def make_context(plugin_dir, *, surface, values, registry=None):
+    """values 是插件取到的最终值。两个插件传入同一个 registry 即可测试跨插件服务。"""
     path = Path(plugin_dir) / ".drifox-plugin/plugin.json"
     manifest = json.loads(path.read_text(encoding="utf-8-sig"))
     raw = manifest.get("capabilities")
-    if raw is not None and not isinstance(raw, list):
+    if "capabilities" in manifest and not isinstance(raw, list):
         raise ValueError("capabilities 必须是数组")
     unknown = catalog.unknown_declared(raw)
     if unknown:
         raise ValueError(f"未知能力：{unknown}")
     declared = catalog.expand(raw or []) if raw is not None or int(manifest.get("api_version", 1)) >= 2 else None
-    registry = CapabilityRegistry()
+    if registry is None:
+        registry = CapabilityRegistry()
     for cap_id, value in values.items():
-        spec = catalog.CATALOG[cap_id]
+        spec = catalog.get(cap_id)
+        if spec is None:
+            raise ValueError(f"未知能力：{cap_id}")
         if surface not in spec.surfaces:
             raise ValueError(f"{cap_id} 不适用于 {surface}")
         if spec.value_style == "factory" and not callable(value):

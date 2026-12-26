@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """agent_trace 试金石：只依赖 stream.subscribe + window.list，不再直连 backend 信号。"""
+
 import ast
 import json
 from pathlib import Path
@@ -20,9 +21,7 @@ def test_no_direct_backend_signal_connect():
     bad = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-            if node.func.attr in ("connect", "disconnect") and isinstance(
-                node.func.value, ast.Attribute
-            ):
+            if node.func.attr in ("connect", "disconnect") and isinstance(node.func.value, ast.Attribute):
                 bad.append(f"{ast.dump(node.func.value)[:60]}")
     assert not bad, f"仍直连信号: {bad}"
 
@@ -43,13 +42,9 @@ def test_manifest_declares_capabilities():
 def test_attach_accepts_capabilities():
     """attach 签名加了 capabilities（可选，缺省保持旧直连行为）。"""
     import inspect
-    import sys
 
-    sys.path.insert(0, str(REPO / "plugins" / "agent_trace"))
-    try:
-        from ui.trace_collector import TraceCollector
+    # 用完整包名，避免在 sys.modules 留下通用 ui 包，影响后续其它插件安装测试。
+    from plugins.agent_trace.ui.trace_collector import TraceCollector
 
-        params = inspect.signature(TraceCollector.attach).parameters
-        assert "capabilities" in params
-    finally:
-        sys.path.pop(0)
+    params = inspect.signature(TraceCollector.attach).parameters
+    assert "capabilities" in params

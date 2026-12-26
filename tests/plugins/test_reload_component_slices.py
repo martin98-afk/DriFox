@@ -130,3 +130,34 @@ def test_queued_file_batch_cannot_cross_watcher_restart(plugin_reload_host, qtbo
     worker.join(timeout=2)
     qtbot.waitUntil(lambda: len(received) >= 2)
     assert received == [("new", "ui"), ("new", "tools")]
+
+
+@pytest.mark.parametrize("disabled_name", [_NAME, "base", "unrelated"])
+def test_settings_sync_between_slices_stops_only_affected_work(split, monkeypatch, disabled_name):
+    pm, svc, calls, scans, signals, timers = split
+    disabled = set()
+    monkeypatch.setattr(pm, "_get_disabled_set", disabled.copy)
+    for name in ("base", "unrelated"):
+        path = pm._SYSTEM_PLUGIN_DIR / name / ".drifox-plugin/plugin.json"
+        path.parent.mkdir(parents=True)
+        write(path, '{"name":"' + name + '","capabilities":[]}')
+        assert pm.rescan_plugin(name)
+    root = pm.get_plugin(_NAME).path
+    write(
+        root / ".drifox-plugin/plugin.json",
+        '{"name":"split-demo","capabilities":[],"dependencies":{"plugins":{"base":"*"}}}',
+    )
+    assert pm.rescan_plugin(_NAME)
+    scans.clear()
+    stopped = []
+    monkeypatch.setattr(svc, "_deactivate_instance", lambda p: stopped.append(p.name) or {"commands": True})
+    timers.pop()()
+    assert calls == ["commands"]
+    disabled.add(disabled_name)
+    while timers:
+        timers.pop()()
+    assert scans == [_NAME]
+    assert stopped == ([_NAME, "base"] if disabled_name == "base" else [disabled_name])
+    assert calls == (list(_COMPONENTS) if disabled_name == "unrelated" else ["commands"])
+    assert [name for name, _ in signals] == (["unrelated", _NAME] if disabled_name == "unrelated" else stopped)
+    assert not svc._reload_pending

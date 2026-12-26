@@ -1,5 +1,6 @@
 """桌面基础控件。业务自定义的样式优先，控件只刷新自己仍在使用的默认样式。"""
 
+from PyQt5 import sip
 from PyQt5.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QTimer, QUrl, QVariantAnimation, pyqtSignal
 from PyQt5.QtGui import QColor, QDesktopServices, QPainter, QPen, QPolygonF
 from PyQt5.QtWidgets import (
@@ -49,11 +50,16 @@ class _Styled:
         qconfig.themeChanged.connect(self._sync_style)
 
     def _sync_style(self):
+        # 设置卡热更新会销毁旧控件，主题通知可能已排队，取色期间也可能完成销毁。
+        if sip.isdeleted(self):
+            return
         if self._default_sheet is not None and self.styleSheet() != self._default_sheet:
             return
         from app.utils.design_tokens import Colors
 
         style = self._style(Colors)
+        if sip.isdeleted(self):
+            return
         if self.styleSheet() != style:
             self.setStyleSheet(style)
         self._default_sheet = style

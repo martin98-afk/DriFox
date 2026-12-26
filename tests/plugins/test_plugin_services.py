@@ -380,3 +380,30 @@ def test_wide_fan_in_waits_for_all_and_is_not_mistaken_for_feedback(reg):
         stop()
         assert handle.snapshot()["status"] == "waiting"
     assert events == [len(names), 0, len(names), 0]
+
+
+def test_duplicate_in_trial_is_rejected_before_commit_and_withdraw_frees_the_name(reg):
+    data = view(reg, "data-store", READ)
+    data.provide(READ, lambda: "old")
+    with ExitStack() as cleanup, reg.stage_tool_reload("data-store", cleanup):
+        pool = view(reg, "data-store", READ)
+        remove = pool.provide(READ, lambda: "candidate")
+        with pytest.raises(RuntimeError, match="已注册"):
+            pool.provide(READ, lambda: "duplicate")
+        remove()
+        pool.provide(READ, lambda: "valid")
+    assert data[READ]() == "old"
+
+
+def test_async_service_object_checks_again_when_await_starts(reg):
+    class Service:
+        async def __call__(self):
+            return "old"
+
+    data = view(reg, "data-store", READ)
+    client = view(reg, "client", READ)
+    remove = data.provide(READ, Service())
+    pending = client[READ]()
+    remove()
+    with pytest.raises(CapabilityDenied):
+        asyncio.run(pending)

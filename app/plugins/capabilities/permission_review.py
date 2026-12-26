@@ -42,7 +42,7 @@ def review_manifest_permissions(manifest: Any, *, raw_manifest: bool = False) ->
         elif strict:
             message = "未声明能力清单，宿主按空清单处理，仅保留基础能力"
         else:
-            message = "该插件未声明能力清单，兼容模式允许访问当前入口的全部能力"
+            message = "该插件未声明能力清单，兼容模式允许访问当前入口的全部宿主能力，跨插件服务仍需显式声明"
         return {
             "declared": False,
             "compatibility_mode": not invalid and not strict,

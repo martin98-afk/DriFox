@@ -404,7 +404,7 @@ class TrialPanel(QWidget):
                 f"QPushButton:hover, QPushButton:focus {{border-color:{accent};}}"
                 f"QPushButton:disabled {{color:{accent}; background:rgba(110,135,180,22);}}"
             )
-        if self.error and self.content:
+        if self.error and self.content and self.track and self.track.failed:
             self.content.setStyleSheet(
                 f"color:{text}; background:rgba(220,90,68,12); padding:12px;"
                 "border:1px solid rgba(220,90,68,74); border-radius:10px; font-size:14px;"
@@ -554,7 +554,34 @@ class TrialPanel(QWidget):
             else:
                 self._ready()
         except (Exception, SystemExit) as exc:
-            self.fail(self._diagnostic(exc))
+            if getattr(exc, "studio_pending", False):
+                self._wait_for_choice(str(exc))
+            else:
+                self.fail(self._diagnostic(exc))
+
+    def _wait_for_choice(self, reason):
+        track = self.track
+        track.failed = False
+        track.waiting = True
+        track.report(reason)
+        track.save()
+        self.reset()
+        self.track = track
+        self._watch.sync()
+        self.error = reason
+        self.title.setText("正在制作")
+        self.install.hide()
+        self.like.hide()
+        self.edit.setText("让 AI 继续")
+        self.retry.setText("刷新")
+        self.notice.setText("页面准备好后会自动显示。进度已保留。")
+        self.notice.show()
+        details = _label("正在连接试选效果\n\n页面和选项还没全部写好。\n你可以继续和 AI 对话，或点下方按钮接着做。")
+        details.setToolTip(reason)
+        details.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        details.setContentsMargins(12, 12, 12, 12)
+        self.content = details
+        self._layout.insertWidget(1, details, 1)
 
     def _diagnostic(self, exc):
         frames = []
@@ -731,7 +758,10 @@ class TrialPanel(QWidget):
             self.cancel_review()
             return
         self.leave()
-        self.hub.run_js("studio.revise(true)" if self.error else "studio.revise()")
+        if self.error and self.track and not self.track.failed:
+            self.hub.run_js("studio.revise('continue')")
+        else:
+            self.hub.run_js("studio.revise(true)" if self.error else "studio.revise()")
 
     def review(self):
         if self.track is None:

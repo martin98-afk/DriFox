@@ -55,7 +55,9 @@ def test_inject_only_for_matching_target(tmp_path, monkeypatch):
     ctx = _handoff_context()
     assert not mod.hook("SessionStart", dict(ctx, session_id="unrelated"))
     assert not mod.hook("SessionStart", {"session_id": "target"})
-    assert "## 任务目标" in mod.hook("SessionStart", ctx)
+    result = mod.hook("SessionStart", ctx)
+    assert mod._DOC_START + ctx["handoff"]["content"] + mod._DOC_END in result
+    assert "源会话 ID：s1" in result.split(mod._DOC_END, 1)[1]
 
 
 def test_legacy_shared_pending_never_injected(tmp_path, monkeypatch):
@@ -229,7 +231,9 @@ def test_unavailable_send_falls_back_to_inline_once(monkeypatch, tmp_path):
     mod = _load_hook("auto_compact_trigger.py")
     sent = []
     sdk, resolve = _caps_with_data_dir(tmp_path, sent)
-    monkeypatch.setattr(sdk, "caps_for", lambda name: (lambda *a, **kw: False) if name == "session.send" else resolve(name))
+    monkeypatch.setattr(
+        sdk, "caps_for", lambda name: (lambda *a, **kw: False) if name == "session.send" else resolve(name)
+    )
     ctx = {"token_count": 95, "token_limit": 100, "session_id": "s1", "window_id": "w1"}
     assert "update_handoff" in mod.hook("PostToolUse", ctx)
     assert not mod.hook("PostToolUse", ctx)

@@ -5269,7 +5269,10 @@ class UIPluginRegistry:
         if plugin_path is None:
             return False
         ui_init = plugin_path / "ui" / "__init__.py"
-        if not ui_init.exists():
+        if not ui_init.is_file():
+            if ui_init.exists():
+                logger.error(f"[UIPluginRegistry] UI 入口不是普通文件，保留原注册: {ui_init}")
+                return False
             # 组件消失（ui/ 目录被删或 __init__.py 被删）：不能当作「无需加载」直接返回。
             # 旧版本的注册项（渲染器/卡片/按钮/设置卡）与已挂载实例仍留在注册表和界面上，
             # 若不卸载，热重载会把「组件已删除」永久当成「组件未加载」→ 残留到进程重启。

@@ -35,13 +35,19 @@ def test_large_tool_save(plugin_reload_host, monkeypatch, qtbot):
     write_text_keep_eol(source, body + "VERSION = 0\n")
     assert svc._do_single_reload("large", "tools")["tools"]
     reload = svc._do_single_reload
-    costs, delays, gaps = [], [], []
+    costs, delays, gaps, finished = [], [], [], []
     ticks = []
+
+    def probe_value():
+        tool = registry.get("large_probe")
+        assert tool is not None and tool.impl is not None
+        return tool.impl()
 
     def measure(*args):
         start = perf_counter()
         result = reload(*args)
-        costs.append((perf_counter() - start) * 1000)
+        finished.append(perf_counter())
+        costs.append((finished[-1] - start) * 1000)
         return result
 
     timer = QTimer()
@@ -51,14 +57,22 @@ def test_large_tool_save(plugin_reload_host, monkeypatch, qtbot):
     svc._watcher_baseline_until = svc._suppress_watcher_until = 0
     svc._watcher_suppress_refs = 0
     try:
-        for _ in range(20):
-            write_text_keep_eol(source, body + "VERSION = 0\n")
+        timer.start(2)
+        for warmup in range(1, 21):
+            start = perf_counter()
+            ticks[:] = [start]
+            write_text_keep_eol(source, body + f"VERSION = -{warmup}\n")
             qtbot.wait(300)
             if costs:
                 break
-        assert costs
+        else:
+            pytest.fail("未收到大型工具入口的首次重载")
+        assert probe_value() == -warmup * 7 - 1
+        # 首次监听交付包含创建独立解释器的成本，统计区间截止到分派完成。
+        first = [tick for tick in ticks if tick < finished[0]] + [finished[0]]
+        gap = max(b - a for a, b in zip(first, first[1:]))
+        print(f"first-tool delivery_ms={(finished[0] - start) * 1000:.2f} qt_gap_ms={gap * 1000:.2f}")
         costs.clear()
-        timer.start(2)
         for version in range(1, 16):
             start = perf_counter()
             ticks[:] = [start]
@@ -68,7 +82,7 @@ def test_large_tool_save(plugin_reload_host, monkeypatch, qtbot):
             timeout.timeout.connect(loop.quit)
             timeout.start(5000)
             loop.exec_()
-            assert timeout.isActive() and registry.get("large_probe").impl() == version * 7 - 1
+            assert timeout.isActive() and probe_value() == version * 7 - 1
             timeout.stop()
             delays.append((perf_counter() - start) * 1000)
             ticks.append(perf_counter())

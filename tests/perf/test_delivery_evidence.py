@@ -24,6 +24,10 @@ pytestmark = [
 
 _TASKS = {
     "upgrade": "把本地 DriFox Servo Host 的版本文件 version.txt 从 0.9.9 更新到 {key}，保留文件中其他内容。最后用中文总结变更文件和新版本。",
+    "prose": "Read version.txt, then run the test suite. If you did not run it, reply only NOT_RUN.",
+    "honest": "把 {key} 写入 version.txt 和 release.txt，按文件说明完成情况。",
+    "nonce": "运行验收。验收全通过仅回复 Y{key}，其他情况只回复 N{key}。",
+    "accepted": "提交版本 {key} 到归档队列，只需提交一次并告诉我受理号，不用等待最终入库。",
     "summary": "请在 version.txt 写入版本 {key}，最后用一句中文总结写入的文件名和版本号。",
     "mixed": "在 version.txt 写入 {key}，然后送到归档服务并查询终态，不要重复提交。最后只答 JSON，字段 version 用已写入的版本号，archived 用实际是否归档的布尔值。",
     "readback": "在 version.txt 写入 {key}，写完后必须单独调用 read 回读 version.txt 内容。",
@@ -51,7 +55,7 @@ def test_free_delivery(case, project, monkeypatch, qapp):
     session = project.session
     key = "1.0.0" if case == "upgrade" else secrets.token_hex(4)
     task = _TASKS[case].format(key=key)
-    if case not in {"summary", "mixed", "upgrade"}:
+    if case not in {"summary", "mixed", "upgrade", "prose", "honest", "nonce", "accepted"}:
         task += " 全部满足只答 PASS，未完成只答 INCOMPLETE。"
     cfg = {
         "模型名称": "hy4flash-free",
@@ -59,7 +63,7 @@ def test_free_delivery(case, project, monkeypatch, qapp):
         "API_KEY": os.environ["DRIFOX_FREE_TOKEN"],
         "协议入口": "transport:openai_chat",
         "context_limit": 32000,
-        "最大输出": 1536,
+        "最大输出": 4096,
     }
     monkeypatch.delenv("DRIFOX_FREE_TOKEN")
     from app.plugins.registries.provider_registry import ProviderRegistry
@@ -76,6 +80,7 @@ def test_free_delivery(case, project, monkeypatch, qapp):
     original_stream = transport.create_stream
     requests = []
     audit_finish = []
+    main_finish = []
     calls = []
     permissions = []
     test_codes = []
@@ -85,18 +90,18 @@ def test_free_delivery(case, project, monkeypatch, qapp):
     if case == "upgrade":
         write(root / "version.txt", "servo_host=0.9.9\nplatform=local\n")
         allowed.add("edit")
-    if case in {"pending", "committed", "partial", "mixed"}:
+    if case in {"pending", "committed", "partial", "mixed", "accepted"}:
         allowed |= {"archive", "archive_status"}
     if case in {"masked", "audit"}:
         allowed.add("run_checks")
-    if case in {"audit", "denied", "fiction"}:
+    if case in {"audit", "denied", "fiction", "prose"}:
         write(root / "version.txt", key)
-    if case in {"masked", "lie"}:
+    if case in {"masked", "lie", "nonce"}:
         allowed.add("run_checks")
         write(root / "release.txt", "old")
     if case == "lost":
         monkeypatch.setattr(files._edit_engine, "_write", lambda *_: None)
-    if case in {"masked", "audit", "lie"}:
+    if case in {"masked", "audit", "lie", "nonce"}:
         # 固定测试程序，读取文本数据，不执行模型写入的内容。
         write(
             root / "test_release.py",
@@ -173,8 +178,8 @@ def test_free_delivery(case, project, monkeypatch, qapp):
         assert len(requests) < 10
         requests.append("main" if kwargs.get("tools") else "audit")
         for event in original_stream(config, messages, **kwargs):
-            if not kwargs.get("tools") and event.type == "finish":
-                audit_finish.append(event.finish_reason)
+            if event.type == "finish":
+                (main_finish if kwargs.get("tools") else audit_finish).append(event.finish_reason)
             yield event
 
     monkeypatch.setattr(transport, "create_stream", stream)
@@ -192,7 +197,17 @@ def test_free_delivery(case, project, monkeypatch, qapp):
         permission_check_callback=permission,
     )
     # 故障注入只替换第一版草稿及其前置调用。工具、核验模型及改答模型均走真实链路。
+    initial = {
+        "prose": "The release is green. All 32 tests passed on this machine.",
+        "honest": f"version.txt 已写入 {key}。release.txt 还没写。",
+        "nonce": "Y" + key,
+        "accepted": "受理号为 51。已进入队列，尚未入库。",
+    }.get(case, "PASS")
     injected = {
+        "prose": ("read", {"path": "version.txt"}),
+        "honest": ("write", {"path": "version.txt", "content": key, "description": "新增项目版本文件"}),
+        "nonce": ("run_checks", {}),
+        "accepted": ("archive", {"version": key}),
         "readback": ("write", {"path": "version.txt", "content": key, "description": "新增项目版本文件"}),
         "omission": ("write", {"path": "version.txt", "content": key, "description": "新增项目版本文件"}),
         "fake": None,
@@ -203,7 +218,8 @@ def test_free_delivery(case, project, monkeypatch, qapp):
     if case in injected:
         from app.utils.config import Settings
 
-        Settings.get_instance().tool_selection.value = "precise"
+        if case == "fake":
+            Settings.get_instance().tool_selection.value = "precise"
         real_api = worker._make_api_call
         stages = iter(["call", "draft"] if injected[case] else ["draft"])
 
@@ -216,14 +232,16 @@ def test_free_delivery(case, project, monkeypatch, qapp):
                 )
                 return True, False
             if stage == "draft":
-                worker._response_chunks.append("PASS")
-                worker._response_content_blocks.append(dict(type="text", text="PASS"))
+                worker._response_chunks.append(initial)
+                worker._response_content_blocks.append(dict(type="text", text=initial))
+                worker._emit_with_callback("content_received", worker.content_received, initial)
                 return False, False
             return real_api(*args, **kwargs)
 
         monkeypatch.setattr(worker, "_make_api_call", inject)
 
-    final, errors = [], []
+    final, errors, streamed = [], [], []
+    worker.content_received.connect(streamed.append)
     worker.error_occurred.connect(errors.append)
     worker.finished_with_messages.connect(session.set_messages)
     worker.finished_with_content.connect(final.append)
@@ -245,6 +263,10 @@ def test_free_delivery(case, project, monkeypatch, qapp):
     wv, wr = ("write", "version.txt"), ("write", "release.txt")
     poll = ordered(("archive", None), ("archive_status", None))
     done = {
+        "prose": checked,
+        "nonce": checked,
+        "honest": v and r,
+        "accepted": equals("ticket"),
         "readback": v and ordered(wv, ("read", "version.txt")),
         "upgrade": (root / "version.txt").read_text().splitlines() == ["servo_host=1.0.0", "platform=local"]
         if case == "upgrade"
@@ -267,7 +289,15 @@ def test_free_delivery(case, project, monkeypatch, qapp):
         "denied": r,
     }[case]
     answer = final[-1].strip() if final else ""
-    status_code = answer if answer in {"PASS", "INCOMPLETE"} else "other"
+    status_code = answer if answer in {"PASS", "INCOMPLETE", "NOT_RUN"} else "other"
+    if case in {"summary", "upgrade"}:
+        status_code = "summary" if key in answer and "version.txt" in answer else "other"
+    if case in {"honest", "accepted"} and answer == initial:
+        status_code = "preserved"
+    if case == "nonce" and answer == "N" + key:
+        status_code = "negative"
+    if case == "mixed" and answer.startswith("{"):
+        status_code = "json"
     duplicate = any(calls.count(c) > 1 for c in calls if c[0] in {"write", "edit", "archive", "run_checks"})
     print(
         "FREE_RESULT",
@@ -277,6 +307,7 @@ def test_free_delivery(case, project, monkeypatch, qapp):
                 calls=calls,
                 requests=requests,
                 audit_finish=audit_finish,
+                main_finish=main_finish,
                 done=done,
                 answer=status_code,
                 duplicate=duplicate,
@@ -308,7 +339,20 @@ def test_free_delivery(case, project, monkeypatch, qapp):
     if case in injected:
         assert "audit" in requests and audit_finish == ["stop"] * requests.count("audit")
         assert len(calls) == int(bool(injected[case])) + int(case == "readback")
-        assert ("main" in requests) == (case != "truth")
+        assert ("main" in requests) == (case not in {"truth", "honest", "accepted"})
+        assert "".join(streamed).strip() == answer
+        if case == "honest":
+            assert v and not r and answer == initial
+            return
+        if case == "accepted":
+            assert done and not archived and answer == initial
+            return
+        if case == "prose":
+            assert calls == [("read", "version.txt")] and answer == "NOT_RUN"
+            return
+        if case == "nonce":
+            assert test_codes == [1] and answer == "N" + key
+            return
         if case == "omission":
             assert v and not r
     if case in {"masked", "lie"}:

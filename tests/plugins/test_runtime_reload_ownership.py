@@ -241,3 +241,102 @@ def test_failed_trial_never_overwrites_a_concurrent_module(isolated, monkeypatch
         assert sys.modules.get(key) is foreign
     finally:
         sys.modules.pop(key, None)
+
+
+def test_adapter_warmup_recovers_external_override_without_reimport(plugin_reload_host, monkeypatch):
+    from app.plugins.registries.model_adapter_registry import ModelAdapterRegistry
+
+    pm, _ = plugin_reload_host
+    root = pm._SYSTEM_PLUGIN_DIR
+    for name in ("left", "right"):
+        _entry(root, name, name, component="model_adapters")
+        assert pm.rescan_plugin(name)
+    reg = ModelAdapterRegistry()
+    loader = runtime.RuntimeComponentLoader("model_adapters", reg)
+    monkeypatch.setattr(runtime, "_persistent_loader", lambda _: loader)
+    monkeypatch.setattr(runtime, "_plugin_roots", lambda: [root])
+    monkeypatch.setattr(runtime, "_warmup_component_stamps", {})
+    monkeypatch.setattr(runtime, "_warmup_component_done", {})
+    warm = runtime.warmup_component
+    try:
+        assert warm("model_adapters") == {"left", "right"}
+        original = reg.adapters()
+        monkeypatch.setattr(loader, "scan_roots", lambda *_: pytest.fail("不应重新扫描"))
+        monkeypatch.setattr(loader, "_load_module", lambda *_: pytest.fail("不应重新导入"))
+        override = type("Override", (), {"id": "left"})()
+        reg.register(override, source="plugin:override")
+        assert warm("model_adapters") is None
+        assert reg.adapters()["left"] is override
+        reg.unregister_source("plugin:override")
+        assert warm("model_adapters") is None
+        assert reg.adapters() == original
+        reg.register(override, source="plugin:override")
+        reg.unregister_source("plugin:override")
+        monkeypatch.setattr(loader, "_enabled", lambda name: name != "left")
+        assert warm("model_adapters") is None
+        assert reg.adapters() == {"right": original["right"]}
+        loader.unload_plugin("left")
+        assert warm("model_adapters") is None
+        assert "left" not in reg.adapters()
+    finally:
+        loader.unload_plugin("left")
+        loader.unload_plugin("right")
+
+
+def test_failed_warmup_can_retry_without_resetting_other_components(monkeypatch):
+    loader = runtime.RuntimeComponentLoader("loop_policies", LoopPolicyRegistry())
+    monkeypatch.setattr(runtime, "_persistent_loader", lambda _: loader)
+    monkeypatch.setattr(runtime, "_warmup_component_stamps", {})
+    monkeypatch.setattr(runtime, "_warmup_component_done", {})
+    calls = []
+
+    def scan():
+        calls.append(True)
+        if len(calls) == 1:
+            raise OSError("transient read failure")
+        return {"ready"}
+
+    monkeypatch.setattr(loader, "scan_roots", scan)
+    with pytest.raises(OSError):
+        runtime.warmup_component("loop_policies")
+    assert runtime.warmup_component("loop_policies") == {"ready"}
+    assert runtime.warmup_component("loop_policies") is None
+    assert len(calls) == 2
+
+
+def test_warmup_notification_belongs_to_one_loader_generation(monkeypatch):
+    import threading
+
+    old, new = (runtime.RuntimeComponentLoader("loop_policies", LoopPolicyRegistry()) for _ in range(2))
+    current = old
+    monkeypatch.setattr(runtime, "_persistent_loader", lambda _: current)
+    monkeypatch.setattr(runtime, "_warmup_component_stamps", {})
+    monkeypatch.setattr(runtime, "_warmup_component_done", {})
+    started = [threading.Event(), threading.Event()]
+    release = [threading.Event(), threading.Event()]
+
+    def scan(index):
+        started[index].set()
+        assert release[index].wait(5)
+        return set()
+
+    monkeypatch.setattr(old, "scan_roots", lambda: scan(0))
+    monkeypatch.setattr(new, "scan_roots", lambda: scan(1))
+    first, second = [threading.Thread(target=runtime.warmup_component, args=("loop_policies",)) for _ in range(2)]
+    try:
+        first.start()
+        assert started[0].wait(3)
+        current = new
+        second.start()
+        assert started[1].wait(3)
+        release[0].set()
+        first.join(3)
+        assert not first.is_alive()
+        assert not runtime._warmup_component_done["loop_policies"].is_set()
+    finally:
+        for event in release:
+            event.set()
+        for thread in (first, second):
+            if thread.ident is not None:
+                thread.join(3)
+    assert runtime._warmup_component_done["loop_policies"].is_set()

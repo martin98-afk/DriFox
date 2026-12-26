@@ -16,6 +16,7 @@ import time
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple
+from weakref import ReferenceType, ref
 
 from loguru import logger
 
@@ -345,6 +346,37 @@ class RuntimeComponentLoader:
         selected = PluginManager.get_instance().get_plugin(name)
         return selected is not None and selected.path == directory
 
+    def restore_missing_adapters(self) -> None:
+        """直接注册的临时适配器移除后，复用仍生效的入口，不在预热快路径重新导入。"""
+        restore = getattr(self._registry, "restore_missing_adapter", None)
+        if restore is None or not self._scan_lock.acquire(blocking=False):
+            return
+        try:
+            missing = self._occupied.keys() - self._registry.adapters().keys()
+            if not missing:
+                return
+            for path, (name, kind, ids, key) in self._offers.items():
+                source = f"plugin:{name}"
+                owned = ids.intersection(missing, self._occupied_by_source.get(source, ()))
+                if not owned:
+                    continue
+                module = self._modules.get(name, {}).get(key)
+                if module is None or sys.modules.get(key) is not module or module.__drifox_runtime_scope__.closed:
+                    continue
+                if not path.is_file() or not self._selected(path.parent.parent, name) or not self._enabled(name):
+                    continue
+                for item_id in owned:
+                    item = module.__drifox_runtime_items__.get(item_id)
+                    if self._occupied.get(item_id) != kind or getattr(item, "id", None) != item_id:
+                        continue
+                    if _is_item_enabled(name, self._comp_dir, item_id):
+                        restore(item_id, item, source)
+                        missing.discard(item_id)
+                if not missing:
+                    return
+        finally:
+            self._scan_lock.release()
+
     def _restore_displaced(self, rank: int, removed: set[str]) -> None:
         """新实现仍提供的 ID 无需恢复。跳过未被覆盖的插件及不再生效的来源。"""
         missing = removed.difference(self._occupied)
@@ -584,7 +616,8 @@ class RuntimeComponentLoader:
                 self._track_module(mod_name, modules.get(mod_name))
                 modules[mod_name] = mod
                 offer = self._offers[py] = _Offer(plugin_name, kind, frozenset(proxy._offered_items), mod_name)
-                mod.__dict__["__drifox_runtime_items__"] = proxy._offered_items if len(offer.ids) > 1 else {}
+                retain = len(offer.ids) > 1 or hasattr(self._registry, "restore_missing_adapter")
+                mod.__dict__["__drifox_runtime_items__"] = proxy._offered_items if retain else {}
                 self._sources.add(f"plugin:{plugin_name}")
                 self._occupied_by_source.setdefault(f"plugin:{plugin_name}", set()).update(proxy._occupied_items)
                 self._source_kind[f"plugin:{plugin_name}"] = kind
@@ -718,7 +751,7 @@ _budget_resolver_loader: Optional[RuntimeComponentLoader] = None
 # 首轮之后是 11 次全量 scan_roots 的纯浪费（实测每轮 ~460ms）。
 # 锁内置位、锁外执行——scan_roots 自带 _scan_lock，持本锁调用会与
 # ensure_*_watcher 的 _watchers_lock 形成嵌套（watcher 内也调 scan_roots）。
-_warmup_component_stamps: Dict[str, int] = {}  # comp -> 已扫过的 loader id（组件级幂等）
+_warmup_component_stamps: Dict[str, ReferenceType[RuntimeComponentLoader]] = {}  # 旧实例释放后 id 可复用
 # perf: (#6b) 组件扫描完成事件：预热线程后台扫、装载段主线程等（wait_done=True）。
 # Event 化顺带修复旧竞态：旧实现主线程拿到 stamp（幂等命中）即返回 None，
 # 可能后台扫描未完成、registry 还是空的，主线程拿空 registry 继续跑
@@ -971,22 +1004,26 @@ def warmup_component(
     loader = _persistent_loader(comp)
     need_scan = False
     with _warmup_once_lock:
-        if _warmup_component_stamps.get(comp) == id(loader):
-            if not wait_done:
-                return None
-            ev = _warmup_component_done.setdefault(comp, threading.Event())
+        stamp = _warmup_component_stamps.get(comp)
+        if stamp is not None and stamp() is loader:
+            ev = _warmup_component_done[comp]
         else:
-            _warmup_component_stamps[comp] = id(loader)
-            ev = _warmup_component_done.setdefault(comp, threading.Event())
-            ev.clear()
+            _warmup_component_stamps[comp] = ref(loader)
+            # 每代独立的完成事件，上一代的后台扫描结束时不能唤醒新实例的读者。
+            ev = _warmup_component_done[comp] = threading.Event()
             need_scan = True
     if not need_scan:
-        if wait_done:
-            ev.wait(timeout)
+        if ev.is_set() or (wait_done and ev.wait(timeout)):
+            loader.restore_missing_adapters()
         return None
     t0 = time.perf_counter()
     try:
         loaded = loader.scan_roots()
+    except BaseException:
+        with _warmup_once_lock:
+            if _warmup_component_done.get(comp) is ev:
+                _warmup_component_stamps.pop(comp, None)
+        raise
     finally:
         # perf: (#6b) 异常也 set：等待方不能永久阻塞在 Event 上
         ev.set()

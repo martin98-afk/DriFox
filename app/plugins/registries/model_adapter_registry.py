@@ -28,6 +28,11 @@ class ModelAdapterRegistry:
         with self._lock:
             self._adapters[adapter.id] = (adapter, source)
 
+    def restore_missing_adapter(self, item_id: str, adapter: ModelAdapter, source: str) -> None:
+        """预热补回临时覆盖留下的空位，检查期间到达的新注册优先。"""
+        with self._lock:
+            self._adapters.setdefault(item_id, (adapter, source))
+
     def unregister_source(self, source: str) -> None:
         with self._lock:
             dead = [k for k, (_, s) in self._adapters.items() if s == source]

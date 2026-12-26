@@ -239,7 +239,6 @@ CATALOG: Dict[str, CapabilitySpec] = {
             "通用 HTTP(S) 请求（数据外发）：宿主统一超时/代理/证书/UA，仅 http(s) 协议，响应体限 10MB",
             _BOTH,
         ),
-
         # ── 界面 ──
         _spec("ui.notify", _L, "弹 InfoBar 通知（kind=success/warning/error/info，duration 毫秒）", _UI, ["notify"]),
         _spec("ui.card.show", _L, "显示浮动卡", _UI),
@@ -483,7 +482,7 @@ def unknown_declared(raw: object) -> List[str]:
     这类声明在加载期挑出来，由 PluginManager 记入 manifest_warnings。
 
     判定口径与 expand 严格一致：``*`` 合法；``group.*`` 检查 group 存在；
-    其余 token 必须命中 CATALOG。
+    其余 token 必须命中 CATALOG 或符合跨插件服务的精确 ID 格式。
     """
     if not isinstance(raw, list):
         return []
