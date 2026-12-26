@@ -68,3 +68,23 @@ def test_workbench_tab_changes(qapp, qtbot):
     _sample("新增并关闭一页", toggle, qapp, rounds=30)
     assert len(panel._tab_buttons) == 40
     assert panel._tab_buttons[-1] is original
+
+
+def test_composer_glow_during_resize(qapp, qtbot):
+    """连续改宽时测整层绘制，包含 Qt 抓图开销。可用 QT_SCALE_FACTOR=2 复测高分屏。"""
+    from app.widgets.bottom_input_area import InputGlowUnderlay
+
+    glow = InputGlowUnderlay()
+    qtbot.addWidget(glow)
+    glow.set_glow(42, 4, 30, 8)
+    width = 1080
+
+    def resize_and_paint():
+        nonlocal width
+        width = 1080 + (width - 1079) % 20
+        glow.resize(width, 140)
+        glow.set_pill_geometry(12, 12, width - 24, 116)
+        glow.grab()
+
+    _sample("输入框改宽绘制", resize_and_paint, qapp, rounds=80)
+    assert not glow.grab().isNull()

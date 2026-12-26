@@ -95,6 +95,7 @@ _SYMBOLS: dict[str, tuple[str, str]] = {
     "WebView": ("app.widgets.plugin_webview", "WebView"),
     "PARAM_SCHEMA": ("app.constants", "PARAM_SCHEMA"),
     "provider_quota_exclude_keys": ("app.constants", "provider_quota_exclude_keys"),
+    "StreamingLineCounter": ("app.core.tools.tool_arg_lines", "StreamingLineCounter"),
     "LINE_ESTIMATE_STEP": ("app.core.tools.tool_arg_lines", "LINE_ESTIMATE_STEP"),
     "build_progress_payload": ("app.core.tools.tool_arg_lines", "build_progress_payload"),
     "extract_partial_path": ("app.core.tools.tool_arg_lines", "extract_partial_path"),

@@ -133,3 +133,25 @@ def test_update_tool_streaming_fallback_text_without_path(monkeypatch):
     js = card.viewer._page.calls[-1]
     assert "准备中" not in js
     assert "编辑文件" in js
+
+
+def test_full_args_keep_badge_until_result(monkeypatch):
+    from app.widgets.render.block_render import render_block
+    from app.widgets.render.blocks import RenderCtx
+
+    card = _make_card(monkeypatch)
+    card.viewer._render_v2 = True
+    card._content_data = []
+    card.update_tool_streaming("t7", "edit", {"_status": "loading", "_add_lines": 1, "_del_lines": 3})
+    block = card._find_tool_progress("t7")
+    ctx = RenderCtx(streaming=True)
+    before = render_block(block, ctx, completed=False)
+    card.update_tool_streaming(
+        "t7", "edit", {"path": "x", "edits": [{"start_line": 8, "end_line": 10, "text": "a\nb\n"}]}
+    )
+    assert card._find_tool_progress("t7") is block
+    after = render_block(block, ctx, completed=False)
+    assert before.key != after.key
+    for frame, expected in [(before, "+1/-3"), (after, "+2/-3")]:
+        badge = BeautifulSoup(frame.html, "html.parser").select_one(".tool-diff-stats")
+        assert badge.get_text(strip=True) == expected

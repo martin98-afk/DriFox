@@ -87,3 +87,59 @@ def test_build_progress_payload_reuse_lines_skips_scan():
     # 同一 buffer 不 reuse 时按实际扫描（content 片段 4 个换行 → 5 行）
     payload2, est2 = build_progress_payload("write", buf, 9999, "", (0, 0), False)
     assert payload2["_add_lines"] == 5 and est2 == (5, 0)
+
+
+def test_line_operations_mixed_and_partial():
+    prefix = r'{"edits":[{"action":"delete","start_line":7,"end_line":10},'
+    assert estimate_streaming_lines("edit", prefix) == (0, 4)
+    prefix += r'{"line":5,"action":"insert_before","text":"a\nb\n"},'
+    assert estimate_streaming_lines("multi_edit", prefix) == (2, 4)
+    prefix += r'{"text":"x\n","end_line":23,"start_line":22},'
+    assert estimate_streaming_lines("multi_edit", prefix) == (3, 6)
+    prefix += r'{"old_string":"a\nb","new_string":"c\n'
+    assert estimate_streaming_lines("multi_edit", prefix) == (4, 8)
+
+
+def test_partial_line_number_does_not_inflate_range():
+    prefix = r'{"corrections":[{"id":1,"end_line":120,"start_line":1'
+    assert estimate_streaming_lines("edit", prefix) == (0, 0)
+    assert estimate_streaming_lines("edit", prefix + r'18,"text":"abc') == (1, 3)
+
+
+def test_line_count_matches_splitlines_at_every_chunk_boundary():
+    import json
+
+    from app.core.tools.tool_arg_lines import StreamingLineCounter, estimate_parsed_lines
+
+    for name, args, expected in [
+        ("write", {"content": "a\r\nb\r\r\nc\n\n"}, (5, 0)),
+        ("write", {"content": 'a\\n"content": "x"\u2028中\n'}, (2, 0)),
+        ("edit", {"oldString": "a\nb\n", "newString": ""}, (0, 2)),
+        ("edit", {"edits": [{"start_line": 120, "text": "a\nb\n"}]}, (2, 1)),
+        (
+            "multi_edit",
+            {
+                "corrections": [
+                    {"line": 2, "text": "\n", "action": "insert_after"},
+                    {"end_line": 105, "start_line": 101, "action": "delete"},
+                    {"oldString": "abc", "newString": "a\nb"},
+                ]
+            },
+            (3, 6),
+        ),
+    ]:
+        raw = json.dumps(args)
+        assert estimate_parsed_lines(name, args) == expected
+        counter = StreamingLineCounter(name)
+        for i, char in enumerate(raw, 1):
+            counter.feed(char)
+            assert counter.lines == estimate_streaming_lines(name, raw[:i])
+        assert counter.lines == expected
+
+
+def test_newline_escape_split_across_updates():
+    prefix = r'{"content":"a\u000a'
+    assert estimate_streaming_lines("write", prefix) == (1, 0)
+    assert estimate_streaming_lines("write", prefix + "\\") == (1, 0)
+    assert estimate_streaming_lines("write", prefix + r"\u00") == (1, 0)
+    assert estimate_streaming_lines("write", prefix + r"\u000ab") == (3, 0)

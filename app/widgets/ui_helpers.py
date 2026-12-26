@@ -22,12 +22,13 @@ from datetime import datetime
 from typing import Any, Callable, List, Optional, Tuple
 
 from loguru import logger
-from PyQt5.QtCore import QEvent, QRect, Qt, QTimer, pyqtSignal
+from PyQt5.QtCore import QEvent, QRect, Qt, QTimer, QVariantAnimation, pyqtSignal
 from PyQt5.QtGui import QFontMetrics, QPainter, QPixmap
 from PyQt5.QtWidgets import QApplication, QHBoxLayout, QLabel, QLineEdit, QSizePolicy, QWidget
 
 from app.utils.color_parse import parse_color as _parse_color_shared
-from app.utils.design_tokens import Colors, font_size_css
+from app.utils.design_tokens import Animations, Colors, font_size_css
+from app.utils.motion import retarget
 from app.utils.utils import get_icon
 from app.widgets import MessageCard
 from app.widgets.elided_label import _ElidedLabel
@@ -2309,7 +2310,6 @@ class _TitleMenuChevron(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._icon = get_icon("展开")
-        self._hover = False
         self._pressed = False
         self.setFixedSize(self.SIZE, self.SIZE)
         self.setCursor(Qt.PointingHandCursor)
@@ -2318,20 +2318,16 @@ class _TitleMenuChevron(QWidget):
         """程序化触发（与 QAbstractButton.click 同义，供菜单入口/测试复用）。"""
         self.clicked.emit()
 
-    def enterEvent(self, event):
-        self._hover = True
-        self.update()
-        super().enterEvent(event)
-
     def leaveEvent(self, event):
-        self._hover = False
-        self._pressed = False
-        self.update()
+        if self._pressed:
+            self._pressed = False
+            self.update()
         super().leaveEvent(event)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
             self._pressed = True
+            self.update()
             event.accept()
             return
         super().mousePressEvent(event)
@@ -2339,6 +2335,7 @@ class _TitleMenuChevron(QWidget):
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.LeftButton and self._pressed:
             self._pressed = False
+            self.update()
             if self.rect().contains(event.pos()):
                 self.clicked.emit()
             event.accept()
@@ -2348,11 +2345,12 @@ class _TitleMenuChevron(QWidget):
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing, True)
-        if self._hover:
+        if self._pressed:
             painter.setPen(Qt.NoPen)
             painter.setBrush(_parse_color_shared(Colors.HOVER_BG))
             painter.drawRoundedRect(self.rect(), 4, 4)
-        painter.setOpacity(0.85 if self._hover else 0.55)
+        progress = getattr(self.parentWidget(), "_hover_progress", 0.0)
+        painter.setOpacity(1.0 if self._pressed else 0.55 + 0.30 * progress)
         side = self.ICON_SIZE
         target = QRect(0, 0, side, side)
         target.moveCenter(self.rect().center())
@@ -2402,7 +2400,9 @@ class TitleEditWidget(QWidget):
         self._menu_click_timer.setSingleShot(True)
         self._menu_click_timer.setInterval(self.MENU_CLICK_DELAY_MS)
         self._menu_click_timer.timeout.connect(self.menuRequested.emit)
-        self._hover = False  # 显示态鼠标悬停在标题文字/箭头上（绘胶囊底）
+        self._hover_progress = 0.0
+        self._hover_anim = QVariantAnimation(self)
+        self._hover_anim.valueChanged.connect(self._set_hover_progress)
 
         self._layout = QHBoxLayout(self)
         self._layout.setContentsMargins(0, 0, 0, 0)
@@ -2457,6 +2457,18 @@ class TitleEditWidget(QWidget):
         if self.minimumHeight() != height or self.maximumHeight() != height:
             self.setFixedHeight(height)
 
+    def _hover_rect(self) -> QRect:
+        return self._label.geometry().united(self._menu_btn.geometry()).adjusted(-2, 2, 2, -2)
+
+    def _set_hover_progress(self, progress: float):
+        self._hover_progress = progress
+        self.update(self._hover_rect())
+
+    def hideEvent(self, event):
+        self._hover_anim.stop()
+        self._hover_progress = 0.0
+        super().hideEvent(event)
+
     def eventFilter(self, obj, event):
         etype = event.type()
         if etype == QEvent.FontChange and obj in (self._label, self._edit):
@@ -2464,10 +2476,12 @@ class TitleEditWidget(QWidget):
         elif etype in (QEvent.Enter, QEvent.Leave) and obj in (self._label, self._menu_btn):
             # 文字与箭头都是下拉按钮的命中区：任一悬停就给整枚胶囊上 hover 底。
             # 两者之间移动会先发 Leave 再发 Enter，同轮合并后不会闪烁。
-            hover = etype == QEvent.Enter
-            if hover != self._hover:
-                self._hover = hover
-                self.update()
+            target = float(etype == QEvent.Enter and self._label.isVisible())
+            if not retarget(
+                self._hover_anim, self._hover_progress, target,
+                duration=Animations.HOVER_MS, curve=Animations.EASE_HOVER, epsilon=1 / 255,
+            ):
+                self._set_hover_progress(target)
         elif etype == QEvent.MouseButtonDblClick and obj is self._label:
             # 双击标题文字 = 窗口最大化（拖动过滤器接管），取消待发的单击菜单。
             self._menu_click_timer.stop()
@@ -2481,10 +2495,10 @@ class TitleEditWidget(QWidget):
         且与左侧透明底的项目/分支不齐）。悬停底保留，点击区的可发现性不丢。
         只画到箭头右缘，行尾空白（拖动窗口区）不跟着变色。
         """
-        if self._hover and self._label.isVisible():
-            rect = self._label.geometry().united(self._menu_btn.geometry())
-            rect.adjust(-2, 2, 2, -2)
+        if self._hover_progress and self._label.isVisible():
+            rect = self._hover_rect()
             painter = QPainter(self)
+            painter.setOpacity(self._hover_progress)
             painter.setRenderHint(QPainter.Antialiasing, True)
             painter.setPen(Qt.NoPen)
             radius = rect.height() / 2
@@ -2505,6 +2519,9 @@ class TitleEditWidget(QWidget):
 
     def setReadOnly(self, readonly: bool):
         """True = 显示模式（QLabel + 下拉箭头），False = 编辑模式（QLineEdit）"""
+        if not readonly:
+            self._hover_anim.stop()
+            self._set_hover_progress(0.0)
         self._label.setVisible(readonly)
         self._menu_btn.setVisible(readonly)
         self._edit.setVisible(not readonly)

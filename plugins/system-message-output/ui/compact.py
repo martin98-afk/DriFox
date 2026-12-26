@@ -71,16 +71,6 @@ html:not(.chart-dark) .dfx-group-button .dfx-group-fail {
 }
 .dfx-group-items .tool-result-icon img { opacity:.76; }
 .dfx-group-items .tool-block__summary .cm-collapsible__chevron { opacity:.72; }
-/* 仅运行中为转圈提示留位，执行结果沿用工具图标上的状态点。 */
-.dfx-group-items .tool-streaming-block[data-streaming=true] { padding-right:52px !important; }
 .dfx-group-items .tool-streaming-block[data-streaming=true] .tool-progress-title { color:var(--accent) !important; }
-.dfx-group-items .tool-streaming-block[data-streaming=true]::after {
- content:''; position:absolute; right:32px; top:9px; width:12px; height:12px; box-sizing:border-box;
- border-radius:50%; border:1.5px solid var(--border); border-top-color:var(--accent);
-}
-@media(prefers-reduced-motion:no-preference) {
- body[data-tool-activity] .dfx-group-items .tool-streaming-block[data-streaming=true]::after { animation:dfx-status-spin .95s linear infinite; }
-}
-@keyframes dfx-status-spin { to { transform:rotate(360deg); } }
 @media(prefers-reduced-motion:reduce){.dfx-group-button::before,.dfx-group-button::after {transition:none;}}
 '''

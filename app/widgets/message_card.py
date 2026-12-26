@@ -98,6 +98,7 @@ from app.core import (
     ensure_content_blocks,
 )
 from app.core.conversation.message_content import make_tool_result_block
+from app.core.tools.tool_arg_lines import estimate_parsed_lines
 from app.utils.design_tokens import (
     Animations,
     BorderRadius,
@@ -6833,6 +6834,7 @@ class MessageCard(SimpleCardWidget):
         if partial_args:
             display = {k: v for k, v in partial_args.items() if not k.startswith("_")}
             if display:
+                add_lines, del_lines = estimate_parsed_lines(tool_name, display)
                 try:
                     natural = _format_natural_preview(tool_name, display)
                     if natural:

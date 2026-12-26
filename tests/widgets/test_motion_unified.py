@@ -323,3 +323,37 @@ def test_entry_fade_releases_effect_without_removing_replacement(qtbot, monkeypa
     widget.setGraphicsEffect(effect)
     qtbot.wait(100)
     assert widget.graphicsEffect() is effect
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_session_title_and_arrow_share_one_hover(qtbot, monkeypatch, enabled):
+    from PyQt5.QtCore import QEvent
+    from PyQt5.QtWidgets import QApplication
+    from app.widgets.ui_helpers import TitleEditWidget
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: enabled)
+    title = TitleEditWidget("短标题")
+    qtbot.addWidget(title)
+    title.resize(600, 32)
+    title.show()
+    QApplication.sendEvent(title._label, QEvent(QEvent.Enter))
+    anim = title._hover_anim
+    if enabled:
+        anim.setCurrentTime(anim.duration() // 2)
+        assert 0 < title._hover_progress < 1
+    else:
+        assert title._hover_progress == 1
+        assert anim.state() == anim.Stopped
+    mid = title._hover_progress
+    QApplication.sendEvent(title._label, QEvent(QEvent.Leave))
+    QApplication.sendEvent(title._menu_btn, QEvent(QEvent.Enter))
+    assert title._hover_progress == mid
+    assert title._hover_rect().width() < title.width() // 2
+    title.setReadOnly(False)
+    assert anim.state() == anim.Stopped
+    assert title._hover_progress == 0
+    title.setReadOnly(True)
+    QApplication.sendEvent(title._label, QEvent(QEvent.Enter))
+    title.hide()
+    assert anim.state() == anim.Stopped
+    assert title._hover_progress == 0

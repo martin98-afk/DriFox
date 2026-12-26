@@ -15312,7 +15312,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 widget = item.widget() if item is not None else None
                 if widget is None or widget.isHidden():
                     continue
-                if not isinstance(widget, MessageCard) or widget._message_index is not None or getattr(widget, "_is_welcome", False):
+                if (
+                    not isinstance(widget, MessageCard)
+                    or widget._message_index is not None
+                    or getattr(widget, "_is_welcome", False)
+                ):
                     break
                 if not widget.visibleRegion().isEmpty():
                     last = len(batches) - 1

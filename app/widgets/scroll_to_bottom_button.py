@@ -206,7 +206,6 @@ class ScrollToBottomButton(QPushButton):
             light,
             Colors.CARD_BG,
             Colors.BORDER,
-            Colors.HOVER_BG,
             Colors.TEXT_PRIMARY,
         )
         if not force and sig == self._style_sig:
@@ -221,7 +220,6 @@ class ScrollToBottomButton(QPushButton):
         # 图标走 icons/ + icons/light/ 两套资源，按主题选（内部还有两级回退）
         self.setIcon(_load_theme_icon(light))
 
-    # ── 定位 ──────────────────────────────────────────────────
     def paintEvent(self, event):
         super().paintEvent(event)
         progress = self._hover.progress
@@ -237,6 +235,7 @@ class ScrollToBottomButton(QPushButton):
         painter.drawEllipse(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5))
         painter.end()
 
+    # ── 定位 ──────────────────────────────────────────────────
     def eventFilter(self, obj, event):
         if not self.isHidden() and event.type() in (QEvent.Resize, QEvent.Move, QEvent.Show):
             self._reposition()

@@ -40,7 +40,7 @@ from loguru import logger
 
 from app.plugins.contracts.stream_sink import SinkContext, StreamEvent, StreamInterruptedError
 from app.plugins.sdk import (
-    LINE_ESTIMATE_STEP,
+    StreamingLineCounter,
     append_text_block,
     build_progress_payload,
     extract_partial_path,
@@ -86,6 +86,7 @@ class OpenAIChatStreamSink:
         ctx.tool_calls_buffer = {}
         # Qwen/DashScope 流式 tool_calls：chunk 2+ 会清空 tc.id，用 index→id 映射回真实 id
         ctx.tool_calls_index_to_id = {}
+        line_counters: dict[str, StreamingLineCounter] = {}
         tool_calls_found = False
         tool_args_pending = True
         reasoning_started_this_call = False  # 本轮 API 调用是否已发射 thinking_started
@@ -446,108 +447,51 @@ class OpenAIChatStreamSink:
                     # ⚠️ Qwen 末尾 chunk 的 arguments=null，跳过避免 TypeError
                     buffer["function"]["arguments"] += args_delta
 
-                # 【优化】不在此处逐 chunk 执行 json.loads()。
-                # 对于 write/edit 等超长 content 参数，arguments 可能分 50-200 个 chunks 到达。
-                # 每次全量 json.loads() 都会失败并产生异常开销。
-                # 改为流结束后在 _process_response 末尾一次性解析。
-                if buffer["function"]["name"] and buffer["function"]["arguments"]:
-                    # 仅在累积字符串达到一定长度时才尝试预解析（用于更新预览状态）
-                    # 对于超长场景（>1000 字符），跳过所有逐块解析，等流结束再做
-                    args_len = len(buffer["function"]["arguments"])
+                name = buffer["function"]["name"]
+                raw_args = buffer["function"]["arguments"]
+                if name and raw_args:
+                    args_len = len(raw_args)
+                    # 短参数收齐后立即交给 UI 展示实参。长参数只在流结束时做完整解析。
+                    parsed = False
                     if args_len <= 1000:
                         try:
-                            parsed_args = json.loads(buffer["function"]["arguments"])
+                            parsed_args = json.loads(raw_args)
+                        except json.JSONDecodeError:
+                            pass
+                        else:
+                            parsed = True
                             tool_args_pending = False
-                            # 更新 _current_tool_calls 中对应 id 的 arguments
-                            if tc_id in ctx.current_tool_calls:
-                                ctx.current_tool_calls[tc_id]["function"]["arguments"] = buffer["function"]["arguments"]
-                            # 标记已完成解析（用于决定是否发送 tool_call_started）
+                            ctx.current_tool_calls[tc_id]["function"]["arguments"] = raw_args
                             ctx.current_tool_calls[tc_id]["_args_parsed"] = True
                             ctx.tool_calls_buffer.pop(tc_id, None)
-                            # 流式中间状态：推送实际参数到 UI 更新预览
-                            # 使用 buffer 中的 name 而非局部 tool_name（后续 chunk 可能不含 name 字段）
-                            _buf_name = buffer["function"].get("name", "")
-                            ctx.emit(
-                                "tool_args_updated",
-                                tc_id,
-                                _buf_name or "工具",
-                                parsed_args,
-                            )
-                        except json.JSONDecodeError:
-                            # 短参数的 JSON 解析失败，记录到等待队列
-                            # 同时也发射长度进度，避免 UI 一直卡在"正在准备参数..."
+                            line_counters.pop(tc_id, None)
+                            ctx.emit("tool_args_updated", tc_id, name, parsed_args)
 
-                            prev = ctx.last_progress_len.get(tc_id, 0)
-                            _now_ms = time.monotonic() * 1000.0
-                            if should_emit_progress(prev, args_len, ctx.last_progress_ts.get(tc_id, 0.0), _now_ms):
-                                ctx.last_progress_len[tc_id] = args_len
-                                ctx.last_progress_ts[tc_id] = _now_ms
-                                _buf_name = buffer["function"].get("name", "")
-                                # 行数按步长重算，未到步长沿用上次（超长参数下避免 O(n²) 扫描）
-                                _est_len = ctx.last_est_len.get(tc_id, 0)
-                                _reuse = bool(_est_len) and (args_len - _est_len) < LINE_ESTIMATE_STEP
-                                # 编辑类工具顺带估算增删行数（运行框显示 +N/-M）+ 未闭合路径提前提取
-                                progress_args, _est = build_progress_payload(
-                                    _buf_name,
-                                    buffer["function"]["arguments"],
-                                    args_len,
-                                    extract_partial_path(buffer["function"]["arguments"]),
-                                    ctx.last_line_est.get(tc_id, (0, 0)),
-                                    _reuse,
-                                )
-                                if not _reuse:
-                                    ctx.last_est_len[tc_id] = args_len
-                                ctx.last_line_est[tc_id] = _est
-                                ctx.emit(
-                                    "tool_args_updated",
-                                    tc_id,
-                                    _buf_name or "工具",
-                                    progress_args,
-                                )
-                            if tc_id not in ctx.waiting_tool_params:
-                                ctx.waiting_tool_params[tc_id] = {
-                                    "buffer": buffer,
-                                    "attempt_count": 0,
-                                    "first_failure_time": time.time(),
-                                }
-                            ctx.waiting_tool_params[tc_id]["attempt_count"] += 1
-                    else:
-                        # 参数已超过 1000 字符，跳过逐块 JSON 解析以节省开销
-                        # 但仍推送长度进度 + 累积尾部预览，让 UI 显示接收进度
-
+                    if not parsed:
+                        # 每个调用独立消费新增片段。节流只影响推送，最后一包不受时间门槛限制。
+                        counter = line_counters.get(tc_id)
+                        if counter is None and StreamingLineCounter.supports(name):
+                            counter = line_counters[tc_id] = StreamingLineCounter(name)
+                        if counter is not None:
+                            counter.feed(args_delta)
                         prev = ctx.last_progress_len.get(tc_id, 0)
-                        _now_ms = time.monotonic() * 1000.0
-                        if should_emit_progress(prev, args_len, ctx.last_progress_ts.get(tc_id, 0.0), _now_ms):
+                        now_ms = time.monotonic() * 1000.0
+                        flush = counter is not None and counter.complete and args_len > prev
+                        if flush or should_emit_progress(prev, args_len, ctx.last_progress_ts.get(tc_id, 0.0), now_ms):
                             ctx.last_progress_len[tc_id] = args_len
-                            ctx.last_progress_ts[tc_id] = _now_ms
-                            _buf_name = buffer["function"].get("name", "")
-                            # 行数按步长重算，未到步长沿用上次（超长参数下避免 O(n²) 扫描）
-                            _est_len = ctx.last_est_len.get(tc_id, 0)
-                            _reuse = bool(_est_len) and (args_len - _est_len) < LINE_ESTIMATE_STEP
-                            # 编辑类工具顺带估算增删行数（运行框显示 +N/-M）+ 未闭合路径提前提取
-                            progress_args, _est = build_progress_payload(
-                                _buf_name,
-                                buffer["function"]["arguments"],
-                                args_len,
-                                extract_partial_path(buffer["function"]["arguments"]),
-                                ctx.last_line_est.get(tc_id, (0, 0)),
-                                _reuse,
+                            ctx.last_progress_ts[tc_id] = now_ms
+                            lines = counter.lines if counter is not None else (0, 0)
+                            progress_args, _ = build_progress_payload(
+                                name, raw_args, args_len, extract_partial_path(raw_args), lines, reuse_lines=True
                             )
-                            if not _reuse:
-                                ctx.last_est_len[tc_id] = args_len
-                            ctx.last_line_est[tc_id] = _est
-                            ctx.emit(
-                                "tool_args_updated",
-                                tc_id,
-                                _buf_name or "工具",
-                                progress_args,
-                            )
-                        # 放入等待队列，等流结束后一次性解析
+                            ctx.last_est_len[tc_id] = args_len
+                            ctx.last_line_est[tc_id] = lines
+                            ctx.emit("tool_args_updated", tc_id, name, progress_args)
                         if tc_id not in ctx.waiting_tool_params:
                             ctx.waiting_tool_params[tc_id] = {
                                 "buffer": buffer,
                                 "attempt_count": 0,
-                                "first_failure_time": None,  # None 表示流中不计算超时
+                                "first_failure_time": time.time() if args_len <= 1000 else None,
                             }
                         ctx.waiting_tool_params[tc_id]["attempt_count"] += 1
 

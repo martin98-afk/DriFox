@@ -1329,6 +1329,8 @@ def test_scroll_button_hover_keeps_solid_surface_and_reverses(qtbot, monkeypatch
     button.show()
     QApplication.sendEvent(button, QEvent(QEvent.Enter))
     motion = button._hover
+    image = button.grab().toImage()
+    assert image.pixelColor(image.width() // 2, image.height() // 6).alpha() == 255
     motion.setCurrentTime(motion.duration() // 2)
     mid = motion.progress
     assert 0 < mid < 1

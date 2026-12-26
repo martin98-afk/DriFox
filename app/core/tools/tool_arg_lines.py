@@ -1,65 +1,180 @@
 # -*- coding: utf-8 -*-
-"""编辑类工具流式参数的进度工具集（零 Qt 依赖，worker 与单测共用）。
-
-三件事：
-1. **行数估算**——write/edit/multi_edit 在参数流式接收期间的表现从「字符数」升级为
-   增删行数（+N/-M），从**半截 JSON 缓冲**估算，不依赖完整解析；
-2. **路径提前提取**——容忍未闭合字符串，让运行框尽早显示真实文件名（原正则要求引号闭合，
-   写文件时 path 常长时间不可见）；
-3. **进度推送节流**——原 200/500 字符门槛让运行框长时间不动，改为字符增长 + 时间间隔
-   双门槛（首帧必发、超保底间隔无条件发）。
-
-口径：行数 = 换行转义数 + 1（片段非空），与 diff 统计的「行数」语义一致。
-设计：docs/superpowers/specs/2026-09-13-tool-streaming-line-stats-design.md
-"""
+"""工具参数流式进度。编辑工具统计已收到的操作行数，执行后由文件 diff 接管。"""
 
 import re
-from typing import Dict, Iterator, Tuple
+from typing import Dict, Tuple
 
-# 工具 → 参与统计的字段（field, kind）；kind: add=新增行 del=删除行
-LINE_COUNT_FIELDS: Dict[str, Tuple[Tuple[str, str], ...]] = {
-    "write": (("content", "add"),),
-    "edit": (("oldString", "del"), ("newString", "add")),
-    "multi_edit": (("oldString", "del"), ("newString", "add")),
-}
-
-_FIELD_PATTERN_CACHE: Dict[str, "re.Pattern[str]"] = {}
-
-# 路径字段提前提取：**不要求引号闭合**（写文件时 path 常落在未闭合的 JSON 片段里）
 _PATH_KEY_PATTERN = re.compile(r'"(?:path|file_path|file|target)"\s*:\s*"([^"]*)')
+_EDIT_FIELDS = {
+    "oldString": "del",
+    "old_string": "del",
+    "oldstring": "del",
+    "newString": "add",
+    "new_string": "add",
+    "newstring": "add",
+    "text": "add",
+}
+_LINE_FIELDS = {"write": {"content": "add"}, "edit": _EDIT_FIELDS, "multi_edit": _EDIT_FIELDS}
 
 
-def _field_pattern(field: str) -> "re.Pattern[str]":
-    """`"field"\\s*:\\s*"` 的匹配模式（缓存，流式高频调用不重复编译）"""
-    pat = _FIELD_PATTERN_CACHE.get(field)
-    if pat is None:
-        pat = re.compile(r'"' + re.escape(field) + r'"\s*:\s*"')
-        _FIELD_PATTERN_CACHE[field] = pat
-    return pat
+def _range_size(item: dict) -> int:
+    """替换和删除使用闭区间，省略 end_line 表示单行。插入不占用原行。"""
+    first = item.get("start_line")
+    last = item.get("end_line", first)
+    if type(first) is int and type(last) is int and 0 < first <= last:
+        return last - first + 1
+    return 0
 
 
-def _iter_string_fragments(buffer_text: str, field: str) -> Iterator[str]:
-    """产出 `"field": "` 之后的原始片段（截到未转义引号或缓冲末尾）。
-
-    - 未闭合的字符串片段截到缓冲末尾（流式中间态，最常见）；
-    - 已闭合的截到结束引号；
-    - 转义字符用「反斜杠跳过下一字符」处理，避免把 `\\"` 误当结束。
-    """
-    if not buffer_text:
-        return
-    for match in _field_pattern(field).finditer(buffer_text):
-        start = match.end()
-        i = start
-        n = len(buffer_text)
-        while i < n:
-            ch = buffer_text[i]
-            if ch == "\\":
-                i += 2
+def estimate_parsed_lines(tool_name: str, args: dict) -> tuple[int, int]:
+    """实参到达时延续运行框统计，避免重新序列化整段正文。"""
+    fields = _LINE_FIELDS.get(tool_name)
+    if not fields:
+        return 0, 0
+    add = deleted = 0
+    items = (args.get("edits") or args.get("corrections")) if tool_name != "write" else None
+    for item in items if isinstance(items, list) else [args]:
+        if not isinstance(item, dict):
+            continue
+        if tool_name != "write":
+            deleted += _range_size(item)
+        for key, value in item.items():
+            kind = fields.get(key)
+            if not kind or not isinstance(value, str):
                 continue
+            if kind == "del":
+                deleted += len(value.splitlines())
+            elif key != "text" or item.get("action") != "delete":
+                add += len(value.splitlines())
+    return add, deleted
+
+
+# 字符串内按普通文本段和完整转义读取。半个转义留到下次，不把孤立反斜杠算成新行。
+_STRING_PART = re.compile(r'[^"\\]+|\\u[0-9a-fA-F]{4}|\\[^u]|"')
+_ESCAPES = {"n": "\n", "r": "\r", "f": "\f"}
+_NUMBER = re.compile(r"-?[0-9]+")
+
+
+class StreamingLineCounter:
+    """每个 tool_call 独立消费新增参数，不保存正文，也不反复扫描前缀。
+
+    只提取根对象和 edits/corrections 数组内的操作。完整 JSON 的校验仍由接收器负责。
+    """
+
+    def __init__(self, tool_name: str):
+        self._fields = _LINE_FIELDS.get(tool_name, {})
+        self._depth = 0
+        self._in_edits = False
+        self._in_string = False
+        self._key: str | None = None
+        self._pending = ""
+        self._scalar = ""
+        self._tail = ""
+        self._range: dict[str, int] = {}
+        self._add = self._deleted = self._text = 0
+        self._delete_action = False
+
+    @staticmethod
+    def supports(tool_name: str) -> bool:
+        return tool_name in _LINE_FIELDS
+
+    @property
+    def complete(self) -> bool:
+        return self._depth == 0 and not self._in_string
+
+    @property
+    def lines(self) -> tuple[int, int]:
+        added = self._add + (0 if self._delete_action else self._text)
+        return added, self._deleted + _range_size(self._range)
+
+    def _string_part(self, part: str) -> None:
+        key = self._key
+        if key is None or key == "action":
+            self._scalar = (self._scalar + part)[:32]
+            return
+        kind = self._fields.get(key)
+        if not kind or not (self._depth == 1 or (self._in_edits and self._depth == 3)):
+            return
+        # 带上上一段的末字符，抵消跨块半行，同时合并切开的 CRLF。
+        extra = len((self._tail + part).splitlines()) - bool(self._tail)
+        self._tail = part[-1]
+        if kind == "del":
+            self._deleted += extra
+        elif key == "text":
+            self._text += extra
+        else:
+            self._add += extra
+
+    def _read_string(self, data: str, i: int) -> int:
+        """消费一个完整文本段、转义或结束引号，返回下一个读取位置。"""
+        match = _STRING_PART.match(data, i)
+        if not match:
+            # 合法的未完转义最长为反斜杠、u 和三个十六进制数字。
+            self._pending = data[i : i + 5]
+            return len(data)
+        part = match[0]
+        if part == '"':
+            self._in_string = False
+            if self._key is None:
+                self._key = self._scalar
+            elif self._key == "action":
+                self._delete_action = self._scalar == "delete"
+        else:
+            if part.startswith("\\"):
+                part = chr(int(part[2:], 16)) if part[1] == "u" else _ESCAPES.get(part[1], part[1])
+            self._string_part(part)
+        return match.end()
+
+    def feed(self, delta: str) -> None:
+        if not self._fields:
+            return
+        data = self._pending + delta
+        self._pending = ""
+        i = 0
+        while i < len(data):
+            if self._in_string:
+                i = self._read_string(data, i)
+                continue
+
+            ch = data[i]
             if ch == '"':
-                break
+                self._in_string = True
+                self._tail = self._scalar = ""
+            elif ch in "{[":
+                if self._depth == 1:
+                    self._in_edits = ch == "[" and self._key in ("edits", "corrections") and "text" in self._fields
+                self._depth += 1
+                self._key = None
+            elif ch in "}]":
+                if self._in_edits and self._depth == 3:
+                    self._add, self._deleted = self.lines
+                    self._range.clear()
+                    self._text = 0
+                    self._delete_action = False
+                self._depth -= 1
+                if self._depth == 1:
+                    self._in_edits = False
+            elif ch == ",":
+                self._key = None
+            elif self._in_edits and self._depth == 3 and self._key in ("start_line", "end_line"):
+                number = _NUMBER.match(data, i)
+                if number:
+                    # 等分隔符到达再认定行号，避免把 118 暂读成 1，虚增删除范围。
+                    if number.end() == len(data):
+                        self._pending = number[0][:20]
+                        break
+                    if len(number[0]) <= 18:
+                        self._range[self._key] = int(number[0])
+                    i = number.end()
+                    continue
             i += 1
-        yield buffer_text[start : min(i, n)]
+
+
+def estimate_streaming_lines(tool_name: str, buffer_text: str) -> Tuple[int, int]:
+    """一次性估算半截 JSON 的操作行数，流式接收器复用同一计数器。"""
+    counter = StreamingLineCounter(tool_name)
+    counter.feed(buffer_text)
+    return counter.lines
 
 
 def count_escaped_newlines(fragment: str) -> int:
@@ -83,29 +198,6 @@ def count_escaped_newlines(fragment: str) -> int:
     return count
 
 
-def estimate_streaming_lines(tool_name: str, buffer_text: str) -> Tuple[int, int]:
-    """估算 (新增行, 删除行)；非编辑类工具或空缓冲返回 (0, 0)
-
-    行数 = 换行转义数 + 1（片段非空），与 diff 统计的「行数」语义一致；
-    片段闭合前后内容不变，故不会出现数字跳变。
-    """
-    fields = LINE_COUNT_FIELDS.get(tool_name or "")
-    if not fields or not buffer_text:
-        return 0, 0
-    add = 0
-    dele = 0
-    for field, kind in fields:
-        for fragment in _iter_string_fragments(buffer_text, field):
-            lines = count_escaped_newlines(fragment)
-            if fragment:
-                lines += 1  # 片段非空 = 至少一行内容
-            if kind == "add":
-                add += lines
-            else:
-                dele += lines
-    return add, dele
-
-
 def extract_partial_path(buffer_text: str) -> str:
     """从半截 JSON 缓冲里提取文件路径（**容忍未闭合字符串**，返回已接收部分）。
 
@@ -124,7 +216,7 @@ PROGRESS_MIN_CHARS = 40
 PROGRESS_MIN_INTERVAL_MS = 150
 PROGRESS_MAX_INTERVAL_MS = 400
 
-# 行数重算步长：content 很长时每步长才重扫一次 buffer（每次进度都全量扫是 O(n²)）
+# 兼容使用旧版步长重算的 SDK 调用方，内置接收器按增量统计。
 LINE_ESTIMATE_STEP = 2000
 
 
@@ -162,9 +254,7 @@ def build_progress_payload(
     """构造 progress 事件参数，并返回本次行数估计（供调用方保存以实现「只增不减」）。
 
     Args:
-        reuse_lines: True 时沿用 prev_lines（跳过本次全量扫描）。超长参数下每 40 字符
-            就全量扫一遍 buffer 是 O(n²)（十万字级参数会持 GIL 拖住界面），
-            调用方按 `LINE_ESTIMATE_STEP` 步长决定何时真正重算。
+        reuse_lines: True 时直接采用 prev_lines。内置接收器传入当前增量计数，避免重复扫描。
 
     Returns:
         (payload, (add, dele)) —— payload 至少含 `_status` / `_args_len`；

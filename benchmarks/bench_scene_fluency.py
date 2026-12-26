@@ -4,7 +4,7 @@
 运行：
     .venv\\Scripts\\python.exe benchmarks/bench_scene_fluency.py
     .venv\\Scripts\\python.exe benchmarks/bench_scene_fluency.py --scenes switch,scroll --rounds 1
-    .venv\\Scripts\\python.exe benchmarks/bench_scene_fluency.py --offscreen
+    .venv\\Scripts\\python.exe benchmarks/bench_scene_fluency.py --live --scenes first_paint,scroll,layout
 
 口径
 ----
@@ -668,7 +668,7 @@ def scene_layout(ctx: dict) -> dict:
     if viewer is None:
         return {"error": "no viewer"}
     if not hasattr(viewer, "set_markdown"):
-        # Servo 正文由独立进程排版。测整窗改宽到最后一次布局稳定，单独记录同步派发时间。
+        # Servo 正文由独立进程排版。分别记录整窗改宽的同步派发时间和恢复原宽后的稳定等待。
         card.append_text(_long_md(ctx["stream_chars"]))
         card.finish_streaming()
         _pump(mw, 500)
@@ -693,11 +693,14 @@ def scene_layout(ctx: dict) -> dict:
         widths.add(viewer.width())
         if len(widths) < 2:
             raise RuntimeError(f"正文宽度未发生变化，初始宽度 {initial_width}")
+        timeout_ms = 8000
+        wait_ms = _wait_landed(card, timeout_ms=timeout_ms)
         return {
             "viewer": type(viewer).__name__,
             "widths": sorted(widths),
             "resize_dispatch_p95_ms": _pct(dispatch, 0.95),
-            "settle_ms": _wait_landed(card),
+            "settle_ms": wait_ms,
+            "settled": 0 <= wait_ms < timeout_ms,
         }
     _reset_block_probes()
     t_first = time.perf_counter()

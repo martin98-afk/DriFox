@@ -138,7 +138,7 @@ class SlideTabAnimator(QObject):
             # 旧页画面向出场侧滑出；back 为离场倒放，t 递减回 0 即原位
             self._stack.move(self._geo.x() - round(w * self._dir * t), self._geo.y())
         elif self._phase in ("in", "back_in"):
-            # 新页从进场侧滑入；back_in 为倒放，t 递减回 0 即回到画外
+            # 新页从进场侧滑入；back_in 为倒放，t 递减回 0 即回到交接点
             self._stack.move(self._geo.x() + round(w * self._dir * (1.0 - t)), self._geo.y())
 
     def _on_phase_done(self) -> None:
