@@ -120,6 +120,8 @@ class _FakeEngine:
             return cb(*args)
         return None
 
+    _emit = emit
+
 
 def _wait_idle_init(mw, qtbot) -> None:
     qtbot.waitUntil(lambda: not mw._initialization_in_progress, timeout=30000)
@@ -856,6 +858,89 @@ def test_handoff_action_bundle_from_background_session_continues_in_new_session(
         assert "继续完成" in eng_new.sent[0][0]
         assert len(engine_a.sent) == count_before, "源会话不得收到继续指令（后台循环续跑）"
         assert engine_a.is_streaming is False, "源会话应被交接 interrupt 定向停止"
+    finally:
+        queue.clear(wid)
+
+
+def test_handoff_action_from_background_session_keeps_current_view(flow, monkeypatch, tmp_path):
+    """后台会话触发 handoff：新会话留在后台继续，当前查看的会话不被切走。"""
+    tm, mw, backend, svc, engines, qtbot = (
+        flow["tm"], flow["mw"], flow["backend"], flow["svc"], flow["engines"], flow["qtbot"]
+    )
+    from types import SimpleNamespace
+
+    from app.core.conversation.action_queue import get_action_queue
+    from tests.plugins.test_handoff_plugin_hooks import _load_hook
+
+    sa = mw.session_manager.get_current_session()
+    sid_a = sa.session_id
+    flow["history_sids"].add(sid_a)
+    sa.messages = [{"role": "user", "content": "问题 A"}, {"role": "assistant", "content": "回答 A"}]
+    sa.originating_project = "UI测试项目"
+    sa.metadata["project"] = "UI测试项目"
+    sa.metadata["model"] = {"config_id": "cfg", "model_name": "ui-test-model", "provider_name": "test"}
+    mw.history_manager.save_session(
+        messages=sa.messages, title="会话A", session_id=sid_a, project="UI测试项目", metadata=sa.metadata
+    )
+    mw.history_manager.flush()
+    mw._display_current_session()
+    qtbot.wait(80)
+    assert backend.send_message_to_engine("hi") is True
+    engine_a = engines[sid_a]
+    sa.messages.append({"role": "user", "content": "hi"})
+
+    # 切到 B：A 留在窗口内作为后台会话；A 本轮随后正常结束。
+    _seed_session(
+        mw, "ui-flow-bg-handoff-b", "会话B",
+        [{"role": "user", "content": "问题 B"}, {"role": "assistant", "content": "回答 B"}],
+    )
+    flow["seeded"].add("ui-flow-bg-handoff-b")
+    mw._switch_to_session_by_id("ui-flow-bg-handoff-b")
+    qtbot.wait(80)
+    assert backend._ui_session_id == "ui-flow-bg-handoff-b"
+    engine_a.emit("stream_finished", "A done")
+    qtbot.wait(80)
+
+    hook = _load_hook("inject_handoff.py")
+    monkeypatch.setattr(hook, "_data_dir", lambda: tmp_path)
+
+    def trigger(name, context, **kwargs):
+        if name != "SessionStart":
+            return []
+        output = hook.hook(name, context)
+        return [SimpleNamespace(success=True, output=output, status_message="")]
+
+    monkeypatch.setattr(backend, "_hook_manager", SimpleNamespace(trigger_event=trigger))
+
+    wid = str(mw._window_id)
+    queue = get_action_queue()
+    queue.clear(wid)
+    try:
+        assert queue.enqueue(wid, "handoff", {
+            "expected_session_id": sid_a,
+            "source_request_id": "rid-a",
+            "title": "交接延续",
+            "content": "## 任务目标\n继续核对 HANDOFF-1",
+            "text": "继续完成「会话A」会话的交接任务。",
+        })
+        queue.settle_handoff(wid, sid_a, "rid-a", completed=True)
+        mw._drain_action_queue()
+        qtbot.wait(250)
+
+        assert mw.session_manager.get_current_session().session_id == "ui-flow-bg-handoff-b"
+        assert backend._ui_session_id == "ui-flow-bg-handoff-b", "后台交接不得把当前查看的会话切走"
+        new_sids = [sid for sid in engines if sid not in (sid_a, "ui-flow-bg-handoff-b")]
+        assert len(new_sids) == 1, engines.keys()
+        new_sid = new_sids[0]
+        flow["history_sids"].add(new_sid)
+        eng_new = engines[new_sid]
+        assert eng_new.sent and "继续完成" in eng_new.sent[0][0]
+        assert len(engine_a.sent) == 1, "源会话不得收到继续指令"
+        rec = mw.history_manager.get_session_by_session_id(new_sid, cache_messages=False)
+        assert rec and rec.get("project") == "UI测试项目", rec
+        assert rec.get("metadata", {}).get("model", {}).get("model_name") == "ui-test-model"
+        handoff_msgs = [m for m in (rec.get("messages") or []) if m.get("_handoff_received")]
+        assert handoff_msgs and handoff_msgs[0].get("_handoff_content", "").startswith("## 任务目标")
     finally:
         queue.clear(wid)
 

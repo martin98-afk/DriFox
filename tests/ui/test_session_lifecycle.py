@@ -252,8 +252,9 @@ only-in-new-session
     qt.wait(50)
     assert not seen and mw._current_session_id == b
     engines[a].emit("stream_finished", "complete")
-    qt.waitUntil(lambda: mw._current_session_id not in (a, b), timeout=3000)
-    target = mw._current_session_id
+    qt.waitUntil(lambda: any(sid not in (a, b) for sid in engines), timeout=3000)
+    assert mw._current_session_id == b, "后台会话交接不得把当前查看的会话切走"
+    target = next(sid for sid in engines if sid not in (a, b))
     flow["history_sids"].add(target)
     qt.waitUntil(lambda: bool(engines[target].sent))
     assert len(seen) == 1 and seen[0][0] == target and body in seen[0][1]

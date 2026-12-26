@@ -814,6 +814,43 @@ def test_handoff_activity_requires_injected_document(monkeypatch):
     ChatBackend.trigger_session_start_hook(backend, session, handoff=handoff)
     restored = ChatSession.from_dict(session.to_dict())
     assert [m.get("_handoff_received") for m in restored.messages] == [None, True]
+    assert restored.messages[-1].get("_handoff_content") == "check BUILD-839"
+
+
+def test_context_activity_shows_handoff_and_model_summary_content():
+    from app.core.context.activity import checkpoint_activity, clean_activity
+    from app.widgets.render.context_activity import render_activity
+
+    handoff = {"kind": "handoff", "content": "## 任务目标\n<核对 BUILD-839>"}
+    assert clean_activity(handoff) == handoff
+    html = render_activity(handoff)
+    assert "dfx-activity-doc" in html and "## 任务目标" in html and "&lt;核对 BUILD-839&gt;" in html
+
+    prefix = "【历史摘要，仅供参考，以最新要求为准】\n"
+    evidence = "原文证据"
+    checkpoint = {
+        "active": True,
+        "prefix_digest": "digest",
+        "summary_message": {
+            "role": "user",
+            "content": prefix + "模型摘要正文" + evidence,
+            "_compaction_summary": True,
+            "_excerpt_length": len(prefix),
+            "_evidence_length": len(evidence),
+        },
+        "state": {
+            "summary_method": "model",
+            "summary_model": "small:7b",
+            "summarized_count": 3,
+            "trigger": "window",
+        },
+    }
+    event = checkpoint_activity({}, checkpoint, False)
+    assert event["kind"] == "model" and event["content"] == "模型摘要正文"
+    assert clean_activity(event) == event
+    rendered = render_activity(event)
+    assert "模型摘要正文" in rendered and "原文证据" not in rendered
+    assert "dfx-activity-doc" in rendered
 
 
 def test_summary_picker_roundtrip(qapp, tmp_path, monkeypatch):

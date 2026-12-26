@@ -3440,7 +3440,9 @@ class ChatBackend(QObject):
                 if handoff and (body := str(handoff.get("content") or "").strip()) and body in r.output:
                     session.messages[-1]["_handoff_received"] = True
                     session.messages[-1]["_handoff_content"] = body
-        self._hook_messages_updated.emit()
+        # 后台会话/团队成员建会话的启动钩子注入不得把当前会话消息误广播给 UI。
+        if not self._ui_session_id or self._ui_session_id == session.session_id:
+            self._hook_messages_updated.emit()
 
     def trigger_session_event(
         self, state: str, extra_context: dict = None, only_matchers: Optional[set] = None

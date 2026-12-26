@@ -25955,10 +25955,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         没停住就切会话，旧 worker 会继续把内容写进新会话（工具卡片、流式文本
         全出在新会话里）。这里抛异常中止整条队列，宁可本轮不交接。
 
-        统一会话下源会话可能不在前台（后台会话交接）：不得按「不匹配当前会话」
-        丢弃 new——否则交接三连只剩 send，继续指令按源会话定向派发回后台原会话，
-        原会话循环续跑、新会话永不出现；也不得停当前前台会话的流。先切回源会话
-        恢复其项目/工作树/模型，再新建会话继承。
+        统一会话下源会话可能不在前台（插件定向 new / 旧式 new+send 三连）：
+        不得按「不匹配当前会话」丢弃 new——否则只剩 send，继续指令按源会话
+        定向派发回后台原会话，原会话循环续跑、新会话永不出现；也不得停当前
+        前台会话的流。先切回源会话恢复其项目/工作树/模型，再新建会话继承。
+        真正的 handoff 动作在 _handle_action_handoff 已分流，后台触发不抢视图。
         """
         expected = str((payload or {}).get("expected_session_id") or "")
         if expected and not self._action_session_matches(payload):
