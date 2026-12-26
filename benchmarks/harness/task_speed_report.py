@@ -22,6 +22,7 @@ def summarize(rows):
     results = {}
     for model in sorted({key[0] for key in by_key}):
         pairs = [pair for key, pair in by_key.items() if key[0] == model]
+        timed = [pair for pair in pairs if all(pair.get(v, {}).get("seconds", 0) > 0 for v in VERSIONS)]
         measured = [
             pair
             for pair in pairs
@@ -31,14 +32,24 @@ def summarize(rows):
         ]
         strict = [pair for pair in measured if all(pair[v]["passed"] for v in VERSIONS)]
         plain = [pair for pair in measured if all(pair[v]["without_plan_ok"] for v in VERSIONS)]
+        # 独立检查工作区效果。只用于必须改动文件的任务，不计入严格成功。
+        changes = [
+            pair
+            for pair in measured
+            if pair["candidate"]["case"] in {"edit", "report", "patch", "shipping"}
+            and all(pair[v].get("files_ok") and pair[v].get("terminal") == "turn.completed" for v in VERSIONS)
+        ]
         results[model] = {
             "scheduled_pairs": len(pairs),
             "strict_success": [sum(bool(pair.get(v, {}).get("passed")) for pair in pairs) for v in VERSIONS],
             "without_plan_success": [
                 sum(bool(pair.get(v, {}).get("without_plan_ok")) for pair in pairs) for v in VERSIONS
             ],
+            "timed_attempts": durations(timed),
+            "timed_both_passed": durations([pair for pair in timed if all(pair[v]["passed"] for v in VERSIONS)]),
             "measured_attempts": metrics(measured),
             "both_passed": metrics(strict),
+            "verified_file_changes": metrics(changes),
             "both_without_plan": metrics(plain),
             "all_cases_met_targets": len(strict) == len(pairs)
             and all(
@@ -48,6 +59,18 @@ def summarize(rows):
             ),
         }
     return results
+
+
+def durations(pairs):
+    """供应商少返回一次用量时，耗时依然有效。绝不以 0 填充缺失的 token。"""
+    if not pairs:
+        return {"pairs": 0}
+    base, candidate = [sum(pair[v]["seconds"] for pair in pairs) for v in VERSIONS]
+    return {
+        "pairs": len(pairs),
+        "seconds": [round(base, 3), round(candidate, 3)],
+        "reduction_pct": round(100 * (1 - candidate / base), 2),
+    }
 
 
 def metrics(pairs):

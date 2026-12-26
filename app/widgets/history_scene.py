@@ -137,14 +137,14 @@ class RasterScene:
                 previous = source.commands
         if not previous:
             image = QImage(size, self.image_format)
-        image.setDevicePixelRatio(ratio)
+            image.setDevicePixelRatio(ratio)
         stride = image.bytesPerLine()
         bits = image.bits()
         bits.setsize(image.sizeInBytes())
         for index, (y, end, resource) in enumerate(self.commands):
             if index < len(previous) and previous[index] == (y, end, resource):
                 continue
-            if share_rows:
+            if share_rows and resource.source is not None:
                 resource.copy_rows(bits, y * stride, (end - y) * stride)
             else:
                 bits[y * stride : end * stride] = codec.decompress(resource.data)

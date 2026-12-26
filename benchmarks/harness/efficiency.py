@@ -181,7 +181,8 @@ def run(base, case, model, client):
         elapsed = time.monotonic() - start
         events = [json.loads(line) for line in args.output.getvalue().splitlines()]
         app.processEvents()
-    final = re.sub(r"<(plan|ask)>.*?</\1>", "", events[-1].get("content", ""), flags=re.S).strip()
+    reply = (events[-1].get("content") or "").strip()
+    final = re.sub(r"<(plan|ask)>.*?</\1>", "", reply, flags=re.S).strip()
     wanted = FILES["config.ini"].replace("retries=3", "retries=5") if case == "edit" else FILES["config.ini"]
     calls = [e for e in events if e["type"] == "tool.started"]
     results = [e for e in events if e["type"] == "tool.finished"]
@@ -195,14 +196,20 @@ def run(base, case, model, client):
     }
     # 同一 ID 在流式收参、正式派发时都可能发出 started，实际完成必须恰好一次。
     names = [e["name"] for e in results]
+    files_ok = all(
+        (work / k).is_file() and (work / k).read_bytes() == v.encode()
+        for k, v in {**FILES, "config.ini": wanted}.items()
+    )
+    evidence_ok = all(term in evidence for term in facts[case])
     verified = (
         status == 0
+        and events[-1]["type"] == "turn.completed"
         and not trial.failure
         and final == expected
-        and all((work / k).read_text() == v for k, v in {**FILES, "config.ini": wanted}.items())
+        and files_ok
         and sorted({e["call_id"] for e in calls}) == sorted(e["call_id"] for e in results)
         and all(e["success"] for e in results)
-        and all(term in evidence for term in facts[case])
+        and evidence_ok
         and (case != "search" or set(names) == {"grep"})
         and (case != "answer" or not names)
     )
@@ -210,6 +217,9 @@ def run(base, case, model, client):
         case=case,
         model=model if client else "replay",
         passed=verified,
+        strict_passed=verified and reply == expected,
+        files_ok=files_ok,
+        evidence_ok=evidence_ok,
         calls=names,
         seconds=round(elapsed, 3),
         rounds=trial.rounds,

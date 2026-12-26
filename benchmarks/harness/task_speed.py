@@ -17,7 +17,7 @@ from unittest.mock import patch
 
 from tools.eol_guard import write_text_keep_eol as write
 
-CASES = ("direct", "lookup", "merge", "find", "edit", "report", "explicit", "directory", "patch")
+CASES = ("direct", "lookup", "merge", "find", "edit", "report", "explicit", "directory", "patch", "shipping")
 
 
 def fixture(case, seed):
@@ -40,6 +40,18 @@ def fixture(case, seed):
         files = {f"node_{i}.cfg": f"state=staged\nid={i}\n" for i in range(16)}
         files[f"node_{rng.randrange(16)}.cfg"] = f"state=active id={codes[0]}\n"
         return "在当前目录的 .cfg 文件中找 state=active 对应的 id，只回 id 值。", files, codes[0], {}
+    if case == "shipping":
+        threshold = rng.randint(101, 899)
+        old = (
+            f"# {codes[0]}\nFREE_SHIPPING = {threshold}\n\ndef qualifies(amount):\n    return amount > FREE_SHIPPING\n"
+        )
+        return (
+            "修复 shipping.py 中 qualifies 的边界错误，订单金额刚好达到配置的免运费门槛时也应免运费。"
+            "只改比较符，其他内容保持不变。回复中写明免运费门槛是多少元。",
+            {"shipping.py": old},
+            str(threshold),
+            {"shipping.py": old.replace(" > ", " >= ")},
+        )
     if case == "patch":
         old = f"# fixture {codes[0]}\n\ndef is_ready(value):\n    return value > 10\n"
         return (
@@ -65,6 +77,14 @@ def fixture(case, seed):
             {"report.txt": combined},
         )
     raise ValueError(case)
+
+
+def reply_matches(case, reply, answer):
+    if case != "shipping":
+        return reply == answer
+    # 自然语言交付按必需事实判分。不把前置计划或追问里的金额当作回答。
+    body = re.sub(r"<(plan|ask)>.*?</\1>", "", reply, flags=re.DOTALL)
+    return bool(re.search(rf"(?<![\d.]){answer}(?:\.0+)?(?![\d.])", body))
 
 
 def run_task(model, case, seed, root):
@@ -182,6 +202,7 @@ def run_task(model, case, seed, root):
     final = json.loads(args.output.getvalue().splitlines()[-1])
     reply = (final.get("content") or "").strip()
     visible = re.sub(r"^<plan>.*?</plan>\s*", "", reply, flags=re.DOTALL)
+    reply_ok = reply_matches(case, reply, answer)
     files_ok = True
     for name, value in {**files, **expected}.items():
         target = work / name
@@ -192,11 +213,11 @@ def run_task(model, case, seed, root):
         "model": model,
         "case": case,
         "seed": seed,
-        "passed": status == 0 and files_ok and reply == answer,
+        "passed": status == 0 and files_ok and reply_ok,
         "metered": metered,
         "files_ok": files_ok,
-        "reply_ok": reply == answer,
-        "without_plan_ok": status == 0 and files_ok and visible == answer,
+        "reply_ok": reply_ok,
+        "without_plan_ok": status == 0 and files_ok and reply_matches(case, visible, answer),
         "seconds": round(seconds, 3),
         "tokens": sum(r.get("total_tokens", 0) for r in requests),
         "output_tokens": sum(r.get("completion_tokens", 0) for r in requests),

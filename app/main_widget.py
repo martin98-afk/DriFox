@@ -14765,6 +14765,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             ):
                 # 贴到顶端后无法再通过调整滚动条抵消上方高度差，提前完成第一组的排版。
                 indices = range(0, edge)
+                if (
+                    edge >= 2 and self.chat_container.__dict__.get("_scene_rows")
+                    and 0 in self._batch_placeholders and 1 in self._batch_placeholders
+                    and self._message_batch[0] and self._message_batch[0][0].get("role") == "user"
+                    and self._message_batch[1] and self._message_batch[1][0].get("role") == "assistant"
+                ):
+                    # 优先提交要经过宿主排版的第一张回复。下一拍仍先补同步气泡，布局位置不变。
+                    indices = (1, 0, *range(2, edge))
             else:
                 indices = range(edge + ahead, edge + (horizon + 1) * ahead, ahead)
         else:

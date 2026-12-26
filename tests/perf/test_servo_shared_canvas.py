@@ -357,6 +357,7 @@ def test_history_scroll_and_stream(qtbot, monkeypatch):
             "last_paint_median_ms": round(statistics.median(exposed), 3) if exposed else None,
             "missing_ticks": missing,
             "reused_frames": getattr(body._servo_scroll_watch, "reused_images", 0) if enabled else 0,
+            "prepared_frames": getattr(body._servo_scroll_watch, "prepared_images", 0) if enabled else 0,
             "reused_bytes": getattr(body._servo_scroll_watch, "reused_bytes", 0) if enabled else 0,
             "cpu_ms": [cpu_ms(p) - t for p, t in zip((host, parent), cpu)],
             "host_mib": round(statistics.median(x[0] for x in memory), 2),

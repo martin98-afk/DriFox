@@ -34,7 +34,7 @@ def variable_heights(monkeypatch):
 
 
 @pytest.fixture
-def chat(ui_app, qtbot, variable_heights):
+def chat(ui_app, qtbot, variable_heights, monkeypatch):
     from tests.ui import test_scroll_stability as stability
 
     mw = ui_app["chat_window"]
@@ -42,6 +42,13 @@ def chat(ui_app, qtbot, variable_heights):
     stability._reset_to_empty_session(mw)
     session = stability._seed_history(mw, stability._make_messages(50, True), "scroll-stability")
     early = os.getenv("DRIFOX_CANVAS_SETTLE_MS") == "0"
+    if os.name == "posix" and os.getenv("DRIFOX_TEST_SLOW_LAUNCH") == "1":
+        from app.widgets.servo_view import _ChatServoProcess
+
+        launch = _ChatServoProcess.start
+        def delayed(process, exe, args):
+            return launch(process, "/bin/sh", ["-c", 'sleep 1.8; exec "$@"', "servo", exe, *args])
+        monkeypatch.setattr(_ChatServoProcess, "start", delayed)
     parent = psutil.Process()
     # 切换前不知道哪一个子进程会接管正文，按进程标识和创建时刻保存起点。
     memory_before = {}
@@ -514,6 +521,7 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
     stream = dict(
         creation=creation,
         separate=bool(view.__dict__.get("_separate_stream")),
+        loans=len(card.__dict__.get("_stream_loans", ())),
         seconds=round(time.perf_counter() - start, 3),
         cpu_ms=elapsed(initial),
         mib=footprint(),
@@ -528,7 +536,12 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
         assert body.__dict__.get("_servo_paired_surface") and not view._paired_surface
         assert final_canvas["surfaces"] >= 2
     print("流式后画布", final_canvas, flush=True)
+    loans = card.__dict__.get("_stream_loans", ())
+    before_finish = usage()
     card.finish_streaming()
+    qtbot.wait(300)
+    stream["finish_cpu_ms"] = elapsed(before_finish)
+    assert not any(handle() and handle().__dict__.get("_loan") for handle in loans)
     assert not view._error
     print("WINDOW_RESULT", json.dumps(dict(shared=enabled, metric=MEMORY_METRIC, scroll=scroll, stream=stream)), flush=True)
     if os.getenv("DRIFOX_CANVAS_STRICT") == "1":

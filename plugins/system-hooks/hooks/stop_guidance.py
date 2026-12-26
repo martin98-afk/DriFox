@@ -163,7 +163,7 @@ def record_write(event: str, context: dict) -> str:
         state.DIRTY[session_id] = now
         while len(state.DIRTY) > _DIRTY_MAX:
             state.DIRTY.pop(next(iter(state.DIRTY)), None)
-    return "交付前核对改动和未完成项，只清理自建临时文件。工具已回读确认的内容无需重复读取，逻辑改动仍须验证。"
+    return "交付前核对改动和未完成项，只清理自建临时文件。已回读的内容无需再读。逻辑改动应验证，命令受限就停止尝试，说明未跑的测试。"
 
 
 def reset_round(event: str, context: dict) -> str:

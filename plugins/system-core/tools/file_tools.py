@@ -20,6 +20,7 @@ import importlib.util
 import io
 import json
 import threading
+import stat
 import os
 import re
 from collections import deque
@@ -392,7 +393,7 @@ _READ_SCHEMA = {
     "function": {
         "name": "read",
         "description": (
-            "直接读取文件或查看本地图片（PNG/JPG 等）。文本返回 edit 用的 [ref]，默认沿用最近快照。"
+            "读取文件或本地图片（PNG/JPG 等）。#File 行仅含路径、指纹和编辑用 ref，取值只看下一行起的正文。"
             "Python 多处代码可用 outline 再 symbols（可用 A.b）。筛选行优先 grep。"
             "range 默认 500 行，has_more=true 表示未读完，需全量时用 next_startline 续读。"
         ),
@@ -481,6 +482,8 @@ def _read_impl(tool_ctx, **kwargs):
             spans = _read_engine.symbols(text, full_path.suffix)
             if mode == "outline":
                 body = _read_engine.outline(text, full_path.suffix, spans=spans)
+                if not spans and text.strip() and not tool_ctx.get("structured_result"):
+                    body += "。文件仍有正文，查变量用 grep 或 read(mode=range)。"
                 visible = [(a, b) for a, b, _ in spans]
             else:
                 names = kwargs.get("symbols") or []
@@ -746,7 +749,7 @@ _EDIT_SCHEMA = {
     "function": {
         "name": "edit",
         "description": (
-            "连续编辑无需重读；省略 ref 自动合并本会话该文件已读范围。"
+            "改现有文件用 edit，成功后才能报告已修改。连续编辑无需重读，省略 ref 合并本会话该文件已读范围。"
             "局部改用 oldString+newString，块改用 edits；冲突返回事务号。"
         ),
         "parameters": {
@@ -1109,9 +1112,9 @@ def _grep_ref(ctx, fp, block, pattern, raw):
 
 
 def _grep_file(file_path: Path, display: str, pattern: re.Pattern, context: int, files_only: bool, limit: int | None, needle=None):
-    """逐行扫描，返回已取命中数、文本和是否还有未展示的结果。"""
+    """逐行扫描，返回命中数、文本和是否截断。文本为 None 表示跳过或无法读取。"""
     if _is_binary(file_path):
-        return 0, "", False
+        return 0, None, False
     before = deque(maxlen=context)
     lines = [f"匹配文件: {display}"]
     size = len(lines[0])
@@ -1154,7 +1157,7 @@ def _grep_file(file_path: Path, display: str, pattern: re.Pattern, context: int,
                     omitted = True
                     break
     except OSError:
-        return 0, "", False
+        return 0, None, False
     return hits, "\n".join(lines) if hits else "", omitted
 
 
@@ -1186,9 +1189,10 @@ def _grep_impl(tool_ctx, **kwargs):
         needle = None if context else _grep_literal(pattern)
         single_file = search_root.is_file()
         files_truncated = False
+        skipped = False
 
         def candidates():
-            nonlocal files_truncated
+            nonlocal files_truncated, skipped
             if single_file:
                 yield search_root
                 return
@@ -1198,19 +1202,22 @@ def _grep_impl(tool_ctx, **kwargs):
                 for name in sorted(names):
                     if include and not fnmatch.fnmatch(name, include):
                         continue
+                    candidate = Path(root) / name
                     if not recursive:
-                        candidate = Path(root) / name
                         try:
-                            if candidate.is_symlink() or not candidate.is_file() or candidate.stat().st_nlink != 1:
+                            info = candidate.lstat()
+                            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                                skipped = True
                                 continue
                         except OSError:
+                            skipped = True
                             continue
                     if max_files is not None:
                         if scanned >= max_files:
                             files_truncated = True
                             return
                         scanned += 1
-                    yield Path(root) / name
+                    yield candidate
 
         def search_file(fp, remaining=None):
             display = _display_path(workdir, fp, path if single_file else str(fp))
@@ -1242,7 +1249,13 @@ def _grep_impl(tool_ctx, **kwargs):
             if max_files is not None and not single_file
             else ""
         )
+        scanned_files = matched_lines = 0
         for hits, block, omitted, fp, display in results():
+            if block is None:
+                skipped = True
+                continue
+            scanned_files += 1
+            matched_lines += hits
             if hits:
                 count += 1
                 if not room:
@@ -1288,7 +1301,12 @@ def _grep_impl(tool_ctx, **kwargs):
                 preview = preview[: available + 1].rpartition("\n")[0]
             preview = preview[:available] + tail
         if not single_file and not (limit is not None and truncated):
-            preview = f"搜索到 {count} 个文件:\n" + preview
+            # 明确检索范围和实际覆盖，避免把 max_matches 当成“只搜了几个文件”。
+            complete = not (recursive or files_only or skipped or files_truncated or truncated)
+            if complete and not tool_ctx.get("structured_result"):
+                preview = f"本层已查完 {scanned_files} 个文本文件，{count} 个文件命中 {matched_lines} 行:\n" + preview
+            else:
+                preview = f"搜索到 {count} 个文件:\n" + preview
         data = {"text": preview, "refs": refs} if refs else None
         if files_truncated:
             data = {**(data or {"text": preview}), "truncated": True}

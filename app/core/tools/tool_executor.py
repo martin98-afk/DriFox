@@ -1434,7 +1434,7 @@ class ToolExecutor:
 
         def _run():
             if batch := (hook_context or {}).get("_explicit_read"):
-                if not batch.matches(reg, ctx["workdir"], call_id, args) or reg.name in ctx["denied_tools"]:
+                if not batch.matches(reg, ctx, call_id, args):
                     return ToolResult(False, error="读取目标或权限已变更，请重新确认。")
             # 主线程守卫：工具 impl 的正常执行面是 worker 线程 / 工具线程池，
             # 落到主线程就是 UI 冻结源（hook、能力池构建也在 _run 外，这里只量

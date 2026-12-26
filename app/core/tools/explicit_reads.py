@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
@@ -32,6 +33,9 @@ _TRANSFER = re.compile(
 _CHANGE = re.compile(
     rf"^(?:请\s*)?(?:在|把|将)\s*({_ITEM})\s*(?:中|里|内)的?[^。！？\n]{{1,80}}?(?:改为|改成|替换为|替换成)"
 )
+# 明确指向源文件内部的修复先取只读快照，避免先 grep 再因缺少快照而重试 edit。
+_FIX_SOURCE = re.compile(rf"^(?:请\s*)?(?:修复|修正|修补)\s*({_ITEM})\s*(?:中|里|内)的?\s*[\w\x60]", re.I)
+_SOURCE_SUFFIXES = {".py", ".js", ".ts", ".rs", ".go", ".java", ".cpp", ".h", ".css", ".html"}
 # 明确限定当前层、文件类型和单个代码标识符时，直接 grep。目录检索不能扩展到子树。
 _SCOPE = r"当前(?:目录|文件夹)下?的?\s*\*?\.(py|js|ts|jsx|tsx|java|cpp|rs|go|h|c)\s*文件"
 _SEARCH = re.compile(
@@ -117,14 +121,14 @@ def _request(text, *patterns):
     if not isinstance(text, str) or len(text) > 512:
         return ()
     text = text.strip()
-    if _RESTRICTED.search(text):
-        return ()
+    # 大部分消息不是文件指令。先匹配句首，避免跨多条路径重复扫描整段对话。
     match = next((m for pattern in patterns if (m := pattern.match(text))), None)
     if not match:
         return ()
 
     if (
-        _non_action(text)
+        _RESTRICTED.search(text)
+        or _non_action(text)
         or _PRIVATE.search(text)
         or any(_PRIVATE.search(value.strip("`")) for value in match.groups() if value)
     ):
@@ -135,6 +139,12 @@ def _request(text, *patterns):
 def requested_paths(text):
     # 用完整解析得到的分组，不能按“和”等字拆文件名，也不能只取多重后缀的前半段。
     names = _request(text, _REQUEST, _READ_FIELDS, _ORDERED, _TRANSFER, _CHANGE)
+    if not names and isinstance(text, str) and len(text) <= 512 and _FIX_SOURCE.match(text.strip()):
+        # 仅排除独立的禁用 Shell 条款。内置 read 直接读取文本，原指令仍完整送给模型。
+        request = re.sub(r"(?<=[，,。])\s*不要(?:运行|执行)(?:任何)?命令(?=[，,。！!]|$)", "", text)
+        names = _request(request, _FIX_SOURCE)
+        if names and Path(names[0].strip("\x60")).suffix.lower() not in _SOURCE_SUFFIXES:
+            return ()
     return tuple(dict.fromkeys(p.strip("`").removeprefix("./") for p in names if p))
 
 
@@ -180,11 +190,12 @@ def _eligible_directory(root, args):
                 continue
             if item.name.startswith(".") or _PRIVATE.search(item.name):
                 return False
-            size = _size(root, item.name)
-            if size is None:
+            # 目录已解析到真实路径，单层条目只需一次不跟随链接的 stat。
+            info = os.stat(item.path, follow_symlinks=False)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 return False
             count += 1
-            total += size
+            total += info.st_size
             if count > args["max_files"] or total > _MAX_SEARCH_BYTES:
                 return False
     return count > 0
@@ -194,23 +205,23 @@ def _eligible_directory(root, args):
 class ReadBatch:
     entry: ToolRegistration
     root: Path
+    session_id: str
     calls: dict[str, tuple[dict, int | None]]
 
-    def matches(self, reg, workdir, call_id, args):
-        """审批和 PreToolUse 后再核对一次，避免插件热换、工作区切换或参数改写。"""
-        if reg is not self.entry or not workdir or call_id not in self.calls:
+    def matches(self, reg, ctx, call_id, args):
+        """审批和 PreToolUse 后重新核对会话、权限、路径和原始工具，拒绝参数改写。"""
+        if reg is not self.entry or ctx["session_id"] != self.session_id or call_id not in self.calls:
             return False
         expected, size = self.calls[call_id]
+        if args != expected or not ctx["workdir"] or not can_discover(reg.name, self.session_id, ctx["denied_tools"]):
+            return False
         try:
-            return (
-                args == expected
-                and Path(workdir).resolve(strict=True) == self.root
-                and (
-                    _eligible_directory(self.root, expected)
-                    if size is None
-                    else _size(self.root, expected["path"]) == size
-                )
-            )
+            if Path(ctx["workdir"]).resolve(strict=True) != self.root:
+                return False
+            if size is not None:
+                return _size(self.root, expected["path"]) == size
+            # glob 只列名称，不需要为每个文件读取元数据。
+            return reg.name == "glob" or _eligible_directory(self.root, expected)
         except OSError, ValueError, RuntimeError:
             return False
 
@@ -277,9 +288,9 @@ def prepare_reads(worker, messages):
         return None
     root = Path(workdir).resolve(strict=True)
     if lookup:
-        if not _eligible_directory(root, lookup):
+        if tool == "grep" and not _eligible_directory(root, lookup):
             return None
-        return ReadBatch(entry, root, {f"call_{tool}_" + uuid4().hex[:16]: (lookup, None)})
+        return ReadBatch(entry, root, sid, {f"call_{tool}_" + uuid4().hex[:16]: (lookup, None)})
     calls = {}
     remaining = _MAX_SEARCH_BYTES if search else _MAX_BYTES
     for name in paths:
@@ -291,13 +302,14 @@ def prepare_reads(worker, messages):
         if search:
             args.update(pattern=search[1], max_matches=12)
         calls[f"call_{tool}_" + uuid4().hex[:16]] = (args, size)
-    return ReadBatch(entry, root, calls)
+    return ReadBatch(entry, root, sid, calls)
 
 
 def queue_reads(worker, messages):
     try:
         batch = prepare_reads(worker, messages)
-    except OSError, ValueError, RuntimeError, AttributeError:
+    except OSError, ValueError, RuntimeError, AttributeError, KeyError, TypeError:
+        # 可选工具快照或插件元数据不完整时，不让预读中断原有模型循环。
         return None
     if batch:
         for call_id, (args, _) in batch.calls.items():

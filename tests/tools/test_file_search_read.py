@@ -287,6 +287,9 @@ def test_nonrecursive_grep_skips_file_links(tmp_path, link):
         pytest.skip("当前环境不支持创建该链接")
     result = ft._grep_impl({"workdir": str(tmp_path)}, pattern="hello", recursive=False)
     assert result.success and "无匹配" in result.content
+    (tmp_path / "ordinary.py").write_bytes(b"hello")
+    result = ft._grep_impl({"workdir": str(tmp_path)}, pattern="hello", recursive=False)
+    assert "ordinary.py" in result.content and "已查完" not in result.content
 
 
 def test_missing_subdirectory_does_not_redirect_read(tmp_path):
@@ -296,3 +299,36 @@ def test_missing_subdirectory_does_not_redirect_read(tmp_path):
     assert not result.success and "glob" in result.error and "other file" not in result.error
     result = ft._read_impl({**ctx, "structured_result": True}, path="src/module.py")
     assert not result.success and result.error == "File not found: src/module.py"
+
+
+def test_scoped_grep_confirms_coverage_without_guessing_on_truncation(tmp_path):
+    ctx = {"workdir": str(tmp_path)}
+    for index in range(3):
+        (tmp_path / f"demo{index}.cfg").write_bytes(b"status=on\n" if index == 1 else b"status=off\n")
+    (tmp_path / "irrelevant.py").write_bytes(b"status=on\n")
+    options = dict(include="*.cfg", recursive=False, max_matches=8, max_files=128)
+    result = ft._grep_impl(ctx, pattern="status=on", **options)
+    assert "本层已查完 3 个文本文件" in result.content and "命中 1 行" in result.content
+    assert result.content.splitlines()[-1] == "1:status=on"
+    result = ft._grep_impl(ctx, pattern="status=", **{**options, "max_matches": 1})
+    assert "已查完" not in result.content and "结果未全部展示" in result.content
+    result = ft._grep_impl(ctx, pattern="status=on", **{**options, "max_files": 2})
+    assert "已查完" not in result.content and "结果不完整" in result.content
+
+
+def test_scoped_grep_does_not_claim_complete_read_for_skipped_files(tmp_path, monkeypatch):
+    (tmp_path / "one.py").write_bytes(b"hello\n")
+    (tmp_path / "two.py").write_bytes(b"hello\n")
+    monkeypatch.setattr(ft, "_is_binary", lambda path: path.name == "two.py")
+    result = ft._grep_impl({"workdir": str(tmp_path)}, pattern="hello", recursive=False)
+    assert "1:hello" in result.content and "已查完" not in result.content
+
+
+def test_outline_without_symbols_does_not_imply_empty_file(tmp_path):
+    (tmp_path / "settings.py").write_bytes(b"TIMEOUT = 90\n")
+    ctx = {"workdir": str(tmp_path)}
+    result = ft._read_impl(ctx, path="settings.py", mode="outline")
+    assert result.success and "仍有正文" in result.content and "grep" in result.content
+    assert "TIMEOUT" not in result.content
+    raw = ft._read_impl({**ctx, "structured_result": True}, path="settings.py", mode="outline")
+    assert raw.data["text"] == "无可定位的函数或类"

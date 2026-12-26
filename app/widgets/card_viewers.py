@@ -2052,6 +2052,19 @@ class CodeWebViewer(ServoView):
     def paintEvent(self, event):
         if self._image.isNull() and (control := self.__dict__.get("_canvas_visibility")) is not None:
             control.thaw(self)
+        # 已签收的短页保持原样绘制。只有暂停时的同一份未改图像可以省去绘制带探测。
+        if self._frames_paused and self.__dict__.get("_scene_rows") and self._compact_canvas:
+            control = self.__dict__.get("_canvas_visibility")
+            if (
+                control is not None and control._parked and control._decoded
+                and self._image.cacheKey() == control._decoded[0]
+                and not self._streaming and not self._has_charts and not self._paint_y and not self._image_y
+                and self._band_pending is None and not self.__dict__.get("_plane_active")
+                and not self.__dict__.get("_exporting_image") and self._resize_preview is None
+                and control._decoded[1].matches(self)
+            ):
+                super().paintEvent(event)
+                return
         if (self.__dict__.get("_full_card_height") or self._paint_y) and not self._covers_static_view():
             self._sync_visible_band()
         # 冷启动超过首屏保护时间时，原有的 40px 正文区域仍可显示短回复。

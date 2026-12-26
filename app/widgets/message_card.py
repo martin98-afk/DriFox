@@ -2864,6 +2864,17 @@ class MessageCard(SimpleCardWidget):
         if (viewer := self.__dict__.get("viewer")) is not None and viewer.__dict__.get("_sparse_canvas"):
             if control := viewer.__dict__.get("_canvas_visibility"):
                 control.resume()
+                watch = control._scroll
+                if (
+                    viewer.__dict__.get("_scene_rows") and viewer.__dict__.get("_paired_surface")
+                    and watch is not None and not sip.isdeleted(watch)
+                ):
+                    from weakref import ref
+
+                    self._stream_loans = [
+                        ref(member) for member in list(watch.resident)
+                        if not sip.isdeleted(member) and member.lend_surface(viewer)
+                    ]
         self._set_footer_streaming(True)
         if self._resize_preview_mode:
             self.set_resize_preview_mode(False)
@@ -2942,6 +2953,10 @@ class MessageCard(SimpleCardWidget):
 
     def stop_streaming_anim(self):
         self._streaming = False
+        for handle in self.__dict__.pop("_stream_loans", ()):
+            control = handle()
+            if control is not None and not sip.isdeleted(control):
+                control.return_surface(self.viewer)
         self._set_footer_streaming(False)
         # 标记本轮已走过流式（含用户中断/出错中断）：viewer 创建或虚拟滚动
         # 回收重建时据此保持工具区展开，不再被判为"历史"而折叠。

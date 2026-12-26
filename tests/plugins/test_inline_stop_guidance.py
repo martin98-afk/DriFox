@@ -14,6 +14,7 @@ def test_first_write_only_even_with_concurrent_tools():
     with ThreadPoolExecutor(max_workers=4) as pool:
         notes = list(pool.map(lambda _: guidance.record_write("PreToolUse", ctx), range(8)))
     assert sum("验证" in note for note in notes) == 1
+    assert sum("命令受限就停止尝试" in note for note in notes) == 1
     assert guidance.hook("Stop", {**ctx, "last_assistant_message": "正文" * 100}) == ""
     guidance.reset_round("PreUserMessage", ctx)
     assert guidance.record_write("PreToolUse", ctx)

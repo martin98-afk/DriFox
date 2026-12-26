@@ -80,6 +80,12 @@ def test_explicit_targets(text, expected):
         "Read a.py, only read the first 5 lines.",
         "修改代码时可以把 a.py 中的 x 改为 5",
         "把 a.py 中的 x 改为 5 之前先确认",
+        "修复 a.py 中的 bug，先等我确认",
+        "修正 a.py 中的 bug，不要读取文件",
+        "修复 a.py 中的 bug，不要运行命令或读取文件",
+        "修复 a.py 中的 bug，不要运行命令，不要用工具",
+        "修复 config.ini 中的拼写错误",
+        "修正 a.py.bak 中的拼写错误",
         "删除 a.py",
         "a.py",
         None,
@@ -104,6 +110,28 @@ def ready(worker, tmp_path, monkeypatch):
     worker.session_messages = session.messages
     worker.messages = list(session.messages)
     return worker
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "请修复 a.py 中 hello 函数的异常处理",
+        "修正 a.py 里的错误，不要运行命令。",
+        "修补 `./a.py` 内的缺陷，不要执行任何命令，修改后告诉我。",
+    ],
+)
+def test_fix_prefetch_only_reads_the_requested_source(ready, tmp_path, text):
+    ready.messages[-1]["content"] = text
+    ready._read_batch = queue_reads(ready, ready.messages)
+    assert ready._read_batch
+    seen = []
+    ready.permission_check_callback = lambda name, args: seen.append((name, args.copy())) or "allow"
+    original = (tmp_path / "a.py").read_bytes()
+    result = ready._execute_all_tools()
+    assert seen == [("read", {"path": "a.py"})]
+    assert len(result) == 1 and "def hello" in result[0]["content"]
+    assert ready.session_messages[-1]["content"] == text
+    assert (tmp_path / "a.py").read_bytes() == original
 
 
 def test_real_worker_first_request_contains_both_results(ready, monkeypatch):
@@ -400,3 +428,27 @@ def test_scoped_lookup_rechecks_directory(ready, tmp_path, name, after_queue):
 def test_scoped_lookup_ambiguous_request_falls_back(ready, tail):
     ready.messages[-1]["content"] = "在当前目录的 .py 文件中搜索 hello" + tail
     assert not queue_reads(ready, ready.messages)
+
+
+@pytest.mark.parametrize("error", [KeyError("include"), TypeError("schema")])
+def test_bad_optional_prefetch_data_falls_back_to_model(ready, monkeypatch, error):
+    def invalid(*_args):
+        raise error
+
+    monkeypatch.setattr("app.core.tools.explicit_reads.prepare_reads", invalid)
+    assert queue_reads(ready, ready.messages) is None
+    assert not ready._current_tool_calls and not ready._response_content_blocks
+
+
+@pytest.mark.parametrize("reason", ["session", "filter"])
+def test_scoped_lookup_rechecks_session_and_visibility(ready, reason):
+    ready.messages[-1]["content"] = "在当前目录的 .py 文件中搜索 hello"
+    ready._read_batch = queue_reads(ready, ready.messages)
+    assert ready._read_batch
+    if reason == "session":
+        ready.session_id = "session-b"
+    else:
+        ToolRegistry.get_instance().register_schema_filter("hide-after-queue", lambda items, ctx: [])
+    rows = ready._execute_all_tools()
+    assert len(rows) == 1 and not rows[0].get("success")
+    assert "def hello" not in str(rows)

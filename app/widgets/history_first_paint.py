@@ -332,6 +332,7 @@ class HistoryFirstPaintGate(QObject):
         self._last_visible_sig = None
         self._last_layout_height = None
         self._layout_quiet_since = self._started_at
+        self._launch_wait_ms = None
         self._settled_bottom_viewport = False
         self._visible_stable_samples = 0
         self._hint_visible = False
@@ -501,12 +502,18 @@ class HistoryFirstPaintGate(QObject):
         # 两拍均为完整尾屏且屏幕坐标未变，屏外布局可以在既有贴底跟随下继续。
         bottom_ready = bottom_viewport and self._settled_bottom_viewport
         self._settled_bottom_viewport = bottom_viewport
-        if settled and visible_stable and (bottom_ready or quiet_ms >= hold_ms):
+        # 冷启动可能用完布局的整个期限。只给带原图交接标记的混排首组单独计启动期。
+        # 进入首个可执行文档后开始算排版时间，卡死时总等待仍有界，手动滚动始终优先。
+        opening = state.get("opening_pending", False)
+        if self._launch_wait_ms is None and (not opening or state.get("opening_ready")):
+            self._launch_wait_ms = min(elapsed, MAX_WAIT_MS) if opening else 0
+        if settled and visible_stable and (bottom_ready or (not opening and quiet_ms >= hold_ms)):
             self.reveal(stick_bottom=not at_reading_position, animate=True)
             return
 
         stagnant = pending > 0 and unrendered == 0 and self._visible_stable_samples >= _QUIET_TICKS
-        if stagnant or elapsed >= MAX_WAIT_MS:
+        launch = self._launch_wait_ms if self._launch_wait_ms is not None else MAX_WAIT_MS
+        if (stagnant and not opening) or elapsed >= MAX_WAIT_MS + launch:
             self.reveal(stick_bottom=not at_reading_position)
             return
 
