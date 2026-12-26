@@ -54,14 +54,14 @@ def _resolve_model(choice, current, executor):
     getter = getattr(getattr(executor, "_backend", None), "_get_model_config", None)
     window = getattr(getter, "__self__", None)
     config = getattr(window, "_valid_configs", {}).get(cid)
-    if not config or config.get("capability_type", "chat") != "chat":
+    if window is None or not config or config.get("capability_type", "chat") != "chat":
         return None
     if not model or model not in window._get_model_list_for_provider(cid):
         return None
     return window._finalize_model_config(dict(config), model)
 
 
-def _complete(config, sid, messages, cancelled, timeout):
+def _complete(config, sid, messages, cancelled, timeout, *, max_output=512):
     from app.core.context.budget import resolve_context_budget
     from app.core.context.pipeline import ContextPipeline
     from app.core.context.request import isolated_completion
@@ -70,7 +70,7 @@ def _complete(config, sid, messages, cancelled, timeout):
     from app.plugins.contracts.context_policy import SummaryRequest
 
     safe = ContextPipeline().filter_request(messages, config, projected=True)
-    limit = min(512, resolve_max_output_tokens(config))
+    limit = min(max_output, resolve_max_output_tokens(config))
     if limit <= 0 or count_messages_tokens(
         safe, model=config.get("模型名称") or "gpt-4"
     ) + limit > resolve_context_budget(config):
@@ -79,7 +79,7 @@ def _complete(config, sid, messages, cancelled, timeout):
         return generate(SummaryRequest(safe, limit))
 
 
-def _bounded_call(config, sid, messages, cancelled, deadline):
+def _bounded_call(config, sid, messages, cancelled, deadline, *, max_output=None):
     """阻塞式供应商也要能及时取消。迟到结果只进局部变量，不能触发检索、写历史或执行。"""
     done = threading.Event()
     result = []
@@ -100,7 +100,8 @@ def _bounded_call(config, sid, messages, cancelled, deadline):
     def run():
         try:
             if not expired():
-                result.append(_complete(config, sid, messages, expired, deadline - time.monotonic()))
+                options = {} if max_output is None else {"max_output": max_output}
+                result.append(_complete(config, sid, messages, expired, deadline - time.monotonic(), **options))
         except Exception as exc:
             logger.debug(f"[ToolSelection] 模型不可用 {type(exc).__name__}")
         finally:
@@ -182,6 +183,18 @@ class SelectionAgent:
             ):
                 self.failed.add(name)
                 self.cache.clear()
+
+    def reserve_check(self):
+        """交付核验与工具选择共用轮次预算，不挤占仍在进行的搜索。"""
+        if self.mode not in _LIMITS or not self.lock.acquire(blocking=False):
+            return False
+        try:
+            if self.requests >= _LIMITS[self.mode][1]:
+                return False
+            self.requests += 1
+            return True
+        finally:
+            self.lock.release()
 
     def choose(self, steps, rows, recall, *, page, discover, cancelled):
         """rows 由实时权限过滤后的索引产生。返回 (步骤, 类型, 原名)，不接收模型提供的名称。"""
@@ -299,7 +312,7 @@ def bind(events, worker):
     if events.selection and events.selection.turn == turn:
         return
     events.selection = None
-    if not turn or message.get("_hook_injected") or message.get("_hook_event"):
+    if not message or not turn or message.get("_hook_injected") or message.get("_hook_event"):
         return
     cfg = Settings.get_instance()
     mode = getattr(getattr(cfg, "tool_selection", None), "value", "fast")

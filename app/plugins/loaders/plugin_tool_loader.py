@@ -37,6 +37,7 @@ from weakref import ReferenceType, ref
 
 from loguru import logger
 
+from app.plugins.loaders._entrypoint import call_entry, execute_entry
 from app.plugins.loaders._roots import _is_selected_plugin_dir
 from app.plugins.loaders._roots import (
     _ROOT_KIND_PRIORITY,
@@ -294,7 +295,7 @@ def _load_module(plugin_name: str, path: Path, root_kind: str = "", *, strict=Fa
         sys.modules[mod_name] = module
         _module_refs.setdefault(plugin_name, {})[mod_name] = ref(module)
     try:
-        exec(code, module.__dict__)
+        execute_entry(code, module)
     except BaseException:
         with _module_lock:
             if sys.modules.get(mod_name) is module:
@@ -413,7 +414,7 @@ def _register_module(registry, plugin_name, module, root, root_tracker) -> Set[s
         return set()
     proxy = _PluginRegistryProxy(registry, plugin_name, root=root, root_tracker=root_tracker)
     try:
-        register_fn(proxy)
+        call_entry(register_fn, proxy)
     except Exception:
         # 部分成功回滚：异常在第 N 个注册时抛出，此前已注册的工具需逐一注销，
         # 避免失败插件留下半套工具污染 registry（含覆盖的工具，proxy 已记录）
@@ -537,7 +538,7 @@ def _dispose(entries, retained=()):
         seen.add(identity(fn))
         try:
             fn()
-        except Exception as exc:
+        except (Exception, SystemExit) as exc:
             logger.warning("回收工具 {} 资源失败: {}", entry.name, exc)
 
 
@@ -843,7 +844,9 @@ class PluginToolWatcher:
                             modules[module.__name__] = module
                             proxy = _PluginRegistryProxy(staged, plugin_name, root=root, root_tracker=roots)
                             proxy.overrides = overrides
-                            module.register(proxy)
+                            call_entry(module.register, proxy)
+                            if sys.modules.get(module.__name__) is not module:
+                                raise ImportError(f"工具入口在注册期间被替换或卸载: {path.name}")
                             if proxy.rejected:
                                 raise ValueError(f"工具登记校验失败: {path.name}")
                             names.update(proxy.registered_names)

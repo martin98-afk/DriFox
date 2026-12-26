@@ -13,6 +13,8 @@
 
 from __future__ import annotations
 
+import re
+from functools import lru_cache
 from typing import Dict, FrozenSet, Iterable, List, Optional, Set
 
 from app.plugins.contracts.capabilities import CapabilityLevel, CapabilitySpec
@@ -422,8 +424,27 @@ for _sid, _s in CATALOG.items():
     for _legacy in _s.legacy_keys:
         LEGACY_MAP[_legacy] = _sid
 
+# 服务使用冒号隔开插件名与操作名，避免 a 与 a.b 相互占用命名空间。
+_SERVICE = re.compile(r"service\.([A-Za-z0-9][A-Za-z0-9_.-]{0,63}):([a-z][a-z0-9_]{0,63})")
+
+
+def service_owner(cap_id: str) -> str:
+    match = _SERVICE.fullmatch(cap_id)
+    return match[1] if match else ""
+
+
+@lru_cache(maxsize=256)
+def _service_spec(cap_id: str) -> Optional[CapabilitySpec]:
+    owner = service_owner(cap_id)
+    if not owner:
+        return None
+    return _spec(cap_id, _H, f"插件 {owner} 的服务操作，参数和返回值由插件约定", _BOTH)
+
+
 def get(cap_id: str) -> Optional[CapabilitySpec]:
-    """按 ID 取能力定义；未登记返回 None。"""
+    """服务按精确 ID 审查，始终不进入宿主目录和通配集合。"""
+    if cap_id.startswith("service."):
+        return _service_spec(cap_id)
     return CATALOG.get(cap_id)
 
 
@@ -474,6 +495,6 @@ def unknown_declared(raw: object) -> List[str]:
         if token.endswith(".*"):
             if token[:-2] not in groups():
                 out.append(token)
-        elif token not in CATALOG:
+        elif get(token) is None:
             out.append(token)
     return out

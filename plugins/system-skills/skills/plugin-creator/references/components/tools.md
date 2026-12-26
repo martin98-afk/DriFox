@@ -82,8 +82,6 @@ def register(registry):
 ### 渲染三闭包（主程序零工具名硬编码）
 
 > 工具的**渲染完全由插件声明**：主程序 `render_helpers` 只做闭包路由 + 通用兜底。
-> 参考 `plugins/system-interact/tools/`（bash 终端块、question 弹窗、screenshot 图片、
-> codegraph 结构化、edit diff 均为插件闭包实现）。
 
 ```python
 def _render_body(result, tool_name, tool_args, success):

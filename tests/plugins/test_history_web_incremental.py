@@ -518,12 +518,13 @@ def test_subscribe_returns_unsubscribe_handle():
     from app.core.conversation import activity_feed
     from app.plugins.capabilities.providers import ui_core
 
+    from app.plugins.capabilities.registry import CapabilityRegistry
+
     received = []
-    api = ui_core._conversation_activity(
-        None,
-        SimpleNamespace(plugin="test-sub", registry=SimpleNamespace(track_subscription=lambda *a, **k: None)),
-    )
-    handle = api["subscribe"](received.append)
+    reg = CapabilityRegistry()
+    reg.register("conversation.activity", ui_core._conversation_activity, surface="ui")
+    pool = reg.build_pool(plugin="test-sub", surface="ui", host=None, declared={"conversation.activity"})
+    handle = pool["conversation.activity"]["subscribe"](received.append)
     assert callable(handle)
     try:
         activity_feed.activity_bus.publish(activity_feed.EV_CONVERSATION_ACTIVITY, x=1)
@@ -533,6 +534,7 @@ def test_subscribe_returns_unsubscribe_handle():
         assert len(received) == 1, "退订后不再收到活动事件"
     finally:
         handle()
+        reg.clear()
 
 
 def test_view_pending_state_and_projection_reuse_contract():

@@ -22,9 +22,11 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import sys
 import threading
 import weakref
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import Path
@@ -32,6 +34,8 @@ from typing import Dict, List, Optional, Set
 
 from loguru import logger
 
+from app.plugins.capabilities.scope import PluginScope
+from app.plugins.loaders._entrypoint import call_entry, execute_entry
 from app.plugins.loaders._roots import _is_selected_plugin_dir
 from app.plugins.loaders._roots import (
     _ROOT_KIND_PRIORITY,
@@ -213,6 +217,22 @@ class _ProviderRegistryProxy:
         return ok
 
 
+@contextmanager
+def _entry_session(registry: ProviderRegistry, cleanup: ExitStack):
+    """扫描期间的入口只登记依赖。退出扫描锁后，先回收被替换或失败的入口，再启动新依赖。"""
+    from app.plugins.capabilities.registry import CapabilityRegistry
+
+    pending = {}
+    try:
+        yield pending
+    finally:
+        retired, published = registry.reconcile_entry_scopes(pending)
+        for scope in reversed(published):
+            cleanup.callback(CapabilityRegistry.get_instance()._start_published_effects, scope)
+        for scope in retired:
+            cleanup.callback(scope.close)
+
+
 def _rollback_provider_modules(journal: dict) -> None:
     """只撤回本次写入且尚未被其他加载替换的模块。"""
     for key, (prior, candidate) in journal.items():
@@ -225,7 +245,13 @@ def _rollback_provider_modules(journal: dict) -> None:
 
 
 def _load_module(
-    plugin_name: str, path: Path, *, strict: bool = False, source: str | None = None, journal: dict | None = None
+    plugin_name: str,
+    path: Path,
+    *,
+    scope: PluginScope,
+    strict: bool = False,
+    source: str | None = None,
+    journal: dict | None = None,
 ):
     """加载服务商插件模块（唯一模块名，避免命名冲突；显式 compile 绕过 pyc 缓存）"""
     mod_name = f"_plugin_provider_{plugin_name}_{path.stem}"
@@ -278,6 +304,8 @@ def _load_module(
         return None
     module = importlib.util.module_from_spec(spec)
     module.__dict__["__builtins__"] = __builtins__
+    # 在顶层语句执行前绑定真实清单名。目录名不等于清单名时也不能走内置全量授权。
+    module.__dict__["__drifox_runtime_scope__"] = scope
     try:
         code = compile(compile_input, str(path), "exec")
         del compile_input
@@ -286,7 +314,7 @@ def _load_module(
         if journal is not None:
             journal[mod_name] = (prior, module)
         sys.modules[mod_name] = module
-        exec(code, module.__dict__)
+        execute_entry(code, module)
         if sys.modules.get(mod_name) is not module:
             raise ImportError(f"服务商模块在执行期间被替换: {mod_name}")
     except Exception as e:
@@ -295,7 +323,7 @@ def _load_module(
         if strict:
             raise
         return None
-    module.__drifox_provider_owner__ = plugin_name
+    module.__dict__["__drifox_provider_owner__"] = plugin_name
     return module
 
 
@@ -306,12 +334,16 @@ def _run_register(
     root: Path,
     root_tracker: dict,
     *,
+    pending: dict,
     strict=False,
     source: str | None = None,
     journal: dict | None = None,
 ) -> Set[str]:
     """执行单个 providers/*.py 的 register(registry)，返回注册成功的服务商名集合"""
-    module = _load_module(plugin_name, py_path, strict=strict, source=source, journal=journal)
+    scope = PluginScope(plugin_name)
+    scope.pending_setups = {}
+    pending[scope] = {}
+    module = _load_module(plugin_name, py_path, scope=scope, strict=strict, source=source, journal=journal)
     if module is None:
         return set()
     register_fn = getattr(module, "register", None)
@@ -323,21 +355,14 @@ def _run_register(
 
     proxy = _ProviderRegistryProxy(registry, plugin_name, root, root_tracker)
     proxy.directory = py_path.parent.parent
-    try:
-        register_fn(proxy)
-        if strict and proxy.rejected:
-            raise ValueError(f"{py_path} 服务商定义无效")
-        if strict and sys.modules.get(f"_plugin_provider_{plugin_name}_{py_path.stem}") is not module:
-            raise ImportError(f"服务商模块在注册期间被替换: {py_path}")
-    except Exception:
-        # 部分成功回滚：失败插件不留下半套服务商定义
-        for name in proxy.registered_names:
-            p = registry.peek(name)
-            if p is not None and p.source == f"plugin:{plugin_name}":
-                registry.clear_source(f"plugin:{plugin_name}")
-                logger.warning(f"[ProviderLoader] 回滚部分注册服务商: {name} ({plugin_name})")
-        raise
-    module.__drifox_provider_names__ = frozenset(proxy.offered_names)
+    # 调用方一律传入候选表，失败时直接丢弃。不能按插件名清除其它文件已经发布的定义。
+    call_entry(register_fn, proxy)
+    if strict and proxy.rejected:
+        raise ValueError(f"{py_path} 服务商定义无效")
+    if scope.closed or sys.modules.get(f"_plugin_provider_{plugin_name}_{py_path.stem}") is not module:
+        raise ImportError(f"服务商模块在注册期间已失效: {py_path}")
+    pending[scope] = {name: registry.peek(name) for name in proxy.registered_names}
+    module.__dict__["__drifox_provider_names__"] = frozenset(proxy.offered_names)
     names = proxy.registered_names
     if names:
         logger.debug(f"[ProviderLoader] 插件 {plugin_name} 注册服务商: {sorted(names)}")
@@ -373,10 +398,12 @@ def load_providers(
     """
     registry = registry or ProviderRegistry.get_instance()
     roots = plugin_roots if plugin_roots is not None else _PLUGIN_ROOTS
-    loaded: Dict[str, Set[str]] = {}
-    if root_tracker is None:
-        root_tracker = {}
+    with ExitStack() as cleanup, _entry_session(registry, cleanup) as pending:
+        return _load_roots(registry, roots, root_tracker if root_tracker is not None else {}, pending)
 
+
+def _load_roots(registry, roots, root_tracker, pending) -> Dict[str, Set[str]]:
+    loaded: Dict[str, Set[str]] = {}
     for root in roots:
         for plugin_name, py_path in _iter_provider_modules(Path(root)):
             # 对齐插件工具：插件被 Settings 禁用后其服务商不再注册
@@ -391,10 +418,23 @@ def load_providers(
             if _is_plugin_load_blocked(plugin_name):
                 logger.warning(f"[ProviderLoader] 跳过被门禁拦截插件的服务商: {plugin_name}")
                 continue
+            journal = {}
             try:
-                new_names = _run_register(registry, plugin_name, py_path, Path(root), root_tracker)
+                source = f"plugin:{plugin_name}"
+                before = registry.snapshot()
+                candidate = registry.stage_reload(source, before, set(before))
+                origins = root_tracker.copy()
+                new_names = _run_register(
+                    candidate, plugin_name, py_path, Path(root), origins, pending=pending, journal=journal
+                )
+                if new_names:
+                    registry.publish_reload(source, before, candidate)
+                    root_tracker.update({name: origins[name] for name in new_names})
+                elif any(prior is not None for prior, _ in journal.values()):
+                    _rollback_provider_modules(journal)
                 loaded.setdefault(plugin_name, set()).update(new_names)
             except Exception as e:
+                _rollback_provider_modules(journal)
                 logger.warning(f"[ProviderLoader] 插件 {plugin_name} register 失败: {e}")
     return loaded
 
@@ -407,13 +447,24 @@ class _ProviderIndex:
     digests: dict[Path, bytes]
     entries: dict[Path, set[str]] = field(default_factory=dict)
     identities: dict[str, weakref.ReferenceType] = field(default_factory=dict)
+    modules: dict[str, weakref.ReferenceType] = field(default_factory=dict)
+
+    def intact(self) -> bool:
+        """只查已登记的入口。文件路径相同不能证明模块还是原实例。"""
+        for name, reference in self.modules.items():
+            module = reference()
+            if module is None or sys.modules.get(name) is not module or module.__drifox_runtime_scope__.closed:
+                return False
+        return True
 
     @staticmethod
-    def read(plugin_name: str, paths: list[tuple[Path, Path]]) -> tuple[_ProviderIndex | None, dict[Path, str]]:
+    def read(plugin_name: str, paths: list[tuple[Path, Path]]) -> tuple[_ProviderIndex | None, dict[Path, bytes]]:
         from app.plugins.managers.plugin_manager import PluginManager
 
         plugin = PluginManager.get_instance().get_plugin(plugin_name)
-        manifest = getattr(plugin, "manifest", None) or {}
+        if plugin is None:
+            return None, {}
+        manifest = plugin.manifest or {}
         if manifest.get("independent_providers") is not True or manifest.get("module_prefixes") or not paths:
             return None, {}
         folder = plugin.path / "providers"
@@ -422,21 +473,25 @@ class _ProviderIndex:
         # 只有直接子文件可以独立更新。辅助文件也参与比较，避免复用依赖已变的入口。
         sources = {}
         remaining = 2 * 1024 * 1024
-        for path in folder.glob("*.py"):
-            if path.is_symlink() or not path.is_file():
-                return None, {}
-            with path.open("rb") as stream:
-                raw = stream.read(remaining + 1)
-            remaining -= len(raw)
-            if remaining < 0:
-                return None, {}
-            sources[path] = raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+        # 使用枚举时的文件类型。逐字节核对全部摘要，只为实际重载的入口解码。
+        with os.scandir(folder) as files:
+            for file in files:
+                if not os.path.normcase(file.name).endswith(".py"):
+                    continue
+                if not file.is_file(follow_symlinks=False):
+                    return None, {}
+                with open(file.path, "rb") as stream:
+                    raw = stream.read(remaining + 1)
+                remaining -= len(raw)
+                if remaining < 0:
+                    return None, {}
+                sources[Path(file.path)] = raw
         if any(path not in sources for _, path in paths):
             raise RuntimeError("服务商目录在读取期间变化")
-        digests = {path: sha256(source.encode()).digest() for path, source in sources.items()}
+        digests = {path: sha256(source).digest() for path, source in sources.items()}
         return _ProviderIndex(json.dumps(manifest, sort_keys=True), digests), sources
 
-    def reusable(self, previous, before, owned, modules) -> dict[Path, set[str]]:
+    def reusable(self, previous, before, owned) -> dict[Path, set[str]]:
         if not previous or self.manifest != previous.manifest or self.digests.keys() != previous.digests.keys():
             return {}
         if previous.identities.keys() != owned or any(previous.identities[n]() is not before[n] for n in owned):
@@ -445,10 +500,12 @@ class _ProviderIndex:
         # 没有源码差异也可能是手动重载或外部资源更新，仍完整执行。
         if not changed or not changed.issubset(previous.entries):
             return {}
-        loaded = {Path(module.__file__) for module in modules.values()}
-        if not previous.entries.keys() <= loaded:
+        if not previous.intact():
             return {}
-        return {p: names for p, names in previous.entries.items() if p not in changed}
+        keep = {p: names for p, names in previous.entries.items() if p not in changed}
+        if keep:
+            self.modules = previous.modules.copy()
+        return keep
 
 
 class ProviderWatcher:
@@ -538,7 +595,7 @@ class ProviderWatcher:
 
         全扫末尾记录磁盘 py 快照并置 ``_scanned_once``（快照以磁盘真实状态为准）。
         """
-        with self._scan_lock:
+        with ExitStack() as cleanup, self._scan_lock, _entry_session(self._registry, cleanup) as pending:
             if not self._align_needed():
                 logger.debug("[ProviderWatcher] 服务商启用状态无差异，跳过全量重扫")
                 return
@@ -549,11 +606,7 @@ class ProviderWatcher:
             self._indexes.clear()
             # 2) 全量重扫注册
             try:
-                load_providers(
-                    registry=self._registry,
-                    plugin_roots=self._roots,
-                    root_tracker=self._root_tracker,
-                )
+                _load_roots(self._registry, self._roots, self._root_tracker, pending)
             except Exception as e:
                 logger.warning(f"[ProviderWatcher] 全量重扫失败: {e}")
             # 3) 记录磁盘快照并置位：快照必须以**磁盘真实状态**为准而非注册结果
@@ -626,7 +679,7 @@ class ProviderWatcher:
                 best_root = Path(r)
         return best_root
 
-    def _restore_lower_roots(self, removed_rank: int, names: set[str]) -> None:
+    def _restore_lower_roots(self, removed_rank: int, names: set[str], pending: dict) -> None:
         """只重新校验和执行被覆盖的入口。旧模块仅提供索引，不能直接恢复过期定义。"""
         if not names or removed_rank <= _ROOT_KIND_PRIORITY[_ROOT_KIND_SYSTEM]:
             return
@@ -635,6 +688,8 @@ class ProviderWatcher:
                 continue
             plugin = getattr(module, "__drifox_provider_owner__", None)
             if not plugin or not names.intersection(getattr(module, "__drifox_provider_names__", ())):
+                continue
+            if not module.__file__:
                 continue
             path = Path(module.__file__)
             root = path.parent.parent.parent
@@ -647,7 +702,7 @@ class ProviderWatcher:
             candidate = ProviderRegistry()
             journal = {}
             try:
-                _run_register(candidate, plugin, path, root, {}, strict=True, journal=journal)
+                _run_register(candidate, plugin, path, root, {}, pending=pending, strict=True, journal=journal)
             except Exception:
                 _rollback_provider_modules(journal)
                 logger.exception("[ProviderLoader] 恢复被覆盖的服务商失败: {}", path)
@@ -661,7 +716,7 @@ class ProviderWatcher:
 
         只注销目标来源，再恢复被其覆盖的同名服务商。
         """
-        with self._scan_lock:
+        with ExitStack() as cleanup, self._scan_lock, _entry_session(self._registry, cleanup) as pending:
             self._indexes.pop(plugin_name, None)
             names = self._plugin_provider_names(plugin_name)
             removed_root = self._root_of_plugin(plugin_name)
@@ -675,7 +730,7 @@ class ProviderWatcher:
             # 对象及其模块级单例在进程内滞留，重装时命中旧缓存。
             _purge_provider_modules(plugin_name)
             # 跨根覆盖恢复只检查曾声明过这些名字的入口。
-            self._restore_lower_roots(removed_rank, names)
+            self._restore_lower_roots(removed_rank, names, pending)
 
     def reload_plugin(self, plugin_name: str) -> bool:
         """在独立表完成该插件全部模块的注册。失败时保留旧表、模块与来源记录。"""
@@ -689,11 +744,10 @@ class ProviderWatcher:
             self.unload_plugin(plugin_name)
             return True
 
-        with self._scan_lock:
+        with ExitStack() as cleanup, self._scan_lock, _entry_session(self._registry, cleanup) as pending:
             source = f"plugin:{plugin_name}"
             before = self._registry.snapshot()
             old_names = {n for n, p in before.items() if p.source == source}
-            old_modules = _owned_provider_modules(plugin_name)
             journal = {}
             rank = _ROOT_KIND_PRIORITY.get(_root_kind(self._root_of_plugin(plugin_name)), 0)
             try:
@@ -703,7 +757,9 @@ class ProviderWatcher:
                     for _, path in _iter_provider_modules(Path(root), only=plugin_name)
                 ]
                 index, sources = _ProviderIndex.read(plugin_name, paths)
-                keep = index.reusable(self._indexes.get(plugin_name), before, old_names, old_modules) if index else {}
+                keep = index.reusable(self._indexes.get(plugin_name), before, old_names) if index else {}
+                # 增量分支的文件集合已核对，所有替换都记入 journal，无须扫描整个解释器。
+                old_modules = {} if keep else _owned_provider_modules(plugin_name)
                 registered = {name for names in keep.values() for name in names}
                 candidate = self._registry.stage_reload(source, before, registered)
                 roots = {n: root for n, root in self._root_tracker.items() if n not in old_names or n in registered}
@@ -717,8 +773,13 @@ class ProviderWatcher:
                         path,
                         root,
                         roots,
+                        pending=pending,
                         strict=True,
-                        source=sources.get(path),
+                        source=(
+                            sources[path].decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+                            if path in sources
+                            else None
+                        ),
                         journal=journal,
                     )
                     registered.update(names)
@@ -726,6 +787,9 @@ class ProviderWatcher:
                         index.entries[path] = names
                 if index:
                     index.entries.update(keep)
+                    index.modules.update({key: weakref.ref(new) for key, (_, new) in journal.items()})
+                    if not index.intact():
+                        raise RuntimeError(f"{plugin_name} 服务商入口在试载期间已改变")
                     try:
                         index.identities = {
                             name: weakref.ref(item)
@@ -736,6 +800,8 @@ class ProviderWatcher:
                         index = None  # 自定义定义不支持弱引用时保留完整试载语义。
                 if any(sys.modules.get(key) is not new for key, (_, new) in journal.items()):
                     raise RuntimeError(f"{plugin_name} 服务商入口在试载期间被替换")
+                if any(scope.closed for scope in pending):
+                    raise RuntimeError(f"{plugin_name} 服务商入口在试载期间已卸载")
                 self._registry.publish_reload(source, before, candidate)
             except Exception:
                 _rollback_provider_modules(journal)
@@ -747,11 +813,11 @@ class ProviderWatcher:
             else:
                 self._indexes.pop(plugin_name, None)
             for key, module in old_modules.items():
-                if sys.modules.get(key) is module and Path(module.__file__) not in keep:
+                if sys.modules.get(key) is module:
                     sys.modules.pop(key, None)
             # 仅在有名字腾出时才可能需要补回被覆盖的低等级根。
             if old_names - registered:
-                self._restore_lower_roots(rank, old_names - registered)
+                self._restore_lower_roots(rank, old_names - registered, pending)
             return True
 
     def start(self, poll_interval: float = 2.0) -> None:

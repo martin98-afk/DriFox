@@ -31,6 +31,7 @@ def project(tmp_path, monkeypatch, fresh_registry, qtbot):
     manager._app_data_dir = tmp_path
     manager._initialized = True
     monkeypatch.setattr(PluginManager, "_instance", manager)
+    monkeypatch.setattr(PluginHostService, "_instance", None)
     monkeypatch.setattr(PluginHostService, "_instance", PluginHostService())
     trial = UITrial()
     root = trial.work / NAME
@@ -176,3 +177,55 @@ def test_invalid_choice_rejected_before_install(project, raw):
     with pytest.raises(ValueError, match="studio-choice.json"):
         trial.load(parent)
     assert not trial.ready and not live.exists()
+
+
+def test_legacy_recovery_is_read_only_until_trial_requested(project):
+    from importlib import import_module
+
+    track_class = import_module("plugins.plugin-hub.ui.preview").PreviewTrack
+    trial, host, root, live = project
+    (trial.work / "request.json").unlink()
+    (trial.folder / "API.md").unlink()
+    write(trial.folder / "progress.json", '{"base":"","id":"1","message":"正在设计标题"}')
+    corrupt = UITrial()
+    write(corrupt.folder / "record.json", "{")
+    link = trial.folder.parent / ("f" * 32)
+    link.symlink_to(trial.folder, target_is_directory=True)
+    (session,) = UITrial.restore_all()
+    track = track_class.resume(session)
+    assert track.deferred and track.started and track.progress == "正在设计标题"
+    assert not session.ready and not session.revisions and not live.exists()
+    assert not (trial.folder / "record.json").exists() and not (trial.folder / "API.md").exists()
+    session.prepare()
+    assert session.load(host).isWidgetType()
+    session.close()
+    session.dismiss()
+    assert UITrial.restore_all() == [] and root.is_dir()
+
+
+def test_live_snapshots_do_not_replace_liked_versions_or_overwrite_user_changes(project):
+    trial, host, work, live = project
+    trial.load(host)
+    trial.liked = 1
+    original = trial.revisions[0]
+    write(work / "ui/__init__.py", ENTRY + "# editing\n")
+    trial.load(host, live=True)
+    scratch = trial.ready.root
+    assert trial.revisions == [original] and trial.matches_work()
+    trial.close()
+    assert not scratch.exists() and original.exists()
+    trial.load(host, live=True)
+    trial.install()
+    assert trial.installed and len(trial.revisions) == 2 and trial.liked == 1
+    trial.remember({"brief": "测试更新"})
+    trial.close()
+    (restored,) = UITrial.restore_all()
+    assert restored.installed and restored.liked == 1
+    write(live / "ui/__init__.py", ENTRY + "# local update\n")
+    try:
+        restored.load(host, reuse_previous=True)
+        assert len(restored.revisions) == 2
+        with pytest.raises(ValueError, match="原插件已改变"):
+            restored.install()
+    finally:
+        restored.close()

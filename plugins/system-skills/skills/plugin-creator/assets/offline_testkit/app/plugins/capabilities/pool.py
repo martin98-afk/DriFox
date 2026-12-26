@@ -13,13 +13,14 @@ from __future__ import annotations
 import inspect
 from collections.abc import Iterable, Set as AbstractSet
 from contextlib import nullcontext
+from dataclasses import dataclass
 from functools import partial, wraps
-from typing import Any, Callable, Dict, Iterator, List, Mapping, NamedTuple, Optional, Set
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Set
 
 from loguru import logger
 
 from app.plugins.capabilities import catalog
-from app.plugins.contracts.capabilities import CapabilityLevel, PoolContext
+from app.plugins.contracts.capabilities import CapabilityLevel, InjectedCapabilities, InjectionHandle, PoolContext
 
 
 def provider_arity(provider: Any) -> int:
@@ -63,6 +64,8 @@ class CapabilityDenied(PermissionError):
             hint = "该能力不支持当前入口，请检查 UI 或工具调用位置"
         elif reason == "unknown":
             hint = "能力目录中没有这个 ID，请检查拼写和宿主版本"
+        elif reason == "restricted":
+            hint = "当前子视图未包含该能力，请检查父功能传入的 ID"
         elif reason == "replaced":
             hint = "提供者已更换，请重新取用该能力"
         elif declared is None:
@@ -75,11 +78,73 @@ class CapabilityDenied(PermissionError):
         self.declared = declared
 
 
-class PoolSpec(NamedTuple):
+@dataclass(slots=True, weakref_slot=True, eq=False)
+class PoolSpec:
+    """同一入口、同一声明可共享只读实现表。换代只将旧表标为过期，不持有宿主或授权。"""
+
     providers: Mapping[str, Any]
     ungated: frozenset[str]
     legacy: Mapping[str, Any]
     allowed: frozenset[str]
+    stale: bool = False
+    # 只有显式订阅插件服务的规格才持有反向索引桶，最后一个规格释放时桶随之回收。
+    service_groups: tuple = ()
+
+
+# 这些入口可以建立跨回合的连接或异步工作，旧闭包须随登记失效。
+_EVENT_CAPABILITIES = frozenset(
+    {
+        "stream.subscribe",
+        "stream.errors",
+        "session.lifecycle",
+        "ui.events",
+        "window.events",
+        "conversation.activity",
+        "question.control",
+        "task.background",
+    }
+)
+# 写操作、密钥访问与计费调用即使被旧回调保存也要核对授权。保留现有只读 provider 的对象身份。
+_GUARDED_ACTIONS = frozenset(
+    {
+        "model.complete",
+        "session.write",
+        "session.invalidate",
+        "session.interrupt",
+        "session.handoff",
+        "session.new",
+        "session.send",
+        "session.focus",
+        "session.persist",
+        "input.write",
+        "workdir.write",
+        "file.open",
+        "project.workdir",
+        "branch.refresh",
+        "tool.unregister",
+        "mcp.register",
+        "ui.exclusive",
+        "ui.diff.review",
+        "ui.artifacts.show",
+        "window.workbench",
+        "plugin.config.write",
+        "command.reload",
+        "team.send",
+        "secret.read",
+        "secret.write",
+        "config.write",
+    }
+)
+_GUARDED_FACTORIES = frozenset(
+    {
+        "tool.inject",
+        "plugin.control",
+        "team.manage",
+        "team.send",
+        "ui.events",
+        "session.lifecycle",
+    }
+)
 
 
 def _function(value: Any) -> bool:
@@ -137,9 +202,12 @@ class CapabilityPool(Mapping):
         allowed: frozenset[str] | None = None,
         registry: Any = None,
         scope: Any = None,
+        spec: PoolSpec | None = None,
     ) -> None:
         self._plugin = plugin or ""
         self._surface = surface
+        self._spec = spec
+        self._limit: frozenset[str] | None = None
         self._host = host
         self._declared = None if declared is None else frozenset(declared)
         # 手动构建的池防御性拷贝，注册表提供的索引已冻结，可以在不同宿主间共享。
@@ -187,10 +255,11 @@ class CapabilityPool(Mapping):
             provider = binding.provider
         # 在构造 provider 前捕获当前授权。长期使用的代理和延迟执行的动作沿用同一检查。
         check = None
-        if (
-            self._scope is not None
-            and (spec := catalog.get(cap_id))
-            and (spec.level is CapabilityLevel.HIGH or cap_id in ("stream.subscribe", "stream.errors"))
+        if self._scope is not None and (
+            self._limit is not None
+            or cap_id in _EVENT_CAPABILITIES
+            or cap_id in _GUARDED_ACTIONS
+            or ((spec := catalog.get(cap_id)) and spec.level is CapabilityLevel.HIGH)
         ):
             check = self._access_check(legacy, cap_id, binding)
         value = None if provider is None else self._call(provider, check)
@@ -201,17 +270,16 @@ class CapabilityPool(Mapping):
             current = self._legacy_providers.get(legacy) if legacy else self._providers.get(cap_id)
             if current is not binding:
                 raise CapabilityDenied(self._plugin, cap_id, self._declared, reason="replaced")
-            if check is not None:
+            # 后台任务还要在入队与交付时复核，保留其已卸载时的 RuntimeError 契约。
+            if check is not None and cap_id != "task.background":
                 if _function(value):
-                    value = _guard_call(
-                        value, check, factory=cap_id in ("tool.inject", "plugin.control", "team.manage")
-                    )
+                    value = _guard_call(value, check, factory=cap_id in _GUARDED_FACTORIES)
                 elif type(value) is dict:
                     value = _guard_actions(value, check)
             return self._values.setdefault(key, value)
 
     def _access_check(self, legacy: str, cap_id: str, binding) -> Callable[[], None]:
-        """已发出的高风险函数也核对其注册和授权，不持有窗口或整个池。"""
+        """已发出的操作也核对其注册和授权，不持有窗口或整个池。"""
         scope, registry, grant = self._scope, self._registry, self._grant
         assert scope is not None and registry is not None and grant is not None
         plugin, surface = self._plugin, self._surface
@@ -221,7 +289,7 @@ class CapabilityPool(Mapping):
             nonlocal generation
             if scope.closed:
                 raise CapabilityDenied(plugin, cap_id, set(), reason="disposed")
-            if grant.ceiling is not None and cap_id not in grant.ceiling:
+            if grant.ceiling is not None and cap_id not in grant.ceiling and cap_id not in registry.UNGATED:
                 raise CapabilityDenied(plugin, cap_id, set())
             if generation == registry._surface_versions.get(surface, 0):
                 return
@@ -240,19 +308,50 @@ class CapabilityPool(Mapping):
 
     # ── 查询辅助 ──
 
+    def restrict(self, *cap_ids: str) -> CapabilityPool:
+        """向子功能传递只含指定 ID 的惰性池。继承当前加载实例和授权上限，不向宿主申请新权限。"""
+        reg = self._registry
+        if reg is None or self._scope is None:
+            raise RuntimeError("只有绑定插件的能力池能派生子视图")
+        if not all(isinstance(cid, str) and cid for cid in cap_ids):
+            raise ValueError("能力 ID 必须是非空字符串")
+        with reg._lock:
+            self._allowed()
+            if self._scope.closed:
+                raise self._denied(cap_ids[0] if cap_ids else "")
+            for cid in cap_ids:
+                if self.status(cid) not in ("available", "unavailable"):
+                    raise self._denied(cid)
+            # 不走无宿主缓存。即使插件名、入口和 ID 相同，试载、跨入口及运行时作用域也可能不同。
+            limit = frozenset(cap_ids)
+            child = reg._build_pool_locked(self._surface, self._host, self._plugin, limit, False, self._scope)
+            child._limit = limit
+            child._allowed_set &= limit
+            return child
+
     def on_dispose(self, callback: Callable[[], object]) -> Callable[[], None]:
         """将同步清理动作绑定到当前插件，返回可提前调用的幂等释放函数。"""
         if self._scope is None:
             raise RuntimeError("只有绑定插件的能力池能登记清理动作")
         return self._scope.on_dispose(callback)
 
+    def provide(self, cap_id: str, action: Callable[..., Any]) -> Callable[[], None]:
+        """按清单发布本插件的服务，返回可提前撤销的幂等函数。"""
+        from app.plugins.capabilities.services import publish
+
+        return publish(self, {cap_id: action})
+
     def inject(
-        self, required: Iterable[str], setup: Callable[[dict[str, Any]], Callable[[], object] | None]
-    ) -> Callable[[], None]:
-        """依赖全部就绪后启动，提供者变更时清理并重新绑定，撤权或卸载时永久停止。"""
+        self,
+        required: Iterable[str],
+        setup: Callable[[InjectedCapabilities], Callable[[], object] | None],
+        *,
+        optional: Iterable[str] = (),
+    ) -> InjectionHandle:
+        """必需依赖就绪后启动，附带已授权的可用可选项。必需项撤权或卸载时永久停止。"""
         from app.plugins.capabilities.injection import inject
 
-        return inject(self, required, setup)
+        return inject(self, required, setup, optional=optional)
 
     def status(self, cap_id: str) -> str:
         """只查当前可用性和缺失原因，不调用 provider，不产生首次使用审计。"""
@@ -265,6 +364,10 @@ class CapabilityPool(Mapping):
             return "unknown"
         if self._surface not in spec.surfaces:
             return "unsupported_surface"
+        if self._limit is not None and cap_id not in self._limit:
+            return "restricted"
+        if spec.group == "service" and self._declared is None:
+            return "undeclared"
         ungated = self._registry.UNGATED if self._registry is not None else self._ungated
         if self._declared is not None and cap_id not in self._declared and cap_id not in ungated:
             return "undeclared"
@@ -338,8 +441,13 @@ class CapabilityPool(Mapping):
             self._values.clear()
             self._declared = frozenset()
             return frozenset()
-        version = reg._surface_versions.get(self._surface, 0)
-        if self._surface_version != version or (self._grant is not None and self._ceiling is not self._grant.ceiling):
+        # 绝大部分注册变化只影响其它声明。未命中的池保持无锁读取。
+        stale = (
+            self._spec.stale
+            if self._spec is not None
+            else self._surface_version != reg._surface_versions.get(self._surface, 0)
+        )
+        if stale or (self._grant is not None and self._ceiling is not self._grant.ceiling):
             self._refresh(reg, scope)
         return self._allowed_set
 
@@ -353,7 +461,11 @@ class CapabilityPool(Mapping):
                 return
             if self._grant is not None and self._grant.ceiling is not None:
                 self._ceiling = self._grant.ceiling
-                declared = self._ceiling if declared is None else declared & self._ceiling
+                # 旧版无清单的池即使随后补写清单，也不能获得以前没有的插件服务。
+                if declared is None:
+                    declared = frozenset(cid for cid in self._ceiling if not cid.startswith("service."))
+                else:
+                    declared = declared & self._ceiling
             spec = reg._spec_locked((self._plugin, self._surface, declared))
             self._surface_version = reg._surface_versions.get(self._surface, 0)
             self._declared = declared
@@ -370,7 +482,11 @@ class CapabilityPool(Mapping):
                 elif key in spec.providers and spec.providers[key] is self._providers.get(key):
                     retained[key] = value
             self._values = retained
-            self._providers, self._ungated, self._legacy_providers, self._allowed_set = spec
+            self._providers = spec.providers
+            self._ungated = spec.ungated
+            self._legacy_providers = spec.legacy
+            self._allowed_set = spec.allowed if self._limit is None else spec.allowed & self._limit
+            self._spec = spec
 
     def _call(self, provider: Any, check: Callable[[], None] | None = None) -> Any:
         if provider_arity(provider) >= 2:

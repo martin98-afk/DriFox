@@ -60,6 +60,12 @@
 > 回归守卫：`tests/core/test_api_version_contract.py::test_shipped_plugins_declare_supported_api_version`
 > 会扫仓库内全部 manifest，声明值高于宿主的直接测试失败。
 
+### 市场安装前的能力审查
+
+安装与安装失败后的重试使用当前市场条目。确认只对本次审查的来源、版本、下载信息和清单有效，切换来源后迟到的审查结果会被丢弃。市场条目自报的 `type=system` 也要经过审查。市场索引顶层的 `capabilities: null` 表示原清单省略字段，真实插件清单显式写 `null` 按空清单处理。
+
+主插件下载到临时目录后、切换安装目录前，安装器复核插件名和实际能力。有限授权不能扩大、追加未审查的未知项或变成旧版兼容模式。旧版兼容或无法取得清单时的确认仍可能涵盖当前入口全部宿主能力，跨插件服务需显式声明。该检查不涵盖自动安装的前置插件和独立更新，也无法隔离同进程代码。
+
 ### 能力名与旧服务键
 
 清单请写完整 ID，例如 `lsp.query`。旧扁平名 `lsp` 不会自动展开。旧服务接口按注册时绑定的能力 ID 查验权限，不能用另一个已授权 ID 读取同一缓存键。通过 SDK 指定插件名时，宿主还会核对识别到的调用来源。
@@ -113,9 +119,13 @@ def watch_session(ctx, on_session_event):
 
 `on_dispose` 接受同步无参回调。可在页面关闭时主动调用返回的 `stop()`，重复调用安全。宿主在释放该插件的对应能力池时，按登记的逆序执行尚未释放的回调。单个回调报错会记录日志，其余回调继续执行。回调应快速返回，避免在 UI 线程等待网络或进程。UI 和工具分别管理资源，重载 UI 不会关闭工具池。
 
+`caps.on_dispose` 的清理动作跟随插件加载实例，`ready.on_dispose` 的清理动作只跟随本轮依赖。提前调用返回的停止函数会立即执行清理，后续卸载不会重复调用。异步清理函数在登记时会被拒绝，普通函数误返回的协程会被关闭并报告错误。清理抛出异常或 `SystemExit` 时，卸载仍会继续执行其余动作。
+
+通过能力池订阅 `ui.events`、`conversation.activity`、`question.control` 或 `window.events` 时，宿主按每次登记的连接清理。不同插件传入同一回调时，停用一个插件不会摘除另一个插件的连接。已排入主线程的会话活动通知在交付前会复核订阅和权限。插件直接发起的独立任务和连接仍需自行登记清理。
+
 ### 按依赖启动和停止功能
 
-`InjectableCapabilityPoolView` 在上述接口上增加 `inject(required, setup)`。适合需要保持订阅的功能。下面的 UI 示例要求在插件清单中声明 `session.read` 和 `session.lifecycle`。
+`InjectableCapabilityPoolView` 在上述接口上增加 `inject(required, setup, *, optional=())`。适合需要保持订阅的功能。下面的 UI 示例要求在插件清单中声明 `session.read` 和 `session.lifecycle`。
 
 ```python
 def bind_session(ctx, render_snapshot, on_event):
@@ -129,9 +139,53 @@ def bind_session(ctx, render_snapshot, on_event):
 
 - 两个提供者均可用才调用 `start`。任一提供者下线时先清理，依赖重新齐备后再启动。更换无关能力、另一个入口的同名能力或旧服务别名不会触发重建。
 - 未授权、能力名无效或入口不支持时抛出 `CapabilityDenied`。等待只适用于已授权且尚无实现的能力。撤权、卸载或调用返回的停止函数后，本次登记永久结束。重新授权需要新池和新登记。
-- 在 UI 主线程登记。后台连续更换提供者时，主线程合并处理，以执行时的有效绑定为准。初始化函数返回同步清理函数或 `None`。若初始化可能中途失败，请自行释放已申请的资源。
+- 在 UI 主线程登记。后台连续更换提供者时，主线程合并处理，以执行时的有效绑定为准。初始化函数返回同步清理函数或 `None`。每拿到一项资源即可调用 `ready.on_dispose(close)`。本轮初始化抛错、依赖重新绑定或插件卸载时，已登记的清理函数按逆序执行。未登记的资源仍由插件自行清理。
+- `optional` 可列出增强功能使用的能力。未授权的可选项会被忽略，已声明的可选项上线或下线会重新绑定。用 `ready.get(id)` 读取。返回的句柄可直接调用以停止功能，`handle.snapshot()` 查看状态，`handle.retry()` 仅重试失败的绑定。直接登记时同步抛出的异常仍由调用方处理。
 - 在 UI 加载或工具定向试载期间，宿主延后执行依赖初始化。UI 注册完成并退出加载锁，或新工具表发布且旧资源释放后，仍然有效的登记才会启动。直接写在模块顶层或注册函数内的插件代码仍会立即执行。
 - 只需要一次性取值时用 `require`。只需要随卸载释放资源时用 `on_dispose`。一次取多个值时，如果后一个提供者替换了前一个，宿主会拒绝返回这组值。
+
+### 可选依赖与批量更新
+
+若会话事件只用于实时刷新，可以先展示快照，再等事件能力上线。
+
+```python
+def bind_preview(ctx, render_snapshot, on_event):
+    def start(ready):
+        render_snapshot(ready["session.read"]())
+        if "session.lifecycle" in ready:
+            subscription = ready["session.lifecycle"]()["subscribe"](on_event)
+            ready.on_dispose(subscription["close"])
+
+    return ctx["capabilities"].inject("session.read", start, optional=("session.lifecycle",))
+```
+
+- 必需项全部就绪后启动。可选项未声明、被子视图裁剪或当前缺少实现时，快照省略该键。未知 ID 和错误入口仍会报错。只声明可选项时允许 `required=()`，此时首次启动可能收到空字典。
+- 已获授权的可选项上线、替换或下线会触发清理，再按新的可用集合启动。判断依据是能力 ID 和实现身份，返回值为 `None` 的实现也算已注册。可选项和必需项重复时以必需项为准。
+- 返回的句柄可直接调用以停止本功能。`handle.snapshot()` 可查看等待中的必需项与失败类型。延迟初始化失败时可用 `handle.retry()` 重试。同步首次初始化抛错时，调用方会直接收到异常。
+- 工具入口请求 UI 能力，或 UI 入口请求工具能力时，目标入口决定可见的实现，发起调用的加载实例决定池和资源的寿命。UI 相关的依赖仍要在主线程登记。
+
+宿主可以使用 `with registry.registration_batch() as batch` 连续调用 `batch.register(...)`。主实现和旧键一起提交。准备抛错、注册表清空或待写条目被并发替换时整批取消。一次提交只通知同一依赖一次，通知在注册表锁外执行。此接口供宿主安装提供者使用，插件通过 SDK 声明和消费服务。
+
+内置示例见 [子代理档案选项](../../plugins/system-subagent/ui/profile_choices.py) 和 [助手中心](../../plugins/assistant_hub/ui/subagent_page.py)。双方在清单中精确声明 `service.system-subagent:profile_choices`。子代理用自己的 `plugin.config.read` 读取档案，通过 `ready.provide` 共享只返回 ID 和显示名的函数。助手中心打开编辑器时用 `caps_for` 取当前服务。服务缺席时保留内置档位及已保存的自定义 ID，不必向助手中心开放子代理的配置。
+
+### 给子功能传递最少能力
+
+只想让预览读取会话时，可以把子视图交给它。插件清单需声明 `session.read`。
+
+```python
+def bind_preview(ctx, render):
+    preview = ctx["capabilities"].restrict("session.read")
+    assert preview.status("session.write") == "restricted"
+
+    def start(ready):
+        render(ready["session.read"]())
+
+    return preview.inject("session.read", start)
+```
+
+`RestrictableCapabilityPoolView.restrict(*ids)` 接受精确 ID，创建时不初始化提供者。可以等待已声明但暂时下线的实现。空参数得到空视图，`state.kv` 和 `plugin.log` 也要显式传入。子视图的查询、旧服务键、必需和可选依赖都受该范围约束，继续派生只能缩小范围。
+
+子视图与父池共享插件本次加载的生命周期和撤权记录。卸载、试载失败或撤权后，重新授权也不会恢复已失效的函数。普通父池中的写操作、密钥访问和模型调用等也会复核授权。部分只读能力保留原函数身份，已交出的数据和任意嵌套对象无法统一撤回。
 
 ### 查询能力为何不可用
 
@@ -141,6 +195,7 @@ def bind_session(ctx, render_snapshot, on_event):
 |---|---|---|
 | `available` | 当前池允许取用 | 按需取值，构造时仍可能失败 |
 | `undeclared` | 当前池未获得该能力 | 检查清单与启用状态，按需重新取池 |
+| `restricted` | 当前子视图未包含该能力 | 由创建视图的调用方决定传入范围 |
 | `unsupported_surface` | 能力目录未列出当前 UI 或工具入口 | 在支持该能力的入口调用 |
 | `unavailable` | 已声明，当前没有注册实现 | 检查提供者加载情况，暂时关闭可选功能 |
 | `unknown` | 能力目录中没有这个 ID，当前池也没有可用实现 | 检查拼写和宿主版本 |
@@ -150,6 +205,11 @@ def bind_session(ctx, render_snapshot, on_event):
 
 ### 热重载后的权限与引用
 
+相同入口和声明集合的池可共享只读的提供者索引。插件身份、窗口、有效授权、已构造的值和释放回调仍归各自的池或作用域。提供者变化时，宿主仅让相关索引失效，旧池下次访问时更新。即使索引被移出 512 项常用缓存，只要有池引用它，仍会收到更新。无声明的兼容池不会因需要显式授权的跨插件服务变动而刷新。
+
+宿主可用 `CapabilityRegistry.registration_batch()` 一次提交多个提供者。依赖回调看到完整提交的结果，准备失败时不发布。清空或替换注册表后，UI 和工具入口首次取用会分别重新注册内置提供者。相关测量见[能力重绑实测](../perf/plugin-reload-isolation.md)。
+
+- 宿主按插件作用域跟踪依赖和托管资源。复核一份清单时，只通知相关作用域内的登记。清理一条订阅失败会记录异常，其余资源继续释放。旧服务键重新指向别的实现时，通过旧键建立的托管订阅会失效，使用未变主实现的功能继续运行。
 - 清单收紧后，旧池下次访问会重新检查权限。新增权限需从宿主重新取池。替换能力实现后，受影响的池会在访问时更新，未变的实例继续复用。
 - 卸载使旧池失效。同名重装会拿到新的作用域。工具候选版本注册失败时只释放本次试载的资源，成功发布后才释放旧版资源。
 - 高风险能力的函数、绑定方法、内建函数和 `functools.partial` 在调用时检查作用域、授权与实现。检查还覆盖直接返回的操作字典、`tool.inject` 与 `plugin.control` 工厂返回的操作、`team.manage` 白名单方法和 `storage.db` 数据库读写。保存旧函数后即使经历一次撤权再授权，旧函数也不能恢复权限。
@@ -278,7 +338,7 @@ handle["refresh"]()
 handle["close"]()
 ~~~
 
-查询返回所属窗口 ID 和忙闲状态，找不到目标时返回空字典。首次订阅和窗口变化时刷新连接，卸载时宿主自动断开所有连接。回调参数依次是事件名、窗口 ID、会话 ID 和事件数据。收到 session_removed 时只清理对应会话。订阅不授予发送权限，发送仍需单独声明 session.send。
+查询返回所属窗口 ID 和忙闲状态，找不到目标时返回空字典。首次订阅和窗口变化时刷新连接。撤销 `session.lifecycle`、替换提供者或卸载插件时，宿主停止向旧订阅交付事件。后台线程撤权时先阻止回调，再将窗口信号的断开操作交给 Qt 主线程。回调参数依次是事件名、窗口 ID、会话 ID 和事件数据。收到 session_removed 时只清理对应会话。订阅不授予发送权限，发送仍需单独声明 session.send。
 
 > 交接工具调用 `session.handoff(source_session_id=..., title=..., content=..., text=...)`。来源必须与当前工具执行上下文一致。返回 True 表示已入队，当前请求成功结束后才创建目标并发送继续指令。停止或失败会丢弃动作。目标的 `SessionStart` 上下文携带 `handoff` 字典，包括 `source_session_id`、`target_session_id` 和 `content`。插件核对目标后注入正文，不再读取旧的共享 `pending.json`。
 >
@@ -390,7 +450,7 @@ handle["close"]()
 | `net.http` | **high** | 通用 HTTP(S) 请求（数据外发）。宿主统一超时 / 重定向 / 系统证书链，仅 `http(s)`，响应体上限 10MB |
 | `task.background` | medium | 在宿主线程池运行任务，返回提供 `cancelled()` 和 `progress()` 的句柄。完成和异常回调派回主线程 |
 
-`task.background` 的任务属于创建它的 UI 或工具作用域。作用域关闭时，宿主尝试取消排队任务，向运行中任务发出协作取消请求，并在主线程执行前丢弃失效回调。同名插件重装后请重新获取能力。计算循环、分段读写等长任务应定期检查 `handle.cancelled()`，及时结束并释放自己的资源。已经执行的外部操作不会自动回滚。
+`task.background` 的任务属于创建它的 UI 或工具作用域。作用域关闭、能力撤销或提供者换代时，宿主尝试取消排队任务，向运行中任务发出协作取消请求，并在主线程执行前丢弃失效回调。同名插件重装后请重新获取能力。计算循环、分段读写等长任务应定期检查 `handle.cancelled()`，及时结束并释放自己的资源。已经执行的外部操作不会自动回滚。
 
 `mcp.register` 是注册型能力，池值是一个注册函数，插件经 `caps_for("mcp.register", surface="ui")` 取来调用，把工具 handler 登记进宿主进程内的 `LocalMcpGateway`：
 

@@ -7,7 +7,7 @@ from pathlib import Path
 import traceback
 from uuid import uuid4
 
-from PyQt5.QtCore import Qt, QTimer
+from PyQt5.QtCore import QFileSystemWatcher, Qt, QTimer
 from PyQt5.QtWidgets import QHBoxLayout, QLabel, QPlainTextEdit, QPushButton, QVBoxLayout, QWidget
 
 from app.plugins.sdk import theme_manager
@@ -36,9 +36,62 @@ class PreviewTrack:
         self.selection = None
         self.started = False
         self.failed = False
+        self.live = False
+        self.restored = False
+        self.deferred = False
+        self._saved = None
+
+    _fields = (
+        "brief",
+        "placement",
+        "together",
+        "title",
+        "loaded_signal",
+        "live",
+        "waiting",
+        "started",
+        "failed",
+        "decision",
+        "progress_id",
+        "progress",
+        "selection",
+    )
+
+    @classmethod
+    def resume(cls, session):
+        track = cls(session)
+        for key in cls._fields:
+            if key not in session.record:
+                continue
+            value = session.record[key]
+            if key == "selection":
+                if isinstance(value, dict) and all(isinstance(value.get(k), str) for k in ("question", "selected")):
+                    track.selection = {k: value[k] for k in ("question", "selected")}
+            elif type(value) is type(getattr(track, key)):
+                setattr(track, key, value)
+        track.scan()
+        # 已有记录时用保存的进度，未提交的旧任务则读取上一次制作提示。
+        if session.record.get("progress_id") and track.signal == track.loaded_signal:
+            track.progress = session.record.get("progress", "")
+        track.scan_progress()
+        track.check_work()
+        track.restored = True
+        track.deferred = True
+        return track
+
+    def save(self, *, touch=False):
+        meta = {key: getattr(self, key) for key in self._fields}
+        stamp = (meta, self.session.plugin, len(self.session.revisions), self.session.installed, self.session.liked)
+        if not touch and stamp == self._saved:
+            return
+        try:
+            self.session.remember(meta)
+            self._saved = stamp
+        except OSError, ValueError:
+            pass
 
     def check_work(self):
-        if self.started or self.session.plugin:
+        if self.started:
             return
         try:
             self.started = any(p.is_dir() and not p.name.startswith(".") for p in self.session.work.iterdir())
@@ -76,6 +129,7 @@ class PreviewTrack:
             if not signal or not isinstance(signal, str) or signal == self.signal:
                 return False
             self.progress = ""
+            self.deferred = False
             self.signal = signal
             self.entry = str(data.get("entry") or "")
             self.error = str(data.get("error") or "")
@@ -90,6 +144,8 @@ class PreviewTrack:
         if not self.loaded_signal or self.loaded_signal != self.signal:
             return
         result = {"revision": self.loaded_signal, "ok": not error, "error": error[:4500]}
+        if self.live:
+            result["live"] = True
         if self.selection and not error:
             result["choice"] = self.selection
         try:
@@ -104,6 +160,9 @@ class PreviewTrack:
     def status(self) -> dict:
         return {
             "id": self.folder.name,
+            "restored": self.restored,
+            "live": self.live,
+            "deferred": self.deferred,
             "brief": self.brief,
             "placement": self.placement,
             "together": self.together,
@@ -128,6 +187,123 @@ def _label(text: str = "") -> QLabel:
     return label
 
 
+class _PreviewWatch:
+    """只监听正在试用的作品。原子保存会让系统移除文件监听，因此也监听父目录并补齐。"""
+
+    def __init__(self, panel):
+        self.panel = panel
+        self.files = QFileSystemWatcher(panel)
+        self.delay = QTimer(panel)
+        self.delay.setSingleShot(True)
+        self.delay.setInterval(260)
+        self.delay.timeout.connect(self._reload)
+        self.files.fileChanged.connect(self._queue)
+        self.files.directoryChanged.connect(self._queue)
+        self.fallback = QTimer(panel)
+        self.fallback.setInterval(1000)
+        self.fallback.timeout.connect(self._verify)
+        self.stamp = {}
+        self._remaining = iter(())
+        self._partial = False
+
+    def _queue(self):
+        self.delay.start()
+
+    def stop(self):
+        self.delay.stop()
+        self.fallback.stop()
+        paths = self.files.files() + self.files.directories()
+        if paths:
+            self.files.removePaths(paths)
+
+    def sync(self) -> bool:
+        self.delay.stop()
+        track = self.panel.track
+        if not track or not self.panel.isVisible() or track.session.installed:
+            self.stop()
+            return False
+        work = track.session.work
+        stamp = {}
+        wanted = set()
+        try:
+            if work.resolve() != work:
+                raise ValueError("工作目录已改变")
+            wanted.add(str(work))
+            # request.json 的进度和回执由面板处理，不触发插件重建。
+            for root in work.iterdir():
+                if root.name.startswith(".") or not root.is_dir():
+                    continue
+                if root.is_symlink() or root.is_junction():
+                    stamp[root] = None
+                    continue
+                wanted.add(str(root))
+                for folder, dirs, names in root.walk():
+                    for name in dirs.copy():
+                        path = folder / name
+                        if name in ("__pycache__", ".git") or path.is_symlink() or path.is_junction():
+                            dirs.remove(name)
+                            if name != "__pycache__":
+                                stamp[path] = None
+                            continue
+                        wanted.add(str(path))
+                    for name in names:
+                        if name.endswith(".pyc"):
+                            continue
+                        path = folder / name
+                        if path.is_symlink() or not path.is_file():
+                            stamp[path] = None
+                            continue
+                        info = path.stat()
+                        stamp[path] = (info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+                        wanted.add(str(path))
+        except OSError, ValueError:
+            stamp[work] = None
+        current = set(self.files.files() + self.files.directories())
+        if stale := current - wanted:
+            self.files.removePaths(list(stale))
+        missing = wanted - current
+        self._partial = not wanted or bool(missing and self.files.addPaths(list(missing)))
+        if not self.fallback.isActive():
+            self.fallback.start()
+        changed, self.stamp = stamp != self.stamp, stamp
+        self._remaining = iter(stamp.items())
+        return changed
+
+    def _verify(self):
+        # 原子替换后 Qt 可能仍报告已在监听，但后续原地写入没有信号。仅在可见时
+        # 轮查一小批文件的元数据，检测到变化再走正常去抖、内容比对和加载流程。
+        if self.delay.isActive():
+            return
+        if self._partial:
+            self._reload()
+            return
+        for _ in range(32):
+            item = next(self._remaining, None)
+            if item is None:
+                self._remaining = iter(self.stamp.items())
+                break
+            path, previous = item
+            if previous is None:
+                continue
+            try:
+                info = path.lstat()
+                if previous == (info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns):
+                    continue
+            except OSError:
+                pass
+            self._queue()
+            break
+
+    def _reload(self):
+        # 文件和交付信号可能在同一轮事件中到达，优先使用带操作提示的提交。
+        self.panel.hub._check_previews()
+        if not self.sync():
+            return
+        track = self.panel.track
+        if track and not track.session.matches_work(track.entry):
+            self.panel.load(track, live=True)
+
+
 class TrialPanel(QWidget):
     """原生和 Web 页面都挂到同一块内容区。切回列表时暂存当前控件。"""
 
@@ -141,6 +317,7 @@ class TrialPanel(QWidget):
         self._attempt = 0
         self._play_state = None
         self._state_notice = ""
+        self._watch = _PreviewWatch(self)
         self._checking = QTimer(self)
         self._checking.setInterval(150)
         self._checking.timeout.connect(self._check_web)
@@ -238,7 +415,17 @@ class TrialPanel(QWidget):
             except Exception as exc:
                 self.fail(f"刷新主题时出错\n{exc}")
 
+    def showEvent(self, a0):  # noqa: N802
+        super().showEvent(a0)
+        if self.track:
+            self._watch.delay.start()
+
+    def hideEvent(self, a0):  # noqa: N802
+        self._watch.stop()
+        super().hideEvent(a0)
+
     def reset(self):
+        self._watch.stop()
         if self.reviewing:
             self.cancel_review()
         self._checking.stop()
@@ -296,12 +483,42 @@ class TrialPanel(QWidget):
             except Exception, SystemExit:
                 self._state_notice = "本版未能恢复上次试用进度。"
 
-    def load(self, track, *, announced=False):
+    def preserve_play(self):
+        if self.track and self.widget:
+            self._remember_play(self.track)
+            self.track.session.keep_play(self._play_state)
+
+    def load(self, track, *, announced=False, live=False):
+        if (
+            announced
+            and track.live
+            and self.track is track
+            and self.widget is not None
+            and not track.error
+            and track.session.matches_work(track.entry)
+        ):
+            # 刚刚自动刷新的同一份内容，提交时沿用页面、焦点和手里的操作。
+            track.loaded_signal = track.signal
+            track.waiting = track.live = False
+            if track.session.ready:
+                if self.reviewing:
+                    self.cancel_review()
+                self._ready()
+            self.show()
+            return
+        reuse = track.loaded_signal == track.signal and not track.failed
+        track.live = live or (track.live and reuse)
+        pending = reuse and track.waiting and bool(track.session.revisions)
+        track.restored = False
+        track.deferred = False
         self._remember_play(track)
+        cached = track.session.take_play()
+        if self._play_state is None:
+            self._play_state = cached
         self.reset()
         self.track = track
         track.loaded_signal = track.signal
-        track.waiting = False
+        track.waiting = pending
         track.failed = False
         self.error = ""
         self.reviewing = False
@@ -321,10 +538,11 @@ class TrialPanel(QWidget):
         if self.hub.view:
             self.hub.view.hide()
         self.show()
+        self._watch.sync()
         try:
             if announced and track.error:
                 raise ValueError(track.error)
-            widget = track.session.load(self.content, entry=track.entry)
+            widget = track.session.load(self.content, entry=track.entry, reuse_previous=reuse, live=track.live)
             self.widget = widget
             slot.addWidget(widget)
             if hasattr(widget, "closed"):
@@ -403,7 +621,7 @@ class TrialPanel(QWidget):
         self._checking.stop()
         if self.track is None:
             return
-        self.track.session.mark_ready()
+        self.track.session.mark_ready(live=self.track.live)
         track = self.track
         revision = track.session.ready
         self._resume_play(track, revision)
@@ -417,10 +635,18 @@ class TrialPanel(QWidget):
         track.report()
         track.title = revision.title
         track.placement = PLACEMENTS.get(revision.placement, track.placement)
-        self.title.setText(f"试用 · 第 {len(track.session.revisions)} 版")
+        self.title.setText("实时预览" if track.live else f"试用 · 第 {len(track.session.revisions)} 版")
         self.show_hint()
         self.install.setEnabled(True)
         self.like.setEnabled(True)
+        if not track.live and track.session.liked == len(track.session.revisions):
+            self.like.setText("★ 已选")
+            self.like.setDisabled(True)
+        if track.session.installed:
+            self.choice_panel.hide()
+            self.install.setText("立即打开")
+            self.title.setText("★★★  已安装")
+        track.save()
 
     def render_choices(self):
         if not self.track or not self.track.session.ready or not self.track.session.ready.choice:
@@ -448,6 +674,7 @@ class TrialPanel(QWidget):
             self.fail(self._diagnostic(exc))
             return
         track.selection = {"question": choice.question, "selected": choice.selected}
+        track.save()
         track.report()
         self.render_choices()
         self.show_hint()
@@ -469,8 +696,10 @@ class TrialPanel(QWidget):
         if track:
             track.failed = True
             track.report(reason)
+            track.save()
         self.reset()
         self.track = track
+        self._watch.sync()
         self.error = reason
         self.title.setText("加载失败")
         self.like.hide()
@@ -489,7 +718,10 @@ class TrialPanel(QWidget):
     def favorite(self):
         if self.track is None:
             return
+        self.track.session.mark_ready()
+        self.track.live = False
         self.track.session.liked = len(self.track.session.revisions)
+        self.track.save()
         self.like.setText("★ 已选")
         self.like.setDisabled(True)
         self.title.setText("★★★  已选中")
@@ -536,6 +768,9 @@ class TrialPanel(QWidget):
         self.cancel_review()
         try:
             session.install()
+            self.track.live = False
+            self._watch.stop()
+            self.track.save()
         except Exception as exc:
             self.notice.setText(f"安装未完成\n{exc}")
             self.notice.show()

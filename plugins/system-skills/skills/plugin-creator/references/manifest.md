@@ -18,18 +18,9 @@ description: plugin.json 字段定义、校验规则、E1 配置契约（config_
 
 ---
 
-## Schema 校验
+## 清单检查
 
-所有合法 manifest 必须通过 [schemas/plugin.schema.json](https://github.com/martin98-afk/drifox-plugins/blob/main/schemas/plugin.schema.json) 校验：
-
-```bash
-# 在 drifox-plugins 的本地 clone 中执行
-python tools/validate_plugins.py
-```
-
-> 没有本地 clone？先 `git clone https://github.com/martin98-afk/drifox-plugins.git`
-
----
+安装版用 plugin_workspace 的 check 检查草稿结构。外部市场有单独的发布规范，仅发布时参考 publishing.md。
 
 ## 字段总表
 
@@ -116,22 +107,7 @@ python tools/validate_plugins.py
 
 判据是「**这个插件用到的最晚引入的那条宿主能力，从哪个版本开始有**」，不是「我开发时的宿主版本」，也不是「随手填个保守值」。填高了白丢用户，填低了装完静默缺能力。
 
-定位步骤（在 DriFox 主仓库执行）：
-
-```bash
-# 1. 对每条声明的能力，找它进入源码的提交
-git log -S'"session.history"' --oneline -- app/plugins/capabilities | tail -1
-
-# 2. 把提交锚到版本号（锚点可能是 -beta）
-git describe --tags <commit> --always
-
-# 3. 用 CHANGELOG 的人工描述交叉验证
-awk 'NR<=<行号> && /^## /{h=$0} END{print h}' CHANGELOG.md
-```
-
-取所有能力的**上界**：一条 0.6.13 才有、另一条 0.6.9 就有，写 `0.6.13`。可复查口径：`session.history` 自 v0.6.13 起，`ui.card.hide` 自 v0.6.9 起，`api_version: 2` 契约自 v0.6.10 起。
-
-`api_version: 2` 的插件几乎都有下限，漏写 `min_host_version` 会让老宿主装上注定静默缺能力的插件。
+按目标版本公开的能力表和已验证的最低版本填写。无法验证版本时明确说明兼容范围未核实，不推测版本号。
 
 ### `platforms` 与 pip 平台键是两套
 
@@ -229,11 +205,7 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 `[CapabilityManifest] 未知能力 ID` warning（manifest_warnings，随 PluginInfo
 可见），不必等运行期撞 `CapabilityDenied`。
 
-**差集审计**（在 DriFox 主仓库跑，读本机日志）：`python tools/capability_report.py`
-（`--since 日期` 排除兼容期全量放行时期的历史使用污染，`--json` 机器可读）报
-四类差集：兼容期插件的建议声明清单（可直接照抄进 manifest）/ 已声明但从未用
-（可从清单删）/ 用到声明外能力（异常 = 存在绕过路径）/ 孤儿插件。升
-`api_version: 2` 前跑一次校准清单。
+对照下方公开目录逐项核实声明，只保留实际需要的能力。
 
 ### 能力目录全集
 

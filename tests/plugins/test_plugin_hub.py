@@ -344,7 +344,7 @@ def test_studio_preserves_position_and_mode_across_suspension(studio, qtbot):
     qtbot.waitUntil(page.isHidden)
     studio.writer.assert_called_once()
     request = studio.writer.call_args
-    assert request.args[0].startswith("/plugin-creator") and "润色" in request.args[0]
+    assert request.args[0].startswith("/ui-plugin-studio") and "润色" in request.args[0]
     assert "直接制作" in request.kwargs["context_text"]
     assert 'container="completion"' in request.kwargs["context_text"]
     assert str(page._track.folder) in request.kwargs["context_text"]
@@ -378,7 +378,7 @@ def test_studio_edit_menu_and_revalidation(studio, qtbot):
     studio.writer.side_effect = None
     assert page.rpc_create("保留筛选", "keep", "test-card")["ok"]
     request = studio.writer.call_args
-    assert "/ui-plugin-creator 修改 test-card 的试制副本" in request.args[0]
+    assert "/ui-plugin-studio 修改 test-card 的试制副本" in request.args[0]
     assert "保留当前入口" in request.kwargs["context_text"]
     assert "question" in request.kwargs["context_text"]
 
@@ -531,6 +531,16 @@ def test_web_studio_on_stage_renders_live_editor_and_reports_script_failure(stud
     assert "draft-web" not in studio.reg.get_floating_cards()
     jsfile = root / "ui/view.js"
     original = jsfile.read_text()
+    css = root / "ui/view.css"
+    write(css, css.read_text() + "\n#root { --live-test: ok; }\n")
+    qtbot.waitUntil(lambda: trial.widget is not widget and page._track.session.ready is not None, timeout=10000)
+    script_result = []
+    trial.widget.view.page().runJavaScript(
+        "getComputedStyle(document.getElementById('root')).getPropertyValue('--live-test').trim()", script_result.append
+    )
+    qtbot.waitUntil(lambda: bool(script_result))
+    assert script_result == ["ok"] and trial.widget.title == "灵感"
+    assert len(page._track.session.revisions) == 1
     write(jsfile, "\n\nthrow new Error('稿件载入失败');\n")
     run("preview_ui.py", "--stage")
     qtbot.waitUntil(lambda: bool(trial.error), timeout=10000)
@@ -572,8 +582,8 @@ def test_sentence_with_optional_placement_and_inline_edit(studio, qtbot):
     request = studio.writer.call_args
     assert "我想养只猫" in request.args[0]
     context = request.kwargs["context_text"]
-    assert "自动选择" in context and "question" in context and "--progress" in context
-    assert "studio-choice.json" in context and "--result" in context
+    assert "自动选择" in context and "question" in context and "action=progress" in context
+    assert "studio-choice.json" in context and "result.json" in context
     assert page.isVisible() and not page._track.session.revisions
 
 
@@ -712,7 +722,8 @@ class Editor(QLineEdit):
     js("document.querySelector('.studio-footer button').click()")
     qtbot.waitUntil(lambda: "常用操作" in studio.writer.call_args.args[0])
     assert "灵感" in studio.writer.call_args.kwargs["context_text"]
-    assert page.rpc_trial(track.folder.name)["ok"]
+    qtbot.waitUntil(page.trial.isVisible)
+    assert page.trial.widget is card
     card.count = 42
     good = path.read_text()
     write(path, "def register_ui(registry):\n    raise ValueError('新版暂时无法启动')\n")

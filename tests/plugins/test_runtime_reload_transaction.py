@@ -42,7 +42,8 @@ def isolated_policies(plugin_reload_host, monkeypatch):
     loader.unload_plugin("reload-example")
 
 
-def test_partial_registration_failure_and_retry(isolated_policies):
+@pytest.mark.parametrize("error", ["RuntimeError", "SystemExit"])
+def test_partial_registration_failure_and_retry(isolated_policies, error):
     roots, reg, svc = isolated_policies
     name = "reload-example"
     plugin = roots[0] / name
@@ -55,7 +56,7 @@ def test_partial_registration_failure_and_retry(isolated_policies):
     old_module = sys.modules[module_name]
     _policy(plugin, "first", "v2")
     bad = plugin / "loop_policies" / "second.py"
-    write_text_keep_eol(bad, bad.read_text() + '    raise RuntimeError("registration failed")\n')
+    write_text_keep_eol(bad, bad.read_text() + f'    raise {error}("registration failed")\n')
     assert svc._reload_single_plugin(name, "loop_policies")["loop_policies"] is False
     assert sys.modules[module_name] is old_module
     assert all(reg.policies()[key] is obj and obj.version() == "v1" for key, obj in original.items())

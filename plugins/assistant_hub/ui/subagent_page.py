@@ -39,7 +39,7 @@ from PyQt5.QtWidgets import (
 )
 from app.plugins.sdk import BodyLabel, ComboBox, InfoBar, InfoBarPosition, LineEdit, MaskDialogBase
 
-from app.plugins.contracts.subagent import MODEL_TIERS, normalize_model_profiles
+from app.plugins.contracts.subagent import MODEL_TIERS
 from app.plugins.registries.subagent_executor_registry import SubAgentExecutorRegistry
 from app.plugins.sdk import Colors, font_size_css, get_font_family_css
 
@@ -73,18 +73,18 @@ def _store():
 
 
 def _model_profile_choices() -> List[tuple[str, str]]:
-    """从 system-subagent 的能力池读取模型档案，助手中心不直接读配置文件。"""
-    try:
-        from app.plugins.capabilities.resolve import caps_for
+    """服务不可用时保留内置档位，已保存的自定义 ID 由编辑器单独保留。"""
+    from app.plugins.sdk import caps_for
 
-        read = caps_for("plugin.config.read", plugin="system-subagent", surface="ui")
-        if not callable(read):
-            return [("", "使用默认设置")]
-        legacy = {tier: read(f"model_{tier}", "") for tier in MODEL_TIERS}
-        profiles = normalize_model_profiles(read("model_profiles", ""), legacy)
-        return [("", "使用默认设置"), *[(p["id"], p["label"]) for p in profiles]]
-    except Exception:
-        return [("", "使用默认设置")]
+    choices = caps_for("service.system-subagent:profile_choices", surface="ui")
+    if callable(choices):
+        try:
+            return [("", "使用默认设置"), *[(key, label) for key, label in choices()]]
+        except Exception as exc:
+            logger.debug(f"[subagent_page] 模型档案选项不可用: {exc}")
+    return [("", "使用默认设置"), *MODEL_TIERS.items()]
+
+
 def _persona_choices() -> List[str]:
     """可用人格 id（内置 + 用户自建）。
 
@@ -480,6 +480,7 @@ class _Editor(MaskDialogBase):
             steps = self.ed_steps.text().strip()
             if steps and (not steps.isdecimal() or int(steps) < 1):
                 raise ValueError("最大轮数须为正整数")
+            profile = self.cb_tier.currentData() or ""
             fields = dict(
                 name=name,
                 description=desc,
@@ -488,7 +489,8 @@ class _Editor(MaskDialogBase):
                 permission=permission,
                 steps=int(steps) if steps else None,
                 executor=executor,
-                model_profile=self.cb_tier.currentData() or "",
+                model_profile="" if profile in MODEL_TIERS else profile,
+                model_tier=profile if profile in MODEL_TIERS else "",
                 avatar=(self._avatar_bytes, self._avatar_ext) if self._avatar_bytes is not None else None,
             )
             if self._existing is None:

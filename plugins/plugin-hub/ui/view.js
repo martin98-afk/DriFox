@@ -326,10 +326,11 @@ function makeGallery() {
     }
     waiting.append(card, path);
     const trial = kit.button('返回试用', {variant:'primary', onClick:() => launch(false)});
+    const resume = kit.button('继续制作', {icon:'edit', onClick:() => studio.revise()});
     const projects = el('div', 'track-projects');
     const dismiss = kit.button('移除这条制作记录', {size:'sm',variant:'ghost',title:'保留试制工作区',
         onClick:() => call('dismiss_track')});
-    details.append(waiting, trial, projects, dismiss);
+    details.append(waiting, trial, resume, projects, dismiss);
     track.append(banner, details);
     let data, launched;
     function launch(announced) {
@@ -340,7 +341,7 @@ function makeGallery() {
         details.hidden = !open;
         track.classList.toggle('open', open);
         banner.setAttribute('aria-expanded', String(open));
-        if (open && data.signal && data.signal !== launched) launch(true);
+        if (open && !data.deferred && data.signal && data.signal !== launched) launch(true);
         if (!open) scheduleFit(grid);
     }
     banner.onclick = () => toggle(details.hidden);
@@ -352,7 +353,7 @@ function makeGallery() {
         if (history) {
             projects.textContent = '';
             projects.hidden = !history.length;
-            if (history.length) projects.append(el('strong','','本次打开的其他作品'));
+            if (history.length) projects.append(el('strong','','其他制作记录'));
             for (const item of history) {
                 const title = item.plugin || item.brief;
                 const btn = kit.button(title, {size:'sm', variant:'ghost', icon:'chevron', title:item.brief, onClick:async () => {
@@ -375,9 +376,10 @@ function makeGallery() {
         track.classList.toggle('waiting', data.waiting && !data.version);
         const level = data.installed || data.liked ? 3 : data.version ? 2 : 1;
         for (let i = 0; i < 3; i++) stars.children[i].classList.toggle('lit', i < level);
-        status.textContent = data.signal ? '新版已送达' : data.waiting ?
+        const unfinished = data.restored && !data.version && !data.signal && !data.failed;
+        status.textContent = unfinished ? '已找回 · 未提交' : data.signal ? '新版已送达' : data.waiting ?
             (data.progress ? '正在制作' : data.version ? '等待新版' : data.started ? '已收到制作文件' : '灵感已就位') :
-            data.failed ? '加载未完成' : data.installed ? data.plugin + ' · 已安装' :
+            data.failed ? '加载未完成' : data.live ? '实时预览' : data.installed ? data.plugin + ' · 已安装' :
             data.plugin + ' · 第 ' + data.version + ' 版';
         idea.textContent = data.brief;
         dock.textContent = data.placement;
@@ -387,13 +389,19 @@ function makeGallery() {
             data.started ? '已收到制作文件' : '说出你的想法';
         path.children[0].lastChild.textContent = data.progress || (data.started ?
             '提交试用前，文件还可能发生变化。' : (data.together ? '从聊天框发送后，在对话里选方向或写自己的答案。' : '从聊天框发送后，AI 会直接制作。'));
-        trial.hidden = data.waiting && !data.version && !data.failed && !data.signal;
-        trial.querySelector('span').textContent = data.failed ? '查看问题并修复' :
-            data.waiting ? '继续试用上一版' : '返回试用';
+        if (unfinished) {
+            path.children[0].firstChild.textContent = data.decision || '上次制作的内容还在';
+            path.children[0].lastChild.textContent = data.progress || '可以继续修改，确认代码完整后再试用。';
+        }
+        resume.hidden = !data.restored || data.installed;
+        trial.hidden = data.waiting && !data.version && !data.failed && !data.signal && !(unfinished && data.started);
+        trial.querySelector('span').textContent = unfinished ? '试用工作副本' :
+            data.deferred && data.signal ? '加载已提交的版本' : data.failed ? '查看问题并修复' :
+            data.live ? '查看实时预览' : data.waiting ? '继续试用上一版' : '返回试用';
         banner.title = status.textContent;
         banner.setAttribute('aria-label', status.textContent + '，已点亮 ' + level + ' 颗星，查看制作记录');
-        if (expand || (changed && data.together)) toggle(true);
-        else if (!details.hidden && data.signal && data.signal !== launched && studio.panel.hidden) launch(true);
+        if (expand || (changed && data.together && !data.restored)) toggle(true);
+        else if (!details.hidden && !data.deferred && data.signal && data.signal !== launched && studio.panel.hidden) launch(true);
     };
 }
 const updateGallery = makeGallery();

@@ -78,7 +78,10 @@ _FIELD = re.compile(
     r"(?:返回|输出|给出|return)\s*(?:JSON\s*字段|JSON\s+field|字段)\s*[\x60\"“]?([a-zA-Z_][a-zA-Z_0-9]{0,63})\b",
     re.I | re.ASCII,
 )
-_UNVERIFIED = "本轮没有足够的工具执行证据，无法确认任务已完成。请以实际工具返回为准。"
+_ACK = re.compile(
+    r"(?:ok|done|已(?:经)?(?:查询|执行|操作)?(?:完成|成功)|任务完成|完成|已修改|已修复|成功)[。.!！]?", re.I
+)
+_UNVERIFIED = "没有取得所需步骤的成功返回，无法确认任务完成。"
 
 
 # 明确的单项回读。仅允许可选的答复格式要求，额外操作或不确定意图走正常审批。
@@ -112,18 +115,20 @@ _DENIAL = re.compile(
 )
 
 
+def _denied(item):
+    text = item.get("content")
+    return item.get("success") is not True and isinstance(text, str) and bool(_DENIAL.search(text[:256]))
+
+
 def tool_feedback(results, batch):
     """提示下轮使用已有证据，绝不插入原始工具输出、自动声明成功或替用户授权。"""
     if not results:
         return ""
-    for item in results:
-        if item.get("success") is not True:
-            text = item.get("content")
-            if isinstance(text, str) and _DENIAL.search(text[:256]):
-                return (
-                    "上一步被拒绝。禁止重试该操作或换方式绕过。已完成的改动不要重做。"
-                    "按已有证据交付，遵守用户的答复格式。若影响交付须说明阻塞，未验证的内容不得声称通过。"
-                )
+    if any(_denied(item) for item in results):
+        return (
+            "上一步被拒绝。禁止重试该操作或换方式绕过。已完成的改动不要重做。"
+            "按已有证据交付，遵守用户的答复格式。若影响交付须说明阻塞，未验证的内容不得声称通过。"
+        )
     if (
         not batch
         or len(results) != len(batch.calls)
@@ -158,6 +163,7 @@ def action_request(text):
 class DeliveryReview:
     turn: str
     strong: bool = False
+    require_data: bool = False
     field: str = ""
     raw: bool = False
     readback: bool = False
@@ -168,6 +174,8 @@ class DeliveryReview:
     successful: bool = False
     searched: bool = False
     failed: bool = False
+    denied: bool = False
+    # 推荐路径只帮助识别已开始的连续步骤，不能证明其他执行路径无效。
     expected: tuple[str, ...] = ()
     observed: frozenset[str] = frozenset()
 
@@ -187,8 +195,10 @@ class DeliveryReview:
         failed = completed = False
         for result in results:
             if not isinstance(result, dict) or not result.get("tool_call_id"):
-                self.unsafe_retry |= self.pre_edit
+                failed = True
                 continue
+            if _denied(result):
+                self.denied = True
             name = ToolNameMapper.to_native(result.get("name") or "")
             if self.pre_edit and result.get("success") is True and name not in ("read", "grep", "glob", "list"):
                 self.pre_edit = False
@@ -208,7 +218,8 @@ class DeliveryReview:
                 failed = True
                 continue
             completed = True
-            final = not self.expected or name == self.expected[-1]
+            # 只在确实按推荐链执行时跳过中间回执。单项推荐不能限定原值的来源。
+            final = len(self.expected) <= 1 or self.unsafe_retry or name == self.expected[-1]
             if self.field and final:
                 # 只读取本轮公开返回中的用户指定字段。值不进提示、不落盘。
                 from app.core.services.capability_quality import evaluate
@@ -216,7 +227,9 @@ class DeliveryReview:
                 answers = []
                 public = SimpleNamespace(success=True, content=result.get("content"))
                 evaluate(("answer", "/" + self.field, None), ("tool", name), public, answers)
-                self.value = answers[0] if answers else None
+                # 后续辅助调用（如写日志）没有该字段，不抹掉已取得的回执。
+                if answers:
+                    self.value = answers[0]
             elif self.raw and final:
                 content = result.get("content")
                 if isinstance(content, str) and 0 < len(content) <= 160:
@@ -230,14 +243,21 @@ class DeliveryReview:
         if failed or completed:
             self.failed = failed
 
+    def _partial_path(self):
+        # 至少完成了第一步，且实际操作完全沿用推荐顺序，才允许考虑补步。
+        return not self.unsafe_retry and 0 < len(self.observed) < len(self.expected)
+
     def needs_proof(self, events):
         if (
             self.pre_edit
             or self.failed
+            or self.denied
             or self.field
             or self.value is not None
             or not self.successful
-            or not self.observed.issuperset(self.expected)
+            or self.require_data
+            or (self.resume and self.unsafe_retry)
+            or self._partial_path()
         ):
             return True
         run = getattr(events, "_quality_latest", None)
@@ -304,7 +324,8 @@ class DeliveryReview:
                 )
         if _BLOCKED.search(text) or (_HARD_BLOCK.search(text) and not _CLAIM.search(text)):
             return answer
-        if self.pre_edit and re.fullmatch(r"(?:ok|done|已完成|完成|已修改|已修复|成功)[。.!！]?", text, re.I):
+        acknowledgement = _ACK.fullmatch(text)
+        if self.pre_edit and acknowledgement:
             if self.corrected or self.unsafe_retry or not self.successful:
                 return _UNVERIFIED
             return self._retry(
@@ -313,10 +334,10 @@ class DeliveryReview:
                 "若原任务仍需修改且有权限，请直接调用 edit，给出 path、oldString 和 newString，省略 ref。"
                 "若目标已满足、需要新建文件或存在限制，请按用户原要求处理，不能完成时说明原因。",
             )
-        if len(self.expected) > 1 and self.attempted and self._missing():
-            return self._resume_steps(events)
         if self.resume and self.unsafe_retry:
             return _UNVERIFIED
+        if self._partial_path() and (acknowledgement or self.field or self.raw):
+            return self._resume_steps(events)
         run = getattr(events, "_quality_latest", None)
         values = run.answers if run and run.answers and len(run.completed) == len(run.vectors) else ()
         if self.value is not None:
@@ -349,12 +370,26 @@ class DeliveryReview:
         elif self.field and self.attempted and self.successful and not unavailable:
             return "本轮未能从工具返回中核实指定字段，无法确认其原值。"
         claim = bool(_CLAIM.search(text))
-        if self.attempted or self.failed:
-            unsupported = self.failed or not self.successful or not self.observed.issuperset(self.expected)
-            if (claim or self.strong) and not unavailable and (unsupported or getattr(run, "unresolved", False)):
-                return _UNVERIFIED
+        if self.successful:
+            # 真实成功结果优先于推荐。部分失败保留已完成的内容，不重新派发工具。
+            if (claim or acknowledgement or self.strong) and not unavailable:
+                if self.denied or self.failed or getattr(run, "unresolved", False):
+                    if self.denied:
+                        reason = "本轮有操作被拒绝"
+                    else:
+                        reason = "最近一批工具调用中有失败项" if self.failed else "仍有验收条件未通过"
+                    warning = f"{reason}，无法确认全部步骤都已完成。"
+                    return warning if acknowledgement or self.raw else f"{answer.rstrip()}\n\n> {warning}"
+                if self.require_data and acknowledgement and not values:
+                    return "工具已经执行，但答复中没有给出请求的结果，无法确认具体内容。"
             return answer
-        if not (claim or self.strong or self.searched):
+        if self.attempted or self.failed:
+            if (claim or self.strong or acknowledgement) and not unavailable:
+                if self.denied:
+                    return "工具调用被拒绝，无法确认任务完成。"
+                return "本轮工具调用没有成功，无法确认任务完成。"
+            return answer
+        if not (claim or acknowledgement or self.strong or self.searched):
             return answer
         if self.corrected:
             return answer if unavailable and not claim else _UNVERIFIED
@@ -380,7 +415,7 @@ def _resumable(entry):
 def bind_review(events, worker):
     """不依赖经验学习开关；插话、子代理及受限会话不继承旧目标。"""
     if events.child or events.closed or not events.sid or events.allowed_tools is not None or not worker.tool_executor:
-        events.review = None
+        events.review = events.evidence = None
         return
     active = getattr(worker, "_live_session_messages", None) or getattr(worker, "session_messages", None) or []
     message = next((m for m in reversed(active) if user_turn_id(m)), None)
@@ -394,12 +429,15 @@ def bind_review(events, worker):
         del events._hint_key
         events._hint_sent = False
     events._review_turn = turn
-    events.review = None
-    if not turn or message.get("_hook_injected") or message.get("_hook_event"):
+    events.review = events.evidence = None
+    if not message or not turn or message.get("_hook_injected") or message.get("_hook_event"):
         return
+    from app.core.services.delivery_evidence import TurnEvidence
+
+    text = content_to_text(message["content"], include_image_placeholder=False).strip()
+    events.evidence = TurnEvidence(text)
     if not can_defer(ToolNameMapper.to_native(t["function"]["name"]) for t in worker.tools):
         return
-    text = content_to_text(message["content"], include_image_placeholder=False).strip()
     readback = len(text) <= 512 and bool(_READBACK.fullmatch(text))
     if readback or action_request(text):
         field = _FIELD.search(text)
@@ -409,6 +447,11 @@ def bind_review(events, worker):
         events.review = DeliveryReview(
             turn,
             strong=bool(field or raw or re.search("实时|最新|实际调用|调用工具", text)),
+            require_data=bool(
+                re.search("实时|最新", text)
+                and re.search("查询|获取|查看|读取|多少", text)
+                and not re.search("只(?:需)?(?:回复|回答|输出|返回)", text)
+            ),
             field=field[1] if field else "",
             raw=raw,
             readback=readback,

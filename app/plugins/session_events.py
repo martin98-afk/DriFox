@@ -1,6 +1,12 @@
 """工具插件的会话生命周期。仅传普通数据，窗口、线程与派发权保留在宿主。"""
 
 import logging
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from app.core.services.capability_delivery import DeliveryReview
+    from app.core.services.delivery_evidence import TurnEvidence
+    from app.core.services.tool_selection import SelectionAgent
 
 log = logging.getLogger(__name__)
 
@@ -57,8 +63,9 @@ class TurnEvents:
         self.turn_id = uuid4().hex
         self.state = {}
         self.had_tools = False
-        self.review = None
-        self.selection = None
+        self.review: DeliveryReview | None = None
+        self.evidence: TurnEvidence | None = None
+        self.selection: SelectionAgent | None = None
         self.sequence = 0
         self.closed = False
         self.steering = []
@@ -75,7 +82,7 @@ class TurnEvents:
                     child=child,
                     local=local,
                     turn_id=self.turn_id,
-                    key=ticket[3] if own else None,
+                    key=ticket[3] if ticket and own else None,
                 )
                 if own:
                     self.rejected = bool(out.get("stop")) or not local
@@ -90,7 +97,7 @@ class TurnEvents:
             return ""
         if event in ("finish", "abort"):
             self.closed = True
-            self.review = None
+            self.review = self.evidence = None
             self.selection = None
             self._direct_task = self._direct_run = self._capability_discovery = None
             self._quality_latest = self._quality_pending = self._task_path = None
@@ -141,8 +148,6 @@ class TurnEvents:
                 from app.core.services.capability_hint import suggest
 
                 if hint := suggest(worker, self):
-                    if self.review:
-                        self.review.strong = True
                     self._hint_sent = True
                     self.steering.extend(context_messages("capability-discovery", hint))
             except Exception as exc:
@@ -159,6 +164,9 @@ class TurnEvents:
 
             if note := take_correction(self):
                 self.steering.extend(context_messages("capability-quality", note))
+        if self.evidence and self.evidence.note:
+            self.steering.extend(context_messages("delivery-evidence", self.evidence.note))
+            self.evidence.note = ""
         if self.steering:
             # 仅本轮发送的提示不能成为新用户轮次，也不能写入长期压缩检查点。
             notes = [{**item, "_turn_steering": True} for item in self.steering]

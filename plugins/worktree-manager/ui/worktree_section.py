@@ -17,6 +17,7 @@ import subprocess
 import sys
 
 from loguru import logger
+from PyQt5 import sip
 from PyQt5.QtCore import QObject, QRunnable, QThreadPool, Qt, pyqtSignal
 from PyQt5.QtGui import QPaintEvent
 from PyQt5.QtWidgets import (
@@ -260,9 +261,20 @@ class _WorktreeTaskWorker(QRunnable):
         try:
             result = self._fn(*self._args, **self._kwargs)
         except Exception as e:  # noqa: BLE001 - 后台任务兜底，失败信息回主线程
-            self.signals.failed.emit(str(e))
+            self._deliver(str(e), failed=True)
             return
-        self.signals.finished.emit(result)
+        self._deliver(result)
+
+    def _deliver(self, payload, *, failed=False):
+        # 退出和重载时 Qt 可能先销毁信号对象。跨线程检查与 emit 之间仍有销毁窗口。
+        if sip.isdeleted(self.signals):
+            return
+        try:
+            signal = self.signals.failed if failed else self.signals.finished
+            signal.emit(payload)
+        except RuntimeError:
+            if not sip.isdeleted(self.signals):
+                logger.exception("[Worktree] 无法交付后台任务结果")
 
 
 # worktree 面板专用线程池（单线程串行：保证 git 写操作不并发交叉）

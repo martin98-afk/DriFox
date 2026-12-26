@@ -20,8 +20,9 @@ import sys
 import threading
 import time
 import urllib.request
+from contextvars import ContextVar
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 from loguru import logger
 
@@ -38,6 +39,10 @@ from .archive_downloader import (
 from .data import compare_versions
 from .deps_installer import DepsInstaller
 from .proxy import get_proxy_config
+
+
+# 仅审核当前安装目标，备用下载源沿用同一授权。并行任务和前置插件互不借用确认。
+_verify_download: ContextVar[Callable[[dict | None], None] | None] = ContextVar("verify_download", default=None)
 
 
 def plugin_control():
@@ -797,7 +802,7 @@ class PluginInstaller:
             return None
         return f"{name} 被 {joined} 依赖，禁用后这些插件会因前置缺失而停止加载。确认要禁用请加 force"
 
-    def install_with_dependencies(self, plugin_meta: dict, *, find_meta=None) -> bool:
+    def install_with_dependencies(self, plugin_meta: dict, *, find_meta=None, verify_manifest=None) -> bool:
         """安装插件并先装其前置插件（按拓扑序，前置先落位）。
 
         失败语义：任一前置装不上即中止，``last_error`` 写明缺谁；已装成功的前置
@@ -843,7 +848,8 @@ class PluginInstaller:
 
         if plan:
             cancel.report(None, f"安装 {name}")
-        return self.install(plugin_meta)
+        with _verify_download.set(verify_manifest):
+            return self.install(plugin_meta)
 
     def install(self, plugin_meta: dict) -> bool:
         """安装插件（自动识别 source 类型）
@@ -1334,6 +1340,11 @@ class PluginInstaller:
             except Exception:
                 shutil.rmtree(cache_tmp, ignore_errors=True)
                 raise
+
+            # 在移走旧目录、安装依赖和触发宿主加载之前核对实际清单。
+            verify = _verify_download.get()
+            if verify is not None:
+                verify(self._read_manifest_at(sub_src))
 
             # 解压阶段也允许取消：seal 之前再 check 一次，否则解压期间点的取消
             # 会被 seal 静默吞掉（用户看到「取消中…」却装成功了）

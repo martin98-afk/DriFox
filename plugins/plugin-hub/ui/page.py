@@ -19,10 +19,10 @@ from .webui import WebUIPage
 
 _PLUGIN = "plugin-hub"
 _CARD_ID = "plugin-hub"
+_DRAFT = "plugin-hub.studio-draft"
 _CREATE_PROMPT = (
-    "/plugin-creator 帮我创建一个插件：先问清我要的功能、入口形态"
-    "（侧栏项/浮动卡/设置页）和需要哪些配置项，再按项目插件规范"
-    "生成完整插件目录，并验证能正常加载。"
+    "/plugin-creator 帮我制作一个插件，先问清用途。按安装版流程使用 plugin_workspace 和随包接口说明，"
+    "只在独立草稿目录制作和检查。不要读取当前项目或宿主源码，等我确认再安装。"
 )
 _POSITIONS = ("bottom", "left", "right", "full")
 
@@ -36,6 +36,7 @@ class PluginHubPage(WebUIPage):
         self._events = None
         self._watching = False
         self._studio_draft = None
+        self._restored_projects = False
         self._track: PreviewTrack | None = None
         self._projects: dict[str, PreviewTrack] = {}
         self._panels: dict[str, TrialPanel] = {}
@@ -44,6 +45,7 @@ class PluginHubPage(WebUIPage):
         self._layout.addWidget(self.trial, 1)
         self._watcher = QFileSystemWatcher(self)
         self._watcher.directoryChanged.connect(self._check_previews)
+        self._watcher.fileChanged.connect(self._check_previews)
         self._subscribe_events()
 
     def _create_view(self) -> None:
@@ -98,6 +100,8 @@ class PluginHubPage(WebUIPage):
 
     def hideEvent(self, event):  # noqa: N802
         self._dismiss_interaction()
+        for panel in self._panels.values():
+            panel.preserve_play()
         super().hideEvent(event)
 
     def _api(self) -> dict:
@@ -166,6 +170,31 @@ class PluginHubPage(WebUIPage):
             "projects": [t.status() for t in reversed(self._projects.values()) if t is not self._track],
         }
 
+    def _restore_projects(self) -> None:
+        if self._restored_projects or self._track:
+            return
+        try:
+            create = caps_for("plugin.trial", plugin=_PLUGIN, surface="ui")
+            if not callable(create):
+                return
+            sessions = create(restore=True)
+            if not isinstance(sessions, list):
+                return
+            self._restored_projects = True
+            for session in sessions:
+                self._projects[session.folder.name] = PreviewTrack.resume(session)
+            if self._projects:
+                self._watch_track(next(reversed(self._projects.values())))
+            state = caps_for("state.kv", plugin=_PLUGIN, surface="ui")
+            if isinstance(state, dict) and callable(state.get("get")):
+                draft = state["get"](_DRAFT)
+                if isinstance(draft, dict) and (
+                    not draft.get("revising") or (self._track and draft.get("track") == self._track.folder.name)
+                ):
+                    self._studio_draft = draft.copy()
+        except OSError, RuntimeError, TypeError, ValueError:
+            return
+
     def _release_panel(self, key: str) -> None:
         panel = self._panels.pop(key)
         panel.reset()
@@ -196,29 +225,40 @@ class PluginHubPage(WebUIPage):
                 if len(self._panels) > 3:
                     oldest = next(iter(self._panels))
                     self.destroyed.disconnect(self._projects[oldest].session.close)
+                    self._panels[oldest].preserve_play()
                     self._release_panel(oldest)
             elif previous:
                 self.trial = TrialPanel(self)
                 self._layout.addWidget(self.trial, 1)
         self._track = track
-        old = self._watcher.directories()
+        old = self._watcher.directories() + self._watcher.files()
         if old:
             self._watcher.removePaths(old)
         if track:
             # 只监听当前任务目录。没有监听权限时，重新展开卡片也会检查。
             with suppress(OSError):
                 track.folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-                self._watcher.addPaths([str(track.folder), str(track.session.work)])
+                self._watcher.addPaths(
+                    [str(track.folder), str(track.session.work), str(track.session.work / "request.json")]
+                )
 
     def _check_previews(self) -> None:
         track = self._track
         if not track:
             return
+        # 写入工具可能原地修改或原子替换 request.json，后一种情况需要重新监听。
+        with suppress(OSError):
+            request = track.session.work / "request.json"
+            if request.is_file() and not request.is_symlink() and str(request) not in self._watcher.files():
+                self._watcher.addPath(str(request))
+            track.session.accept_request()
         announced = track.scan()
         progress = track.scan_progress()
         changed = announced or progress
         started = track.started
         track.check_work()
+        if changed or started != track.started:
+            track.save()
         # 挂起时也同步试用区的纯文本提示，避免重新打开后仍显示过期的步骤。
         if (
             progress
@@ -250,7 +290,7 @@ class PluginHubPage(WebUIPage):
                 self.view.hide()
             self.trial.show()
         else:
-            self.trial.load(track, announced=announced)
+            self.trial.load(track, announced=announced or track.deferred)
         return {"ok": True}
 
     def rpc_switch_project(self, track_id: str) -> dict:
@@ -258,12 +298,17 @@ class PluginHubPage(WebUIPage):
         if not track or not self.isVisible():
             return {"ok": False}
         self._watch_track(track)
+        track.save(touch=True)
         self._check_previews()
         self.refresh()
         return {"ok": True, "track": track.status()}
 
     def rpc_dismiss_track(self) -> dict:
         if self._track:
+            try:
+                self._track.session.dismiss()
+            except OSError, ValueError:
+                return {"ok": False, "error": "暂时无法移除记录，请稍后重试。"}
             self._projects.pop(self._track.folder.name, None)
         self._watch_track(next(reversed(self._projects.values()), None))
         self._check_previews()
@@ -279,6 +324,7 @@ class PluginHubPage(WebUIPage):
             return []
 
     def build(self) -> None:
+        self._restore_projects()
         self.emit("entries", self._payload())
         if self._studio_draft:
             self.emit("studio-draft", self._studio_draft)
@@ -287,6 +333,7 @@ class PluginHubPage(WebUIPage):
         self.emit("entries", self._payload())
 
     def show_card(self) -> None:
+        self._restore_projects()
         self.setVisible(True)
         self.refresh()
 
@@ -358,6 +405,16 @@ class PluginHubPage(WebUIPage):
         self.refresh()
         return {"ok": result is not False}
 
+    def _cache_form(self):
+        # 未提交的想法只保留在当前应用进程内，不进入制作记录或 AI 回执。
+        with suppress(Exception):
+            state = caps_for("state.kv", plugin=_PLUGIN, surface="ui")
+            if isinstance(state, dict):
+                if self._studio_draft:
+                    state["set"](_DRAFT, self._studio_draft.copy())
+                else:
+                    state["delete"](_DRAFT)
+
     def rpc_draft(
         self,
         brief: str = "",
@@ -367,7 +424,6 @@ class PluginHubPage(WebUIPage):
         together: bool = True,
         revising: bool = False,
     ) -> None:
-        # 隐藏 8 秒后 Web 文档会销毁，未交给输入框的需求仅留在本卡内存中。
         if position in (*PLACEMENTS, "keep", "auto") and isinstance(brief, str) and isinstance(plugin, str):
             self._studio_draft = {
                 "brief": brief[:2000],
@@ -376,7 +432,9 @@ class PluginHubPage(WebUIPage):
                 "active": bool(active),
                 "revising": bool(revising),
                 "together": bool(together),
+                "track": self._track.folder.name if revising and self._track else "",
             }
+            self._cache_form()
 
     def rpc_create(
         self,
@@ -410,6 +468,8 @@ class PluginHubPage(WebUIPage):
                         return {"ok": False, "error": "当前宿主未提供试制区，请检查插件权限。"}
                     track = PreviewTrack(create(plugin))
                 session = track.session
+                if revising:
+                    session.prepare()
                 prompt, title, context = make_request(brief, position, target, together, session.work, revising)
                 if revising:
                     context += f"\n当前作品为 {track.title or track.brief}，上一轮需求为 {track.brief}。"
@@ -439,6 +499,7 @@ class PluginHubPage(WebUIPage):
         if track is None:
             return self.rpc_close()
         self._studio_draft = None
+        self._cache_form()
         track.brief = brief.strip()[:160] if brief else ""
         track.placement = PLACEMENTS.get(
             position, track.placement or ("AI 自动选择" if position == "auto" else "保持原位")
@@ -449,9 +510,15 @@ class PluginHubPage(WebUIPage):
         if revising:
             # 等待下一次交付时仍可回到当前版本，保留用户试用中的状态。
             track.error = ""
+        track.restored = False
+        track.deferred = False
+        track.save(touch=True)
         self._watch_track(track)
         if not together:
             return self.rpc_close()
+        # 再改改后直接回到正在玩的页面，AI 写文件期间可以继续操作并看到实时更新。
+        if revising and self.trial.track is track:
+            self.rpc_trial(track.folder.name)
         # 全屏制作页让出聊天区时，停到左侧继续共创。普通停靠、工作台和弹窗保持原位。
         api = self._api()
         if was_visible and not self.isVisible():

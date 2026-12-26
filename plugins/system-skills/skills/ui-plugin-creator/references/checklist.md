@@ -1,6 +1,6 @@
 # UI 插件验证清单
 
-> 本文是 `SKILL.md §7` 的完整展开。
+> 安装版只用 plugin_workspace 的 check 或灵感位加载结果，并核对功能、交互与主题。以下涉及源码、终端、外部测试和发布的项目仅供明确要求这些工作的维护者参考。
 > 开发流程见 `references/workflow.md`，常见模式见 `references/patterns.md`。
 
 ---
@@ -501,7 +501,7 @@ git commit -m "feat(<plugin-name>): <功能描述>"
 - [ ] 区分 `register_workspace_page`（Phase G 工作区面板页面槽，order_hint 升序，
       icon 深浅两套）——两者是不同扩展点，按目标面板选对
 
-### 14.3 其他扩展点速查（用到再读 registry 源码）
+### 14.3 其他扩展点速查（按需查公开 SDK 契约）
 
 | 扩展点 | 一句话 | 参考实现 |
 |--------|--------|----------|

@@ -19,7 +19,7 @@ your-plugin/
 
 ### 契约
 
-来源 `app/plugins/contracts/dialogue_engine.py`：
+以下为公开的引擎契约。
 
 ```python
 ENGINE_SLOT_UI = "ui"            # 主窗口对话引擎
@@ -142,7 +142,7 @@ UIEngine 共 1313 行、约 40 个方法。想改行为就覆写这些，**别�
 
 ### 与 ConversationStack 的关系
 
-`app/plugins/contracts/conversation_stack.py` 定义了 `ConversationStackFactory`，声明「对话执行栈的构建面」：
+公开契约包含 `ConversationStackFactory`，声明「对话执行栈的构建面」：
 
 ```python
 @runtime_checkable
@@ -168,7 +168,7 @@ class ConversationStackFactory(Protocol):
 | 接新消息平台 | `gateways/` |
 | 改会话存储 | `storages/` |
 | 加个子代理 | `agents/` |
-| 加循环自动化 | 参考 `plugins/autoloop/`（它用的是 hook + loop policy，不是引擎替换） |
+| 加循环自动化 | 可组合 hook 和 loop policy |
 
 **引擎替换的真实用途**：换掉「一轮对话的驱动逻辑」本身，比如换成完全不同的 agent loop 范式、或接入外部 agent runtime。这类需求一年可能遇到一次。
 

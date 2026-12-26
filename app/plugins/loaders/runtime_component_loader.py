@@ -20,6 +20,7 @@ from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple
 from loguru import logger
 
 from app.plugins.capabilities.scope import PluginScope
+from app.plugins.loaders._entrypoint import call_entry, execute_entry
 from app.plugins.loaders._roots import (
     _ROOT_KIND_PRIORITY,
     _ROOT_KIND_SYSTEM,
@@ -558,7 +559,7 @@ class RuntimeComponentLoader:
             mod.__dict__["__drifox_runtime_owner__"] = plugin_name
             self._track_module(mod_name, mod)
             sys.modules[mod_name] = mod
-            exec(code, mod.__dict__)
+            execute_entry(code, mod)
             register = getattr(mod, "register", None)
             if not callable(register):
                 logger.warning(f"[RuntimeLoader] {py} 缺少 register(registry)，跳过")
@@ -570,7 +571,7 @@ class RuntimeComponentLoader:
             before, target = _copy_registry(self._registry) if trial else (None, self._registry)
             occupied = self._occupied.copy() if trial else self._occupied
             proxy = _RegistryProxy(target, plugin_name, kind, occupied, self._lock, component=self._comp_dir)
-            register(proxy)
+            call_entry(register, proxy)
             if scope.closed or sys.modules.get(mod_name) is not mod:
                 raise RuntimeError("入口已在注册期间卸载或被替换")
             if trial:

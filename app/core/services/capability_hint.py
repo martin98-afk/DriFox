@@ -138,11 +138,13 @@ def _inline_definition(entry, forwarder):
         return ""
     try:
         schema = json.dumps(params, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
-    except (TypeError, ValueError, RecursionError):
+    except TypeError, ValueError, RecursionError:
         return ""
     if len(schema) > 280 or "<" in schema or ">" in schema:
         return ""
-    return f'若符合请求，直接用 tool_execute(tool_name="{entry.name}", arguments=参数对象)，无需再检索。参数定义 {schema}'
+    return (
+        f'若符合请求，直接用 tool_execute(tool_name="{entry.name}", arguments=参数对象)，无需再检索。参数定义 {schema}'
+    )
 
 
 def suggest(worker, events):
@@ -298,7 +300,7 @@ def suggest(worker, events):
             + "。未匹配或有歧义就询问用户。不要用 shell 翻查本地配置、历史或会话库。"
         )
     if not candidates:
-        if getattr(review, "readback", False) and (getattr(worker, "_compaction_cache", None) or {}).get("active"):
+        if review and review.readback and (getattr(worker, "_compaction_cache", None) or {}).get("active"):
             output = "仅输出所问原值，省略列表序号、格式标记和说明。" if review.raw else "按本次要求答复。"
             return "本轮仅回读，用可用的读取工具核实，不重做历史任务。" + output
         return ""
@@ -339,7 +341,7 @@ def suggest(worker, events):
     else:
         candidates = list(candidates)[:3]
     prefer = (
-        "专用工具优先于终端。"
+        "用途匹配时优先用专用工具，已有结果无需再用终端或其他工具重做。"
         if generic and "bash" in tools and not re.search(r"终端|命令行|\b(?:bash|shell|python)\b", short, re.I)
         else ""
     )
@@ -372,11 +374,11 @@ def suggest(worker, events):
         )
     if len(candidates) == 1 and generic and not (advice and advice.reflection):
         name = next(iter(candidates))
-        return prefer + f'只需一次 tool_search(tool_names=["{name}"])，核对后用 tool_execute。'
+        return prefer + f'可用 tool_search(tool_names=["{name}"]) 核对，仅在符合请求且仍需执行时用 tool_execute。'
     return (
         prefer
         + (advice.reflection if advice else "")
         + "本轮专用工具候选："
         + "、".join(candidates)
-        + "。先用 tool_search 的 tool_names 核对参数，再用 tool_execute 调用，按实际结果核验。"
+        + "。用 tool_search 的 tool_names 核对参数，仅对符合请求且尚未完成的步骤用 tool_execute。"
     )

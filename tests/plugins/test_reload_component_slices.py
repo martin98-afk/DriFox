@@ -1,0 +1,132 @@
+"""真实宿主跨 Qt 分片。一个插件只重扫、广播一次，旧批次不能跨实例运行。"""
+
+import threading
+
+import pytest
+
+from app.plugins.kernel import get_reloader_registry
+from tools.eol_guard import write_text_keep_eol as write
+
+_NAME = "split-demo"
+_COMPONENTS = ("commands", "skills", "ui")
+
+
+@pytest.fixture
+def split(plugin_reload_host, monkeypatch):
+    pm, svc = plugin_reload_host
+    root = pm._SYSTEM_PLUGIN_DIR / _NAME
+    (root / ".drifox-plugin").mkdir(parents=True)
+    write(root / ".drifox-plugin/plugin.json", '{"name":"split-demo","capabilities":[]}')
+    for component in _COMPONENTS:
+        (root / component).mkdir()
+    write(root / "ui/__init__.py", "")
+    assert pm.rescan_plugin(_NAME)
+    calls, scans, signals, timers = [], [], [], []
+    scan = pm.rescan_plugin
+    monkeypatch.setattr(pm, "rescan_plugin", lambda name: scans.append(name) or scan(name))
+    monkeypatch.setattr(svc, "_RELOAD_BUDGET_MS", 0)
+    monkeypatch.setattr(svc, "emit_plugin_changed", lambda result, name: signals.append((name, result.copy())))
+    monkeypatch.setattr(svc, "_arm_reload_timer", lambda delay: timers.append(svc._do_debounced_reload))
+    for component in _COMPONENTS:
+        get_reloader_registry().register(component, lambda ctx: calls.append(ctx.component) or True)
+        svc._schedule_debounced_reload(_NAME, component)
+    return pm, svc, calls, scans, signals, timers
+
+
+def test_one_scan_and_final_signal_for_split_work(split):
+    _, svc, calls, scans, signals, timers = split
+    for component in _COMPONENTS:
+        assert len(timers) == 1 and not signals
+        timers.pop()()
+        assert calls[-1] == component
+    assert not svc._reload_pending and not timers
+    assert scans == [_NAME] and calls == list(_COMPONENTS)
+    assert len(signals) == 1 and signals[0][0] == _NAME
+    assert all(signals[0][1][c] for c in _COMPONENTS)
+
+
+def test_same_component_resaved_while_paused_runs_after_publication(split):
+    _, svc, calls, scans, signals, timers = split
+    timers.pop()()
+    svc._schedule_debounced_reload(_NAME, "commands")
+    while timers:
+        timers.pop()()
+    assert scans == [_NAME, _NAME]
+    assert calls == [*_COMPONENTS, "commands"]
+    assert len(signals) == 2
+
+
+@pytest.mark.parametrize("reason", ["disabled", "blocked", "unloaded", "stop"])
+def test_old_work_cannot_resume_after_retirement(split, reason):
+    pm, svc, calls, _, signals, timers = split
+    timers.pop()()
+    if reason == "disabled":
+        pm.get_plugin(_NAME).disabled_by_user = True
+    elif reason == "blocked":
+        pm.get_plugin(_NAME).api_compatible = False
+    elif reason == "unloaded":
+        pm._plugins.pop(_NAME)
+    else:
+        svc._stop_plugin_watcher(wait=False)
+    timers.pop()()
+    assert calls == ["commands"] and not signals and not timers and not svc._reload_pending
+
+
+def test_authorization_and_shared_module_changes_finish_synchronously(split):
+    pm, _, calls, _, signals, timers = split
+    path = pm.get_plugin(_NAME).path / ".drifox-plugin/plugin.json"
+    write(path, '{"name":"split-demo","capabilities":["session.read"],"module_prefixes":["demo_core"]}')
+    timers.pop()()
+    assert calls == list(_COMPONENTS) and len(signals) == 1 and not timers
+
+
+def test_manual_reload_is_synchronous_even_when_an_editor_batch_is_pending(split):
+    _, svc, calls, _, signals, timers = split
+    timers.pop()()
+    result = svc._reload_single_plugin(_NAME, "__manifest__")
+    assert all(result[c] for c in _COMPONENTS)
+    assert calls == ["commands", *_COMPONENTS]
+    assert len(timers) == 1 and not signals
+    timers.pop()()
+    assert calls == ["commands", *_COMPONENTS] and not timers and not signals
+
+
+@pytest.mark.parametrize("event", ["__manifest__", ""])
+def test_structure_change_supersedes_paused_snapshot(split, event):
+    pm, svc, calls, scans, signals, timers = split
+    timers.pop()()
+    path = pm.get_plugin(_NAME).path / ".drifox-plugin/plugin.json"
+    write(path, '{"name":"split-demo","capabilities":["session.read"]}')
+    svc._schedule_debounced_reload(_NAME, event)
+    while timers:
+        timers.pop()()
+    assert scans == [_NAME, _NAME] and calls == ["commands", *_COMPONENTS]
+    assert len(signals) == 1 and all(signals[0][1][c] for c in _COMPONENTS)
+
+
+def test_shared_reload_paths_never_split_even_with_unchanged_manifest(split):
+    pm, _, calls, _, signals, timers = split
+    path = pm.get_plugin(_NAME).path / ".drifox-plugin/plugin.json"
+    write(path, '{"name":"split-demo","reload_paths":{"core":["ui","commands"]}}')
+    assert pm.rescan_plugin(_NAME)
+    timers.pop()()
+    assert calls == list(_COMPONENTS) and len(signals) == 1 and not timers
+
+
+def test_queued_file_batch_cannot_cross_watcher_restart(plugin_reload_host, qtbot):
+    _, svc = plugin_reload_host
+    old, new, received = threading.Event(), threading.Event(), []
+    svc._plugin_watcher_stop = old
+    svc._watch_batch_ready.connect(svc._deliver_watcher_batch)
+    svc._hot_reload_requested.connect(lambda name, c: received.append((name, c)))
+    worker = threading.Thread(target=lambda: svc._watch_batch_ready.emit(old, (("old", "tools"),), False))
+    worker.start()
+    worker.join(timeout=2)
+    assert not worker.is_alive()
+    old.set()
+    svc._plugin_watcher_stop = new
+    worker = threading.Thread(target=lambda: svc._watch_batch_ready.emit(new, (("new", "ui"), ("new", "tools")), False))
+    worker.start()
+    worker.join(timeout=2)
+    qtbot.waitUntil(lambda: len(received) >= 2)
+    assert received == [("new", "ui"), ("new", "tools")]

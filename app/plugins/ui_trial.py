@@ -13,6 +13,8 @@ import inspect
 import json
 from pathlib import Path
 import re
+import runpy
+import shutil
 import sys
 from uuid import uuid4
 
@@ -175,26 +177,92 @@ class Revision:
         return "、".join(labels) or "未申请宿主能力"
 
 
+def _studio_api() -> str:
+    """只公开本版本的签名和授权目录，不依赖可读的宿主源文件。"""
+    from app.plugins import sdk
+
+    rows = [
+        "# 当前 DriFox 的 UI 插件公开接口",
+        "",
+        "在 ui/__init__.py 里定义 register_ui(registry)。注册方法的第一个参数由宿主绑定。",
+        "浮动卡通过 container 选择 left、right、bottom、full、completion。独立窗口使用 register_window。",
+        "页面为 PyQt5 QWidget，接受 parent=None。保留生成入口、closed 信号、show_card、set_context_provider 和主题刷新。",
+        "主题颜色从上下文 colors 或 theme_manager.get_current_colors() 取，使用 theme_manager.is_light_theme() 判断主题。",
+        "Web 页面保留生成的 webui 桥。页面 build 用 self.emit 发送状态，JS 用 drifox.on 接收，drifox.rpc 调用 rpc_ 方法。",
+        "",
+    ]
+    for method in _Entries._keys:
+        signature = inspect.signature(getattr(UIPluginRegistry, method))
+        bound = signature.replace(parameters=list(signature.parameters.values())[1:])
+        rows.append(f"- registry.{method}{bound}")
+    rows.extend(
+        [
+            "",
+            "## 允许从 app.plugins.sdk 导入的公开符号",
+            "、".join(sorted(sdk.__all__)),
+            "",
+            "## 当前版本支持 UI 的能力",
+            "只在 .drifox-plugin/plugin.json 的 capabilities 列出实际所需的 ID，不需要时用 []。",
+            '从 app.plugins.sdk 导入 caps_for。用 caps_for("能力ID", plugin=插件名, surface="ui") 取值。',
+            "试用时没有正式能力，请处理 None 和 context 中的 preview 标记。没有公开用法时不要推测或绕过权限。",
+        ]
+    )
+    for key, spec in sorted(catalog.CATALOG.items()):
+        if "ui" in spec.surfaces:
+            rows.append(f"- {key} ({spec.value_style})  {spec.summary}")
+    return "\n".join(rows) + "\n"
+
+
+def _studio_write(folder: Path, name: str, data: dict) -> None:
+    temporary = folder / (".studio-" + uuid4().hex)
+    temporary.write_bytes(json.dumps(data, ensure_ascii=False).encode())
+    temporary.replace(folder / name)
+
+
+def _read_record(path: Path) -> dict:
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > 2 * 1024 * 1024:
+        raise ValueError("制作记录无效")
+    item = json.loads(path.read_bytes())
+    if not isinstance(item, dict):
+        raise ValueError("制作记录格式错误")
+    return item
+
+
+# 仅跨插件热重载保留显式导出的试玩状态，退出进程即释放，不写入记录或安装目录。
+_play_cache: dict[Path, tuple[str, str, bytes]] = {}
+
+
 class UITrial:
     """每个制作任务各有一份工作区、试用快照与可回滚的安装记录。"""
 
-    def __init__(self, plugin: str = ""):
+    def __init__(self, plugin: str = "", *, _resume: str = ""):
         self.base = get_app_data_dir().resolve()
-        self.folder = self.base / "plugin-studio" / uuid4().hex
+        if _resume and not re.fullmatch("[0-9a-f]{32}", _resume):
+            raise ValueError("制作记录编号无效")
+        self.folder = self.base / "plugin-studio" / (_resume or uuid4().hex)
         self.work = self.folder / "work"
         self.plugin = plugin
         self.baseline: dict[Path, bytes] | None = None
         self.revisions: list[Path] = []
         self.ready: Revision | None = None
         self._pending: Revision | None = None
+        self._scratch: Path | None = None
         self._chosen: dict[str, str] = {}
         self.installed = False
         self.liked = 0
         self._module = ""
         if self.folder.parent.is_symlink() or self.folder.parent.is_junction():
             raise ValueError("试制根目录不能是链接")
+        self._request_id = 0
+        self.record: dict = {}
+        if _resume:
+            if not self.work.is_dir() or self.work.resolve() != self.work:
+                raise ValueError("工作目录已移除或变为链接")
+            self._restore()
+            return
         self.folder.mkdir(mode=0o700, parents=True)
         self.work.mkdir(mode=0o700)
+        self.prepare()
         if plugin:
             _check_name(plugin)
             live = self._target(plugin)
@@ -206,13 +274,207 @@ class UITrial:
             # 真实配置只在确认更新时原样带回，不复制进试制区。
             _materialize({k: v for k, v in originals.items() if k != Path("config.json")}, self.work / plugin)
 
+    def prepare(self) -> None:
+        if self.work.resolve() != self.work:
+            raise ValueError("试制目录不能是链接")
+        api = self.folder / "API.md"
+        text = _studio_api().encode()
+        if api.is_symlink() or not api.is_file() or api.stat().st_size != len(text) or api.read_bytes() != text:
+            tmp = self.folder / (".api-" + uuid4().hex)
+            tmp.write_bytes(text)
+            tmp.replace(api)
+        if not (self.work / "request.json").exists():
+            _studio_write(self.work, "request.json", {"id": self._request_id})
+
+    @classmethod
+    def restore_all(cls) -> list[UITrial]:
+        """按最近使用时间恢复元数据。打开列表不会导入、执行或自动安装旧代码。"""
+        root = get_app_data_dir().resolve() / "plugin-studio"
+        if not root.is_dir() or root.resolve() != root:
+            return []
+        rows = []
+        for folder in root.iterdir():
+            if not re.fullmatch("[0-9a-f]{32}", folder.name):
+                continue
+            try:
+                trial = cls(_resume=folder.name)
+                path = folder / "record.json"
+                rows.append(((path if path.exists() else folder).stat().st_mtime_ns, trial))
+            except OSError, ValueError, TypeError, RecursionError, KeyError, AttributeError, OverflowError:
+                continue
+        rows.sort(key=lambda item: item[0])
+        return [s for _, s in rows]
+
+    def _restore(self) -> None:
+        record = self.folder / "record.json"
+        if record.exists() or record.is_symlink():
+            data = _read_record(record)
+            if data.get("schema") != 1 or data.get("dismissed"):
+                raise ValueError("已移除的制作记录")
+            self.plugin = data["plugin"]
+            if self.plugin:
+                _check_name(self.plugin)
+            if data.get("baseline") is not None:
+                self.baseline = {Path(key): bytes.fromhex(value) for key, value in data["baseline"].items()}
+            self.installed = bool(data.get("installed"))
+            self._chosen = dict(data.get("chosen", {}))
+            self.record = dict(data["track"])
+            for rid in data.get("versions", []):
+                if not re.fullmatch("[0-9a-f]{32}", rid) or not self.plugin:
+                    continue
+                path = self.folder / "versions" / rid / self.plugin
+                if path.is_dir() and path.resolve() == path:
+                    self.revisions.append(path)
+                    if data.get("liked") == rid:
+                        self.liked = len(self.revisions)
+        else:
+            # 兼容只有 work、progress.json 或 ready.json 的旧版。未提交的文件也能继续制作。
+            roots = [p for p in self.work.iterdir() if p.is_dir() and not p.name.startswith(".")]
+            if len(roots) != 1 or roots[0].resolve() != roots[0]:
+                raise ValueError("未找到可恢复的工作副本")
+            _check_name(roots[0].name)
+            self.plugin = roots[0].name
+            self.record = {"brief": self.plugin, "title": self.plugin, "started": True}
+        reply = self.folder / "reply.json"
+        if reply.is_file():
+            self._request_id = int(_read_record(reply).get("id", 0))
+
+    def remember(self, track: dict) -> None:
+        if self.folder.resolve() != self.folder:
+            raise ValueError("试制目录已改变")
+        self.record = track
+        ids = [p.parent.name for p in self.revisions]
+        _studio_write(
+            self.folder,
+            "record.json",
+            {
+                "schema": 1,
+                "plugin": self.plugin,
+                "track": track,
+                "versions": ids,
+                "liked": ids[self.liked - 1] if 0 < self.liked <= len(ids) else "",
+                "chosen": self._chosen,
+                "installed": self.installed,
+                "baseline": None if self.baseline is None else {str(k): v.hex() for k, v in self.baseline.items()},
+            },
+        )
+
+    def dismiss(self) -> None:
+        if self.folder.resolve() != self.folder:
+            raise ValueError("试制目录已改变")
+        _studio_write(self.folder, "record.json", {"schema": 1, "dismissed": True})
+        _play_cache.pop(self.folder, None)
+
+    def keep_play(self, state: tuple[str, str, bytes] | None) -> None:
+        _play_cache.pop(self.folder, None)
+        if state is not None:
+            _play_cache[self.folder] = state
+            while len(_play_cache) > 32:
+                _play_cache.pop(next(iter(_play_cache)))
+
+    def take_play(self) -> tuple[str, str, bytes] | None:
+        return _play_cache.pop(self.folder, None)
+
+    @staticmethod
+    def _resource(relative: str) -> Path:
+        # 只从随应用发布的系统技能取资源，绝不从试制区或用户覆盖目录加载助手脚本。
+        skills = PluginManager.get_instance()._SYSTEM_PLUGIN_DIR / "system-skills/skills"
+        path = skills / relative
+        if not path.is_file() or not path.resolve().is_relative_to(skills.resolve()):
+            raise ValueError(f"缺少内置制作资源 {path.name}，请修复或更新 DriFox 安装包")
+        return path
+
+    def _create_draft(self, data: dict) -> None:
+        name, title = data.get("name"), data.get("title")
+        position, mode = data.get("position"), data.get("ui", "native")
+        if not isinstance(name, str) or not isinstance(title, str) or len(title) > 60:
+            raise ValueError("请提供插件目录名 name 和不超过 60 字的 title")
+        _check_name(name)
+        if self.plugin or any(p.is_dir() for p in self.work.iterdir()):
+            raise ValueError("工作区已有插件，请直接修改已有副本")
+        script = self._resource("ui-plugin-creator/scripts/scaffold_ui.py")
+        helpers = runpy.run_path(str(script))
+        if position not in helpers["POSITIONS"] or mode not in ("native", "web"):
+            raise ValueError("请指定有效的 position 和 ui 类型 native 或 web")
+        if self._target(name).exists() or PluginManager.get_instance().get_plugin(name):
+            raise ValueError("插件名已占用，请另取名称")
+        helpers["scaffold"](self.work / name, title.strip(), position, mode)
+
+    def accept_request(self) -> None:
+        """处理当前试制任务的文件请求。模型只需读写文件，不必启动本地解释器。"""
+        path = self.work / "request.json"
+        if self.folder.resolve() != self.folder or self.work.resolve() != self.work or path.is_symlink():
+            return
+        try:
+            if not path.is_file() or path.stat().st_size > 8192:
+                return
+            data = json.loads(path.read_bytes())
+        except OSError, ValueError, RecursionError:
+            return  # 编辑器可能先截断再写入，等完整的下一次通知。
+        number = data.get("id") if isinstance(data, dict) else None
+        if type(number) is not int or not self._request_id < number <= 2**53 - 1:
+            return
+        self._request_id = number
+        action = data.get("action")
+        reply = {"id": number, "ok": True}
+        try:
+            if action == "create":
+                self._create_draft(data)
+                reply["plugin"] = data["name"]
+            elif action == "progress":
+                ready = self.folder / "ready.json"
+                base = ""
+                if ready.is_file() and not ready.is_symlink() and ready.stat().st_size <= 8192:
+                    base = json.loads(ready.read_bytes()).get("revision", "")
+                _studio_write(
+                    self.folder,
+                    "progress.json",
+                    {
+                        "base": base,
+                        "id": str(number),
+                        "message": str(data.get("message", ""))[:60],
+                        "decision": str(data.get("decision", ""))[:45],
+                    },
+                )
+            elif action == "stage":
+                revision = str(number)
+                _studio_write(
+                    self.folder,
+                    "ready.json",
+                    {
+                        "revision": revision,
+                        "entry": str(data.get("entry", ""))[:128],
+                        "hint": str(data.get("hint", ""))[:90],
+                        "changes": str(data.get("changes", ""))[:90],
+                    },
+                )
+                reply["revision"] = revision
+            else:
+                raise ValueError("action 仅支持 create、progress、stage。安装由用户在灵感位确认")
+        except (ValueError, RuntimeError, OSError, AttributeError) as exc:
+            reply.update(ok=False, error=str(exc)[:500])
+        _studio_write(self.folder, "reply.json", reply)
+
     def _target(self, name: str) -> Path:
         root = self.base / "plugins"
         if root.is_symlink() or root.is_junction():
             raise ValueError("用户插件根目录不能是链接")
         return root / name
 
-    def _snapshot(self, entry: str) -> Revision:
+    def matches_work(self, entry: str = "") -> bool:
+        """相同内容的重复保存或随后到达的交付通知不需要销毁实例。"""
+        current = self.ready or self._pending
+        if not current or (entry and current.entry != entry):
+            return False
+        try:
+            if self.work.resolve() != self.work:
+                return False
+            roots = [p for p in self.work.iterdir() if p.is_dir() and not p.name.startswith(".")]
+            return roots == [self.work / self.plugin] and _tree(roots[0]) == current.files
+        except OSError, ValueError:
+            return False
+
+    def _snapshot(self, entry: str, reuse_previous: bool = False) -> Revision:
         if self.work.is_symlink() or self.work.resolve() != self.work:
             raise ValueError("试制目录不能是链接")
         roots = [p for p in self.work.iterdir() if p.is_dir() and not p.name.startswith(".")]
@@ -236,7 +498,23 @@ class UITrial:
         root = self.folder / "versions" / uuid4().hex / source.name
         if root.parent.parent.resolve() != root.parent.parent:
             raise ValueError("版本目录不能是链接")
-        _materialize(files, root)
+        # 重新打开同一份代码复用上次快照，单纯重载不能增加版本号或改变收藏。
+        previous = self.revisions[-1] if self.revisions else None
+        if (
+            reuse_previous
+            and previous
+            and previous.resolve() == previous
+            and previous.is_dir()
+            and _tree(previous) == files
+        ):
+            root = previous
+        else:
+            self._scratch = root.parent
+            _materialize(files, root)
+        checker = self._resource("plugin-creator/scripts/check_plugin_imports.py")
+        problems = runpy.run_path(str(checker))["check"](root)
+        if problems:
+            raise ValueError("\n".join(problems[:8]))
         info = PluginManager.get_instance()._scan_one_plugin_dir(root, "user", activate=False)
         if not info or info.load_blocked or info.manifest_warnings:
             reason = (info.manifest_warnings or info.api_reason or info.version_reason) if info else "清单无效"
@@ -247,9 +525,9 @@ class UITrial:
         choice = StudioChoice.parse(files[_CHOICE]) if _CHOICE in files else None
         return Revision(root, files, entry, capabilities, choice=choice)
 
-    def load(self, parent: QWidget, entry: str = "") -> QWidget:
+    def load(self, parent: QWidget, entry: str = "", *, reuse_previous: bool = False, live: bool = False) -> QWidget:
         self.close()
-        revision = self._snapshot(entry)
+        revision = self._snapshot(entry, reuse_previous)
         path = revision.root / "ui/__init__.py"
         if _tree(revision.root) != revision.files:
             raise ValueError("试用快照被改动，请重新加载工作区")
@@ -296,7 +574,7 @@ class UITrial:
                 widget.show_card()
             self._pending = revision
             if not (hasattr(widget, "_ready") and hasattr(widget, "view")):
-                self.mark_ready()
+                self.mark_ready(live=live)
             return widget
         except Exception, SystemExit:
             self.close()
@@ -312,17 +590,32 @@ class UITrial:
             choice.selected = value
         self._chosen[choice.question] = value
 
-    def mark_ready(self) -> None:
-        """Web 页面握手并展示内容后才计入版本，失败的尝试不能安装。"""
+    def mark_ready(self, *, live: bool = False) -> None:
+        """Web 页面握手后才能安装。实时编辑只保留当前快照，交付或收藏时再计版。"""
         if self._pending is not None:
             self.ready, self._pending = self._pending, None
-            self.revisions.append(self.ready.root)
+        if self.ready and self._scratch is not None:
             self.installed = False
+            if not live:
+                self.revisions.append(self.ready.root)
+                self._scratch = None
 
     def close(self) -> None:
         self._pending = None
         self.ready = None
         name, self._module = self._module, ""
+        try:
+            self._unload(name)
+        finally:
+            # 仅清理本实例生成且从未提交或收藏的临时版本。
+            old, self._scratch = self._scratch, None
+            if old is not None:
+                with suppress(OSError):
+                    if old.parent == self.folder / "versions" and old.resolve() == old:
+                        shutil.rmtree(old)
+
+    @staticmethod
+    def _unload(name: str) -> None:
         if not name:
             return
         module = sys.modules.get(name)
@@ -407,5 +700,6 @@ class UITrial:
             raise
         finally:
             resume_plugin_watcher()
+        self.mark_ready()
         self.baseline = _fingerprint(install_files)
         self.installed = True

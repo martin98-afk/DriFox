@@ -1,6 +1,6 @@
 # 启动动画插件
 
-使用独立组件 `startup_animation`，常规 UI 注册和插件服务此时尚未启动。在应用数据目录的 `plugins/my-intro/` 中创建以下文件。目录名与清单名相同。
+使用独立组件 `startup_animation`，常规 UI 注册和插件服务此时尚未启动。在制作工具返回的 my-intro 草稿中创建以下文件。目录名与清单名相同。
 
 在 `my-intro/.drifox-plugin/plugin.json` 中声明插件。
 

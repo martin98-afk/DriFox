@@ -39,6 +39,7 @@
         "tool.inject",
         "tool.read",
         "agent.read",
+        "service.system-subagent:profile_choices",
         "plugin.config.read",
         "window.host",
         "window.current"

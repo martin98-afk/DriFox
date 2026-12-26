@@ -392,6 +392,13 @@ class Attempt:
                 or (declared[0] == "exit_zero" and self.automatic.kind == "test" and proof == "observed")
             ):
                 check = proof
+        from app.core.services.delivery_evidence import delivery_state
+
+        delivery = delivery_state(getattr(result, "data", None))
+        if delivery and delivery[1] != "complete" and result.success:
+            # 受理号即使满足内容检查，也不能成为通过验收的范例。
+            check = "partial" if delivery[1] == "partial" else "no_evidence"
+            answers.clear()
         features = _vector(self.key[1], run.scope) if self.auxiliary else run.vectors[self.step]
         criterion = self.automatic.kind if self.automatic else (declared[0] if declared else "")
         item = {

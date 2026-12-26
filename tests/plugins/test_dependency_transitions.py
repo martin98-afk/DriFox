@@ -184,7 +184,8 @@ def test_component_only_edits_skip_graph_evaluation_but_recheck_external_disable
     disabled.add("base")
     svc._reload_single_plugin("base", "skills")
     assert evaluations == [1]
-    assert actions == [("base", True), ("middle", True), ("leaf", False), ("middle", False)]
+    # 外部停用也要在依赖方之后撤销 base 本身的注册。
+    assert actions == [("base", True), ("middle", True), ("leaf", False), ("middle", False), ("base", False)]
     assert pm.get_plugin("base").disabled_by_user
     write(manifest, '{"name":"base","version":"2.0.0"}')
     svc._reload_single_plugin("base", "__manifest__")

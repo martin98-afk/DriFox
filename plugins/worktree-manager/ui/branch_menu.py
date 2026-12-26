@@ -15,7 +15,7 @@ from __future__ import annotations
 import os
 
 from loguru import logger
-from PyQt5.QtCore import QEvent, QSize, Qt
+from PyQt5.QtCore import QEvent, QSize, Qt, pyqtSlot
 from PyQt5.QtWidgets import (
     QApplication,
     QFrame,
@@ -373,6 +373,7 @@ class WorktreeMenu(QWidget):
             section._WORKTREE_POOL.start(worker)
         self._filter(self.search.text())
 
+    @pyqtSlot(object)
     def _append_local_branches(self, branches: list[str]) -> None:
         # 切换工作区后忽略旧任务。直接连接菜单的槽，菜单销毁时 Qt 自动断连。
         if self._branch_loader is None or self.sender() is not self._branch_loader.signals:

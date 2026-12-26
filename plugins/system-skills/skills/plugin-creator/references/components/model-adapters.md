@@ -134,7 +134,7 @@ from importlib import import_module
 det = import_module("plugins.my_plugin.model_adapters._detectors")
 ```
 
-`sys.modules` 缓存保证零重复开销。参考 `plugins/system-model-adapters/model_adapters/openai_family.py`。
+`sys.modules` 缓存保证零重复开销。
 
 ### 与 serializer / transport 的分工
 

@@ -19,6 +19,7 @@ def main():
         "app/plugins/capabilities/registry.py",
         "app/plugins/capabilities/scope.py",
         "app/plugins/capabilities/injection.py",
+        "app/plugins/capabilities/services.py",
         "app/plugins/capabilities/facets.py",
         "app/utils/info_bar_guard.py",
     )

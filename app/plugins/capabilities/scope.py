@@ -2,11 +2,24 @@
 
 from __future__ import annotations
 
+import inspect
 import threading
 from collections.abc import Callable
+from typing import Any
 from weakref import WeakSet
 
 from loguru import logger
+
+
+def _run_cleanup(callback: Callable[[], object]) -> None:
+    try:
+        result = callback()
+    except SystemExit as exc:
+        raise RuntimeError("插件清理时请求退出") from exc
+    # 同步包装器也可能误返回协程。关闭尚未启动的协程，避免悬挂或在卸载后才运行。
+    if inspect.iscoroutine(result):
+        result.close()
+        raise TypeError("on_dispose 清理函数必须同步完成")
 
 
 class Grant:
@@ -16,11 +29,15 @@ class Grant:
 
 
 class PluginScope:
-    def __init__(self, plugin: str) -> None:
+    def __init__(self, plugin: str, surface: str = "") -> None:
         self.plugin = plugin
+        self.surface = surface
         self._lock = threading.Lock()
         self._callbacks: dict[object, Callable[[], object]] = {}
+        # 对应注册表的能力索引，按作用域保留一次登记顺序。只在注册表锁内修改。
+        self.effects: dict[Any, None] = {}
         self.closed = False
+        self.has_service_grants = False
         # 试载工具时先登记启动动作，待注册表提交并释放扫描锁后统一激活。
         self.pending_setups: dict[Callable[[], None], None] | None = None
         self.grant = Grant()
@@ -39,8 +56,8 @@ class PluginScope:
 
     def on_dispose(self, callback: Callable[[], object]) -> Callable[[], None]:
         """返回可提前执行的清理函数。手动释放与卸载并发时，只有一个调用方能取到动作。"""
-        if not callable(callback):
-            raise TypeError("on_dispose 需要无参可调用对象")
+        if not callable(callback) or inspect.iscoroutinefunction(callback):
+            raise TypeError("on_dispose 需要同步无参可调用对象")
         token = object()
         with self._lock:
             if self.closed:
@@ -51,7 +68,7 @@ class PluginScope:
             with self._lock:
                 action = self._callbacks.pop(token, None)
             if action is not None:
-                action()
+                _run_cleanup(action)
 
         return dispose
 
@@ -61,6 +78,6 @@ class PluginScope:
             callbacks, self._callbacks = self._callbacks, {}
         for action in reversed(callbacks.values()):
             try:
-                action()
+                _run_cleanup(action)
             except Exception:
                 logger.exception(f"[Capability] 插件 {self.plugin} 释放资源失败，继续清理")

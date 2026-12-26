@@ -19,7 +19,7 @@ _LEVEL_LABELS = {
 }
 
 
-def review_manifest_permissions(manifest: Any) -> dict[str, Any]:
+def review_manifest_permissions(manifest: Any, *, raw_manifest: bool = False) -> dict[str, Any]:
     """返回安装确认页使用的权限摘要。
 
     没有 capabilities 的旧 manifest 不阻断安装，但会带兼容模式警告。未知能力
@@ -28,18 +28,28 @@ def review_manifest_permissions(manifest: Any) -> dict[str, Any]:
     if not isinstance(manifest, dict):
         manifest = {}
     nested = manifest.get("manifest")
-    if isinstance(nested, dict):
+    if not raw_manifest and isinstance(nested, dict):
         manifest = nested
 
     raw = manifest.get("capabilities")
     if not isinstance(raw, list):
+        # 与清单校验和运行时保持一致。只有旧版且完全省略该字段才进入兼容模式。
+        version = manifest.get("api_version")
+        invalid = "capabilities" in manifest
+        strict = isinstance(version, int) and version >= 2
+        if invalid:
+            message = "能力清单格式有误，宿主按空清单处理，仅保留基础能力"
+        elif strict:
+            message = "未声明能力清单，宿主按空清单处理，仅保留基础能力"
+        else:
+            message = "该插件未声明能力清单，兼容模式允许访问当前入口的全部能力"
         return {
             "declared": False,
-            "compatibility_mode": True,
+            "compatibility_mode": not invalid and not strict,
             "required": [],
             "high_risk": [],
             "unknown": [],
-            "summary": ["该插件未声明能力清单，安装后按兼容模式运行"],
+            "summary": [message],
             "requires_confirmation": True,
         }
 
@@ -81,4 +91,3 @@ def review_manifest_permissions(manifest: Any) -> dict[str, Any]:
         "summary": summary,
         "requires_confirmation": bool(high_risk or required or unknown),
     }
-

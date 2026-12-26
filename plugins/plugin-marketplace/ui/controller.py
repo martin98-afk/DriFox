@@ -22,6 +22,7 @@ import traceback
 import webbrowser
 from urllib.parse import urlparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from copy import deepcopy
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -448,7 +449,7 @@ def _unknown_permission_review() -> dict:
         "required": [],
         "high_risk": [],
         "unknown": [],
-        "summary": ["未能读取插件清单，安装后按兼容模式运行"],
+        "summary": ["未能读取插件清单，无法核实权限。旧版插件可能访问当前入口的全部能力"],
         "requires_confirmation": True,
     }
 
@@ -533,6 +534,7 @@ class MarketplaceController(QObject):
         self._query: str = ""
         self._page_limit: int = _PAGE_SIZE
         self._permission_reviews: dict[str, dict] = {}
+        self._review_targets: dict[str, str] = {}
         # 权限审查用的远端清单缓存（key = name@version）/ 拉取中 / 拉取失败
         self._review_manifest_cache: dict[str, dict] = {}
         self._review_fetching: set = set()
@@ -1381,12 +1383,29 @@ class MarketplaceController(QObject):
 
     @staticmethod
     def _review_key(meta: dict) -> str:
-        return f"{meta.get('name', '')}@{meta.get('version', '')}"
+        # 同名同版本仍可能切换源、分支、平台包或能力声明。页面状态不参与身份比较。
+        fields = (
+            "name",
+            "version",
+            "type",
+            "api_version",
+            "capabilities",
+            "manifest",
+            "source",
+            "tarball",
+            "_marketplace",
+            "_marketplace_source",
+            "dependencies",
+        )
+        return json.dumps({k: meta[k] for k in fields if k in meta}, sort_keys=True, separators=(",", ":"))
 
     def _review_manifest_for(self, name: str, meta: dict, manifest: dict) -> Optional[dict]:
         """审查用清单：条目自带 capabilities 键 → 直接用（列表=已声明，null=已知未声明，
         新市场索引发这两种，不必远端拉取）；否则远端缓存 → 本地已装同版本；都没有返回 None"""
         if "capabilities" in manifest:
+            if manifest is meta and manifest["capabilities"] is None:
+                # 市场索引用 null 标注「缺省」。真实 plugin.json 显式 null 则是格式错误。
+                return {k: v for k, v in manifest.items() if k != "capabilities"}
             return manifest
         cached = self._review_manifest_cache.get(self._review_key(meta))
         if cached is not None:
@@ -1408,14 +1427,13 @@ class MarketplaceController(QObject):
         if meta is None:
             return {"ok": False, "message": "插件不存在"}
         manifest = meta.get("manifest") if isinstance(meta.get("manifest"), dict) else meta
-        # system 插件不会从市场安装。已明确标为 system 的本地条目保持内部调用兼容。
-        if str(manifest.get("type") or meta.get("type") or "") == "system":
-            self._async_install(meta)
-            return {"ok": True}
+        # 市场条目自报的 type 不能证明它是宿主内置插件。
+        self._permission_reviews.pop(name, None)
+        self._review_targets[name] = self._review_key(meta)
         review_manifest = self._review_manifest_for(name, meta, manifest)
         if review_manifest is not None:
-            review = review_manifest_permissions(review_manifest)
-            self._permission_reviews[name] = review
+            review = review_manifest_permissions(review_manifest, raw_manifest=True)
+            self._permission_reviews[name] = deepcopy(review)
             return {"ok": True, "review_required": True, "review": review}
         # 索引缺 capabilities（旧索引 / 其他市场源）：后台拉远端插件清单，完成后用 install_review 事件回填审查
         if self._start_review_manifest_fetch(name, meta):
@@ -1426,7 +1444,7 @@ class MarketplaceController(QObject):
                 "review": _pending_permission_review(),
             }
         review = _unknown_permission_review()
-        self._permission_reviews[name] = review
+        self._permission_reviews[name] = deepcopy(review)
         return {"ok": True, "review_required": True, "review": review}
 
     def _start_review_manifest_fetch(self, name: str, meta: dict) -> bool:
@@ -1464,33 +1482,57 @@ class MarketplaceController(QObject):
 
     def _on_review_fetched(self, key: str, name: str, manifest, err: str) -> None:
         self._review_fetching.discard(key)
+        if self._review_targets.get(name) != key:
+            return
         if isinstance(manifest, dict):
             self._review_manifest_cache[key] = manifest
-            review = review_manifest_permissions(manifest)
+            review = review_manifest_permissions(manifest, raw_manifest=True)
         else:
             self._review_manifest_failed.add(key)
             review = _unknown_permission_review()
             logger.warning(f"[Marketplace] 读取插件清单失败（{name}）: {err}")
-        self._permission_reviews[name] = review
+        self._permission_reviews[name] = deepcopy(review)
         self.install_review.emit({"name": name, "review": review})
 
     def confirm_install(self, name: str) -> dict:
         """用户确认权限审查后才进入实际安装队列。"""
         meta = self._find_plugin(name)
-        if meta is None:
-            return {"ok": False, "message": "插件不存在"}
         review = self._permission_reviews.pop(name, None)
-        if review is None:
+        target = self._review_targets.pop(name, None)
+        if meta is None or review is None or target != self._review_key(meta):
             return {"ok": False, "message": "权限审查已过期，请重新发起安装"}
-        self._async_install(meta)
+        self._async_install(deepcopy(meta), review=review)
         return {"ok": True, "confirmed": True}
 
-    def _async_install(self, plugin_meta: dict) -> None:
+    def _async_install(self, plugin_meta: dict, *, review: dict | None = None) -> None:
         name = plugin_meta.get("name", "")
+
+        def install():
+            installer = get_installer()
+            if review is None:
+                return installer.install_with_dependencies(plugin_meta)
+
+            def verify(manifest):
+                if not isinstance(manifest, dict) or str(manifest.get("name") or name).strip() != name:
+                    raise ValueError(f"{name} 的下载清单缺失或名称不符")
+                actual = review_manifest_permissions(manifest, raw_manifest=True)
+                approved = {item["id"] for item in review["required"]}
+                if review["compatibility_mode"]:
+                    # 旧版兼容只放行宿主内建能力。插件间服务也要逐项明确确认。
+                    widened = any(item["group"] == "service" for item in actual["required"])
+                else:
+                    widened = actual["compatibility_mode"] or any(
+                        item["id"] not in approved for item in actual["required"]
+                    )
+                if widened or not set(actual["unknown"]).issubset(review["unknown"]):
+                    raise PermissionError(f"{name} 的下载清单超出已确认的能力范围，请刷新市场后重新审查")
+
+            return installer.install_with_dependencies(plugin_meta, verify_manifest=verify)
+
         self._submit_task(
             kind="install",
             name=name,
-            fn=lambda m=plugin_meta: get_installer().install_with_dependencies(m),
+            fn=install,
             busy_text="安装中…",
             status_text="安装中…",
             status_color=_text_color(secondary=True),
@@ -1504,7 +1546,12 @@ class MarketplaceController(QObject):
             self.toast.emit({"text": f"{name} 安装成功", "tone": "ok"})
         else:
             self._refresh_row_states()
-            if self._is_git_missing(get_installer().last_error):
+            err = get_installer().last_error or ""
+            if f"{name} 的下载清单" in err:
+                self.toast.emit(
+                    {"text": f"{name} 下载清单与审查不符，已停止安装。请刷新市场后重新审查", "tone": "danger"}
+                )
+            elif self._is_git_missing(err):
                 self.toast.emit({"text": f"{name} 安装失败：未检测到 git，已为你引导安装", "tone": "danger"})
                 self._guide_install_git(name)
             else:
@@ -1887,13 +1934,13 @@ class MarketplaceController(QObject):
         meta = rec.get("meta")
         if not meta:
             return {"ok": False, "message": "缺少插件元数据，无法重试"}
-        action_text = "安装" if rec.get("action") == "install" else "更新"
-        name = _display_name(meta) or rec.get("name", "")
         if rec.get("action") == "install":
-            self._async_install(meta)
-        else:
-            self._async_update(meta)
-        return {"ok": True, "message": f"已重新提交{action_text}：{name}"}
+            # 记录中的包和权限可能早已变化。按当前市场源重建确认页。
+            name = rec.get("name") or meta.get("name", "")
+            return {"name": name, **self.install(name)}
+        name = _display_name(meta) or rec.get("name", "")
+        self._async_update(meta)
+        return {"ok": True, "message": f"已重新提交更新：{name}"}
 
     def clear_records(self) -> dict:
         try:

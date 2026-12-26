@@ -1048,6 +1048,7 @@ class Settings(QConfig):
             "git-commit",
             "plugin-creator",
             "ui-plugin-creator",
+            "ui-plugin-studio",
         ],
     )
     # 主智能体选择（单选，通过 inject_agent_identity hook 注入系统提示词）

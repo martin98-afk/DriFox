@@ -26,6 +26,7 @@
         "plugin.entries",
         "plugin.read",
         "plugin.trial",
+        "state.kv",
         "input.write"
     ]
 }

@@ -59,23 +59,12 @@ _Callback = Callable[[Dict[str, Any]], None]
 
 
 def _resolve_callable(cb_ref):
-    """统一取当前可调用：WeakMethod 已死（宿主对象已销毁）返回 None。
-
-    输入为普通可调用（强持有形态）时原样返回（weakref 调用不可弱引用
-    对象会抛 TypeError，按原样返回兜底）。
-    """
-    try:
-        return cb_ref()
-    except TypeError:
-        return cb_ref
+    """只解引用 WeakMethod。探测普通回调会误执行无参函数或已撤销的订阅。"""
+    return cb_ref() if isinstance(cb_ref, weakref.WeakMethod) else cb_ref
 
 
 def _is_dead(cb_ref) -> bool:
-    """弱引用是否已死；非弱引用恒为存活。"""
-    try:
-        return cb_ref() is None
-    except TypeError:
-        return False
+    return _resolve_callable(cb_ref) is None
 
 
 def _same_callable(pair_cb, callback) -> bool:

@@ -334,3 +334,99 @@ def test_alignment_switches_root_even_when_plugin_and_tool_names_match(bound, mo
     selected = root.parent
     watcher.scan_now(force=False)
     assert watcher._registry.get("from_root").impl() == "system"
+
+
+@pytest.mark.parametrize("origin, surface", [("ui", "tool"), ("tools", "ui")])
+def test_explicit_surface_keeps_original_module_lifetime(bound, origin, surface):
+    root, svc, ui, watcher, reg = bound
+    write(
+        root / ".drifox-plugin/plugin.json",
+        '{"name":"generation-probe","api_version":2,"capabilities":["process.start"]}',
+    )
+    reg.register("process.start", lambda _: lambda: "live", surface=surface)
+    entry = root / origin / ("__init__.py" if origin == "ui" else "probe.py")
+    entry.parent.mkdir()
+    source = f"from app.plugins.sdk import pool_for\ndef probe(): return pool_for(surface='{surface}')\n"
+    if origin == "ui":
+        source += "def register_ui(registry): registry.probe = probe\n"
+    else:
+        source += (
+            "def register(registry):\n"
+            "    registry.register('cross_probe', {'description':'probe','parameters':"
+            "{'type':'object','properties':{}}}, impl=probe, danger='safe')\n"
+        )
+    write(entry, source)
+    assert svc._do_single_reload(_NAME, origin)[origin]
+    resident = reg.build_pool(plugin=_NAME, surface=surface, host=None)
+    probe = ui.probe if origin == "ui" else watcher._registry.get("cross_probe").impl
+    crossing = probe()
+    released = []
+    crossing.on_dispose(lambda: released.append("retired"))
+    launch = crossing["process.start"]
+    assert launch() == "live"
+    assert svc._do_single_reload(_NAME, origin)[origin]
+    assert released == ["retired"]
+    assert crossing.status("process.start") == "disposed"
+    with pytest.raises(CapabilityDenied):
+        launch()
+    assert resident["process.start"]() == "live"
+    assert probe() is None
+
+
+def test_ui_requesting_tool_api_retires_with_ui_not_tools(bound):
+    root, svc, ui, _, reg = bound
+    write(root / ".drifox-plugin/plugin.json", '{"name":"generation-probe","capabilities":["process.start"]}')
+    reg.register("process.start", lambda _: lambda: "live", surface="tool")
+    (root / "ui").mkdir()
+    write(
+        root / "ui/__init__.py",
+        "from app.plugins.sdk import pool_for\n"
+        "def register_ui(registry):\n"
+        "    registry.cross = pool_for(surface='tool')\n",
+    )
+    assert svc._do_single_reload(_NAME, "ui")["ui"]
+    own = reg.build_pool(surface="tool", host=None, plugin=_NAME)
+    pool = ui.cross
+    calls = []
+    pool.on_dispose(lambda: calls.append("closed"))
+    saved = pool["process.start"]
+    reg.release_plugin(_NAME, surface="tool")
+    assert not own
+    assert saved() == "live" and not calls
+    assert svc._do_single_reload(_NAME, "ui")["ui"]
+    assert calls == ["closed"] and not pool
+    with pytest.raises(CapabilityDenied, match="卸载"):
+        saved()
+    assert ui.cross["process.start"]() == "live"
+
+
+def test_tool_trial_requesting_ui_cannot_publish_early_or_leak(bound):
+    root, svc, _, watcher, reg = bound
+    entry = root / "tools/probe.py"
+    entry.parent.mkdir()
+    source = (
+        "from app.plugins.sdk import pool_for\n"
+        "def register(registry):\n"
+        "    pool = pool_for(surface='ui')\n"
+        "    pool.inject(['session.read'], lambda ready: ready['session.read'](VERSION))\n"
+        "    registry.register('cross_probe', {'description':'probe','parameters':{'type':'object','properties':{}}},"
+        " impl=lambda: pool, danger='safe')\n"
+    )
+    calls = []
+
+    def start(version):
+        calls.append((version, watcher._scan_lock.locked()))
+        return lambda: calls.append((-version, watcher._scan_lock.locked()))
+
+    reg.register("session.read", lambda _: start)
+    write(entry, "VERSION = 1\n" + source)
+    assert svc._do_single_reload(_NAME, "tools")["tools"]
+    old = watcher._registry.get("cross_probe").impl()
+    write(entry, "VERSION = 2\n" + source + "    raise RuntimeError('broken')\n")
+    assert not svc._do_single_reload(_NAME, "tools")["tools"]
+    assert old and calls == [(1, False)]
+    write(entry, "VERSION = 3\n" + source)
+    assert svc._do_single_reload(_NAME, "tools")["tools"]
+    assert not old and calls == [(1, False), (-1, False), (3, False)]
+    watcher.unload_plugin(_NAME)
+    assert calls[-1] == (-3, False) and not reg._effects

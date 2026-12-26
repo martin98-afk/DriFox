@@ -141,6 +141,38 @@ def test_workspace_ignores_late_results_and_switches_only_selected_repo(open_men
     host._replace_additional_workspace.assert_not_called()
 
 
+def test_deleted_menu_does_not_receive_pending_branches(open_menu, tmp_path, monkeypatch):
+    from PyQt5 import sip
+
+    jobs = []
+    monkeypatch.setattr(section, "_WORKTREE_POOL", SimpleNamespace(start=jobs.append))
+    monkeypatch.setattr(
+        menu_mod.GitWorktreeDetector,
+        "get_repo_info",
+        lambda path, **kw: SimpleNamespace(worktrees=[SimpleNamespace(path=path, branch="main", is_main=True)]),
+    )
+    monkeypatch.setattr(section, "list_local_branches", lambda _: ["main", "late"])
+    menu = open_menu(_host(tmp_path))
+    assert len(jobs) == 1
+    sip.delete(menu)
+    assert jobs[0].signals.receivers(jobs[0].signals.finished) == 0
+    jobs[0].run()
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_finished_worktree_task_drops_delivery_after_signal_destruction(qapp, fail):
+    from PyQt5 import sip
+
+    def job():
+        sip.delete(worker.signals)
+        if fail:
+            raise OSError("git failed")
+        return ["main"]
+
+    worker = section._WorktreeTaskWorker(job)
+    worker.run()
+
+
 def test_only_local_heads_when_detached_and_tag_has_same_name(repo, tmp_path):
     """分支和标签同名时不带 heads/ 前缀，也不混入 detached HEAD 的描述。"""
     repo("tag", "feature/free")

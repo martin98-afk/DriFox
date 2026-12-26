@@ -4,16 +4,13 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 from dataclasses import dataclass
 
 from app.tools.capability_index import CapabilityIndex
 from app.tools.capability_semantics import coding_intent
 
-_TEST_COMMAND = re.compile(
-    r"^\s*(?:(?:uv|poetry)\s+run\s+)?(?:[^\s;&|]*[/\\])?"
-    r"(?:(?:python[\d.]*|py)(?:\.exe)?\s+-m\s+)?(?:pytest|py\.test|unittest)(?:\.exe)?(?:\s|$)",
-    re.I,
-)
+_TEST_RUNNERS = {"pytest", "py.test", "unittest"}
 _TEST_TASK = re.compile(r"测试|单测|回归|用例|\b(?:pytest|unittest|tests?|vitest|jest)\b", re.I)
 _PATH = re.compile(r"(?<![\w./-])([./\w-]+\.[a-zA-Z0-9]{1,10})(?![a-zA-Z0-9_-])", re.ASCII)
 _ANSWER = re.compile(
@@ -162,7 +159,38 @@ def simple_test(command: str) -> bool:
 
 
 def is_test_command(command: str) -> bool:
-    return bool(_TEST_COMMAND.search(command))
+    """只解析首个程序的启动参数。脚本参数、解释器代码和日志中的模块名不能冒充测试。"""
+    if not command or len(command) > 16384:
+        return False
+    tokens = shlex.shlex(command, posix=True, punctuation_chars=";&|<>")
+    tokens.whitespace_split = True
+    tokens.escape = ""  # Windows 路径分隔符
+    tokens.commenters = ""
+
+    def executable(word):
+        return word.replace("\\", "/").rsplit("/", 1)[-1].lower().removesuffix(".exe")
+
+    try:
+        word = next(tokens)
+        while re.match(r"[A-Za-z_][A-Za-z_0-9]*=", word):
+            word = next(tokens)
+        program = executable(word)
+        if program in ("uv", "poetry") and next(tokens) == "run":
+            program = executable(next(tokens))
+        if program in _TEST_RUNNERS:
+            return True
+        if not re.fullmatch(r"python[\d.]*|py", program):
+            return False
+        for flag in tokens:
+            if flag == "-m":
+                return next(tokens) in _TEST_RUNNERS
+            if flag in ("-W", "-X", "--check-hash-based-pycs"):
+                next(tokens)
+            elif not re.fullmatch(r"-(?:[bBdEiIOPqRsStuvVx]+|[WX].+|\d[\d.]*)", flag):
+                return False
+    except ValueError, StopIteration:
+        return False
+    return False
 
 
 def infer(target, key, args, source, workdir):

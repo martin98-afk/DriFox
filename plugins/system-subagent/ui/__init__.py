@@ -78,6 +78,12 @@ def register_ui(registry) -> None:
         logger.warning(f"[system-subagent] 运行面板桥接启动失败: {e}")
         _bridge = None
     try:
+        from .profile_choices import register_profile_choices
+
+        register_profile_choices()
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"[system-subagent] 档案选项服务注册失败: {e}")
+    try:
         registry.register_settings_card(
             _PLUGIN_NAME,
             "model_profiles",

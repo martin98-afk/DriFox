@@ -5280,20 +5280,15 @@ class UIPluginRegistry:
         # 宿主注入时要按此拼成 file:// URL（见 resolve_fence_assets）。
         old_path = self._plugin_paths.get(plugin_name)
 
-        # 先卸载旧版本。卸载前备份旧模块引用：register 失败时回滚恢复旧注册
-        # （避免插件陷入「已卸载未加载」且 result[ui]=False 导致窗口零刷新的黑洞态）。
-        import sys as _sys_backup
+        from app.plugins.loaders._entrypoint import call_entry, execute_entry
+        from app.plugins.loaders.webview_imports import preflight_children, restore_ui_package, ui_package
 
-        safe_name = plugin_name.replace("-", "_").replace(":", "_")
-        module_name = f"ui_plugin_{safe_name}"
-        # 卸载判据以 sys.modules 实际状态为准（旧逻辑只看 _loaded_plugins 集合）：
-        # 集合在异常路径下可能与真实加载状态失配（实测「连续两次 Load 零 Unload」），
-        # 漏卸载会让旧模块的 unload_ui 永不执行，插件 QTimer/线程/子进程永久泄漏。
-        old_module = _sys_backup.modules.get(module_name)
         # 先校验并编译同一份源码。编辑中间态不得触发卸载、断连、销毁窗口或执行旧字节码。
         try:
             import importlib.util
 
+            module_name, previous = ui_package(plugin_name, validate=True)
+            old_module = previous.get(module_name)
             spec = importlib.util.spec_from_file_location(module_name, ui_init)
             if spec is None or spec.loader is None:
                 logger.error(f"[UIPluginRegistry] Failed to load spec for {plugin_name}")
@@ -5331,26 +5326,19 @@ class UIPluginRegistry:
             from app.plugins.loaders.webview_imports import compile_ui_entry
 
             entry_code = compile_ui_entry(spec, ui_source, ui_init, prepared)
+            # 入口未变，先检查已导入的子模块，避免保存中间态把窗口和订阅拆掉。
+            # 入口更新时可能已经移除对旧文件的依赖，不能用旧导入表阻止升级。
+            if old_module is not None and getattr(old_module.__spec__, "loader_state", None) is entry_code:
+                _checked_children = preflight_children(previous)
         except Exception as e:
-            logger.error(f"[UIPluginRegistry] 插件 {plugin_name} 入口预检失败，保留原注册: {e}")
+            logger.error(f"[UIPluginRegistry] 插件 {plugin_name} 源码预检失败，保留原注册: {e}")
             return False
 
-        prefix = module_name + "."
-        old_children = {}
-        if old_module is not None:
-            # 只备份本插件的子模块，避免为全部宿主模块分配 (key, value) 元组。
-            old_children = {k: v for k, v in _sys_backup.modules.copy().items() if k.startswith(prefix)}
         # 丢弃本插件残留的过期恢复条目（上一轮 standalone unload / 回滚失败的残留），
         # 仅保留其他插件的条目——避免跨插件泄漏导致已删除卡片的错误恢复。
         self._pending_card_restore = [e for e in self._pending_card_restore if e[0] != plugin_name]
-        if old_module is not None or self.is_loaded(plugin_name):
-            # unload_plugin 已经摘除根模块及其全部子模块，热重载无需第三次扫描。
+        if previous or self.is_loaded(plugin_name):
             self.unload_plugin(plugin_name)
-        else:
-            # 根模块不在但子模块滞留的异常状态。
-            for key in tuple(_sys_backup.modules):
-                if key.startswith(prefix):
-                    _sys_backup.modules.pop(key, None)
 
         try:
             import sys
@@ -5358,11 +5346,12 @@ class UIPluginRegistry:
             importlib.invalidate_caches()
             module = importlib.util.module_from_spec(spec)
             self._plugin_paths[plugin_name] = str(plugin_path)
-            sys.modules[module_name] = module
+            if sys.modules.setdefault(module_name, module) is not module:
+                raise RuntimeError(f"模块名 {module_name} 已被占用")
             from app.plugins.loaders.webview_imports import bind_ui_webview_imports
 
-            bind_ui_webview_imports(module, ui_init.parent)
-            exec(entry_code, module.__dict__)
+            bind_ui_webview_imports(module, ui_init.parent, owner=plugin_name)
+            execute_entry(entry_code, module)
             register_func = getattr(module, "register_ui", None)
             if register_func is None:
                 raise ValueError(f"Plugin {plugin_name} ui/__init__.py missing register_ui(registry) function")
@@ -5370,7 +5359,9 @@ class UIPluginRegistry:
             # 仅改渲染函数实现（tab 集合不变）也须刷新已打开窗口的快照，
             # 否则「热重载前打开的标签页」永远显示旧 tab 内容。
             before_tabs = {k for k, v in self._welcome_tabs.items() if v.plugin_name == plugin_name}
-            register_func(self)
+            call_entry(register_func, self)
+            if sys.modules.get(module_name) is not module:
+                raise RuntimeError("UI 入口在注册期间被替换或卸载")
             self._loaded_plugins.add(plugin_name)
             logger.debug(f"[UIPluginRegistry] Loaded UI components for plugin: {plugin_name}")
             # P2-2：记录 ui/ 目录 mtime 签名（静默写入兑底轮询基准）
@@ -5397,23 +5388,19 @@ class UIPluginRegistry:
         except Exception as e:
             logger.error(f"[UIPluginRegistry] Failed to load UI for {plugin_name}: {e}")
             # exec/register 中途失败也可能已建定时器、子模块和注册项。
-            if module_name in _sys_backup.modules:
-                self.unload_plugin(plugin_name)
-            # P4：回滚——恢复旧模块与旧注册，保持插件上一版本状态可用。
-            # 目标场景：插件文件短暂语法错误时已加载的工作树页等 UI 不消失，
-            # 修好后下次重载自动恢复。回滚失败时也至少保 _loaded_plugins + sys.modules，
-            # 避免旧 module 被彻底从 Python 命名空间抹掉（下一次重载可继续尝试）。
+            self.unload_plugin(plugin_name)
+            # 恢复已拥有的模块，旧入口重新注册成功后才标记为可用。
             if old_module is not None:
                 try:
-                    import sys as _sys_rollback
-
-                    _sys_rollback.modules[module_name] = old_module
-                    _sys_rollback.modules.update(old_children)
+                    restore_ui_package(plugin_name, old_module, previous)
                     if old_path is not None:
                         self._plugin_paths[plugin_name] = old_path
                     reg = getattr(old_module, "register_ui", None)
-                    if callable(reg):
-                        reg(self)
+                    if not callable(reg):
+                        raise RuntimeError("旧 UI 入口不可用")
+                    call_entry(reg, self)
+                    if sys.modules.get(module_name) is not old_module:
+                        raise RuntimeError("旧 UI 入口在回滚期间被替换或卸载")
                     self._loaded_plugins.add(plugin_name)
                     logger.warning(f"[UIPluginRegistry] 已回滚 {plugin_name} 至上一版本 UI 注册")
                 except Exception as re:
@@ -5421,22 +5408,10 @@ class UIPluginRegistry:
                     from app.plugins.capabilities.registry import CapabilityRegistry
 
                     CapabilityRegistry.get_instance().release_plugin(plugin_name, surface="ui")
-                    # 回滚也失败：保底——把旧 module 装回 sys.modules + 标记已加载，
-                    # 注册表项可能为空（旧 register_ui 不可用），但不出现「黑洞」状态。
-                    try:
-                        import sys as _sys_fallback
-                        _sys_fallback.modules[module_name] = old_module
-                    except Exception:
-                        pass
-                    self._loaded_plugins.add(plugin_name)
-                    logger.error(
-                        f"[UIPluginRegistry] 回滚失败 {plugin_name}（{re}），"
-                        f"已保底保留旧 module 引用与 _loaded_plugins 标记，"
-                        f"待下次重载或用户手动重启用恢复"
-                    )
+                    # 回滚也失败时清理部分注册，不把失败实例伪装成已就绪。
+                    self.unload_plugin(plugin_name)
+                    logger.error(f"[UIPluginRegistry] 回滚失败 {plugin_name}（{re}），等待下一次更新")
             else:
-                # 首次加载就失败且无旧 module——记录在 _loaded_plugins 中阻止重入黑洞
-                # （reload_plugin / 后续 load_plugin 重入会再走原逻辑）
                 logger.warning(
                     f"[UIPluginRegistry] {plugin_name} 首次加载失败且无旧版本可回滚，"
                     f"用户修复文件后下次 watchfiles 重载将自动重试"
@@ -5512,16 +5487,10 @@ class UIPluginRegistry:
         # 插件无 ui/ 目录、从不在 _loaded_plugins，卸载时若仅凭此拦截会零清理，
         # 残留空卡片「插件配置」。故改为：仅当确无任何注册项且未 loaded 时才
         # 视为已卸载（幂等返回 False）。
-        # 幂等判定同样要看 sys.modules：插件模块还在时不可跳过卸载（unload_ui
-        # 回调只能从旧模块取到），否则旧单例的 QTimer/线程继续泄漏。
-        import sys as _sys_probe
+        from app.plugins.loaders.webview_imports import retire_ui_package, ui_package
 
-        _mod_name = f"ui_plugin_{plugin_name.replace('-', '_').replace(':', '_')}"
-        if (
-            plugin_name not in self._loaded_plugins
-            and not self._has_any_registration(plugin_name)
-            and _mod_name not in _sys_probe.modules
-        ):
+        module_name, owned = ui_package(plugin_name)
+        if plugin_name not in self._loaded_plugins and not self._has_any_registration(plugin_name) and not owned:
             # 确无任何注册：返回 False（幂等）。
             return False
         # 丢弃本插件的待恢复条目：卸载前可见的浮动卡会被下方记入
@@ -5531,14 +5500,13 @@ class UIPluginRegistry:
         self._pending_card_restore = [e for e in self._pending_card_restore if e[0] != plugin_name]
         # 0) 调用插件可选 unload_ui 回调（先于注册表清理，便于释放外部资源）
         try:
-            import sys as _sys
-
-            safe_name = plugin_name.replace("-", "_").replace(":", "_")
-            old_module = _sys.modules.get(f"ui_plugin_{safe_name}")
+            old_module = owned.get(module_name)
             if old_module is not None:
                 unload_ui = getattr(old_module, "unload_ui", None)
                 if callable(unload_ui):
-                    unload_ui(self)
+                    from app.plugins.loaders._entrypoint import call_entry
+
+                    call_entry(unload_ui, self)
         except Exception as e:
             logger.warning(f"[UIPluginRegistry] unload_ui 回调失败 ({plugin_name}): {e}")
         from app.plugins.registries.subagent_executor_registry import SubAgentExecutorRegistry
@@ -5719,22 +5687,8 @@ class UIPluginRegistry:
         # 静默写入兜底轮询的签名条目：不清会留下脏 key（插件路径已 pop，
         # 下一轮 poll_silent_ui_changes 拿着失效路径空转）。
         self._ui_signatures.pop(plugin_name, None)
-        # 摘除 sys.modules 里的插件模块（含子模块）：这是删除/禁用路径唯一的
-        # 模块清理点。load_plugin 走覆盖式重载，但删除后不再 load —— 不 pop 则
-        # 旧模块（及其模块级单例/QTimer/QThread）永久驻留，重装同名插件时
-        # 还可能命中旧引用。load_plugin 内部调用本方法时，已用局部变量备份
-        # old_module 供失败回滚，此处摘除不影响回滚。
-        try:
-            import sys as _sys_purge
-
-            _safe = plugin_name.replace("-", "_").replace(":", "_")
-            _head = f"ui_plugin_{_safe}"
-            _prefix = _head + "."
-            for _mod in tuple(_sys_purge.modules):
-                if _mod == _head or _mod.startswith(_prefix):
-                    _sys_purge.modules.pop(_mod, None)
-        except Exception as e:
-            logger.warning(f"[UIPluginRegistry] 清理插件模块缓存失败 ({plugin_name}): {e}")
+        # unload_ui 可能还会导入子模块，按最新归属摘除。
+        retire_ui_package(plugin_name)
         logger.debug(f"[UIPluginRegistry] Unloaded UI components for plugin: {plugin_name}")
         if had_welcome_tabs:
             self._schedule_welcome_refresh()

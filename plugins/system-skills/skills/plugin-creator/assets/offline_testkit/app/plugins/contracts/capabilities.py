@@ -78,10 +78,60 @@ class ScopedCapabilityPoolView(CapabilityPoolView, Protocol):
     def on_dispose(self, callback: Callable[[], object]) -> Callable[[], None]: ...
 
 
+class InjectedCapabilities(dict[str, Any]):
+    """一次 setup 的能力快照。清理跟随本轮绑定，初始化中途失败也会执行。"""
+
+    __slots__ = ("_exports", "_register")
+
+    def __init__(self, values: dict[str, Any], register: Callable[[Callable[[], object]], Callable[[], None]]):
+        super().__init__(values)
+        self._register = register
+        self._exports: dict[str, Callable[..., Any]] | None = None
+
+    def provide(self, cap_id: str, action: Callable[..., Any]) -> None:
+        """在 setup 返回后一起发布，跟随本轮绑定释放。"""
+        if self._exports is None:
+            raise RuntimeError("只能在 setup 期间声明服务")
+        if cap_id in self._exports:
+            raise RuntimeError(f"服务 {cap_id} 已注册")
+        self._exports[cap_id] = action
+
+    def on_dispose(self, callback: Callable[[], object]) -> Callable[[], None]:
+        return self._register(callback)
+
+
+class InjectionHandle(Protocol):
+    """调用句柄停止本功能。可读取脱敏状态，并重试失败的绑定。"""
+
+    def __call__(self) -> None: ...
+
+    def snapshot(self) -> dict[str, Any]: ...
+
+    def retry(self) -> bool: ...
+
+
 @runtime_checkable
 class InjectableCapabilityPoolView(ScopedCapabilityPoolView, Protocol):
     """支持按能力依赖自动初始化、重新绑定和回收的池。"""
 
     def inject(
-        self, required: Iterable[str], setup: Callable[[Dict[str, Any]], Callable[[], object] | None]
-    ) -> Callable[[], None]: ...
+        self,
+        required: Iterable[str],
+        setup: Callable[[InjectedCapabilities], Callable[[], object] | None],
+        *,
+        optional: Iterable[str] = (),
+    ) -> InjectionHandle: ...
+
+
+@runtime_checkable
+class RestrictableCapabilityPoolView(InjectableCapabilityPoolView, Protocol):
+    """可将部分能力传给子功能，旧版最小协议仍独立可用。"""
+
+    def restrict(self, *cap_ids: str) -> RestrictableCapabilityPoolView: ...
+
+
+@runtime_checkable
+class ServiceCapabilityPoolView(RestrictableCapabilityPoolView, Protocol):
+    """可在当前入口发布本插件的服务操作。"""
+
+    def provide(self, cap_id: str, action: Callable[..., Any]) -> Callable[[], None]: ...

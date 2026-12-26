@@ -61,7 +61,7 @@ def _caller_info(skip: int) -> tuple[str, str]:
 
     try:
         filename = sys._getframe(skip).f_code.co_filename
-    except (ValueError, AttributeError):
+    except ValueError, AttributeError:
         return "", "ui"
     hit = _CALLER_CACHE.get(filename)
     if hit is not None:
@@ -120,6 +120,7 @@ def host_alive(host: Any) -> bool:
     except Exception:
         return False
 
+
 def note_host(plugin: str, host: Any) -> None:
     """登记某插件当前绑定的窗口（供无 ctx 的后台调用点解析 host）。
 
@@ -147,7 +148,7 @@ def note_host(plugin: str, host: Any) -> None:
 
             host.destroyed.connect(on_destroyed)
             _observed_hosts.add(host)
-        except (AttributeError, TypeError, RuntimeError):
+        except AttributeError, TypeError, RuntimeError:
             pass
 
 
@@ -237,6 +238,10 @@ def _pool_for_caller(plugin: str, surface: str, namespace: dict, host: Any = Non
     scope = namespace.get("__drifox_runtime_scope__")
     if scope is not None:
         pool = reg.runtime_pool(scope, plugin, surface, host)
+    elif "__drifox_tool_scope__" in namespace and surface != "tool":
+        pool = reg.cross_surface_pool(plugin, "tool", surface, host)
+    elif "__drifox_webview_imports__" in namespace and surface != "ui":
+        pool = reg.cross_surface_pool(plugin, "ui", surface, host)
     else:
         pool = reg.build_pool(surface=surface, host=host, plugin=plugin)
     # 解析宿主可能重入重载。不得把重载期间创建的新池交给旧回调。

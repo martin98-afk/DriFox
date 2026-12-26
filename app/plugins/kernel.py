@@ -86,6 +86,11 @@ ROOT_FILE_COMPONENTS: Dict[str, str] = {
 }
 
 
+def plugin_inactive(plugin: Any) -> bool:
+    """比较两次发现的实际可用性，停用和兼容性拦截在清理时具有相同语义。"""
+    return getattr(plugin, "load_blocked", False) is True or getattr(plugin, "disabled_by_user", False) is True
+
+
 def validate_component(name: str) -> bool:
     """校验组件名是否在册（未知组件返回 False，调用方跳过重载）"""
     return name in KNOWN_COMPONENTS

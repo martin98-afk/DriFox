@@ -28,6 +28,7 @@
         "model.config",
         "model.config_for",
         "plugin.config.read",
+        "service.system-subagent:profile_choices",
         "plugin.config.write",
         "provider.list",
         "model.enumerate",

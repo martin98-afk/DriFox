@@ -86,7 +86,8 @@ def test_many_slices(plugin_reload_host, monkeypatch):
 
 
 @pytest.mark.perf
-def test_changed_large_ui_entry(plugin_reload_host, monkeypatch, qtbot):
+@pytest.mark.parametrize("target", ["entry", "child"])
+def test_changed_large_ui_entry(plugin_reload_host, monkeypatch, qtbot, target):
     """真实文件通知到新按钮可见，分开记录主线程分派和事件循环最大间隔。"""
     pm, svc = plugin_reload_host
     name = "large-ui"
@@ -97,9 +98,15 @@ def test_changed_large_ui_entry(plugin_reload_host, monkeypatch, qtbot):
     entry = root / "ui" / "__init__.py"
     entry.parent.mkdir()
     source = "".join(f"def label{i}(v): return str(v + {i})\n" for i in range(500))
-    source += (
+    registration = (
         "def register_ui(registry):\n    registry.register_input_button('large-ui','live',tooltip=label0(version))\n"
     )
+    if target == "child":
+        write_text_keep_eol(entry, "from .child import label0, version\n" + registration)
+        entry = entry.with_name("child.py")
+        source += "".join(f"def child{i}(v): return v + {i}\n" for i in range(1500))
+    else:
+        source += registration
     registry = UIPluginRegistry()
     monkeypatch.setattr(UIPluginRegistry, "_instance", registry)
     write_text_keep_eol(entry, source + "version = 0\n")
@@ -123,15 +130,19 @@ def test_changed_large_ui_entry(plugin_reload_host, monkeypatch, qtbot):
     svc._watcher_baseline_until = svc._suppress_watcher_until = 0
     svc._watcher_suppress_refs = 0
     try:
+        # 用小文件确认监听已启动，首次大模块编辑单独计入解释器创建成本。
+        warmup = "def label0(v): return str(v)\nversion = 0\n"
+        if target == "entry":
+            warmup += registration
         for _ in range(10):
-            write_text_keep_eol(entry, source + "version = 0\n")
+            write_text_keep_eol(entry, warmup)
             qtbot.wait(300)
             if costs:
                 break
         assert costs
         costs.clear()
         pulse.start(2)
-        for version in range(1, 16):
+        for version in range(1, 17):
             start = perf_counter()
             ticks[:] = [start]
             write_text_keep_eol(entry, source + f"version = {version}\n")
@@ -144,9 +155,10 @@ def test_changed_large_ui_entry(plugin_reload_host, monkeypatch, qtbot):
             delays.append((ticks[-1] - start) * 1000)
             gaps.append(max(b - a for a, b in zip(ticks, ticks[1:])) * 1000)
         assert len(costs) == len(delays)
-        _report("ui-dispatch", costs)
-        _report("ui-delivery", delays)
-        _report("ui-qt-gap", gaps)
+        print(f"ui-{target}-first dispatch_ms={costs[0]:.3f} delivery_ms={delays[0]:.3f} qt_gap_ms={gaps[0]:.3f}")
+        _report(f"ui-{target}-dispatch", costs[1:])
+        _report(f"ui-{target}-delivery", delays[1:])
+        _report(f"ui-{target}-qt-gap", gaps[1:])
     finally:
         timeout.stop()
         pulse.stop()

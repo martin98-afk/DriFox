@@ -1,0 +1,190 @@
+"""安装版插件制作。以随包资源为基准，静态检查过程不导入草稿。"""
+
+import ast
+import json
+from pathlib import Path
+import re
+import runpy
+import tempfile
+
+PACKAGE = Path(__file__).resolve().parents[1]
+# 文件与注册入口在随包组件文档中定义。与宿主支持的组件集合做双向回归。
+_REGISTER = {
+    "tools",
+    "providers",
+    "model_adapters",
+    "loop_policies",
+    "hook_policies",
+    "storages",
+    "serializers",
+    "gateways",
+    "transports",
+    "stream_sinks",
+    "engines",
+    "context_tiers",
+    "budget_resolvers",
+}
+_PATHS = {
+    **{key: f"{key}/*.py" for key in _REGISTER},
+    "ui": "ui/__init__.py",
+    "startup_animation": "startup_animation/__init__.py",
+    "hooks": "hooks/hooks.json",
+    "agents": "agents/*.md",
+    "commands": "commands/*.md",
+    "skills": "skills/*/SKILL.md",
+    "themes": "themes/*/*.yaml",
+    "team_templates": "team_templates/*.yaml",
+    "mcp": ".mcp.json",
+    "lsp": ".lsp.json",
+}
+_SHARED = {"transports", "stream_sinks", "context_tiers", "budget_resolvers"}
+
+
+def _guide(key: str) -> str:
+    chapter = "protocol-layer" if key in _SHARED else key.replace("_", "-")
+    doc = PACKAGE / "references/components" / (chapter + ".md")
+    # 各章末尾是供维护者溯源的参考文件列表，不发给安装版制作任务。
+    body = re.split(r"^#{2,3} 参考\s*$", doc.read_text(encoding="utf-8"), maxsplit=1, flags=re.MULTILINE)[0]
+    return f"在独立草稿中实现 {key} 的 {_PATHS[key]}。只用随包公开说明，不访问其他工程或正式插件目录。\n" + body
+
+
+def _components(values) -> list[str]:
+    if not isinstance(values, list) or not values or not all(isinstance(s, str) and s in _PATHS for s in values):
+        raise ValueError("components 需要有效的组件列表，可先用 guide 查看")
+    return list(dict.fromkeys(values))
+
+
+def _create(dest: Path, keys: list[str], title: str, position: str, ui: str) -> None:
+    if dest.exists() or dest.is_symlink():
+        raise ValueError(f"草稿已存在，未覆盖。可继续编辑 {dest}")
+    if not isinstance(title, str) or not title.isprintable() or not title.strip() or len(title) > 80:
+        raise ValueError("标题需要 1 到 80 个可见字符")
+    with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
+        root = Path(tmp) / dest.name
+        if "ui" in keys:
+            helpers = runpy.run_path(str(PACKAGE.parent / "ui-plugin-creator/scripts/scaffold_ui.py"))
+            if position not in helpers["POSITIONS"] or ui not in ("native", "web"):
+                raise ValueError("无效的 UI 入口")
+            helpers["scaffold"](root, title, position, ui)
+        for key in keys:
+            parent = (root / _PATHS[key].replace("*", dest.name)).parent
+            parent.mkdir(parents=True, exist_ok=True)
+        manifest = {
+            "name": dest.name,
+            "display_name": {"zh": title},
+            "description": title,
+            "version": "0.1.0",
+            "api_version": 2,
+            "components": dict.fromkeys(keys, True),
+            "capabilities": [],
+        }
+        path = root / ".drifox-plugin/plugin.json"
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes((json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode())
+        root.rename(dest)
+
+
+def _check(dest: Path) -> list[str]:
+    total = 0
+    for p in dest.rglob("*"):
+        if p.is_symlink() or p.is_junction() or not (p.is_dir() or p.is_file()):
+            raise ValueError("草稿中包含链接或特殊文件")
+        if p.is_file():
+            total += p.stat().st_size
+            if total > 32 * 1024 * 1024:
+                raise ValueError("静态检查支持 32 MiB 以内的草稿")
+    manifest = json.loads((dest / ".drifox-plugin/plugin.json").read_bytes())
+    if not isinstance(manifest, dict) or manifest.get("name") != dest.name or manifest.get("api_version") != 2:
+        raise ValueError("请检查清单中的 name 和 api_version 2")
+    if not isinstance(manifest.get("capabilities"), list) or not isinstance(manifest.get("components"), dict):
+        raise ValueError("清单需要 components 对象和 capabilities 列表")
+    if any(k not in _PATHS or not isinstance(v, bool) for k, v in manifest["components"].items()):
+        raise ValueError("components 需要有效的组件名和布尔值，使用 guide 查看所有组件")
+    if any(not isinstance(value, str) or not value.strip() for value in manifest["capabilities"]):
+        raise ValueError("capabilities 只接受非空的能力名")
+    keys = _components([k for k, v in manifest["components"].items() if v is True])
+    for key in keys:
+        pattern = _PATHS[key]
+        files = [
+            p
+            for p in dest.glob(pattern)
+            if p.is_file() and p.stat().st_size and not (key in _REGISTER and p.name.startswith(("_", "test_")))
+        ]
+        if not files:
+            raise ValueError(f"缺少 {pattern}，请按 guide 实现 {key} 的实际功能")
+        if key in _REGISTER or key in ("ui", "startup_animation"):
+            method = {"ui": "register_ui", "startup_animation": "paint"}.get(key, "register")
+            for path in files:
+                tree = ast.parse(path.read_text(encoding="utf-8-sig"), filename=str(path.relative_to(dest)))
+                if any(isinstance(n, ast.FunctionDef) and n.name == method for n in tree.body):
+                    break
+            else:
+                raise ValueError(f"{pattern} 缺少 {method} 入口")
+        if key in ("mcp", "lsp", "hooks"):
+            data = json.loads(files[0].read_bytes())
+            if key == "mcp" and isinstance(data, dict):
+                data = data.get("mcpServers")
+            if not isinstance(data, dict) or not data:
+                raise ValueError(f"{pattern} 缺少有效配置")
+    checker = runpy.run_path(str(PACKAGE / "scripts/check_plugin_imports.py"))
+    problems = checker["check"](dest)
+    if problems:
+        raise ValueError("\n".join(problems[:8]))
+    return keys
+
+
+def workspace(
+    base: Path,
+    action: str,
+    name: str = "",
+    components=None,
+    title: str = "",
+    position: str = "right",
+    ui: str = "native",
+) -> str:
+    drafts = base / "plugin-drafts"
+    if drafts.resolve() != drafts:
+        raise ValueError("草稿根目录不能是链接")
+    if action == "guide":
+        if not components:
+            return "可制作的组件和入口\n" + "\n".join(f"{key}  {value}" for key, value in sorted(_PATHS.items()))
+        keys = _components(components)
+        if len(keys) != 1:
+            raise ValueError("每次查询一种组件")
+        return _guide(keys[0])
+    if action == "list":
+        existing = (
+            [
+                s.name
+                for s in drafts.iterdir()
+                if s.is_dir()
+                and not s.name.startswith(".")
+                and s.resolve() == s
+                and (s / ".drifox-plugin/plugin.json").is_file()
+            ]
+            if drafts.is_dir()
+            else []
+        )
+        return f"独立草稿目录 {drafts}\n" + "\n".join(sorted(existing))
+    if (
+        not isinstance(name, str)
+        or not re.fullmatch(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*", name)
+        or name.startswith("system-")
+        or name == "command"
+    ):
+        raise ValueError("插件短名请用小写英文字母开头，仅用小写字母、数字和短横线，避开系统保留名称")
+    dest = drafts / name
+    if dest.resolve() != dest:
+        raise ValueError("草稿目录不能是链接")
+    if action == "create":
+        keys = _components(components)
+        drafts.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _create(dest, keys, title or name, position, ui)
+        return f"已创建 {dest}，请实现以下入口后用 check 检查。\n" + "\n".join(_PATHS[k] for k in keys)
+    if action == "check":
+        try:
+            keys = _check(dest)
+        except SyntaxError as exc:
+            raise ValueError(f"{exc.filename} 第 {exc.lineno} 行 {exc.msg}") from exc
+        return f"{dest} 的 {', '.join(keys)} 已通过清单、入口和静态导入检查。尚未运行或安装。"
+    raise ValueError("支持 list、guide、create、check")

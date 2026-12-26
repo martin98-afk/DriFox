@@ -1525,7 +1525,14 @@ function renderRecords() {
         if (!rec.success && rec.retryable) {
             const b = kit.button('重试', {
                 size: 'sm',
-                onClick: (e) => { stopProp(e); call('retry_record', { index: index }); },
+                onClick: (e) => {
+                    stopProp(e);
+                    call('retry_record', { index: index }).then((res) => {
+                        if (res && res.ok && res.review_required) {
+                            openInstallConfirm(res.name, res.review || {}, !!res.review_pending);
+                        }
+                    });
+                },
             });
             if (rec.active) b.disabled = true;
             row.appendChild(b);

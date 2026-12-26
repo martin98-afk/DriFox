@@ -1433,7 +1433,11 @@ class ToolExecutor:
         except (TypeError, ValueError):
             has_ctx = True
 
+        evidence = getattr(events, "evidence", None) if events and events.sid == session_id else None
+
         def _run():
+            if evidence and evidence.blocked(reg.source, reg.name, args):
+                return ToolResult(False, error="该请求已执行但结果未确认，已跳过重复操作。请按已有结果答复。")
             if batch := (hook_context or {}).get("_explicit_read"):
                 if not batch.matches(reg, ctx, call_id, args):
                     return ToolResult(False, error="读取目标或权限已变更，请重新确认。")
@@ -1452,6 +1456,11 @@ class ToolExecutor:
                         proof = get_active_tool_context().get("verification")
                         if proof in ("verify_write", "verify_tests"):
                             ctx[proof] = True
+                        if evidence and reg.name == "bash":
+                            from app.core.services.capability_acceptance import is_test_command
+
+                            if is_test_command(str(args.get("command") or "")):
+                                ctx["verify_tests"] = True
                     result = impl(tool_ctx=ctx, **args)
                 else:
                     result = impl(**args)
@@ -1465,6 +1474,8 @@ class ToolExecutor:
                         )
             if not isinstance(result, ToolResult):
                 result = ToolResult(True, content=str(result))
+            if evidence:
+                evidence.capture(call_id, reg, args, result, ctx.get("workdir") or "")
             if getattr(management, "value", False) is True:
                 from app.core.services.capability_management import record_use
 

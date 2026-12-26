@@ -3454,9 +3454,8 @@ class TabPanel(QWidget):
             return
         input_area = window.input_area
         trigger = (
-            "/plugin-creator 帮我创建一个插件：先问清我要的功能、入口形态"
-            "（侧栏项/浮动卡/设置页）和需要哪些配置项，再按项目插件规范"
-            "生成完整插件目录，并验证能正常加载。"
+            "/plugin-creator 帮我制作一个插件，先问清用途。按安装版流程使用 plugin_workspace 和随包接口说明，"
+            "只在独立草稿目录制作和检查。不要读取当前项目或宿主源码，等我确认再安装。"
         )
         existing = input_area.toPlainText()
         input_area.blockSignals(True)

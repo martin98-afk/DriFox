@@ -172,3 +172,91 @@ def test_install_null_capabilities_skips_remote_fetch(monkeypatch):
     assert res["ok"] is True and "review_pending" not in res
     assert any("未声明能力清单" in s for s in res["review"]["summary"])
     assert calls == []
+
+
+def test_review_is_bound_to_source_and_rejects_late_answers(monkeypatch):
+    ctl = _new_ctl(monkeypatch)
+    meta = _meta()
+    meta["type"] = "system"
+    meta["capabilities"] = ["session.read"]
+    ctl._all_plugins = [meta]
+    old = ctl._review_key(meta)
+    assert ctl.install("demo")["review_required"]
+    meta["source"]["ref"] = "next"
+    assert not ctl.confirm_install("demo")["ok"]
+    assert ctl.install("demo")["review_required"]
+    ctl._on_review_fetched(old, "demo", {"capabilities": ["*"]}, "")
+    assert [item["id"] for item in ctl._permission_reviews["demo"]["required"]] == ["session.read"]
+    meta["capabilities"].append("session.write")
+    assert not ctl.confirm_install("demo")["ok"]
+
+
+def test_retry_install_reviews_current_source_before_scheduling(monkeypatch):
+    from types import SimpleNamespace
+
+    from ui import controller
+
+    ctl = _new_ctl(monkeypatch)
+    current = {**_meta(), "capabilities": ["session.read"]}
+    ctl._all_plugins = [current]
+    record = {"action": "install", "name": "demo", "meta": {**_meta(), "capabilities": ["*"]}}
+    monkeypatch.setattr(controller, "get_records", lambda: SimpleNamespace(get=lambda limit: [record]))
+    jobs = []
+    monkeypatch.setattr(ctl, "_async_install", lambda meta, **kwargs: jobs.append(meta))
+    reply = ctl.retry_record(0)
+    assert not jobs and reply["name"] == "demo" and reply["review_required"]
+    assert [item["id"] for item in reply["review"]["required"]] == ["session.read"]
+    assert ctl.confirm_install("demo")["ok"] and jobs == [current]
+
+
+def test_downloaded_grants_checked_before_directory_switch(monkeypatch, tmp_path):
+    import json
+
+    from tools.eol_guard import write_text_keep_eol as write
+    from ui import controller, installer
+
+    ctl = _new_ctl(monkeypatch)
+    meta = _meta()
+    meta["capabilities"] = ["session.read"]
+    ctl._all_plugins = [meta]
+    tasks, reloads = [], []
+    instance = installer.PluginInstaller.__new__(installer.PluginInstaller)
+    instance._plugins_dir, instance._cache_dir = tmp_path / "plugins", tmp_path / "cache"
+    monkeypatch.setattr(controller, "get_installer", lambda: instance)
+    monkeypatch.setattr(ctl, "_submit_task", lambda **kw: tasks.append(kw["fn"]))
+    monkeypatch.setattr(ctl, "_mark_cancellable", lambda name: None)
+    monkeypatch.setattr(instance, "resolve_plugin_deps", lambda *a, **k: ([], []))
+    monkeypatch.setattr(instance, "_suppress_backend_watcher", lambda: None)
+    monkeypatch.setattr(instance, "_resume_backend_watcher", lambda **kw: reloads.append(kw["reload"]))
+    monkeypatch.setattr(instance, "invalidate_installed_cache", lambda: None)
+    monkeypatch.setattr(instance, "_install_deps_quietly", lambda *a: None)
+    monkeypatch.setattr(installer, "report_plugin_install", lambda *a: None)
+    downloaded = {"name": "demo", "manifest": {"capabilities": []}, "capabilities": ["session.write"]}
+
+    def fetch(name, url, subpath, ref, cache, **kwargs):
+        assert ref == "main"
+        path = cache / ".drifox-plugin/plugin.json"
+        path.parent.mkdir()
+        write(path, json.dumps(downloaded))
+        return cache
+
+    monkeypatch.setattr(instance, "_fetch_into_cache", fetch)
+    target = instance._plugins_dir / "demo"
+    for extra in (["session.write"], None, ["new.unknown"], ["service.demo:write"], ["session.read"]):
+        meta["capabilities"] = None if extra == ["service.demo:write"] else ["session.read"]
+        meta["source"]["ref"] = "main"
+        review = ctl.install("demo")["review"]
+        review["required"].append({"id": "session.write"})
+        assert ctl.confirm_install("demo")["ok"]
+        assert not ctl.confirm_install("demo")["ok"]
+        meta["source"]["ref"] = "changed-after-confirm"
+        if extra is None:
+            downloaded.pop("capabilities")
+        else:
+            downloaded["capabilities"] = extra
+        expected = extra == ["session.read"]
+        assert tasks.pop()() is expected
+        assert target.exists() is expected and reloads[-1] is expected
+        if not expected:
+            assert "能力范围" in instance.last_error
+        assert installer._verify_download.get() is None

@@ -5,7 +5,7 @@ license: GPL-3.0-or-later
 metadata:
   short-description: "开发 DriFox 插件界面、卡片、菜单和工作台。"
   compatibility: "Requires DriFox UI plugin extension points (register_ui 契约); Python 3.10+"
-allowed-tools: Read, Glob, Grep, Write, Edit, Bash(python:*), question
+allowed-tools: plugin_workspace, tool_search, tool_execute, Read, Write, Edit, question
 ---
 
 # ui-plugin-creator —— DriFox UI 插件开发技能
@@ -25,8 +25,9 @@ allowed-tools: Read, Glob, Grep, Write, Edit, Bash(python:*), question
 
 ## 从「插件扩展」进入制作
 
-收到制作引用先读 `references/create-and-preview.md`。按用户的一句话和指定位置制作，未指定位置时按用途决定。「一起做」一次只用 question 问一个问题，第一轮选择后立即实现能玩的核心动作。用 --progress 反馈实际工作，适合对比的效果用 ui/studio-choice.json 和 apply_studio_choice 就地试选。有进度时用 export_studio_state 和 restore_studio_state 跨版保留。试玩后请用户选改一处或就用这版。「交给 AI」直接制作。保留用户指定的视觉版本。
-新卡片或窗口用本技能 `scripts/scaffold_ui.py` 生成原生或 Web 起点，用真正可操作的功能替换示例，再运行 `scripts/preview_ui.py <试制插件目录> --stage --try "具体操作和预期效果"`。改版时加 `--changes` 概括响应的反馈。用 `--result` 检查本次真实启动结果，失败就修复工作副本并重试，用户尚未打开时不可宣称已加载。试制期间只改引用指定的 work 目录。已有插件已由宿主复制，禁止修改正式版本。只有用户在灵感位确认才能安装。
+带灵感位任务目录时直接使用 `ui-plugin-studio`。它只需要任务内的 API.md 和文件工具。跳过以下开发流程、技能自检和宿主开发指引，禁止搜索主程序实现或其他插件。已有副本只改 work，验证看 result.json，安装留给用户。交互与回执示例见 `references/create-and-preview.md`。
+
+没有灵感位引用时也按安装版制作。使用 plugin_workspace 的 guide 查询 ui，list 续作，create 在独立草稿目录生成 UI 入口，check 做静态检查。示例 `{"action":"create","name":"my-notes","title":"随手记","components":["ui"],"ui":"native","position":"right"}`。仅访问指定草稿与随包公开说明，禁止查当前项目、主程序源码、其他插件和安装路径，不执行开发者命令。无需用户配置 Python 或下载仓库。
 
 ## 1. 原生界面与迁移规则
 
@@ -81,7 +82,7 @@ allowed-tools: Read, Glob, Grep, Write, Edit, Bash(python:*), question
 | 2 开发流程 | workflow.md | scaffold→迭代→验证 |
 | 3 卡片骨架 | templates-cards.md | 浮动卡片 |
 | 3 卡片快起 | assets/card_template.py | 单文件骨架直接复制 |
-| 3 图表快起 | assets/charts_refined.py | 柱/折线开箱即用（实测轴留白/自绘 tooltip/空态），可直接复制或 `python charts_refined.py` 看效果 |
+| 3 图表快起 | assets/charts_refined.py | 柱/折线开箱即用（实测轴留白/自绘 tooltip/空态） |
 | 3 核心模式 | patterns.md | 上下文/比例高度/异步/热重载/信号链/_vendor/全屏覆盖窗 |
 | 3 渲染器 | templates-renderers.md | 内容渲染器/消息工厂/输出分组 |
 | 3 欢迎 tab | templates-welcome-tab.md | 欢迎 tab/echarts/异步回填（§8.6） |
@@ -110,30 +111,6 @@ allowed-tools: Read, Glob, Grep, Write, Edit, Bash(python:*), question
 5. "加个面板/卡片"载体不明 → 停，question 问清再动
 6. 消息工厂（99% 场景用浮动卡片）→ 提示确认后才能用
 
-## 5. 验证
+## 5. 验证与闭环
 
-```bash
-# 技能包结构自检（本包校验，两包通用脚本）
-python ../plugin-creator/scripts/check_skill_package.py .
-# 每次生成、修改和发布前，检查目标插件（含清单和内嵌依赖）
-python ../plugin-creator/scripts/check_plugin_imports.py ~/.drifox/plugins/<name>
-```
-
-运行时验证（主题色实测 / 性能 / 跨环境 / 打包）按 `references/checklist.md` 执行；静态检查不能证明宿主可加载或交互正常。
-**改样式/布局/重做卡片 → 先读 `references/checklist.md` §16「视觉自优化闭环」**：合成数据 → 独立预览进程连拍 → 读图 + 读数字 → 改 → 重拍，两三轮再交付。
-
-## 6. 闭环
-
-- 新踩的坑 → 写回 `references/pitfalls.md`（症状→原因→修法）；插件级流程坑 → `modifying.md`
-- 技能改进 → writeback / 明确 none-with-reason
-- 收尾前跑 §5 自检留证据
-
-## 附：技能衔接
-
-```
-ui-plugin-creator（本技能）
-├─ 🟡 新建插件 → plugin-creator 负责骨架，本技能负责界面
-├─ 遵循 drifox-dev 编码规范 → drifox-dev/references/conventions.md
-├─ 复杂功能拆多步 → subagent-driven-development
-└─ 调试 bug → diagnose
-```
+灵感位按本次提交的 result.json 判断真实启动结果，失败只修该工作副本并重新提交。其他草稿通过 plugin_workspace 的 check 检查。明确告诉用户哪个动作可以验证本轮变化，检查通过不能代替实际操作。用户确认后才可以安装。普通制作不要运行技能自检、外部预览、源码测试或同步脚本。

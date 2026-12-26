@@ -31,6 +31,7 @@ def test_left_plugin_receives_clicks_through_occluded_window_controls(ui_app, qt
         qtbot.waitUntil(lambda: page.isVisible() and page._ready and tb._sidebar_toggle_occluded, timeout=10000)
         page.run_js("document.querySelector('.hub-create').click()")
         qtbot.waitUntil(lambda: bool(page._studio_draft))
+        qtbot.waitUntil(lambda: tm._left_card_anim is None or not tm._left_card_anim.state())
         # 同时覆盖透明按钮中心和按钮外侧的标题栏边缘。必须通过父窗口做真正的命中测试。
         for pos in (
             tb._sidebar_btn.mapTo(tm, tb._sidebar_btn.rect().center()),
@@ -93,11 +94,11 @@ def test_plugin_creation_keeps_draft_and_removable_reference(ui_app, qtbot, dock
         assert status[0] and page.isVisible()
         assert chat.input_area.hasFocus()
         draft = chat.input_area.toPlainText()
-        assert draft.startswith("保留我的草稿\n/plugin-creator")
+        assert draft.startswith("保留我的草稿\n/ui-plugin-studio")
         assert "润色" in draft and "preview_ui.py" not in draft
         expanded = chat._build_user_text_with_attachments(draft)
         assert 'container="completion"' in expanded and "一起做" in expanded
-        assert str(page._track.folder) in expanded and "preview_ui.py" in expanded
+        assert str(page._track.folder) in expanded and "request.json" in expanded and "API.md" in expanded
         chat._attach_layout.itemAt(0).widget()._close_btn.click()
         assert chat._build_user_text_with_attachments(draft) == draft
         assert chat.input_area.toPlainText() == draft
@@ -175,7 +176,7 @@ def test_hidden_trial_loads_real_widget_without_installing(ui_app, qtbot):
         assert page.trial.widget is not None and not page.trial.error
         assert page.rpc_trial(page._track.folder.name, announced=True)["ok"]
         assert len(page._track.session.revisions) == 2
-        assert chat.input_area.toPlainText().startswith("/plugin-creator")
+        assert chat.input_area.toPlainText().startswith("/ui-plugin-studio")
         page.trial.install.click()
         assert page.trial.reviewing
         page.trial.edit.click()
@@ -188,3 +189,168 @@ def test_hidden_trial_loads_real_widget_without_installing(ui_app, qtbot):
         chat.input_area.clear()
         if loaded:
             registry.unload_plugin("plugin-hub")
+
+
+def test_studio_recovers_through_extension_reload(ui_app, qtbot, tmp_path, monkeypatch):
+    import json
+    import shutil
+
+    from app.plugins.managers.plugin_manager import PluginManager
+    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from app.plugins.ui_trial import UITrial
+    from app.widgets.servo_view import servo_host_path
+    from tools.eol_guard import write_text_keep_eol as write
+
+    if servo_host_path() is None:
+        pytest.skip("需要本地 Servo 宿主")
+    registry = UIPluginRegistry.get_instance()
+    chat = ui_app["chat_window"]
+    qtbot.waitUntil(lambda: not chat._initialization_in_progress, timeout=30000)
+    plugins = Path(__file__).resolve().parents[2] / "plugins"
+    deployed = tmp_path / "发布包/plugins"
+    shutil.copytree(plugins / "system-skills", deployed / "system-skills", ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copytree(plugins / "plugin-hub", deployed / "plugin-hub", ignore=shutil.ignore_patterns("__pycache__"))
+    monkeypatch.setattr(PluginManager.get_instance(), "_SYSTEM_PLUGIN_DIR", deployed)
+    monkeypatch.chdir(tmp_path)
+    name = "studio-restore-test"
+    hub = "plugin-hub"
+    loaded = hub in registry.get_floating_cards()
+
+    def open_hub():
+        if hub not in registry.get_floating_cards():
+            assert registry.load_plugin(hub, deployed / hub)
+        page = registry.get_floating_card_widget(hub)
+        if page is None or not page.isVisible():
+            registry.toggle_floating_card(hub)
+        qtbot.waitUntil(lambda: registry.get_floating_card_widget(hub) is not None, timeout=5000)
+        page = registry.get_floating_card_widget(hub)
+        assert page is not None
+        qtbot.waitUntil(lambda: page.isVisible() and page._ready, timeout=10000)
+        return page
+
+    try:
+        page = open_hub()
+        assert page.rpc_create("可以选择标题的便签", "right")["ok"]
+        folder = page._track.folder
+        work = folder / "work"
+        root = work / name
+        assert "register_floating_card" in (folder / "API.md").read_text(encoding="utf-8")
+
+        def send(number, action, **kw):
+            path = work / "request.json"
+            dest = path.with_suffix(".tmp") if number == 2 else path
+            write(dest, json.dumps({"id": number, "action": action, **kw}))
+            if dest != path:
+                dest.replace(path)
+            reply = folder / "reply.json"
+            qtbot.waitUntil(lambda: reply.is_file() and json.loads(reply.read_bytes())["id"] == number, timeout=5000)
+            assert json.loads(reply.read_bytes())["ok"], reply.read_bytes()
+
+        send(1, "create", name=name, title="标题便签", position="right")
+        source = root / "ui/page.py"
+        write(
+            source,
+            source.read_text(encoding="utf-8")
+            + """
+    def apply_studio_choice(self, value):
+        self.chosen = value
+
+    def export_studio_state(self):
+        return {"score": getattr(self, "score", 0)}
+
+    def restore_studio_state(self, state):
+        self.score = state["score"]
+""",
+        )
+        write(root / "ui/studio-choice.json", '{"question":"选个标题","options":["笔记","灵感"],"selected":"笔记"}')
+        send(2, "progress", message="添加标题")
+        qtbot.waitUntil(lambda: page._track.progress == "添加标题")
+        send(3, "stage", hint="选一个标题")
+        qtbot.waitUntil(lambda: page._track.signal == "3")
+        assert page.rpc_trial(folder.name)["ok"]
+        trial = page.trial
+        assert trial.widget is not None, trial.error
+        trial.options[1].click()
+        trial.like.click()
+        trial.widget.score = 17
+        trial.retry.click()
+        assert trial.widget.chosen == "灵感" and trial.widget.score == 17
+        assert len(page._track.session.revisions) == 1
+        trial.widget.score = 23
+        registry.unload_plugin(hub)
+        qtbot.wait(300)
+        page = open_hub()
+        track = page._track
+        assert track and track.folder == folder and track.deferred and track.session.liked == 1
+        assert page.trial.widget is None and track.selection["selected"] == "灵感"
+        assert track.brief == "可以选择标题的便签"
+        assert page.rpc_trial(folder.name)["ok"]
+        assert page.trial.widget.chosen == "灵感" and page.trial.widget.score == 23
+        assert len(track.session.revisions) == 1
+        send(4, "progress", message="继续改进")
+        qtbot.waitUntil(lambda: page._track.progress == "继续改进")
+        assert not (track.session.base / "plugins" / name).exists()
+        assert "score" not in (folder / "record.json").read_text(encoding="utf-8")
+        # 无需再次提交或手点重载。原地写入和原子替换都要生效。
+        trial = page.trial
+        first = trial.widget
+        good = source.read_text(encoding="utf-8")
+        trial.install.click()
+        assert trial.reviewing
+        write(source, "def broken(")
+        qtbot.wait(50)
+        edited = good.replace("self.chosen = value", 'self.chosen = value + "!"')
+        tmp = source.with_suffix(".tmp")
+        write(tmp, edited)
+        tmp.replace(source)
+        qtbot.waitUntil(lambda: trial.widget is not first and trial.widget is not None, timeout=5000)
+        assert not trial.reviewing and trial.widget.score == 23 and trial.widget.chosen == "灵感!"
+        assert len(track.session.revisions) == 1 and trial.title.text() == "实时预览"
+        second = trial.widget
+        write(source, edited)
+        qtbot.wait(500)
+        assert trial.widget is second
+        write(source, 'raise ValueError("修复后自动恢复")\n' + edited)
+        qtbot.waitUntil(lambda: bool(trial.error), timeout=5000)
+        assert "修复后自动恢复" in trial.error, trial.error
+        assert trial.install.isHidden() and not track.session.ready
+        write(source, edited)
+        qtbot.waitUntil(lambda: trial.widget is not None, timeout=5000)
+        assert trial.widget.score == 23 and trial.widget.chosen == "灵感!"
+        third = trial.widget
+        send(5, "stage", hint="试试更新")
+        qtbot.waitUntil(lambda: track.loaded_signal == "5")
+        assert trial.widget is third and len(track.session.revisions) == 2
+        assert len(list((folder / "versions").iterdir())) == 2
+        assert not track.live
+        assert json.loads((folder / "result.json").read_bytes())["revision"] == "5"
+        page.trial.back.click()
+        asset = root / "ui/icons/button.txt"
+        asset.parent.mkdir()
+        write(asset, "1")
+        qtbot.wait(500)
+        assert trial.widget is third
+        page.rpc_trial(folder.name)
+        qtbot.waitUntil(lambda: trial.widget is not third)
+        fourth = trial.widget
+        write(asset, "2")
+        qtbot.waitUntil(lambda: trial.widget is not fourth)
+        assert trial.widget.score == 23 and trial.widget.chosen == "灵感!"
+        assert len(track.session.revisions) == 2 and not (track.session.base / "plugins" / name).exists()
+        page.trial.back.click()
+        assert page.rpc_dismiss_track()["ok"]
+        assert all(t.folder != folder for t in UITrial.restore_all())
+        page.rpc_draft("未提交的想法", position="window", together=False)
+        registry.unload_plugin(hub)
+        qtbot.wait(300)
+        page = open_hub()
+        qtbot.waitUntil(lambda: bool(page._studio_draft))
+        assert page._studio_draft["brief"] == "未提交的想法"
+        assert page._studio_draft["position"] == "window" and not page._studio_draft["together"]
+        page.rpc_draft(active=False)
+    finally:
+        chat._clear_attachments()
+        chat.input_area.clear()
+        registry.unload_plugin(hub)
+        if loaded:
+            assert registry.load_plugin(hub, plugins / hub)

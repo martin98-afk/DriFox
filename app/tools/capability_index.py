@@ -7,9 +7,10 @@ import re
 import unicodedata
 from array import array
 from bisect import bisect_left
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Iterable
 from functools import lru_cache
+from heapq import nlargest
 
 from app.tools.capability_embeddings import DenseIndex, neighbors
 from app.tools.capability_semantics import IntentIndex, coding_intent, encode
@@ -255,7 +256,7 @@ class CapabilityIndex:
 
     def specific(self, query: str, *, use_dense=True):
         """首轮找领域词命中，按倒排表长度限流。通用动作、数字或孤立双字不够。"""
-        scores = Counter()
+        scores: defaultdict[tuple[str, str], float] = defaultdict(float)
         terms = _terms(query)
         excluded = {
             "当前",
@@ -324,7 +325,7 @@ class CapabilityIndex:
             for key, similarity in neighbors(query, (self,)).items():
                 if similarity >= 0.68:
                     scores[key] += 3 * similarity
-        return [key for key, score in scores.most_common(32) if score >= 2]
+        return [key for key in nlargest(32, scores, key=scores.__getitem__) if scores[key] >= 2]
 
     def expanded(self, query: str):
         """空结果时尝试拆词、合并分隔符和单词拼写近邻，限制每段索引的工作量。"""

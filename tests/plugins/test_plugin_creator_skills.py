@@ -67,6 +67,7 @@ def test_reject_legacy_template(tmp_path):
     [
         ("check_skill_package.py", PLUGIN),
         ("check_skill_package.py", UI),
+        ("check_skill_package.py", SKILLS / "ui-plugin-studio"),
         ("check_manifest_fields.py",),
         ("sync_offline_testkit.py", "--check"),
         ("check_plugin_imports.py", UI / "assets/webui"),

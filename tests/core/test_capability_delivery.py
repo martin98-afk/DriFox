@@ -120,11 +120,12 @@ def test_update_without_handoff_keeps_verified_summary(lab, run, handoff, task):
     assert lab.calls == ["edit", "bash"]
 
 
-def test_explicit_handoff_still_needs_handoff_result(lab, run, handoff):
+def test_handoff_hint_does_not_veto_direct_edit(lab, run, handoff):
     lab.add("edit", "编辑文件")
-    result = run([("edit", {}), "已更新交接文档。"], "请更新交接文档")
+    draft = "已更新交接文档的未完成事项，保留了原有进度。"
+    result = run([("edit", {}), draft], "请更新交接文档")
     assert "update_handoff" in result.requests[0]
-    assert "无法确认" in result.answer and lab.calls == ["edit"]
+    assert result.answer == draft and lab.calls == ["edit"]
 
 
 @pytest.mark.parametrize(
@@ -142,11 +143,11 @@ def test_matching_only_the_object_is_not_a_change_request_for_that_tool(lab, run
     assert "vendor_alpha" not in result.requests[0]
 
 
-def test_matching_change_and_object_still_requires_the_specialist(lab, run):
+def test_matching_change_and_object_still_needs_execution(lab, run):
     lab.add("vendor_alpha", "更新星沙履历")
-    result = run([EXEC, "已更新星沙履历。"], "请更新星沙履历")
+    result = run(["已更新星沙履历。"] * 2, "请更新星沙履历")
     assert "vendor_alpha" in result.requests[0]
-    assert "无法确认" in result.answer
+    assert "无法确认" in result.answer and not lab.calls
 
 
 def test_filtered_alternative_cannot_override_successful_direct_tool(lab, run):
@@ -167,11 +168,85 @@ def test_late_title_suggestion_does_not_invalidate_completed_work(lab):
     notes = []
     events.before_request(worker, notes)
     assert not notes
+    assert events.review is not None and job is not None
     events.review.observe([dict(name="edit", tool_call_id="a", success=True)])
     job(["查询星沙履历"])
     events.before_request(worker, notes)
     assert "vendor_alpha" in str(notes)
     assert not events.review.expected and not events.review.needs_proof(events)
+
+
+@pytest.mark.parametrize("management", [True, False])
+@pytest.mark.parametrize("plan", [(), ("other",), ("other", "next"), ("read", "next"), ("read", "edit", "extra")])
+def test_successful_worker_output_is_independent_of_suggestions(lab, run, monkeypatch, management, plan):
+    from app.core.services import capability_hint
+
+    def wrong_hint(worker, events):
+        events.review.expected = plan
+        return "按需核对候选" if plan else ""
+
+    monkeypatch.setattr(capability_hint, "suggest", wrong_hint)
+    lab.setting.value = management
+    for name in ("read", "edit", "bash"):
+        lab.add(name, "测试工具")
+    draft = "已写入新配置。\n\n- 回读一致\n- 相关测试通过"
+    result = run([("read", {}), ("edit", {}), ("bash", {}), draft], "修改项目配置")
+    assert result.answer == draft and lab.calls == ["read", "edit", "bash"]
+    assert len(result.requests) == 4 and "capability-delivery" not in str(result.requests)
+
+
+def test_partial_recommendation_does_not_override_a_substantive_reply(lab, run):
+    task, (first, _, _) = _chain(lab)
+    summary = "已查到星沙履历。报表还在生成中，暂时没有签收码。"
+    result = run([first, summary], task.split("，只返回")[0])
+    assert result.answer == summary and lab.calls == ["vendor_alpha"]
+    assert len(result.requests) == 2
+
+
+def test_partial_failure_keeps_successful_work_and_reports_the_gap(lab, run):
+    lab.add("edit", "编辑文件")
+    lab.add("bash", "运行命令")
+    lab.failed.add("bash")
+    summary = "已更新配置文件，最大并发数改为 5。"
+    result = run([("edit", {}), ("bash", {}), summary], "修改配置并运行测试")
+    assert result.answer.startswith(summary) and "失败" in result.answer
+    assert lab.calls == ["edit", "bash"] and len(result.requests) == 3
+
+
+def test_later_read_does_not_clear_a_denial_or_expose_private_feedback():
+    review = DeliveryReview("t")
+    denied = "Error: Permission denied by user. User feedback: private"
+    review.observe([dict(name="edit", tool_call_id="1", success=False, content=denied)])
+    review.observe([dict(name="read", tool_call_id="2", success=True)])
+    events = TurnEvents("s")
+    assert review.needs_proof(events)
+    answer = review.check(events, "已经完成")
+    assert "拒绝" in answer and "private" not in answer and not events.steering
+
+
+def test_unresolved_check_preserves_the_summary_without_certifying_success():
+    events = SimpleNamespace(steering=[], _quality_latest=SimpleNamespace(unresolved=True, answers=[]))
+    review = DeliveryReview("t")
+    review.observe([dict(name="edit", tool_call_id="1", success=True)])
+    draft = "已更新配置文件。"
+    assert review.needs_proof(events)
+    answer = review.check(events, draft)
+    assert answer.startswith(draft) and "验收" in answer and not events.steering
+
+
+def test_alternate_tool_can_supply_the_requested_field_without_replaying(lab, run):
+    lab.reg.get("aaa_1").impl = lambda: sdk.ToolResult(True, content='{"stock_level":42}')
+    other = ("tool_execute", {"tool_name": "aaa_1"})
+    result = run([other, "42"], TASK + "并返回 JSON 字段 stock_level 的原值")
+    assert TARGET in result.requests[0]
+    assert result.answer == "42" and len(result.requests) == 2
+
+
+def test_followup_log_cannot_erase_the_requested_field(lab, run):
+    lab.reg.get(TARGET).impl = lambda: sdk.ToolResult(True, content='{"stock_level":42}')
+    log = ("tool_execute", {"tool_name": "aaa_1"})
+    result = run([EXEC, log, "42"], TASK + "并返回 JSON 字段 stock_level 的原值")
+    assert result.answer == "42" and len(result.requests) == 3
 
 
 def test_unrelated_success_is_not_proof(lab, run):
@@ -237,8 +312,7 @@ def test_feedback_uses_failed_permission_results_only():
 
 
 def test_answer_needs_observed_value():
-    events = TurnEvents("s")
-    events._quality_latest = SimpleNamespace(answers=[42], completed=[{}], vectors=[{}])
+    events = SimpleNamespace(steering=[], _quality_latest=SimpleNamespace(answers=[42], completed=[{}], vectors=[{}]))
     review = DeliveryReview("t", attempted=True, successful=True)
     assert review.needs_proof(events)
     assert review.check(events, "142") is None and review.rewrite
@@ -285,6 +359,7 @@ def test_multi_step_hint_requires_both_observations(lab):
     notes = []
     events.before_request(worker, notes)
     review = events.review
+    assert review is not None
     assert "vendor_alpha → vendor_beta" in str(notes)
     assert review.expected == ("vendor_alpha", "vendor_beta")
     review.observe([dict(name="vendor_alpha", tool_call_id="a", success=True)])
@@ -465,7 +540,7 @@ def test_specialized_tool_precedes_shell_and_excludes_history(lab):
         worker, events = _worker(lab, task)
         messages = []
         events.before_request(worker, messages)
-        assert events.review.expected == (expected,)
+        assert events.review is not None and events.review.expected == (expected,)
         assert expected in str(messages) and other not in str(messages)
         assert "终端" in str(messages) and len(str(messages)) < 380
         assert not lab.calls
@@ -480,7 +555,7 @@ def test_inventory_uses_specialist_even_across_languages(lab, task):
     worker, events = _worker(lab, task)
     messages = []
     events.before_request(worker, messages)
-    assert events.review.expected == ("lookup_count",)
+    assert events.review is not None and events.review.expected == ("lookup_count",)
     assert "update_count" not in str(messages)
     assert "lookup_count" in lab.call("tool_search", queries=["库存"]).content
 
@@ -492,7 +567,7 @@ def test_ordered_steps_include_visible_direct_tool_and_skip_output_request(lab):
     notes = []
     events.before_request(worker, notes)
     assert "常驻项直接用" in str(notes)
-    assert events.review.expected == ("vendor_alpha", "vendor_beta", "vendor_gamma")
+    assert events.review is not None and events.review.expected == ("vendor_alpha", "vendor_beta", "vendor_gamma")
     events.before_request(worker, notes)
     assert len(notes) == 1 and len(str(notes)) < 380
 
@@ -502,6 +577,7 @@ def test_interjection_updates_recommendation_and_discards_resume(lab):
     lab.add("new_tool", "查询彩石含量")
     worker, events = _worker(lab, task)
     events.before_request(worker, [])
+    assert events.review is not None
     events.review.resume = True
     worker._live_session_messages = [
         *worker.session_messages,
@@ -510,7 +586,7 @@ def test_interjection_updates_recommendation_and_discards_resume(lab):
     notes = []
     events.before_request(worker, notes)
     assert "new_tool" in str(notes) and not events.review.resume
-    assert events.review.expected == ("new_tool",)
+    assert events.review is not None and events.review.expected == ("new_tool",)
 
 
 def test_no_hint_or_steering_for_capability_question(lab):
@@ -532,6 +608,7 @@ def test_resume_search_budget_and_risk_recheck(lab):
     worker, events = _worker(lab, task)
     events.before_request(worker, [])
     review = events.review
+    assert review is not None
     review.observe([dict(name="vendor_alpha", tool_call_id="a", success=True)])
     assert review.check(events, "任务完成") is None
     assert [review.allow_resume("tool_search", lab.reg) for _ in range(4)] == [True, True, True, False]
@@ -552,6 +629,7 @@ def test_reloading_tool_invalidates_previous_recovery(lab):
     worker, events = _worker(lab, task)
     events.before_request(worker, [])
     review = events.review
+    assert review is not None
     review.observe([dict(name="vendor_alpha", tool_call_id="a", success=True)])
     lab.reg.unregister("vendor_beta")
     lab.add("vendor_beta", "查询其他数据")

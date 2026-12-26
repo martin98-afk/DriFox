@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from typing import TYPE_CHECKING, Any
 
 from loguru import logger
@@ -117,14 +118,34 @@ class _Subscription:
         self.callback = callback
         self.bridges: dict[str, tuple[Any, _WindowEventBridge, list]] = {}
         self.bus = UIEventBus.get_instance()
+        from app.plugins.capabilities.injection import BoundResource
+        from app.utils.info_bar_guard import install_guard
+
+        install_guard()
+        self.check = getattr(ctx, "check_access", None)
         self.bus.subscribe(SESSION_REMOVED, self.removed, plugin_name=ctx.plugin)
-        ctx.registry.track_subscription(ctx.plugin, self, callback)
+        try:
+            self.close = BoundResource(ctx, "session.lifecycle", self.disconnect).close
+        except Exception:
+            self.disconnect()
+            raise
+
+    def active(self):
+        if self.callback is None:
+            return False
+        if self.check:
+            try:
+                self.check()
+            except PermissionError:
+                return False
+        return True
 
     def dispatch(self, event, window_id, session_id, payload):
-        if self.callback is None:
+        callback = self.callback
+        if callback is None or not self.active():
             return
         try:
-            self.callback(event, window_id, session_id, payload)
+            callback(event, window_id, session_id, payload)
         except Exception:
             logger.exception(f"[session.lifecycle] 插件 {self.ctx.plugin} 处理事件 {event} 失败")
 
@@ -142,7 +163,7 @@ class _Subscription:
         bridge.deleteLater()
 
     def refresh(self):
-        if self.callback is None:
+        if not self.active():
             return
         widgets = registered_windows()
         for wid, (old, bridge, _) in list(self.bridges.items()):
@@ -177,12 +198,18 @@ class _Subscription:
             connections.append((bridge.forwarded, self.dispatch))
             self.bridges[wid] = (backend, bridge, connections)
 
-    def disconnect(self, slot=None):
-        if self.callback is None:
-            return
-        self.bus.unsubscribe(SESSION_REMOVED, self.removed)
-        self.ctx.registry.forget_subscription(self.ctx.plugin, self, self.callback)
+    def disconnect(self):
+        # 在撤权线程立即封住已排队事件，窗口桥与事件总线仍在主线程回收。
         self.callback = None
+        if threading.current_thread() is not threading.main_thread():
+            from app.utils.info_bar_guard import post_to_main
+
+            if post_to_main(self._detach_all):
+                return
+        self._detach_all()
+
+    def _detach_all(self):
+        self.bus.unsubscribe(SESSION_REMOVED, self.removed)
         for wid in list(self.bridges):
             self.detach(wid)
 
@@ -190,7 +217,7 @@ class _Subscription:
 def session_lifecycle(host, ctx):
     def subscribe(callback):
         subscription = _Subscription(ctx, callback)
-        return {"refresh": subscription.refresh, "close": subscription.disconnect}
+        return {"refresh": subscription.refresh, "close": subscription.close}
 
     def api():
         return {"status": _status, "subscribe": subscribe}

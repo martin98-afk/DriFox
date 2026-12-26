@@ -24,6 +24,21 @@ class TestEventBus:
         bus.publish(EV_THEME_CHANGED, theme_id="dark", is_dark=True)
         assert got == [{"theme_id": "dark", "is_dark": True}]
 
+    def test_counting_and_unsubscribing_never_invoke_a_callback(self, bus):
+        seen = []
+
+        def receive(payload=None):
+            seen.append(payload)
+
+        bus.subscribe("probe", receive, plugin_name="owner")
+        assert bus.subscriptions()["probe"] == 1
+        assert seen == []
+        bus.publish("probe", revision=2)
+        bus.unsubscribe("probe", receive)
+        bus.publish("probe", revision=3)
+        assert seen == [{"revision": 2}]
+        assert "probe" not in bus.subscriptions()
+
     def test_event_isolation(self, bus):
         got = []
         bus.subscribe(EV_THEME_CHANGED, lambda p: got.append(p))

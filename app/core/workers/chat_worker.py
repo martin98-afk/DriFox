@@ -3207,12 +3207,16 @@ class OpenAIChatWorker(QThread):
 
                     self._read_batch = queue_reads(self, current_messages)
                 review = getattr(self._session_events, "review", None)
+                evidence = getattr(self._session_events, "evidence", None)
                 if self._read_batch:
                     held = False
                     tool_calls_found, tool_args_pending = True, False
                 else:
                     _llm_t0 = time.monotonic()
-                    held = bool(review and not self._stop_hook_active and review.needs_proof(self._session_events))
+                    held = not self._stop_hook_active and bool(
+                        (review and review.needs_proof(self._session_events))
+                        or (evidence and evidence.needs_check(self._session_events, self))
+                    )
                     self._hold_delivery = held
                     try:
                         tool_calls_found, tool_args_pending = self._make_api_call(current_messages, use_cache=True)
@@ -3234,16 +3238,24 @@ class OpenAIChatWorker(QThread):
                 if events.state and not self._read_batch:
                     reason = events.emit("usage", usage=self._last_usage, stats=self._cache_tracker.get_last_stats(),
                                          has_tools=bool(tool_calls_found))
+                if tool_calls_found and evidence and evidence.readback and not self._stop_hook_active:
+                    from app.core.tools.explicit_reads import verified_readback
+
+                    self._read_batch = verified_readback(self, evidence.readback)
+                    evidence.readback = ""
                 if (
-                    tool_calls_found and review and not self._stop_hook_active and not self._has_pending_interject()
-                    and (review.rewrite or (review.resume and review.unsafe_retry))
+                    tool_calls_found and not self._stop_hook_active and not self._has_pending_interject()
+                    and (
+                        (evidence and evidence.repair and not self._read_batch)
+                        or (review and (review.rewrite or (review.resume and review.unsafe_retry)))
+                    )
                 ):
                     # 抄录纠正或补步受阻后只允许改答复，模型再次发起调用也不能重放操作。
                     self._skip_tool_calls_for_interject("仅核对已有结果，跳过重复调用")
                     self._clear_pending_response_state()
-                    notice = (
+                    notice = (evidence and evidence.repair) or (
                         "补步受阻，无法确认任务完成，已停止后续调用。"
-                        if review.resume else "未能核实指定字段的原值，本次没有重复执行操作。"
+                        if review and review.resume else "未能核实指定字段的原值，本次没有重复执行操作。"
                     )
                     self._response_chunks.append(notice)
                     self._response_content_blocks.append({"type": "text", "text": notice})
@@ -3335,7 +3347,15 @@ class OpenAIChatWorker(QThread):
                         and not reason
                         and not events.closed
                     ):
-                        answer = review.check(events, draft)
+                        if evidence:
+                            answer = evidence.check(events, self, draft)
+                        elif review:
+                            answer = review.check(events, draft)
+                        if self._is_cancelled:
+                            self._cancel_with_stop_hook(current_messages, current_session_messages)
+                            return
+                        if self._stop_if_over_limit(current_session_messages):
+                            return
                         if answer is None:
                             # 不把被拒草稿拼入 API 缓存、会话或 Stop hook。下轮仍走正常预算和审批。
                             self._continuation_count = getattr(self, "_continuation_count", 0) + 1
@@ -3597,8 +3617,11 @@ class OpenAIChatWorker(QThread):
                 # 现经 ContextPipeline 的 ingest stage 执行：落盘逻辑已迁移为
                 # tool_offload tier（order 15，先于截断层：可回读优于有损截断）。
                 # ingest stage 允许副作用（写盘），send/ui 两个投影入口不会触发本层。
-                if review and tool_results and interject_tool_results is None:
-                    review.observe(tool_results)
+                if tool_results and interject_tool_results is None:
+                    if evidence:
+                        evidence.observe(tool_results)
+                    if review:
+                        review.observe(tool_results)
                 selection = getattr(self._session_events, "selection", None)
                 if selection and tool_results and interject_tool_results is None:
                     selection.observe(tool_results)

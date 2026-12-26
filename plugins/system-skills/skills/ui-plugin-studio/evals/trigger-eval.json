@@ -1,0 +1,89 @@
+{
+  "description": "灵感位只处理带有对应试制任务的 UI 作品。",
+  "cases": [
+    {
+      "id": "T01",
+      "type": "positive",
+      "query": "灵感位里做个可点的小猫，附本次制作引用。",
+      "expected_route": "ui-plugin-studio，新建并交付一个可互动动作"
+    },
+    {
+      "id": "T02",
+      "type": "positive",
+      "query": "用这次灵感位的副本，把便签放到输入框上面。",
+      "expected_route": "ui-plugin-studio，保留已有副本，调整 completion 入口"
+    },
+    {
+      "id": "T03",
+      "type": "positive",
+      "query": "根据制作引用把我选的星夜再调暗一点。",
+      "expected_route": "ui-plugin-studio，读取本次选择并更新当前副本"
+    },
+    {
+      "id": "T04",
+      "type": "positive",
+      "query": "灵感位里这个是加载失败，帮我修，别丢当前分数。",
+      "expected_route": "ui-plugin-studio，核对本版回执，修复后重新提交"
+    },
+    {
+      "id": "T05",
+      "type": "positive",
+      "query": "插件扩展已经放好工作目录，交给 AI 完成网页版本。",
+      "expected_route": "ui-plugin-studio，生成 web 入口后实现交互"
+    },
+    {
+      "id": "T06",
+      "type": "positive",
+      "query": "在这份试制副本里边写边看，做好后我来决定要不要装。",
+      "expected_route": "ui-plugin-studio，实时刷新，完成后提交，等待确认"
+    },
+    {
+      "id": "T07",
+      "type": "negative",
+      "query": "新建一个导出表格的工具插件。",
+      "expected_route": "plugin-creator，使用通用制作工具"
+    },
+    {
+      "id": "T08",
+      "type": "negative",
+      "query": "做一个斜杠命令整理周报。",
+      "expected_route": "plugin-creator，commands"
+    },
+    {
+      "id": "T09",
+      "type": "negative",
+      "query": "增加一个邮件网关。",
+      "expected_route": "plugin-creator，gateways"
+    },
+    {
+      "id": "T10",
+      "type": "negative",
+      "query": "想写一个同时有工具和界面的多组件插件。",
+      "expected_route": "plugin-creator，独立草稿配合 ui-plugin-creator"
+    },
+    {
+      "id": "T11",
+      "type": "negative",
+      "query": "怎么在设置里停用一个插件？",
+      "expected_route": "drifox-help，插件管理"
+    },
+    {
+      "id": "T12",
+      "type": "negative",
+      "query": "帮我设计一套界面主题配色。",
+      "expected_route": "plugin-creator，themes"
+    },
+    {
+      "id": "T13",
+      "type": "near-miss",
+      "query": "我在编写普通 UI 插件，想给消息加一个页脚按钮，没有试制引用。",
+      "expected_route": "ui-plugin-creator，使用安装版公开接口"
+    },
+    {
+      "id": "T14",
+      "type": "ambiguous",
+      "query": "帮我改一下之前那个。",
+      "expected_route": "先确认目标作品，有对应制作引用时才接续灵感位"
+    }
+  ]
+}

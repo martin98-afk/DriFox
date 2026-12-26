@@ -216,6 +216,52 @@ def test_text_view_overlay_readonly(qtbot=None):
     assert d._edit.isReadOnly()
 
 
+def test_profile_choices_uses_declared_service_and_survives_reload(plugin_reload_host, monkeypatch):
+    from app.plugins.capabilities.pool import CapabilityDenied
+    from app.plugins.capabilities.registry import CapabilityRegistry
+
+    pm, _ = plugin_reload_host
+    monkeypatch.setattr(pm, "_SYSTEM_PLUGIN_DIR", _ROOT / "plugins")
+    for name in ("assistant_hub", "system-subagent"):
+        assert pm.rescan_plugin(name)
+    reg = CapabilityRegistry()
+    monkeypatch.setattr(CapabilityRegistry, "_instance", reg)
+    monkeypatch.setattr("app.plugins.capabilities.bootstrap.ensure_registered", lambda _: None)
+    monkeypatch.setattr("app.plugins.capabilities.resolve._resolve_host", lambda *args: None)
+    page = _load("subagent_page", "subagent_page.py")
+    path = _ROOT / "plugins/system-subagent/ui/profile_choices.py"
+    spec = importlib.util.spec_from_file_location("profile_choices", path)
+    source = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(source)
+    raw = [{"id": "review", "label": "复核", "model": "private", "description": "internal"}]
+    reads = []
+
+    def config(host, ctx):
+        def read(key, default):
+            reads.append((ctx.plugin, key))
+            return raw
+
+        return read
+
+    try:
+        reg.register("plugin.config.read", config, surface="ui")
+        source.register_profile_choices()
+        client = reg.build_pool(plugin="assistant_hub", surface="ui", host=None)
+        old = client["service.system-subagent:profile_choices"]
+        assert old() == [("review", "复核")]
+        assert page._model_profile_choices() == [("", "使用默认设置"), ("review", "复核")]
+        assert reads == [("system-subagent", "model_profiles")] * 2
+        reg.release_plugin("system-subagent", surface="ui")
+        with pytest.raises(CapabilityDenied):
+            old()
+        assert ("medium", "中级") in page._model_profile_choices()
+        raw[0]["label"] = "新版"
+        source.register_profile_choices()
+        assert page._model_profile_choices()[-1] == ("review", "新版")
+    finally:
+        reg.clear()
+
+
 def test_subagent_editor_round_trips_external_profile(tmp_path, monkeypatch):
     from app.plugins.registries.contribution_registry import ContributionRegistry
     from app.plugins.registries.subagent_executor_registry import SubAgentExecutorRegistry

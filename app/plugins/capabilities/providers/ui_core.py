@@ -17,32 +17,6 @@ from app.plugins.capabilities.providers._shared_policy import tool_policy_api as
 from app.utils.info_bar_guard import post_to_main
 
 
-class _BusSignal:
-    """把 UIEventBus 适配成 signal 形状，供 release_plugin 统一断开。
-
-    UIEventBus.unsubscribe 需要 (event, callback)，故登记时记住事件名。
-    """
-
-    __slots__ = ("_bus", "_event")
-
-    def __init__(self, bus, event: str):
-        self._bus = bus
-        self._event = event
-
-    def disconnect(self, slot):
-        self._bus.unsubscribe(self._event, slot)
-
-class _ActivityTableSignal:
-    """把 ConversationService 活动表监听适配成 signal 形状，供 release_plugin 统一断开。"""
-
-    __slots__ = ("_service",)
-
-    def __init__(self, service):
-        self._service = service
-
-    def disconnect(self, slot):
-        self._service.remove_activity_listener(slot)
-
 def _resolve_tab_window():
     """延迟解析 TabManagerWindow 单例（测试可 monkeypatch 本函数）。"""
     try:
@@ -268,16 +242,9 @@ def _conversation_activity(host: Any, ctx: Any):
         """订阅跨窗口对话活动；返回退订句柄（callable，truthy 兼容旧契约）。"""
         if not callable(callback):
             return False
-        bus.subscribe(EV_CONVERSATION_ACTIVITY, callback, plugin_name=ctx.plugin or None)
-        ctx.registry.track_subscription(ctx.plugin, _BusSignal(bus, EV_CONVERSATION_ACTIVITY), callback)
+        from app.plugins.capabilities.providers._subscriptions import listen_bus
 
-        def unsubscribe() -> None:
-            try:
-                bus.unsubscribe(EV_CONVERSATION_ACTIVITY, callback)
-            except Exception:
-                pass
-
-        return unsubscribe
+        return listen_bus(ctx, "conversation.activity", bus, EV_CONVERSATION_ACTIVITY, callback)
 
     def sessions():
         from app.core.infra.window_registry import alive_window_instances
@@ -320,27 +287,24 @@ def _conversation_activity(host: Any, ctx: Any):
 
         svc = ConversationService.get_instance()
 
-        def forward(session_id, row) -> None:
-            payload = {
-                "session_id": str(session_id or ""),
-                "state": _activity_ui_state(row.state) if row is not None else "",
-            }
-            if not post_to_main(lambda: callback(payload)):
-                try:
-                    callback(payload)
-                except Exception:  # noqa: BLE001 - 插件回调异常不打断服务事件
-                    pass
+        from app.plugins.capabilities.providers._subscriptions import listen
 
-        svc.add_activity_listener(forward)
-        ctx.registry.track_subscription(ctx.plugin, _ActivityTableSignal(svc), forward)
+        def connect(deliver):
+            def forward(session_id, row) -> None:
+                payload = {
+                    "session_id": str(session_id or ""),
+                    "state": _activity_ui_state(row.state) if row is not None else "",
+                }
+                if not post_to_main(lambda: deliver(payload)):
+                    try:
+                        deliver(payload)
+                    except Exception:
+                        logger.exception("[Capability] 活动监听回调失败")
 
-        def unsubscribe() -> None:
-            try:
-                svc.remove_activity_listener(forward)
-            except Exception:
-                pass
+            svc.add_activity_listener(forward)
+            return lambda: svc.remove_activity_listener(forward)
 
-        return unsubscribe
+        return listen(ctx, "conversation.activity", callback, connect)
 
     return {
         "subscribe": subscribe,
@@ -535,10 +499,9 @@ def _ui_events(host: Any, ctx: Any):
         bus = UIEventBus.get_instance()
 
         def subscribe(event: str, callback):
-            bus.subscribe(event, callback, plugin_name=ctx.plugin or None)
-            # 登记到能力注册表：release_plugin 时按插件名退订。
-            # UIEventBus 按 callback 退订，故包一层适配成 signal.disconnect 形状。
-            ctx.registry.track_subscription(ctx.plugin, _BusSignal(bus, event), callback)
+            from app.plugins.capabilities.providers._subscriptions import listen_bus
+
+            listen_bus(ctx, "ui.events", bus, event, callback)
             return True
 
         def publish(event: str, **payload):
@@ -570,6 +533,7 @@ def _question_control(host: Any, ctx: Any):
     """
     real = host if host is not None else _resolve_active_host(None)
     signal = _QuestionSignal(real)
+    subscriptions = {}
 
     def _alive_windows():
         out = []
@@ -678,9 +642,30 @@ def _question_control(host: Any, ctx: Any):
     def subscribe(callback):
         if real is None or not hasattr(real, "question_control_subscribe"):
             raise RuntimeError("宿主窗口不支持提问控制")
-        if not real.question_control_subscribe(callback):
+        if not getattr(ctx, "check_access", None):
+            if not real.question_control_subscribe(callback):
+                return False
+            ctx.registry.track_subscription(ctx.plugin, signal, callback)
+            return True
+
+        from app.plugins.capabilities.providers._subscriptions import listen
+
+        def connect(deliver):
+            if not real.question_control_subscribe(deliver):
+                return None
+
+            def disconnect():
+                subscriptions.pop(callback, None)
+                signal.disconnect(deliver)
+
+            return disconnect
+
+        if callback in subscriptions:
+            return True
+        close = listen(ctx, "question.control", callback, connect)
+        if close is None:
             return False
-        ctx.registry.track_subscription(ctx.plugin, signal, callback)
+        subscriptions[callback] = close
         return True
 
     def snapshot(window_id="", session_id="") -> dict:
@@ -747,6 +732,12 @@ def _question_control(host: Any, ctx: Any):
         return bool(target.question_control_stop_countdown()) if target is not None else False
 
     def unsubscribe(callback) -> bool:
+        if getattr(ctx, "check_access", None):
+            close = subscriptions.pop(callback, None)
+            if close is None:
+                return False
+            close()
+            return True
         try:
             return bool(real.question_control_unsubscribe(callback)) if real is not None else False
         finally:
@@ -780,8 +771,26 @@ def _window_events(host: Any, ctx: Any):
         tm = _resolve_tab_window()
         if tm is None or not hasattr(tm, "activeTabChanged"):
             raise RuntimeError("TabManagerWindow 未就绪，无法订阅窗口事件")
-        tm.activeTabChanged.connect(callback)
-        ctx.registry.track_subscription(ctx.plugin, tm.activeTabChanged, callback)
+        from PyQt5.QtCore import QMetaObject
+
+        from app.plugins.capabilities.injection import BoundResource
+
+        # 保持 Qt 对槽参数数量和 QObject 寿命的处理。相同回调也只断开本次连接。
+        signal = tm.activeTabChanged
+        connection = signal.connect(callback)
+        slot = connection if isinstance(connection, QMetaObject.Connection) else callback
+
+        def disconnect():
+            try:
+                signal.disconnect(slot)
+            except (RuntimeError, TypeError):
+                pass
+
+        try:
+            BoundResource(ctx, "window.events", disconnect)
+        except Exception:
+            disconnect()
+            raise
         return True
 
     return subscribe
@@ -2040,14 +2049,14 @@ def _command_reload(host: Any):
 
 def _plugin_trial(host: Any, ctx: Any):
     """仅由插件扩展持有，不能从被试用的页面请求安装。"""
-    def create(plugin: str = ""):
+    def create(plugin: str = "", *, restore: bool = False):
         from app.plugins.ui_trial import UITrial
 
         if ctx.plugin != "plugin-hub":
             raise PermissionError("只有插件扩展可创建试制区")
         if ctx.check_access:
             ctx.check_access()
-        return UITrial(plugin)
+        return UITrial.restore_all() if restore else UITrial(plugin)
 
     return create
 
@@ -2092,6 +2101,7 @@ def _plugin_control(host: Any, ctx: Any = None):
             "reload": reload,
             "unload_ui": unload_ui,
             "stop_gateways": stop_gateways,
+            "dependencies": lambda plugin="": ctx.registry.dependency_snapshot(plugin),
         }
 
     return api
@@ -3005,18 +3015,32 @@ def _task_background(host: Any, ctx: Any):
 
         task = _PluginBackgroundTask(uuid.uuid4().hex[:12], str(name or "")[:60], plugin_name)
 
-        def cancel_on_unload() -> None:
-            if scope is not None and scope.closed and task._state["status"] == "running" and not task.cancelled():
+        def cancel_pending() -> None:
+            if task._state["status"] == "running" and not task.cancelled():
                 task.cancel()
 
-        # 绑定创建该能力的原作用域，避免旧闭包在同名重装后把任务挂到新插件。
-        release = scope.on_dispose(cancel_on_unload) if scope is not None else None
+        check = getattr(ctx, "check_access", None)
+        if scope is not None and scope.closed:
+            raise RuntimeError(f"插件 {plugin_name} 已卸载，不能继续启动任务")
+        if check is not None:
+            from app.plugins.capabilities.injection import BoundResource
+
+            release = BoundResource(ctx, "task.background", cancel_pending).close
+        else:
+            release = scope.on_dispose(cancel_pending) if scope is not None else None
         with _BG_LOCK:
             _BG_TASKS[task.task_id] = task
             _bg_prune_locked()
 
         def stopped() -> bool:
-            return task.cancelled() or (scope is not None and scope.closed)
+            if task.cancelled() or (scope is not None and scope.closed):
+                return True
+            if check is not None:
+                try:
+                    check()
+                except PermissionError:
+                    return True
+            return False
 
         def post(callback, value) -> None:
             # 任务完成与主线程真正执行之间可能发生重载。参数单独绑定，

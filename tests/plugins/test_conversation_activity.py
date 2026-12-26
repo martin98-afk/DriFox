@@ -185,7 +185,7 @@ def test_targeted_send_to_background_session(desktop):
     b._on_send_clicked.assert_not_called()
 
 
-def test_request_identity_and_native_cooldown(desktop, qtbot):
+def test_request_identity_and_native_cooldown(desktop, qtbot, monkeypatch):
     from app.widgets.cards.floating.permission_approval_widget import PermissionApprovalWidget, RISK_DANGER
 
     pool, windows, _, _queue = desktop
@@ -210,8 +210,22 @@ def test_request_identity_and_native_cooldown(desktop, qtbot):
     widget._allow_btn.setEnabled(True)
     assert permissions["answer"]("wb", "b", "p", "allow")
     assert not permissions["answer"]("wb", "b", "p", "allow")
-    assert pool["session.interrupt"](window_id="wb", expected_session_id="b")
-    b._on_stop_clicked.assert_called_once()
+    from app.core.conversation.service import ConversationService
+
+    service = Mock()
+    monkeypatch.setattr(ConversationService, "get_instance", lambda: service)
+    interrupt = pool["session.interrupt"]
+    assert not interrupt(window_id="wb", expected_session_id="a")
+    service.snapshot.assert_not_called()
+    service.snapshot.return_value = {"running": False, "queued": 0}
+    assert not interrupt(window_id="wb", expected_session_id="b")
+    service.stop.assert_not_called()
+    service.snapshot.return_value = {"running": False, "queued": 1}
+    service.stop.return_value = True
+    assert interrupt(window_id="wb", expected_session_id="b")
+    service.snapshot.assert_called_with("b")
+    service.stop.assert_called_once_with("b")
+    b._on_stop_clicked.assert_not_called()
 
 def test_focus_main_restores_hidden_and_minimized_shell(desktop, qtbot, monkeypatch):
     from PyQt5.QtWidgets import QWidget

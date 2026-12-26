@@ -16,6 +16,9 @@ _POLICY = "__drifox_webview_imports__"
 class WebViewImports:
     def __init__(self, ui_path):
         self.ui_path = Path(ui_path)
+        self.root_name = ""
+        self.members = WeakValueDictionary()
+        self.namespaces = WeakValueDictionary()
         self.builtins = {**vars(builtins), "__import__": self.import_module}
 
     @cached_property
@@ -32,6 +35,10 @@ class WebViewImports:
 
     def import_module(self, name, globals=None, locals=None, fromlist=(), level=0):
         if level:
+            # 卸载时仍可能有排队的回调。它们不能从同名新包里取到新一代的对象。
+            root = sys.modules.get(self.root_name)
+            if root is None or self.members.get(self.root_name) is not root:
+                raise ImportError(f"插件包 {self.root_name} 已失效")
             return builtins.__import__(name, globals, locals, fromlist, level)
         if name == _WIDGETS:
             for symbol in fromlist or ():
@@ -53,10 +60,22 @@ class WebViewImports:
         return builtins.__import__(name, globals, locals, fromlist, level)
 
     def unsupported(self, name):
-        return ImportError(f"插件 {self.ui_path.parent.name} 使用了尚未适配 Servo 的接口 {name}。"
-                           "插件网页视图请使用 app.plugins.sdk.WebView。")
+        return ImportError(
+            f"插件 {self.ui_path.parent.name} 使用了尚未适配 Servo 的接口 {name}。"
+            "插件网页视图请使用 app.plugins.sdk.WebView。"
+        )
+
+    def snapshot(self):
+        """按对象身份备份本次实际导入的包，保留后来占用同名键的其它模块。"""
+        result = {key: obj for key, obj in list(self.members.items()) if sys.modules.get(key) is obj}
+        for key, spec in list(self.namespaces.items()):
+            obj = sys.modules.get(key)
+            if obj is not None and getattr(obj, "__spec__", None) is spec:
+                result[key] = obj
+        return result
 
     def bind(self, module):
+        self.members[module.__name__] = module
         module.__dict__[_POLICY] = self
         module.__dict__["__builtins__"] = self.builtins
 
@@ -75,6 +94,10 @@ class _PluginSourceLoader(SourceFileLoader):
         key = (fullname, path, sha256(raw).digest(), type(source))
         code = self._compiled.get(key)
         if code is None:
+            if isinstance(source, bytes):
+                from app.plugins.loaders.tool_preflight import take_child_code
+
+                prepared = take_child_code(Path(path), source)
             code = prepared if prepared is not None else self.source_to_code(source, path)
             self._compiled[key] = code
         # 存活的 loader 持有本次代码，下一次重载备份旧模块时即可命中。
@@ -104,14 +127,76 @@ class _PluginUiFinder:
         if spec is not None and isinstance(spec.loader, SourceFileLoader):
             spec.loader = _PluginSourceLoader(fullname, spec.loader.path)
             return spec
+        if spec is not None and spec.loader is None and spec.submodule_search_locations is not None:
+            # 命名空间包没有 exec_module。按这次查得的 spec 区分同名但不同代的目录。
+            getattr(sys.modules[root], _POLICY).namespaces[fullname] = spec
+            return spec
         return None
 
 
 _finder = _PluginUiFinder()
 
 
-def bind_ui_webview_imports(module, ui_path):
+_packages: WeakValueDictionary[str, WebViewImports] = WeakValueDictionary()
+
+
+def ui_package(name: str, *, validate: bool = False):
+    """首选历史模块名。a-b、a_b 等折叠到同名时，各自持有独立包和相对导入。"""
+    policy = _packages.get(name)
+    if policy is not None:
+        modules = policy.snapshot()
+        if validate:
+            # 已替换的子模块会被 Python 直接复用，无法依靠 finder 拦截。
+            for key in (*policy.members, *policy.namespaces):
+                if key in sys.modules and key not in modules:
+                    raise ImportError(f"插件模块 {key} 被其他来源占用")
+        return policy.root_name, modules
+    base = "ui_plugin_" + name.replace("-", "_").replace(":", "_").replace(".", "_")
+    candidate = base
+    index = 0
+    while candidate in sys.modules:
+        index += 1
+        candidate = f"{base}@{index}"
+    return candidate, {}
+
+
+def retire_ui_package(name: str):
+    policy = _packages.pop(name, None)
+    if policy is not None:
+        for key, obj in policy.snapshot().items():
+            if sys.modules.get(key) is obj:
+                del sys.modules[key]
+
+
+def restore_ui_package(name: str, root: ModuleType, modules: dict):
+    """回滚只填本次腾出的空位，不能覆盖卸载期间生成的新模块。"""
+    if name in _packages or any(sys.modules.get(key, obj) is not obj for key, obj in modules.items()):
+        raise RuntimeError(f"插件 {name} 的模块已被替换，放弃恢复")
+    _packages[name] = getattr(root, _POLICY)
+    sys.modules.update(modules)
+
+
+def preflight_children(modules: dict) -> list[CodeType]:
+    """保持编译结果到加载完成。即使检查后再次编辑，导入器仍按实际字节选用代码。"""
+    codes = []
+    for key, child in modules.items():
+        loader = getattr(child, "__loader__", None)
+        if isinstance(loader, _PluginSourceLoader):
+            try:
+                # 使用独立 loader，不能改写当前版本持有的 _code。
+                codes.append(_PluginSourceLoader(key, loader.path).get_code(key))
+            except FileNotFoundError:
+                # 删除和重命名后，交给正常的导入流程决定是否仍需该模块。
+                continue
+    return codes
+
+
+def bind_ui_webview_imports(module, ui_path, *, owner: str = ""):
     if _finder not in sys.meta_path:
         index = sys.meta_path.index(PathFinder) if PathFinder in sys.meta_path else len(sys.meta_path)
         sys.meta_path.insert(index, _finder)
-    WebViewImports(ui_path).bind(module)
+    policy = WebViewImports(ui_path)
+    policy.root_name = module.__name__
+    policy.bind(module)
+    if owner:
+        _packages[owner] = policy

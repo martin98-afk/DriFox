@@ -28,9 +28,12 @@ from __future__ import annotations
 
 import threading
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
 from loguru import logger
+
+if TYPE_CHECKING:
+    from app.plugins.capabilities.scope import PluginScope
 
 # ============================================================
 # 数据类
@@ -211,6 +214,8 @@ class ProviderRegistry:
 
     def __init__(self):
         self._providers: Dict[str, ProviderDef] = {}
+        # 按定义的对象身份关联入口，覆盖某个名字时同文件的其它定义可能仍然生效。
+        self._entry_scopes: dict[PluginScope, dict[str, ProviderDef]] = {}
         self._lock = threading.RLock()
         self._warmup_done = False
         # 加载中状态 + 完成事件：warmup 已投递后台线程（deferred register_async），
@@ -372,6 +377,25 @@ class ProviderRegistry:
                 raise RuntimeError(f"{source} 重载期间服务商注册发生变化")
             # 保留未删除名字的相对位置，避免改变同族服务商声明的覆盖顺序。
             self._providers = {n: p for n, p in self._providers.items() if n not in owned or n in incoming} | incoming
+
+    def reconcile_entry_scopes(
+        self, pending: dict[PluginScope, dict[str, ProviderDef]]
+    ) -> tuple[list[PluginScope], list[PluginScope]]:
+        """按最终发布结果核对入口，锁内只撤销许可，插件清理和初始化交给加载器。"""
+        retired, published = [], []
+        with self._lock:
+            self._entry_scopes.update(pending)
+            for scope, entries in tuple(self._entry_scopes.items()):
+                live = {k: v for k, v in entries.items() if self._providers.get(k) is v}
+                if scope.closed or not live:
+                    del self._entry_scopes[scope]
+                    scope.closed = True
+                    retired.append(scope)
+                else:
+                    self._entry_scopes[scope] = live
+                    if scope in pending:
+                        published.append(scope)
+        return retired, published
 
     def clear_source(self, source: str) -> None:
         """卸载指定来源注册的全部服务商（热重载时清理旧版本）"""
