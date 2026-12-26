@@ -220,3 +220,121 @@ def test_completion_drag_keeps_edits_and_session_owner(ui_app, qtbot):
         _reset_to_empty_session(window)
         tm.set_workbench_visible(False)
         qtbot.wait(350)  # 共享外壳需等工作台收起动画结束，再测首页输入框几何
+
+
+def test_regular_plugin_drag_to_composer_and_back(ui_app, qtbot, ui_capture):
+    """普通插件从工作台移到输入框上方，切回会话和再次换位都复用已打开的实例。"""
+    from PyQt5.QtCore import QEvent, QPointF
+    from PyQt5.QtGui import QMouseEvent
+    from PyQt5.QtWidgets import QApplication
+
+    from app.widgets.cards.card_dock_handle import CardDockHandle
+    from app.widgets.cards.card_manager import GLOBAL_WINDOW_ID
+
+    window, tm = ui_app["chat_window"], ui_app["tm"]
+    qtbot.waitUntil(lambda: not window._initialization_in_progress, timeout=30000)
+    reg = UIPluginRegistry.get_instance()
+    owner, key = "test-drag-editor", "test-drag-editor:panel"
+    reg.register_floating_card(owner, key, _Panel, container="right", title="草稿编辑器")
+    a, b = (_seed_history(window, _make_messages(1, False), f"普通插件-{name}") for name in "AB")
+
+    def switch(sid):
+        tm._bind_session(sid)
+        qtbot.waitUntil(lambda: window._displayed_session_id == sid and not window._loading_session, timeout=10000)
+
+    def send(kind, pos):
+        event = QMouseEvent(
+            kind, QPointF(grip.mapFromGlobal(pos)), QPointF(pos), Qt.LeftButton, Qt.LeftButton, Qt.NoModifier
+        )
+        QApplication.sendEvent(grip, event)
+
+    try:
+        switch(a)
+        reg.reveal_floating_card(key, window)
+        widget = reg.get_floating_card_widget(key)
+        qtbot.waitUntil(widget.isVisible)
+        widget.setPlainText("保留这段尚未保存的编辑。")
+        grip = widget.findChild(CardDockHandle)
+        assert grip is not None
+        qtbot.wait(350)
+        send(QEvent.MouseButtonPress, grip.mapToGlobal(grip.rect().center()))
+        send(QEvent.MouseMove, tm.mapToGlobal(tm.rect().center()))
+        assert not grip._thumbnail.geometry().contains(grip._preview._areas["completion"].center())
+        ui_capture(tm, "plugin-drag-overview")
+        target = tm.mapToGlobal(grip._preview._areas["completion"].center())
+        send(QEvent.MouseMove, target)
+        assert grip._preview.target == "completion"
+        ui_capture(tm, "plugin-drag-completion")
+        send(QEvent.MouseButtonRelease, target)
+        qtbot.waitUntil(
+            lambda: widget.isVisible() and widget.height() > 0 and window._completion_container.isAncestorOf(widget)
+        )
+        assert not tm.workbench_panel.has_card_tab(key)
+        assert window._completion_container._plugin_id == key
+        assert reg.get_floating_card_widget(key) is widget
+        ui_capture(tm, "plugin-drag-landed")
+        switch(b)
+        qtbot.waitUntil(widget.isHidden)
+        switch(a)
+        qtbot.waitUntil(widget.isVisible)
+        assert widget.toPlainText() == "保留这段尚未保存的编辑。"
+        qtbot.keyClick(grip, Qt.Key_Down)
+        qtbot.waitUntil(lambda: tm._bottom_card_container.isAncestorOf(widget) and widget.isVisible())
+        assert window._completion_container._plugin_id is None
+        assert window._card_manager.is_card_visible(key, GLOBAL_WINDOW_ID)
+        assert reg.get_floating_card_widget(key) is widget
+        assert widget.toPlainText() == "保留这段尚未保存的编辑。"
+        assert widget.receivers(widget.closed) == widget.receivers(widget.heightChanged) == 1
+        assert reg.move_floating_card(key, "completion", window)
+        widget.closed.emit()
+        assert not window._card_manager.is_card_visible(key, window._window_id)
+        assert window._completion_container._plugin_id is None
+    finally:
+        reg.unload_plugin(owner)
+        _reset_to_empty_session(window)
+        tm.set_workbench_visible(False)
+        qtbot.wait(350)
+
+
+def test_entry_to_composer_without_size_hint(ui_app, qtbot):
+    """首页从插件入口直接拖入没有自然高度的页面，放下前不创建，放下后抓手仍可用。"""
+    from PyQt5.QtCore import QEvent, QPoint, QPointF
+    from PyQt5.QtGui import QMouseEvent
+    from PyQt5.QtWidgets import QApplication, QWidget
+
+    from app.widgets.cards.card_dock_handle import CardDockHandle
+
+    window, tm = ui_app["chat_window"], ui_app["tm"]
+    qtbot.waitUntil(lambda: not window._initialization_in_progress, timeout=30000)
+    window._create_new_session()
+    reg = UIPluginRegistry.get_instance()
+    owner, key = "test-drag-entry", "test-drag-entry:panel"
+    reg.register_floating_card(owner, key, QWidget, container="left", title="工具面板")
+    try:
+        qtbot.wait(300)
+        assert reg.begin_entry_drag(tm, "card", key, tm.mapToGlobal(QPoint(50, 180)))
+        preview = tm._plugin_entry_drag._preview
+        assert reg.get_floating_card_widget(key) is None
+        pos = preview._areas["completion"].center()
+        event = QMouseEvent(
+            QEvent.MouseButtonRelease, QPointF(pos), QPointF(tm.mapToGlobal(pos)), Qt.LeftButton, Qt.NoButton, Qt.NoModifier
+        )
+        QApplication.sendEvent(tm, event)
+        qtbot.waitUntil(lambda: reg.get_floating_card_widget(key) is not None)
+        widget = reg.get_floating_card_widget(key)
+        qtbot.wait(350)
+        assert window._completion_container.isAncestorOf(widget)
+        assert widget.isVisible() and widget.height() >= 80
+        grip = widget.findChild(CardDockHandle)
+        assert grip is not None and grip.isVisible()
+        qtbot.keyClick(grip, Qt.Key_Left)
+        qtbot.waitUntil(lambda: tm._left_card_container.isAncestorOf(widget) and widget.isVisible())
+        assert reg.get_floating_card_widget(key) is widget
+        assert reg.move_floating_card(key, "completion", window)
+        qtbot.waitUntil(lambda: window._completion_container.isAncestorOf(widget) and widget.isVisible())
+        qtbot.keyClick(grip, Qt.Key_Delete)
+        qtbot.waitUntil(lambda: sip.isdeleted(widget))
+        assert window._completion_container._plugin_id is None
+    finally:
+        reg.unload_plugin(owner)
+        _reset_to_empty_session(window)

@@ -530,6 +530,8 @@ class FloatingCardInfo:
     default_visible: bool = False
     metadata: Dict[str, Any] = field(default_factory=dict)
     context_provider: Optional[Callable[[], Dict[str, Any]]] = None
+    # 原生补全插件按草稿建实例。普通插件拖到同一位置仍沿用自身的实例和会话显隐记录。
+    session_bound: bool = False
 
 
 @dataclass(frozen=True)
@@ -1185,7 +1187,7 @@ class UIPluginRegistry:
         window_id = payload.get("window_id", "")
         for wid, instances in list(self._card_widget_instances.items()):
             for cid, widget in list(instances.items()):
-                if getattr(self._floating_cards.get(cid), "container", None) == "completion":
+                if getattr(self._floating_cards.get(cid), "session_bound", False):
                     # 历史加载先切工作目录再发布会话绑定，别把新项目派给尚未摘下的上一张卡。
                     mw = self._window_main_widgets.get(wid)
                     if self._completion_scope.get(wid) != self._completion_session_id(mw):
@@ -1954,6 +1956,7 @@ class UIPluginRegistry:
             default_visible=default_visible,
             metadata=metadata,
             context_provider=context_provider,
+            session_bound=container == "completion",
         )
         self._floating_cards[card_id] = info
         # 联动注册命令
@@ -2193,7 +2196,7 @@ class UIPluginRegistry:
         mounted = self._card_widget_instances[wid]
         manager, container = mw._card_manager, mw._completion_container
         for cid, widget in list(mounted.items()):
-            if getattr(self._floating_cards.get(cid), "container", None) != "completion":
+            if not getattr(self._floating_cards.get(cid), "session_bound", False):
                 continue
             opened = manager.is_card_visible(cid, wid)
             mounted.pop(cid)
@@ -2219,14 +2222,20 @@ class UIPluginRegistry:
             if not cards:
                 del self._parked_completions[wid, sid]
 
+    def _composer_host(self, main_widget=None):
+        """抓手可能来自全局宿主，输入框始终在对话窗口内。"""
+        if getattr(main_widget, "_completion_container", None) is not None:
+            return main_widget
+        return self._active_host_window() or main_widget or self._main_widget
+
     def _floating_card_hosts(self, card_id, main_widget):
-        """补全卡的原宿主始终是当前草稿。移出后由 _completion_key 定位该草稿的停靠实例。"""
+        """返回负责标签页投影的宿主和实际挂载卡片的窗口。"""
         info = self._floating_cards.get(card_id)
         if info and info.container == "completion":
-            mw = main_widget or self._active_host_window() or self._main_widget
+            mw = self._composer_host(main_widget)
             # 绑定通知之前同步调用的插件也只能访问目标会话。
             self._sync_completion_session(mw)
-            return None, mw
+            return (None if info.session_bound else self._resolve_global_host()), mw
         host = self._resolve_global_host()
         return host, host or main_widget or self._main_widget
 
@@ -3846,7 +3855,7 @@ class UIPluginRegistry:
             card_id = registered.card_id
         card = self._floating_cards.get(card_id)
         allow_move = kind == "window" or bool(
-            card is not None and card.container != "completion" and not (card.metadata or {}).get("launcher_command")
+            card is not None and not card.session_bound and not (card.metadata or {}).get("launcher_command")
         )
         title = getattr(registered, "title", None) or getattr(registered, "label", None) or key
         plugin = registered.plugin_name
@@ -4042,6 +4051,9 @@ class UIPluginRegistry:
         panel = getattr(host, "workbench_panel", None)
         if host is None or panel is None or getattr(host, "_card_manager", None) is None:
             return False
+        destination = self._composer_host(mw) if side == "completion" else host
+        if side == "completion" and not self._can_dock_at_composer(destination, key):
+            return False
         if side in ("full", "top") and host._card_manager.is_card_visible("question", host._window_id):
             return False
         scope = self._resolve_tab_scope()
@@ -4102,14 +4114,14 @@ class UIPluginRegistry:
             scope=scope,
             owner_window=owner_window,
         )
-        self._card_widget_instances.setdefault(host._window_id, {})[key] = widget
+        self._card_widget_instances.setdefault(destination._window_id, {})[key] = widget
         widget._drifox_pending_mount = True
-        self._show_floating_card(key, main_widget=host, resume=True)
+        self._show_floating_card(key, main_widget=destination, resume=True)
         return True
 
     def _completion_key(self, card_id, mw) -> str:
         """选择当前草稿的停靠实例，不让同名插件遮盖其他会话的编辑内容。"""
-        if getattr(self._floating_cards.get(card_id), "container", None) != "completion":
+        if not getattr(self._floating_cards.get(card_id), "session_bound", False):
             return card_id
         scope = self._completion_session_id(mw) or self._resolve_tab_scope()
         for key, info in self._floating_cards.items():
@@ -4228,6 +4240,16 @@ class UIPluginRegistry:
             if parent is not None and hasattr(parent, "remove_card"):
                 parent.remove_card(card_id)
 
+    @staticmethod
+    def _can_dock_at_composer(mw, card_id):
+        # 先确认目的地可用，再摘下原窗口或工作台页面。
+        return (
+            card_id not in ("command", "file_mention")
+            and getattr(mw, "_completion_container", None) is not None
+            and getattr(mw, "_card_manager", None) is not None
+            and not mw._card_manager.is_card_visible("question", mw._window_id)
+        )
+
     def move_floating_card(self, card_id: str, container: str, main_widget=None) -> bool:
         """保留每个窗口的卡片实例，只迁移布局和可见性。隐藏卡片等下次打开时再挂载。"""
         from dataclasses import replace
@@ -4235,7 +4257,7 @@ class UIPluginRegistry:
         info = self._floating_cards.get(card_id)
         if info is None:
             return False
-        if info.container == "completion":
+        if info.session_bound:
             _, mw = self._floating_card_hosts(card_id, main_widget)
             key = self._completion_key(card_id, mw)
             if key != card_id:
@@ -4271,7 +4293,10 @@ class UIPluginRegistry:
             if info.origin == "tab" and container == "right":
                 entry = self._plugin_tabs.get(card_id)
                 return bool(entry and self.open_workbench_plugin_tab(entry["plugin"], entry["tab_id"], entry["title"]))
-        if container not in ("top", "bottom", "left", "right", "full"):
+        if container not in ("top", "bottom", "left", "right", "full", "completion"):
+            return False
+        destination = self._composer_host(main_widget) if container == "completion" else host
+        if container == "completion" and not self._can_dock_at_composer(destination, card_id):
             return False
         if info.container == "full" and host is not None and hasattr(host, "detach_replace_tab"):
             host.detach_replace_tab(card_id)
@@ -4287,10 +4312,10 @@ class UIPluginRegistry:
                     cards.remove(card_id)
                     target.setdefault(scope, set()).add(card_id)
 
-        for window_id, instances in list(self._card_widget_instances.items()):
-            widget = instances.get(card_id)
-            if widget is None:
-                continue
+        # 固定源窗口集合，避免迁入已存在的目标缓存后又把同一控件迁移一次。
+        sources = [(wid, cards) for wid, cards in self._card_widget_instances.items() if card_id in cards]
+        for window_id, instances in sources:
+            widget = instances[card_id]
             mw = self._window_main_widgets.get(window_id) or fallback
             cm = getattr(mw, "_card_manager", None)
             in_workbench = self._workbench_card_tabs.get(card_id) == window_id
@@ -4306,6 +4331,17 @@ class UIPluginRegistry:
             elif cm is not None:
                 self._unmount_card(mw, window_id, card_id, widget)
 
+            # 普通卡进入/离开输入框时，缓存和 CardManager 必须一起迁移到实际窗口。
+            if info.container == "completion" and hasattr(widget, "set_completion_budget"):
+                widget.set_completion_budget(None)
+            if (
+                "completion" in (info.container, container)
+                and destination is not None
+                and destination._window_id != window_id
+            ):
+                instances.pop(card_id)
+                self._card_widget_instances.setdefault(destination._window_id, {})[card_id] = widget
+                mw = destination
             widget._drifox_pending_mount = True
             if visible:
                 self._show_floating_card(card_id, main_widget=mw, resume=True)
@@ -4338,7 +4374,7 @@ class UIPluginRegistry:
 
         from PyQt5.QtWidgets import QWidget
 
-        if info.container == "completion":
+        if info.session_bound:
             self.bind_plugin_handle(widget, "completion", card_id, window_id=window_id, title=info.title)
             if hasattr(widget, "closed"):
                 source = weakref.ref(widget)
@@ -4380,16 +4416,17 @@ class UIPluginRegistry:
             source = weakref.ref(widget)
 
             def _close(*_):
-                current = self._card_widget_instances.get(window_id, {}).get(card_id)
+                _, mw = self._floating_card_hosts(card_id, self._window_main_widgets.get(window_id))
+                wid = getattr(mw, "_window_id", None)
+                current = self._card_widget_instances.get(wid, {}).get(card_id)
                 if current is None or current is not source():
                     return
-                if self._workbench_card_tabs.get(card_id) == window_id:
+                if self._workbench_card_tabs.get(card_id) == wid:
                     self._close_workbench_card_tab(card_id)
                 else:
-                    mw = self._window_main_widgets.get(window_id)
                     cm = getattr(mw, "_card_manager", None)
-                    if cm is not None and cm.is_card_visible(card_id, window_id):
-                        cm.hide_card(card_id, window_id)
+                    if cm is not None and cm.is_card_visible(card_id, wid):
+                        cm.hide_card(card_id, wid, from_widget=True)
 
             widget.closed.connect(_close)
         return widget
@@ -4565,7 +4602,7 @@ class UIPluginRegistry:
             if container is None:
                 return
             if widget is None:
-                if container_type == ContainerType.COMPLETION:
+                if card_info.session_bound:
                     self._completion_scope[window_id] = self._completion_session_id(mw)
                 widget = self._create_plugin_card(card_info, container, window_id)
                 win_instances[card_id] = widget
@@ -4574,7 +4611,14 @@ class UIPluginRegistry:
             container.add_card(card_id, widget)
             widget._drifox_pending_mount = False
             if container_type == ContainerType.COMPLETION:
-                card_manager.register_card(window_id, container_type, card_id, widget, layer="completion")
+                card_manager.register_card(
+                    window_id,
+                    container_type,
+                    card_id,
+                    widget,
+                    layer="completion",
+                    preserve_state=isinstance(card_info, _DockedPlugin),
+                )
             elif isinstance(card_info, _DockedPlugin):
                 card_manager.register_card(window_id, container_type, card_id, widget, system_card=True, preserve_state=True)
             else:
@@ -4596,7 +4640,7 @@ class UIPluginRegistry:
                         isinstance(current, _DockedPlugin)
                         and current is card_info
                         and current.origin in ("tab", "page")
-                        and current.container in ("left", "bottom")
+                        and current.container in ("left", "bottom", "completion")
                     ):
                         from PyQt5.QtCore import QTimer
 
@@ -4610,6 +4654,10 @@ class UIPluginRegistry:
             if container_type != ContainerType.COMPLETION and hasattr(mw, "register_system_card"):
                 mw.register_system_card(card_id)
 
+        if card_info.container == "completion" and host is not None and not self._tab_sync_in_progress:
+            if host.is_workbench_fullscreen():
+                host.set_workbench_fullscreen(False)
+            host._show_conversation_view()
         self._dismiss_input_popups(mw, card_manager, window_id)
 
         if resume:
@@ -5316,23 +5364,32 @@ class UIPluginRegistry:
                 for cid in opened.difference(target):
                     if cid in instances and not cm.is_card_visible(cid, host_wid):
                         cm.hide_card(cid, host_wid)
-            for card_id in list(self._floating_cards.keys()):
-                if card_id not in instances:
-                    # 从未实例化的卡片无需投影（首次打开时才创建）
+            for card_id, info in list(self._floating_cards.items()):
+                if info.session_bound:
+                    continue
+                # 拖到输入框的普通卡仍按标签页投影，实际显隐在对话窗口登记。
+                in_composer = info.container == "completion"
+                mw = self._composer_host() if in_composer else host
+                wid = getattr(mw, "_window_id", None)
+                widget = self._card_widget_instances.get(wid, {}).get(card_id)
+                if widget is None:
                     continue
                 if card_id in self._workbench_card_tabs:
                     # 工作台卡片 tab：宿主级全局页，不参与 per-tab 显隐投影
                     continue
                 try:
                     want = card_id in target
-                    now = cm.is_card_visible(card_id, host_wid)
+                    now = cm.is_card_visible(card_id, wid)
                     if want and not now and card_id not in opened:
-                        if getattr(instances[card_id], "_drifox_pending_mount", False):
-                            self._show_floating_card(card_id, main_widget=host, resume=True)
+                        if in_composer or getattr(widget, "_drifox_pending_mount", False):
+                            self._show_floating_card(card_id, main_widget=mw, resume=True)
                         else:
-                            cm.show_card(card_id, host_wid)
+                            cm.show_card(card_id, wid)
                     elif not want and now:
-                        cm.hide_card(card_id, host_wid)
+                        if in_composer:
+                            cm.hide_card(card_id, wid, from_widget=True)
+                        else:
+                            cm.hide_card(card_id, wid)
                 except Exception:
                     continue
 
@@ -6245,7 +6302,7 @@ class UIPluginRegistry:
         在 showEvent / show_card 等时机自行调用 provider 获取最新上下文。
         """
 
-        if card_info.container == "completion" and window_id in self._completion_scope:
+        if card_info.session_bound and window_id in self._completion_scope:
             sid = self._completion_scope[window_id]
 
             def _completion_provider() -> Dict[str, Any]:

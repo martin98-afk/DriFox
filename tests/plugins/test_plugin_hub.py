@@ -91,6 +91,11 @@ def test_servo_hub_long_press_drags_unopened_card_to_bottom(hub, qtbot, monkeypa
     surface = hub.page.view.focusProxy()
     qtbot.mousePress(surface, Qt.MouseButton.LeftButton, pos=pos)
     try:
+        moved = pos + QPoint(24, 0)
+        QApplication.sendEvent(surface, QMouseEvent(
+            QEvent.MouseMove, QPointF(moved), QPointF(surface.mapToGlobal(moved)),
+            Qt.NoButton, Qt.LeftButton, Qt.NoModifier,
+        ))
         qtbot.waitUntil(lambda: getattr(window, "_plugin_entry_drag", None) is not None, timeout=2200)
         assert hub.reg.get_floating_card_widget("same") is None
         point = QPoint(window.width() // 2, window.height() - 70)

@@ -256,21 +256,28 @@ function renderTile(tile) {
     let startX = 0;
     let startY = 0;
     const cancelHold = () => { clearTimeout(holdTimer); holdTimer = 0; };
+    function beginDrag() {
+        cancelHold();
+        if (!open.isConnected || held) return;
+        held = true;
+        call('begin_drag', {key:tile.key, kind:tile.kind});
+    }
     open.onmousedown = event => {
         if (event.button !== 0) return;
         cancelHold();
         held = false;
         startX = event.clientX;
         startY = event.clientY;
-        holdTimer = setTimeout(() => {
-            holdTimer = 0;
-            if (!open.isConnected) return;
-            held = true;
-            call('begin_drag', {key:tile.key, kind:tile.kind});
-        }, 400);
+        holdTimer = setTimeout(beginDrag, 400);
     };
     open.onmousemove = event => {
-        if (!(event.buttons & 1) || Math.abs(event.clientX - startX) + Math.abs(event.clientY - startY) > 8) cancelHold();
+        if (!(event.buttons & 1)) cancelHold();
+        else if (holdTimer && Math.abs(event.clientX - startX) + Math.abs(event.clientY - startY) > 8) beginDrag();
+    };
+    open.ondragstart = event => {
+        // 图片原生 DnD 会抢走鼠标，统一交给宿主停靠面板。
+        event.preventDefault();
+        if (holdTimer) beginDrag();
     };
     open.onmouseup = open.onmouseleave = open.onblur = open.onwheel = cancelHold;
     open.onclick = event => {

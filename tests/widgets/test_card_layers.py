@@ -348,12 +348,26 @@ class TestMultiCardFollowContentHeight:
         assert c._follow_content_natural_h() == expected, "未实现 heightForWidth 的卡被整卡漏算了"
 
     def test_completion_container_is_transparent_and_own_type(self, qapp):
+        from PyQt5.QtGui import QColor
+        from PyQt5.QtWidgets import QWidget
+
         from app.widgets.cards.card_container import CompletionCardContainer
 
+        parent = QWidget()
+        palette = parent.palette()
+        palette.setColor(parent.backgroundRole(), QColor("#925ba7"))
+        parent.setPalette(palette)
+        parent.setAutoFillBackground(True)
         c = CompletionCardContainer()
+        c.setParent(parent)
+        c.setFixedSize(120, 60)
+        c.show()
+        parent.show()
+        assert c.isVisible()
         assert c.container_type is ContainerType.COMPLETION
-        # 表面由卡片自绘，容器必须是透明承托（否则框套框）
-        assert "transparent" in c.styleSheet()
+        # 验证实际透出的父级底色。容器已去掉背景 QSS，不能靠搜索样式字符串判断透明度。
+        pixels = parent.grab().toImage()
+        assert pixels.pixelColor(5, 5) == pixels.pixelColor(60, 30) == QColor("#925ba7")
         # 左右留白与 BottomCardContainer 对齐，两层卡片边缘才不会错位
         m = c._layout.contentsMargins()
         assert (m.left(), m.right()) == (8, 8)

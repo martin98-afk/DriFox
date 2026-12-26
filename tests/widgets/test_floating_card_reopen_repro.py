@@ -903,10 +903,10 @@ def test_sidebar_label_hold_moves_closed_plugin_in_main_window(qtbot, monkeypatc
     qtbot.waitUntil(row.isVisible)
     label = row._title_label if row._title_label.isVisible() else row._icon_label
     qtbot.mousePress(label, Qt.LeftButton)
-    qtbot.waitUntil(lambda: getattr(tm, "_plugin_entry_drag", None) is not None, timeout=1000)
-    assert reg.get_floating_card_widget(cid) is None
     target = tm.mapToGlobal(QPoint(tm.width() // 2, tm.height() - 70))
     _drag_event(label, QEvent.Type.MouseMove, target)
+    qtbot.waitUntil(lambda: getattr(tm, "_plugin_entry_drag", None) is not None, timeout=1000)
+    assert reg.get_floating_card_widget(cid) is None
     _drag_event(label, QEvent.Type.MouseButtonRelease, target)
     qtbot.waitUntil(lambda: reg.get_floating_cards()[cid].container == "bottom")
     assert reg.get_floating_card_widget(cid) is not None

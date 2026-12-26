@@ -2538,10 +2538,8 @@ class UIPluginRow(_SidebarRow):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
-        if (start := getattr(self, "_entry_press", None)) is not None:
-            if (event.globalPos() - start).manhattanLength() >= QApplication.startDragDistance():
-                self._entry_hold.cancel()
-                self._entry_press = None
+        if getattr(self, "_entry_press", None) is not None:
+            self._entry_hold.move(event.globalPos())
             event.accept()
             return
         super().mouseMoveEvent(event)
@@ -2771,6 +2769,7 @@ class TabPanel(QWidget):
             kind="sidebar",
         )
         self._custom_plugin_row.clicked.connect(self._on_custom_entry_clicked)
+        self._custom_plugin_row.enable_entry_drag(self._start_custom_entry_drag)
         self._custom_plugin_badge = QLabel("0", self._custom_plugin_row)
         self._custom_plugin_badge.setObjectName("customPluginBadge")
         self._custom_plugin_badge.setAlignment(Qt.AlignCenter)
@@ -3443,6 +3442,12 @@ class TabPanel(QWidget):
         self._custom_plugin_row.set_icon(
             icon if icon is not None and not icon.isNull() else get_icon("插件扩展")
         )
+
+    def _start_custom_entry_drag(self, point):
+        info = getattr(self, "_custom_entry_takeover", None)
+        if info is not None:
+            return self._start_plugin_entry_drag(("sidebar", info.item_id), point)
+        return False
 
     def _on_custom_entry_clicked(self):
         """「插件扩展」行点击：有插件接管则派发给它，否则弹内置网格"""

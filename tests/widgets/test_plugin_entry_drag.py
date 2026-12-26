@@ -1,4 +1,7 @@
+from itertools import combinations
 from unittest.mock import Mock
+
+import pytest
 
 from PyQt5.QtCore import QEvent, QPoint, QPointF, Qt
 from PyQt5.QtGui import QMouseEvent
@@ -60,13 +63,37 @@ def test_sidebar_short_click_and_hold_are_exclusive(qtbot, monkeypatch):
     clicked.assert_called_once()
 
 
+@pytest.mark.parametrize("size", [(480, 360), (900, 600), (1100, 800)])
+@pytest.mark.parametrize("home", ["", "completion", "window"])
+def test_dock_targets_match_the_diagram(qtbot, size, home):
+    host = QWidget()
+    host.resize(*size)
+    qtbot.addWidget(host)
+    preview = dock._DockPreview(host, home, allow_modify=True)
+    areas = preview._areas
+    assert {"destroy", "bottom", "modify", "full", "left", "right", "completion"} <= areas.keys()
+    assert ("window" in areas) == (home == "window")
+    for name, rect in areas.items():
+        assert host.rect().contains(rect)
+        assert preview.point_at(host.mapToGlobal(rect.center())) == name
+    for first, second in combinations(areas.values(), 2):
+        assert not first.intersects(second)
+    assert areas["full"].bottom() < areas["completion"].top() < areas["bottom"].top()
+    assert preview.point_at(host.mapToGlobal(host.rect().center())) == "full"
+    assert preview.point_at(host.mapToGlobal(areas["modify"].topLeft() - QPoint(2, 0))) == ""
+
+    thumb = dock._DragCard(host, None, "示例插件")
+    for name in ("completion", "bottom"):
+        point = areas[name].center()
+        thumb.follow(host.mapToGlobal(point), name)
+        assert thumb.geometry().bottom() < point.y()
+
+
 def test_modify_zone_does_not_replace_bottom_dock(qtbot):
     host = QWidget()
     host.resize(900, 600)
     qtbot.addWidget(host)
     preview = dock._DockPreview(host, allow_modify=True)
-    for name in ('destroy', 'bottom', 'modify', 'full', 'left', 'right'):
-        assert preview.point_at(host.mapToGlobal(preview._areas[name].center())) == name
     bottom, modify = (preview._areas[name] for name in ('bottom', 'modify'))
     assert not bottom.intersects(modify)
     center = host.width() // 2
@@ -74,8 +101,7 @@ def test_modify_zone_does_not_replace_bottom_dock(qtbot):
         expected = 'modify' if y >= modify.top() else 'bottom'
         assert preview.point_at(host.mapToGlobal(QPoint(center, y))) == expected
 
-    thumb = dock._DragCard(host, None, '示例插件')
-    thumb.follow(host.mapToGlobal(bottom.center()), 'bottom')
-    assert thumb.geometry().bottom() < bottom.center().y()
     plain = dock._DockPreview(host)
-    assert 'modify' not in plain._areas
+    assert "modify" not in plain._areas and "completion" in plain._areas
+    edit_only = dock._DockPreview(host, allow_move=False, allow_modify=True)
+    assert set(edit_only._areas) == {"modify"}

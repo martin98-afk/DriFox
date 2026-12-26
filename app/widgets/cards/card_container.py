@@ -1354,13 +1354,28 @@ class CompletionCardContainer(CardContainer):
             if not retarget(self._motion, self._progress, target, epsilon=0.005, duration=155):
                 self._step(target)
 
+    def _plugin_height(self, card):
+        # 工作台和纯 Web 页面常常没有 sizeHint，换到输入框上方后也要留出可操作的高度。
+        height = max(card.minimumHeight(), card.sizeHint().height())
+        if height <= 0 and self._plugin_id:
+            height = min(240, max(self._DOCK_MIN_V, self.parentWidget().height() // 3))
+        return min(height, card.maximumHeight())
+
+    def _axis_natural(self):
+        height = super()._axis_natural()
+        card = self._cards.get(self._plugin_id)
+        if card is None or card.isHidden():
+            return height
+        margins = self._layout.contentsMargins()
+        return max(height, self._plugin_height(card) + margins.top() + margins.bottom())
+
     def _position(self, card):
         composer = self._composer
         rect = composer.contentsRect().marginsRemoved(composer.layout().contentsMargins())
         budget = max(0, composer.y() - 24)
         if hasattr(card, "set_completion_budget"):
             card.set_completion_budget(budget)
-        height = min(budget, card.maximumHeight(), max(card.minimumHeight(), card.sizeHint().height()))
+        height = min(budget, self._plugin_height(card))
         self.setMaximumHeight(budget)
         self.setGeometry(
             composer.x() + rect.x(), composer.y() - height - round(8 * self._progress), rect.width(), height
