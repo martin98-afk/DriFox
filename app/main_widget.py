@@ -13021,6 +13021,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         defer_session_start_hook: bool = False,
         keep_worktree: bool = False,
         handoff: dict | None = None,
+        project_switch: bool = False,
     ):
         """新建会话
 
@@ -13039,6 +13040,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             keep_worktree: 继承当前工作树（不显式回主仓库）——交接（handoff）
                          自动新建会话专用，否则上下文交接后会话跑到主树。
             handoff: 仅本次创建的目标会话可领取的交接正文。
+            project_switch: 切项目时保留可见的原生首页，绑定新会话后再刷新项目相关内容。
         """
         import time as _time
 
@@ -13078,11 +13080,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         self._pending_history_load = None
         self._loading_session_id = ""
-        # 🛡️ 失效欢迎卡片缓存（必须在 _clear_chat_area 之前同步执行，
-        # 避免 sip.isdeleted 竞态导致 _show_initial_welcome 命中旧缓存）。
-        # 缓存内容依赖 _current_project/_current_agent，新建会话时这两个字段
-        # 可能因项目切换 / 智能体切换而变化，必须重建。
-        self._invalidate_welcome_card()
+        # 原生首页只有狐狸和问候语，插件上下文由窗口实时提供。插件正文仍须按新会话重建。
+        keep_home = project_switch and self._can_keep_project_home()
+        if not keep_home:
+            self._invalidate_welcome_card()
 
         # 独占模式拦截已移除（用户决策 2026-08-21）：autoloop 运行卡（full 覆盖层）
         # 已物理替换发起 tab 的对话框，其他标签页不应被软件级限制阻断。
@@ -13149,8 +13150,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 临时会话不落盘：新建会话前登记到保留表，切走后历史列表仍能显示与切回
         self._remember_temp_session(previous_session)
         had_messages = bool(previous_session and previous_session.messages)
-        # 运行中会话驻留卡片树（非运行且未开保留期 → 原销毁链）
-        self._park_or_cache_current_session_cards()
+        if keep_home:
+            # 布局里只有首页，摘下再挂回会打断狐狸动画和页签状态。
+            self._reset_search_on_session_leave()
+        else:
+            self._park_or_cache_current_session_cards()
         _t2 = _time.perf_counter()
         # 清空批量渲染索引，避免虚拟滚动定时器触发时遍历到已移出布局的旧卡片产生虚假警告
         self._batch_cards = []
@@ -13212,7 +13216,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if _wt_svc is not None and not keep_worktree:
             _wt_svc.on_session_loaded(self, {})
         self._history_preview_messages = None
-        self._clear_chat_area()
+        # SessionStart 或恢复默认助手可能已经替换了首页。
+        keep_home = keep_home and self._can_keep_project_home()
+        self._clear_chat_area(keep_home=keep_home)
         self._set_welcome_layout(True)
         self.title_edit.setText("新对话")
         self.node_preview.clear_nodes()
@@ -13241,14 +13247,16 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         # 同步对话框窗口标题（新会话默认名称如"对话 07-25 14:19"）
         self._sync_dialog_title()
-        # 欢迎卡片渲染（QWebEngineView 100-500ms 主线程占用）改为交错时间片调度：
-        # 并发新建 N 个会话时避免 N 个 welcome 在同一事件批次连续渲染卡死 UI（C2）。
-        self._schedule_initial_welcome()
+        if keep_home and is_session_empty(session):
+            self._cancel_pending_welcome_render()
+        elif project_switch and self.isVisible():
+            # 从已有对话切入新项目时，首绘前补上首页，避免先画出一帧空视口。
+            self._show_initial_welcome()
+        else:
+            # 并发建窗仍错峰渲染，避免同一批创建多个网页。
+            self._schedule_initial_welcome()
         self._refresh_context_usage_indicator()
-        # 🆕 会话数据变更统一通知：建新会话时旧会话已被 _auto_save_current_session
-        # 入库，历史面板 UI 需同步最新数据（旧会话缺失修复）+ 欢迎卡片失效
-        # （_schedule_initial_welcome 已调度重建，notify 只补历史卡片与跨窗口广播）
-        self._notify_history_data_changed(broadcast=had_messages)
+        self._notify_history_data_changed(broadcast=had_messages or project_switch)
         if (host := TabManagerWindow.get_instance()) and host.get_current_window() is self:
             host._activate_new_session(self)
 
@@ -14021,6 +14029,16 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     self.chat_layout.removeWidget(widget)
                     widget.hide()
 
+    def _can_keep_project_home(self) -> bool:
+        """只保留独占聊天布局的原生首页，不复用旧项目的插件正文或消息。"""
+        footer = self.__dict__.get("_welcome_footer")
+        if footer is None or not footer.showing_home or self._first_run_enabled or self._displayed_session_id:
+            return False
+        if self.chat_layout.count() != 1 or self._welcome_card_tabs_stale():
+            return False
+        card = self._welcome_card_cache[self._window_id]
+        return self.chat_layout.itemAt(0).widget() is card and card.isVisible()
+
     def _welcome_card_tabs_stale(self) -> bool:
         """缓存欢迎卡片的 tab 集合是否与当前插件注册表不一致（需重建）
 
@@ -14105,9 +14123,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     def _invalidate_welcome_card(self):
         """显式失效欢迎卡片缓存（pop + delete widget）
 
-        修复 bug：_welcome_card_cache 仅按 _window_id 缓存，但卡片内容依赖
-        _current_project 和 _current_agent。切换项目/智能体/会话数据时必须
-        主动失效，否则会展示上一个项目/智能体的陈旧数据。
+        _welcome_card_cache 仅按 _window_id 缓存。插件正文可能依赖项目、智能体和会话，
+        切换时须主动失效。仅原生首页在切项目时可原地保留。
 
         性能：失效后下次显示会重建 QWebEngineView（~100-500ms 主线程占用）。
         同窗口内无变化的重复调用仍走缓存命中路径，性能优化保留。
@@ -14117,10 +14134,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         缓存命中即返回旧卡片，导致「新建/切项目后欢迎卡片数据不刷新」。
 
         调用点：
-        - _on_project_selected 切换 _current_project 之后
-        - _on_agent_changed 切换 _current_agent 之后
-        - _create_new_session 入口（确保 _show_initial_welcome 走重建路径）
-        - _on_archived_session_deleted / _renamed 之后（recent_sessions 列表已变化）
+        - _on_project_selected 切换项目后清理旧插件页
+        - _on_agent_changed 切换智能体之后
+        - _create_new_session 入口（未复用原生首页时）
         """
         cached = self._welcome_card_cache.pop(self._window_id, None)
         if cached is None:
@@ -16252,7 +16268,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         QTimer.singleShot(0, _run)
 
-    def _clear_chat_area(self, delete_widgets: bool = True):
+    def _clear_chat_area(self, delete_widgets: bool = True, *, keep_home: bool = False):
         # [首屏一次显示] 聊天区整体清空 = 当前等待已无意义（会话删除/清空/切换），
         # 立刻撤罩，避免残留一轮等待在空聊天区上超时后才揭开。
         self._history_drag_full = False
@@ -16290,6 +16306,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 kept_pages = 0
         self._sync_global_rendered_pages(kept_pages)
         self._pending_kept_restore = None
+        if keep_home:
+            return
         # 先收集所有 widget（不能在迭代中修改 layout），再统一处理
         widgets = []
         while self.chat_layout.count():
@@ -28175,10 +28193,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._update_branch()
         # 保存上次状态（默认项目存 app_state.json，不入系统配置）
         _state_set("current_project", project)
-        # 🛡️ 失效欢迎卡片缓存：recent_sessions/top_by_count 按 _current_project 过滤，
-        # 项目切换后必须重建。虽然下方 _create_new_session 内部也会失效一次，
-        # 这里提前失效可在 _create_new_session 早期失败/跳过时仍有兜底。
-        self._invalidate_welcome_card()
+        # 工作目录变更会通知插件，先摘除仍持有旧项目内容的页面。
+        if not self._can_keep_project_home():
+            self._invalidate_welcome_card()
         # 更新 tool_executor 的当前项目
         if self.backend and self.backend.tool_executor:
             self.backend.tool_executor.set_current_project(project)
@@ -28187,10 +28204,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._current_history_project = project
         if self._history_popup_card is not None:
             self._history_popup_card.set_current_project(project)
-        self._notify_history_data_changed()
-        # 自动触发新建会话，避免原会话与切换后的项目不匹配
-        # （close_history=True：切项目 + 新建会话 = 真切换，历史页签让位）
-        self._create_new_session(close_history=True)
+        # 新会话绑定后统一通知历史和欢迎页，避免用新项目、旧会话预渲染一次插件。
+        self._create_new_session(close_history=True, project_switch=True)
         # 收起插件内的项目选择面板
         self._collapse_project_selector_panel()
 
@@ -28301,9 +28316,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 刷新历史面板（history 服务未就绪时为 None，守卫后继续后续流程）
         if self._history_popup_card is not None:
             self._history_popup_card.refreshRequested.emit()
-        # 自动触发新建会话
-        # （close_history=True：新建项目 + 新建会话 = 真切换，历史页签让位）
-        self._create_new_session(close_history=True)
+        # 创建项目后也会切入新项目，沿用相同的首页和历史刷新时序。
+        self._create_new_session(close_history=True, project_switch=True)
         # 收起插件内的项目选择面板
         self._collapse_project_selector_panel()
         # 历史页项目过滤器跟随新项目（否则仍过滤旧项目，列表停留在旧项目会话）

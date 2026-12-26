@@ -28,3 +28,21 @@ def test_terminal_assets_and_lifetime():
     finally:
         sip.delete(owner)
     assert not path.exists()
+
+
+def test_ui_and_tool_share_tasks_without_exposing_a_top_level_ui(monkeypatch):
+    """扫描终端插件不能改变后续插件解析 ui 的位置。"""
+    import importlib.util
+    import sys
+
+    root = Path(__file__).resolve().parents[2] / "plugins/terminal"
+    monkeypatch.setattr(sys, "path", [entry for entry in sys.path if entry != str(root)])
+    owners = []
+    for path in [root / "tools/background_task.py", root / "ui/page.py"]:
+        spec = importlib.util.spec_from_file_location("terminal_path_probe", path)
+        assert spec and spec.loader
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        assert str(root) not in sys.path
+        owners.append(module.manager)
+    assert owners[0] is owners[1]

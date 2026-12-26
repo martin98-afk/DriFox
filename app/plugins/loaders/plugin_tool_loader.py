@@ -275,9 +275,9 @@ def _load_module(plugin_name: str, path: Path, root_kind: str = "", *, strict=Fa
         base = f"_plugin_tool_{plugin_name}_{path.stem}"
         mod_name = base
         previous = sys.modules.get(mod_name)
-        owned = _owned_modules(plugin_name)
+        refs = _module_refs.get(plugin_name, {})
         suffix = 0
-        while previous is not None and owned.get(mod_name) is not previous:
+        while previous is not None and (mod_name not in refs or refs[mod_name]() is not previous):
             suffix += 1
             mod_name = f"{base}@{len(plugin_name)}.{suffix}"
             previous = sys.modules.get(mod_name)
@@ -525,6 +525,7 @@ def _purge_tool_modules(plugin_name: str) -> int:
 
 def _dispose(entries, retained=()):
     """共享的管理器只释放一次，仍由新版本持有时不关闭。"""
+
     def identity(fn):
         return (id(getattr(fn, "__self__", None)), id(getattr(fn, "__func__", fn)))
 
@@ -803,7 +804,11 @@ class PluginToolWatcher:
         """仅试载目标目录。在临时表完成全部注册后，一次发布；失败保留旧版本。"""
         if not plugin_name or Path(plugin_name).name != plugin_name or plugin_name in (".", ".."):
             return False
-        if not _is_plugin_enabled(plugin_name) or not _is_component_enabled(plugin_name) or _is_plugin_load_blocked(plugin_name):
+        if (
+            not _is_plugin_enabled(plugin_name)
+            or not _is_component_enabled(plugin_name)
+            or _is_plugin_load_blocked(plugin_name)
+        ):
             self.unload_plugin(plugin_name)
             return True
         with ExitStack() as cleanup, self._scan_lock:
@@ -851,7 +856,9 @@ class PluginToolWatcher:
                 _purge_tool_modules(plugin_name)
                 _restore_modules(plugin_name, old_modules)
                 cleanup.callback(_dispose, [reg for reg in staged.list() if reg.source == source], before.values())
-                logger.warning("[PluginToolLoader] 插件 {} 重载失败，保留旧注册（last-known-good）: {}", plugin_name, exc)
+                logger.warning(
+                    "[PluginToolLoader] 插件 {} 重载失败，保留旧注册（last-known-good）: {}", plugin_name, exc
+                )
                 return False
 
             _forget_modules(plugin_name, {key: old_modules[key] for key in old_modules.keys() - modules.keys()})

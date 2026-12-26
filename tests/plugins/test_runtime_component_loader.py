@@ -95,7 +95,7 @@ def test_scan_and_register_loop_policy_plugin(tmp_path, plugin_enabled):
     restore()
 
 
-def test_warmup_component_is_idempotent_per_component():
+def test_warmup_component_is_idempotent_per_component(monkeypatch, tmp_path):
     """组件级 warmup：同一 loader 重复调用返回 None（不重扫），首轮返回插件集合。
 
     async 后台化后 warmup 会与 watcher 路径并发进入，组件级幂等是「不重复 exec
@@ -104,6 +104,14 @@ def test_warmup_component_is_idempotent_per_component():
     """
     from app.plugins.loaders import runtime_component_loader as rcl
 
+    from app.plugins.registries.loop_policy_registry import LoopPolicyRegistry
+
+    # 同一进程的其他宿主测试可能已预热真实注册表。给首轮使用独立的加载器和扫描根。
+    loader = rcl.RuntimeComponentLoader("loop_policies", LoopPolicyRegistry())
+    monkeypatch.setattr(rcl, "_persistent_loader", lambda _: loader)
+    monkeypatch.setattr(rcl, "_plugin_roots", lambda: [tmp_path])
+    monkeypatch.setattr(rcl, "_warmup_component_stamps", {})
+    monkeypatch.setattr(rcl, "_warmup_component_done", {})
     first = rcl.warmup_component("loop_policies")
     assert first is not None, "首轮 warmup 应返回扫描结果（None 表示被跳过）"
     second = rcl.warmup_component("loop_policies")

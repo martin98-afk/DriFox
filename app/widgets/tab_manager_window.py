@@ -7245,7 +7245,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                     with self._suppress_fade_activation():
                         self._apply_active_window_switch(view, -1)
                 return view
-            # 新建会话（new_session / 默认）
+            # 流式中切项目同样复用唯一视图，首帧要和普通切项目一致。
+            project_switch = bool(project and project != getattr(view, "_current_project", ""))
             if project:
                 self._apply_view_project(view, project)
             if temp_scope and hasattr(view, "set_temp_scope"):
@@ -7253,7 +7254,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                     view.set_temp_scope(True)
                 except Exception:
                     pass
-            view._create_new_session(close_history=True, force_in_place=True)
+            view._create_new_session(close_history=True, force_in_place=True, project_switch=project_switch)
             return view
         except Exception as e:
             logger.warning(f"[TabManagerWindow] spawn_tab 失败: {e}")
@@ -7617,11 +7618,15 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                         logger.warning(f"[TabManagerWindow] 新建页收起历史页签失败: {e}")
                 return view
             self._ensure_view_registered(view)
+            project_session_created = False
             if project:
                 cur_project = getattr(view, "_current_project", "") or ""
                 if project != cur_project and hasattr(view, "_on_project_selected"):
                     try:
+                        previous_id = self._current_view_session_id()
                         view._on_project_selected(project)
+                        current_id = self._current_view_session_id()
+                        project_session_created = bool(current_id and current_id != previous_id)
                     except Exception as e:
                         logger.warning(f"[TabManagerWindow] 新建页切换项目失败: {e}")
             worktree_path = (worktree_path or "").strip()
@@ -7635,7 +7640,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                     view.set_temp_scope(bool(temp_scope))
                 except Exception as e:
                     logger.warning(f"[TabManagerWindow] 新建页切换临时态失败: {e}")
-            view._create_new_session(close_history=True, force_in_place=True)
+            # 普通切项目已经绑定了新会话，重复新建会再次清空刚显示的首页。
+            if not project_session_created or worktree_path or temp_scope:
+                view._create_new_session(close_history=True, force_in_place=True)
             strip = getattr(self, "_activity_strip", None)
             if strip is not None:
                 strip.set_active_session(self._current_view_session_id())

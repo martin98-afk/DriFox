@@ -213,8 +213,10 @@ class TestAgentDimensionIsolation:
         assert at._CACHE_AGENT_REF is am_a, "切回 A 必须重建，不得复用 B 的缓存"
 
         assert desc_a1 and desc_b and desc_a2
-        # 固定文案：有/无子智能体都含指向句（按需查询预设）
-        assert "subagent_list" in desc_a1
-        assert "subagent_list" in desc_b
+        # 预设查询指引在 agent 参数内。检查两种缓存投影，避免改写工具总描述。
+        for schemas in (s_a1, s_b, s_a2):
+            launch = next(s["function"] for s in schemas if s["function"]["name"] == "subagent")
+            assert "subagent_list" in launch["parameters"]["properties"]["agent"]["description"]
+        assert desc_b == desc_a1
         # 同一 agent 两次调用必须逐字相等（描述稳定）
         assert desc_a1 == desc_a2, "切回 A 应拿到同一份描述"

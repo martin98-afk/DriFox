@@ -198,6 +198,28 @@ def _same_registry_state(left, right) -> bool:
     return left == right
 
 
+def _copy_registry(registry):
+    """保留实现对象身份，只复制注册表拥有的容器。"""
+    with registry._lock:
+        before = {key: copy.copy(getattr(registry, key)) for key in registry.reload_fields}
+        staged = copy.copy(registry)
+        staged._lock = threading.Lock()
+        for key, value in before.items():
+            setattr(staged, key, copy.copy(value))
+    return before, staged
+
+
+def _publish_registry(registry, before, staged) -> bool:
+    # 共享表的另一组件可能同时重载。只发布本次变更的字段。
+    changed = [key for key, value in before.items() if not _same_registry_state(getattr(staged, key), value)]
+    with registry._lock:
+        if any(not _same_registry_state(getattr(registry, key), before[key]) for key in changed):
+            return False
+        for key in changed:
+            setattr(registry, key, getattr(staged, key))
+        return True
+
+
 class RuntimeComponentLoader:
     """一类运行时组件的扫描+注册+清理器（watcher 轮询复用 tools/providers 模式）"""
 
@@ -408,14 +430,7 @@ class RuntimeComponentLoader:
             return False
         with ExitStack() as cleanup, self._scan_lock, self._scope_session(cleanup):
             registry = self._registry
-            fields = registry.reload_fields
-            with registry._lock:
-                before = {key: copy.copy(getattr(registry, key)) for key in fields}
-                staged_registry = copy.copy(registry)
-                staged_registry._lock = threading.Lock()
-                for key, value in before.items():
-                    setattr(staged_registry, key, copy.copy(value))
-
+            before, staged_registry = _copy_registry(registry)
             staged = RuntimeComponentLoader(self._comp_dir, staged_registry, self._register_attr, self._unregister_attr)
             staged._scan_roots_cache = self._scan_roots_cache
             staged._sources = self._sources.copy()
@@ -438,14 +453,9 @@ class RuntimeComponentLoader:
                             staged_registry.set_active(key, scope)
                 elif isinstance(active, str):
                     staged_registry.set_active(active)
-                # 共享表的另一组件可能同时重载。只发布本次变更的字段。
-                changed = [key for key in fields if not _same_registry_state(getattr(staged_registry, key), before[key])]
-                with registry._lock:
-                    if any(not _same_registry_state(getattr(registry, key), before[key]) for key in changed):
-                        logger.warning(f"[RuntimeLoader] 注册表已变化，保留当前版本: {plugin_name}")
-                        return False
-                    for key in changed:
-                        setattr(registry, key, getattr(staged_registry, key))
+                if not _publish_registry(registry, before, staged_registry):
+                    logger.warning(f"[RuntimeLoader] 注册表已变化，保留当前版本: {plugin_name}")
+                    return False
                 self._sources = staged._sources
                 self._source_kind = staged._source_kind
                 self._occupied = staged._occupied
@@ -456,6 +466,12 @@ class RuntimeComponentLoader:
                 return True
             finally:
                 for name, previous in staged._module_journal.items():
+                    current = sys.modules.get(name)
+                    if current is not None and not any(
+                        key == name and obj is current for key, obj in (staged._scope_changes or {}).values()
+                    ):
+                        # 该槽位已由其他加载器接管，回滚不能覆写新对象。
+                        continue
                     if previous is None:
                         sys.modules.pop(name, None)
                     else:
@@ -485,15 +501,6 @@ class RuntimeComponentLoader:
         return True
 
     def _load_module(self, py: Path, plugin_name: str, kind: str) -> bool:
-        mod_name = f"drifox_rt_{self._comp_dir}_{plugin_name}_{py.stem}"
-        # a/b_c.py 与 a_b/c.py 的历史模块名相同，不能让后加载者覆盖前者。
-        previous = sys.modules.get(mod_name)
-        if previous is not None and getattr(previous, "__drifox_runtime_owner__", None) != plugin_name:
-            mod_name += f"@{len(plugin_name)}"
-        if self._module_journal is not None:
-            self._module_journal.setdefault(mod_name, sys.modules.get(mod_name))
-        # 防模块 GC 回收导致插件类定义丢失（对齐 provider_loader._load_module）
-        sys.modules.pop(mod_name, None)
         # P5/P1b：exec 前 AST 聚合门（parse-once）——sys.modules 声明式放行判定
         # + register 入口检查 + 危险 import 审计，共享单次 ast.parse（原为 3 次）。
         # require_register=True 强制 register 入口。
@@ -518,7 +525,6 @@ class RuntimeComponentLoader:
             plugin_dir=py.parent.parent,
         )
         if guard.syntax_error or guard.rejected_writes or not guard.has_register:
-            sys.modules.pop(mod_name, None)
             # 拒载原因已由聚合门输出 warning
             return False
         if guard.dangerous_imports:
@@ -528,7 +534,19 @@ class RuntimeComponentLoader:
                 f"[RuntimeLoader] [AST审计] 插件 {plugin_name} {self._comp_dir} 组件含模块级危险 import"
                 f"（已放行，仅告警）: {_audit_detail} ({py}) kind={kind}"
             )
+        # a/b_c.py 与 a_b/c.py 的历史模块名相同，备用名也要核对归属。
+        base = mod_name = f"drifox_rt_{self._comp_dir}_{plugin_name}_{py.stem}"
+        mod = None
         try:
+            code = compile(compile_input, str(py), "exec")
+            del compile_input
+            suffix = 0
+            owned = self._modules.get(plugin_name, {})
+            while mod_name in sys.modules and (mod_name not in owned or sys.modules[mod_name] is not owned[mod_name]):
+                suffix += 1
+                mod_name = f"{base}@{len(plugin_name)}.{suffix}"
+            if self._module_journal is not None:
+                self._module_journal.setdefault(mod_name, sys.modules.get(mod_name))
             spec = importlib.util.spec_from_file_location(mod_name, py)
             if spec is None or spec.loader is None:
                 return False
@@ -540,8 +558,6 @@ class RuntimeComponentLoader:
             mod.__dict__["__drifox_runtime_owner__"] = plugin_name
             self._track_module(mod_name, mod)
             sys.modules[mod_name] = mod
-            code = compile(compile_input, str(py), "exec")
-            del compile_input
             exec(code, mod.__dict__)
             register = getattr(mod, "register", None)
             if not callable(register):
@@ -549,10 +565,18 @@ class RuntimeComponentLoader:
                 if sys.modules.get(mod_name) is mod:
                     del sys.modules[mod_name]
                 return False
-            proxy = _RegistryProxy(
-                self._registry, plugin_name, kind, self._occupied, self._lock, component=self._comp_dir
-            )
+            # 定向重载已有整组私有表。冷启动及恢复被遮蔽项须隔离单个入口，失败后仍可继续扫描。
+            trial = (self._module_journal is None or py in self._offers) and hasattr(self._registry, "reload_fields")
+            before, target = _copy_registry(self._registry) if trial else (None, self._registry)
+            occupied = self._occupied.copy() if trial else self._occupied
+            proxy = _RegistryProxy(target, plugin_name, kind, occupied, self._lock, component=self._comp_dir)
             register(proxy)
+            if scope.closed or sys.modules.get(mod_name) is not mod:
+                raise RuntimeError("入口已在注册期间卸载或被替换")
+            if trial:
+                if not _publish_registry(self._registry, before, target):
+                    raise RuntimeError("注册表在试载期间已变化")
+                self._occupied = occupied
             # 注册成功（即使代理内部跳过）即记录 source，便于下次重扫清理
             with self._lock:
                 modules = self._modules.setdefault(plugin_name, {})
@@ -567,12 +591,15 @@ class RuntimeComponentLoader:
                     self._retire_shadowed(offer)
                 elif kind == _ROOT_KIND_USER:
                     for other in self._offers.values():
-                        if other.kind != kind and not other.ids.isdisjoint(proxy._occupied_items):
+                        if other.plugin == plugin_name or other.kind == kind:
+                            continue
+                        if not other.ids.isdisjoint(proxy._occupied_items):
                             self._retire_shadowed(other)
             return True
         except Exception as e:
             logger.error(f"[RuntimeLoader] 加载 {py} 失败: {e}")
-            sys.modules.pop(mod_name, None)
+            if mod is not None and sys.modules.get(mod_name) is mod:
+                del sys.modules[mod_name]
             return False
 
 

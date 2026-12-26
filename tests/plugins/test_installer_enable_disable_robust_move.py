@@ -10,13 +10,13 @@
 """
 
 import shutil
-import sys
+from importlib import import_module
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent.parent
-PLUGIN_MARKETPLACE = ROOT / "plugins" / "plugin-marketplace"
-if str(PLUGIN_MARKETPLACE) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_MARKETPLACE))
+
+def _installer_module():
+    # 其它插件也有 ui 包。限定插件路径，避免导入顺序改变测试对象。
+    return import_module("plugins.plugin-marketplace.ui.installer")
 
 
 def _build_fake_plugin(base: Path, name: str) -> Path:
@@ -35,7 +35,7 @@ def _make_installer(tmp_path: Path):
     disabled_dir = tmp_path / "plugins-disabled"
     plugins_dir.mkdir()
     disabled_dir.mkdir()
-    installer = object.__new__(__import__("ui.installer", fromlist=["PluginInstaller"]).PluginInstaller)
+    installer = object.__new__(_installer_module().PluginInstaller)
     installer._plugins_dir = plugins_dir
     installer._disabled_dir = disabled_dir
     installer._cache_dir = tmp_path / "cache"
@@ -57,7 +57,7 @@ def test_remove_relocates_locked_pyd(tmp_path, monkeypatch):
     残留、install 也装不上。修复后 _rmtree_relocate 把占用文件同卷 rename 到
     隔离目录，插件目录被完全清空，卸载/重装不再死锁。
     """
-    from ui.installer import PluginInstaller, _rmtree_relocate
+    _rmtree_relocate = _installer_module()._rmtree_relocate
 
     installer = _make_installer(tmp_path)
     plugin = installer._plugins_dir / "gateway-feishu"
@@ -76,7 +76,7 @@ def test_remove_relocates_locked_pyd(tmp_path, monkeypatch):
             shutil.rmtree(path)
         return True
 
-    monkeypatch.setattr("ui.installer._rmtree_readonly", fake_rmtree_readonly)
+    monkeypatch.setattr(_installer_module(), "_rmtree_readonly", fake_rmtree_readonly)
 
     leftover: list = []
     ok = _rmtree_relocate(installer, plugin, leftover)
@@ -91,7 +91,6 @@ def test_remove_relocates_locked_pyd(tmp_path, monkeypatch):
 
 def test_enable_retries_on_locked_move(tmp_path, monkeypatch):
     """启用时首次 move 被锁（PermissionError）应重试成功，而非立即失败"""
-    from ui.installer import PluginInstaller
 
     installer = _make_installer(tmp_path)
     _build_fake_plugin(installer._disabled_dir, "gateway-feishu")
@@ -106,8 +105,8 @@ def test_enable_retries_on_locked_move(tmp_path, monkeypatch):
             raise PermissionError("[WinError 5] 拒绝访问。: '..._raw_aes.pyd'")
         return real_move(src, dst)
 
-    monkeypatch.setattr("ui.installer.shutil.move", fake_move)
-    monkeypatch.setattr("ui.installer.time.sleep", lambda *_: None)
+    monkeypatch.setattr(_installer_module().shutil, "move", fake_move)
+    monkeypatch.setattr(_installer_module().time, "sleep", lambda *_: None)
 
     ok = installer.enable("gateway-feishu")
     assert ok is True, "首次锁失败后重试应成功，无需用户再次点击"
@@ -118,7 +117,6 @@ def test_enable_retries_on_locked_move(tmp_path, monkeypatch):
 
 def test_disable_retries_on_locked_move(tmp_path, monkeypatch):
     """禁用时首次 move 被锁应重试成功"""
-    from ui.installer import PluginInstaller
 
     installer = _make_installer(tmp_path)
     _build_fake_plugin(installer._plugins_dir, "gateway-feishu")
@@ -132,8 +130,8 @@ def test_disable_retries_on_locked_move(tmp_path, monkeypatch):
             raise PermissionError("[WinError 5] 拒绝访问。: '..._raw_aes.pyd'")
         return real_move(src, dst)
 
-    monkeypatch.setattr("ui.installer.shutil.move", fake_move)
-    monkeypatch.setattr("ui.installer.time.sleep", lambda *_: None)
+    monkeypatch.setattr(_installer_module().shutil, "move", fake_move)
+    monkeypatch.setattr(_installer_module().time, "sleep", lambda *_: None)
 
     ok = installer.disable("gateway-feishu")
     assert ok is True, "首次锁失败后重试应成功"
@@ -144,7 +142,6 @@ def test_disable_retries_on_locked_move(tmp_path, monkeypatch):
 
 def test_enable_uses_robust_move_after_fix(tmp_path, monkeypatch):
     """确认 enable 实际调用的是 _robust_move（而非裸 shutil.move）"""
-    from ui.installer import PluginInstaller
 
     installer = _make_installer(tmp_path)
     _build_fake_plugin(installer._disabled_dir, "gateway-feishu")
@@ -158,7 +155,7 @@ def test_enable_uses_robust_move_after_fix(tmp_path, monkeypatch):
         return real_robust(src, dst, **kw)
 
     monkeypatch.setattr(installer, "_robust_move", spy_robust)
-    monkeypatch.setattr("ui.installer.time.sleep", lambda *_: None)
+    monkeypatch.setattr(_installer_module().time, "sleep", lambda *_: None)
 
     ok = installer.enable("gateway-feishu")
     assert ok is True
@@ -174,12 +171,11 @@ def test_disable_uses_targeted_reload_not_full(monkeypatch, tmp_path):
     注：reload 目标已迁移到 PluginHostService（应用级单例），不再走 ChatBackend._active_instances。
     """
     from app.core.services.plugin_host_service import PluginHostService
-    from ui.installer import PluginInstaller
 
     installer = _make_installer(tmp_path)
     _build_fake_plugin(installer._plugins_dir, "gateway-feishu")
 
-    monkeypatch.setattr("ui.installer.time.sleep", lambda *_: None)
+    monkeypatch.setattr(_installer_module().time, "sleep", lambda *_: None)
     monkeypatch.setattr(PluginHostService, "_suppress_watcher_until", 0.0, raising=False)
 
     targeted: list = []
@@ -213,12 +209,11 @@ def test_enable_uses_targeted_reload_not_full(monkeypatch, tmp_path):
     注：reload 目标已迁移到 PluginHostService（应用级单例），不再走 ChatBackend._active_instances。
     """
     from app.core.services.plugin_host_service import PluginHostService
-    from ui.installer import PluginInstaller
 
     installer = _make_installer(tmp_path)
     _build_fake_plugin(installer._disabled_dir, "gateway-feishu")
 
-    monkeypatch.setattr("ui.installer.time.sleep", lambda *_: None)
+    monkeypatch.setattr(_installer_module().time, "sleep", lambda *_: None)
     monkeypatch.setattr(PluginHostService, "_suppress_watcher_until", 0.0, raising=False)
 
     targeted: list = []

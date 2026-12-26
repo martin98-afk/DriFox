@@ -11,6 +11,14 @@
 
 ## 一、实施台账（2026-11-19 性能批）
 
+### 2026-12-26 · 项目切换首帧
+
+切项目时，右侧对话视图会重新绑定会话。重复选中同一页时保持绘制，只有真正换页才延迟首绘。原生首页继续显示原有的狐狸和问候语，各项目独立恢复草稿与附件。插件页在新会话绑定后按目标项目刷新。侧栏普通跨项目新建只创建一次会话。
+
+macOS、PyQt5 离屏主窗口对照覆盖项目菜单 3 次、侧栏新建入口 2 次。每次在切换返回当帧和后续 5 个时刻抓取整窗，分别检查欢迎内容和输入区。修复前 5 次首帧两处均空白，单独关闭延迟首绘后输入区保持可见，欢迎内容仍有 4 次空白。修复后 30 张采样帧中两处均有内容。另用可控引擎验证从生成中的对话切走，旧会话可在后台完成。实际桌面合成未测。
+
+回归覆盖 `tests/widgets/test_deferred_paint_stack.py`、`tests/ui/test_welcome_layout.py` 和 `tests/ui/test_unified_session_flow.py`。
+
 <a id="plugin-reload-20261226"></a>
 
 ### 2026-12-26 · 插件重载和能力池
@@ -351,9 +359,16 @@ macOS，PyQt5 离屏，使用本地 Servo。保存各功能修改前的源码，
 
 复测用 `tests/perf/test_history_interaction.py`，覆盖移动视口、24 张固定高度卡片分批回收和 80 个长名称的搜索高亮、筛选、排序。功能检查见 `tests/widgets/test_chat_interaction_continuity.py`、`tests/widgets/test_provider_model_interactions.py` 和 `tests/ui/test_long_reply_finish.py`。
 
+### 2026-12-26 · 第十八阶段的首屏、静态行与流式分配
+
+- 本机默认入口已切到第十七阶段，保留第十六阶段回退文件。完全退出 DriFox 再启动即可生效。外部指定 `DRIFOX_SERVO_HOST` 时仍需显式声明实验版本。`DRIFOX_STAGE17=0` 可关闭旧版的首组和续排优化。独立候选用 `DRIFOX_SERVO_HOST` 指向 `drifox-servor/target/stage18/drifox-servo-host`，并设置 `DRIFOX_STAGE17=1`、`DRIFOX_STAGE18=1`。Windows 与 Linux 使用相应平台的二进制，另设 `DRIFOX_SERVO_SHARED_CANVAS=1`。
+- 宿主通过 `ready.adaptive_rows` 告知客户端可启用差分回放。初始混排保留换卡行数，但首组只申请实际页面高度。首屏放行后，仅同一控制器和会话可以归还屏外缓冲。靠近历史开头时优先完成顶部卡片的几何交接。
+- 只有真实发生过会话回放且保留绘制指令时才考虑分离高频正文。同会话池有空闲页则优先接管，否则允许一个独立绘制页，销毁释放。显式 `DRIFOX_SEPARATE_STREAM=0` 禁止，设为 `1` 仍用于强制新建的对照。原始打字时钟、DOM、选择与命中测试继续有效。
+- 常驻卡只在同一区域内调配带有未变原图和压缩源的停放页。相同命令保留旧字节，格式、倍率、样式、尺寸或图像键变化均不得借用。曝光期间的原图视图与解码行共同淘汰。`tests/perf/test_servo_shared_canvas.py` 的 `DRIFOX_CANVAS_PAINT_CLOCK=1` 单列从滚动输入到本步最后一次网页绘制返回的时间。图像交接计数与相同行字节仅描述单次重用。见 Servo 仓库 `docs/components/rendering-stage18.md` 及同名 JSON。
+
 ### 2026-12-26 · 第十七阶段的首程与短包实验
 
-第十六阶段已安装到本机 `native/bin/drifox-servo-host`，退出并重新启动 DriFox 后生效。第十七阶段独立，测试时将 `DRIFOX_SERVO_HOST` 指向 `drifox-servor/target/stage17/drifox-servo-host`，并设置 `DRIFOX_STAGE17=1`。Windows 与 Linux 使用本平台构建并显式设置 `DRIFOX_SERVO_SHARED_CANVAS=1`。回到本机默认版本时移除候选路径和阶段开关。
+本组实验当时使用第十六阶段作为基线。单独复现第十七阶段时将 `DRIFOX_SERVO_HOST` 指向 `drifox-servor/target/stage17/drifox-servo-host`，并设置 `DRIFOX_STAGE17=1`。Windows 与 Linux 使用本平台构建并显式设置 `DRIFOX_SERVO_SHARED_CANVAS=1`。回到本机默认版本时移除候选路径和阶段开关。
 
 - 打开没有历史阅读点的长会话时，`history_prefetch.initial_run` 只从尾部取连续的普通问答，最多八个网页并遵守更小的窗口配额。显式指定 `DRIFOX_FIRST_PAINT_BATCHES` 优先。混排只统一分配的画布行数，实际正文、锚点和控件各自落高。首屏等待期间沿用原配额，确认同会话揭示后才允许停滚回收。混排首组以既有正文像素标记确认交付，可见卡未签收时仍计入待就绪。该组有在途帧时保留普通静默与超时出口，暂不使用两拍快速揭示。用户主动滚开仍立即放行。搜索、工具卡、图片、非整数倍率等保留原路径。
 - 闲时可用已验收的离屏卡换取更早的正文。会话场景保存外框与原始正文行带，跨卡复用压缩资源。仅在滚动期额外缓存最多 2 MiB 的共享解码字节，借用原图的指针不进缓存。身份、内容、尺寸、主题和倍率仍须匹配。停滚后原控件接管。
@@ -2674,3 +2689,116 @@ export QT_QPA_PLATFORM=offscreen DRIFOX_UI_VISIBLE=0
 | 5 万处中文 / 纯 ASCII 匹配首次定位 | 3.63 / 5.57 | 1.02 / 1.21 |
 
 复测入口见 `tests/perf/test_chat_panel_actions.py`、`tests/perf/test_share_history_viewport.py` 和 `tests/ui/test_jump_button_frames.py`。首次跳到末条多花 0.42 毫秒。Servo 单个长段落一万处匹配时反向定位回调中位仍约 70–72 毫秒。七场景初测和两轮复测的末场驻留内存分别为 212.6、202.5、260.6 MiB，未观察到稳定下降。
+
+<a id="plugin-hot-edit-20261226"></a>
+
+## 文件监听、服务商与能力池定向更新
+
+2026-12-26，macOS arm64，Python 3.14.6，Qt offscreen。同一解释器、测试脚本和隔离数据目录结构，按基线、工作区、工作区、基线顺序启动四个进程。基线为 `47c429bf8`，工作区快照含同期插件系统改动。下表给出两次独立运行各自 P50 的范围，单位为 ms。
+
+| 场景 | 基线 | 工作区快照 |
+|---|---:|---:|
+| 1,500 个辅助函数的工具，主线程重载 | 44.55–48.58 | 1.10–1.16 |
+| 同一工具，真实写盘至新实现可调用 | 163.16–165.61 | 116.00–116.39 |
+| 同一工具，每次编辑中最长的 Qt 定时器间隔 | 46.16–49.83 | 12.84–13.85 |
+| 500 个函数的 UI 入口，主线程重载 | 12.26–12.52 | 0.94–0.98 |
+| 同一 UI 入口，写盘至按钮注册更新 | 108.13–109.56 | 94.32–94.35 |
+| 内置服务商目录副本，单改 Anthropic 入口 | 25.01–29.04 | 3.27–3.92 |
+| 单服务商重载，另有 160 个同级目录 | 2.01–2.12 | 0.38–0.53 |
+| 无关能力实现变更后读取 200 个已建池 | 0.312–0.353 | 0.058–0.107 |
+
+工具和 UI 文件监听场景每组预热后改写 15 次，每次核对新返回值或按钮提示。Qt 定时器设为 2 ms。工具场景每次编辑最大间隔的 P95 从 62.03–63.43 ms 降到 19.37–28.37 ms，当前最慢一次仍有 39.30 ms。监听线程负责部分解析和编译，仍会占用 CPU。单个入口同步执行期间无法抢占。离屏定时器数据不能推断原生桌面帧率。
+
+服务商与能力场景预热后各测 25 轮。内置服务商测试逐轮核对注册列表与新模型名，每轮进入模块加载器的文件从 45 个降至 1 个。连续 12 次快速写入在两个版本中均合并为一次通知。
+
+补充服务商模块并发回退保护后，又在工作区单独运行一次同样的 15 项基准。内置服务商仍只加载一个文件，耗时中位数为 4.19 ms。大工具主线程重载、写盘至可用和最长 Qt 间隔的中位数分别为 1.01、118.64、14.27 ms。大 UI 入口主线程重载和写盘至按钮注册更新的中位数为 1.03、92.47 ms。此轮未加入上表的交替对照。
+
+### 复测
+
+```bash
+export QT_QPA_PLATFORM=offscreen DRIFOX_NO_CODEBUDDY_REFRESH=1
+export DRIFOX_DATA_DIR="$(mktemp -d)"
+.venv/bin/python -m pytest -q tests/plugins/test_reload_shared_paths.py \
+  tests/plugins/test_provider_reload_transaction.py tests/plugins/test_capability_injection.py \
+  tests/plugins/test_stream_binding_lifetime.py tests/plugins/test_runtime_capability_lifetime.py
+.venv/bin/python -m pytest -qs tests/perf/test_plugin_hot_paths.py tests/perf/test_plugin_large_save.py \
+  tests/perf/test_plugin_reload_isolation.py tests/perf/test_plugin_batch_reload.py \
+  tests/perf/test_plugin_watch_delivery.py tests/perf/test_plugin_reload_real.py tests/perf/test_plugin_ui_reload.py
+```
+
+<a id="runtime-reload-20261226"></a>
+
+## 2026-12-26 运行时组件重载与能力池验证
+
+2026-12-26，macOS arm64，Python 3.14.6，Qt offscreen。使用同一解释器、测试脚本和目录结构，比较 `47c429bf8` 与 15:10 的共享工作区快照。快照含同期插件系统改动。两个版本分别复制到独立目录，每次启动使用新的临时数据目录。执行顺序为旧、新、新、旧、旧、新。每个进程的 10 项测试均通过。
+
+### 重载了多少入口
+
+系统根放 40 个循环策略插件。用户根放 1 个插件，覆盖其中的策略 0。预热后改写用户文件 25 次，每轮实际调用宿主重载入口，验证返回的新版本和另外 39 个策略的对象身份。
+
+| 进程顺序 | 版本 | 加载入口数中位数 | 分派 P50 毫秒 | 分派 P95 毫秒 |
+|---|---|---:|---:|---:|
+| 1 | 基线 | 41 | 8.369 | 9.032 |
+| 2 | 工作区 | 1 | 0.403 | 0.607 |
+| 3 | 工作区 | 1 | 0.361 | 0.527 |
+| 4 | 基线 | 41 | 6.108 | 8.633 |
+| 5 | 基线 | 41 | 8.699 | 14.217 |
+| 6 | 工作区 | 1 | 0.356 | 0.412 |
+
+结果适用于用户实现保留原 ID 的情形。删除覆盖项时，加载器需要补回仍有效的候选。多入口插件的目标组件仍按组试载。
+
+### 保存后多久能用
+
+下表单位为毫秒。每侧三个进程分别计算分位数，再对同一分位数取中位数。每进程大工具与大 UI 各改写 15 次，其他场景各 25 次。大入口经过真实 watchfiles 与 Qt 事件循环。大工具含 1,500 个辅助函数，大 UI 含 500 个函数。每轮都验证新工具返回值或按钮提示。
+
+| 观测项 | 基线 P50 | 工作区 P50 | 基线 P95 | 工作区 P95 |
+|---|---:|---:|---:|---:|
+| 用户策略分派 | 8.369 | 0.361 | 9.032 | 0.527 |
+| 用户策略分派前排入的 Qt 定时器等待 | 8.381 | 0.362 | 9.046 | 0.531 |
+| 大工具主线程分派 | 49.94 | 1.10 | 62.39 | 1.51 |
+| 大工具写盘到可调用 | 165.48 | 114.72 | 180.06 | 125.48 |
+| 大工具每次保存中最长的 Qt 定时器间隔 | 51.92 | 12.09 | 64.40 | 18.15 |
+| 大 UI 主线程分派 | 12.054 | 0.812 | 16.604 | 1.109 |
+| 大 UI 写盘到按钮注册更新 | 108.177 | 91.665 | 123.231 | 95.978 |
+| 大 UI 每次保存中最长的 Qt 定时器间隔 | 13.597 | 8.605 | 17.813 | 9.719 |
+| 16 个插件、48 个组件的宿主批量分派 | 3.29 | 2.76 | 4.05 | 3.60 |
+| 小工具直接重载 | 0.57 | 0.50 | 0.75 | 0.78 |
+| 清单、工具、循环策略一起直接重载 | 0.68 | 0.59 | 1.13 | 1.00 |
+| 小 UI 入口直接重载，12 个子模块内容不变 | 0.86 | 0.90 | 2.49 | 3.38 |
+
+每次保存记录 2 ms 定时器的最大间隔，含写盘到首次触发和最后一次触发到发布的两个区间。工作区大工具最慢一次间隔仍有 25.61 ms。主线程分派不含文件通知、预编译和合并等待。单独的小工具监听测试每侧共 9 个样本，写盘到可用的中位数从 108.4 降至 88.2 ms。两侧连续 12 次快速写入均合并为一次通知，并验证了错误源码、修复和删除。
+
+批量场景执行真实扫描，组件处理器用探针。机器同时在运行其他任务，第 4 个进程（基线）的部分场景明显偏慢。小 UI 的 P95 上升，小工具的 P95 也有波动。无法据此认定每个插件都加速。离屏定时器反映事件循环获得调度的机会，无法证明原生窗口的实际帧率。
+
+为核对小 UI 的尾延迟，另在相同快照上单跑 `test_ui_module_reload`，旧、新、新、旧的顺序重复三次。每侧六个独立进程各 25 轮，P50 的中位数为 2.88 和 2.935 ms，P95 的中位数为 5.585 和 5.63 ms。基线各进程的 P95 在 3.86–6.99 ms 之间，工作区在 2.93–18.12 ms 之间。单测时系统负载较高，分布与上表不同。小 UI 暂无稳定提速证据，尾部抖动仍需跟踪。
+
+### 能力池与清理顺序
+
+本地分别运行 `@cordisjs/core` 3.18.1 的 `Context.inject`、`effect` 和 DriFox 的 `caps.inject`。依次提供 A、B，变更无关服务，重复移除 B，恢复 B，移除并恢复 A，最后重复释放订阅。以加号表示启动、减号表示清理，两边均记录到 `+a1 → -a1 → +a2 → -a2 → +c2 → -c2`。这组验证只比较双依赖的启停行为，未做跨框架吞吐比较。
+
+能力池微基准每项预热 50 次、计时 2,000 次，取三次进程内均值的中位数。带宿主和插件名的池构建由 2.30 降至 1.03 微秒。缓存的 `tool.read` 取值均为 0.08 微秒。
+
+- 试载工具和运行时组件期间，依赖登记等待发布。失败候选不启动，成功版本在扫描锁外完成旧资源清理和新依赖启动。
+- 已卸载策略直接通过 SDK 重新取池会失败。保存的进程启动函数和工具注入操作也会失效。收紧清单后再次授权，旧的高风险操作仍不可用。
+- 冷启动和补回被覆盖项时，注册中途抛错不会占用 ID。部分覆盖保留同文件其他实现的作用域，完全被覆盖的入口释放资源。回滚时保留其他加载器接管的模块。
+- 120 轮 UI 子模块更新结束后显式回收一次，检查旧子模块与编译对象的弱引用及逐轮清理次数。这个检查不覆盖全部第三方资源和进程长期内存。
+
+### 复测
+
+在仓库根目录执行。对照旧版时，给基线副本补入相同的新增基准文件 `test_runtime_reload_fanout.py`、`test_plugin_large_save.py` 和 `test_plugin_reload_isolation.py`。每轮对照都应重新创建数据目录。
+
+```bash
+export QT_QPA_PLATFORM=offscreen
+export DRIFOX_DATA_DIR="$(mktemp -d)"
+.venv/bin/python -m pytest -qs tests/perf/test_runtime_reload_fanout.py \
+  tests/perf/test_plugin_large_save.py tests/perf/test_plugin_watch_delivery.py \
+  tests/perf/test_plugin_batch_reload.py tests/perf/test_plugin_reload_real.py \
+  tests/perf/test_plugin_ui_reload.py tests/perf/test_plugin_reload_isolation.py::test_changed_large_ui_entry
+.venv/bin/python tests/perf/test_capability_pool_bench.py
+.venv/bin/python -m pytest -q tests/plugins/test_runtime_reload_ownership.py \
+  tests/plugins/test_runtime_capability_lifetime.py tests/plugins/test_capability_trial_injection.py \
+  tests/plugins/test_tool_preflight_limits.py tests/plugins/test_capability_injection.py
+.venv/bin/python -m pytest -q -m ui tests/ui/test_probe_reload.py
+```
+
+[重载规则](../plugins/plugin-reload.md) · [能力池接口](../plugins/capabilities.md)

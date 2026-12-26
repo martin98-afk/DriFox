@@ -1544,12 +1544,22 @@ class SubAgentExecutor(QThread):
         # llm_config 任务内恒定（仅 __init__/run() 防御两处写入），缓存安全；
         # 任务结束由 run() finally 在本 worker 线程内 close（对齐 chat_worker
         # _close_http_client 惯例：client 留给主线程 gc 析构会卡主线程 695ms）
+        native = getattr(transport, "native_http_client", False) is True
+        if self._api_client is not None and native != getattr(self, "_api_client_native", False):
+            self._api_client.close()
+            self._api_client = None
         if self._api_client is None:
-            self._api_client = build_openai_client(
-                api_key=api_key,
-                base_url=base_url,
-                timeout=httpx.Timeout(600.0, connect=60.0),
-            )
+            if native:
+                from app.utils.model_http import build_model_http_client
+
+                self._api_client = build_model_http_client()
+            else:
+                self._api_client = build_openai_client(
+                    api_key=api_key,
+                    base_url=base_url,
+                    timeout=httpx.Timeout(600.0, connect=60.0),
+                )
+            self._api_client_native = native
         client = self._api_client
         # 会话标识缺失时以 task_id 兜底：OpenCode Zen/Go 网关对无 x-opencode-session
         # 的请求直接 400 MissingSessionID，而派发方（斜杠命令/第三方插件经

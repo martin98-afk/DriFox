@@ -193,7 +193,12 @@ def isolated_completion(
 
         headers["Authorization"] = "Basic " + base64.b64encode(f"{key}:{key}".encode()).decode()
     headers.update(resolve_extra_headers(config, session_id) or {})
-    client = build_openai_client(api_key=key, base_url=url, timeout=timeout)
+    if getattr(transport, "native_http_client", False) is True:
+        from app.utils.model_http import build_model_http_client
+
+        client = build_model_http_client()
+    else:
+        client = build_openai_client(api_key=key, base_url=url, timeout=timeout)
     try:
         yield partial(
             collect_summary,

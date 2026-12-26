@@ -228,6 +228,7 @@ def test_pauses_are_owned_by_instance_and_expire_on_cleanup_or_loss_of_access(en
     monkeypatch.setattr(cls, "_watcher_suppress_refs", 0)
     monkeypatch.setattr(cls, "_suppress_watcher_until", 0.0)
     monkeypatch.setattr(cls, "_watcher_baseline_until", 0.0)
+    monkeypatch.setattr(cls, "_watcher_sync_until", 0.0)
     reg, _ = env
     permissions = {"plugin.control"}
     monkeypatch.setattr(reg, "resolve_declared", lambda _: permissions)
@@ -255,3 +256,30 @@ def test_pauses_are_owned_by_instance_and_expire_on_cleanup_or_loss_of_access(en
     assert not svc._watcher_suppressed() and cls._watcher_suppress_refs == 0
     reg.clear()
     assert not service._watcher_holds
+
+
+def test_sync_and_installation_cannot_shorten_each_others_deadlines(monkeypatch):
+    from app.core.services import plugin_host_service as service
+
+    cls = service.PluginHostService
+    svc = cls.__new__(cls)
+    now = [100.0]
+    monkeypatch.setattr(service, "time", SimpleNamespace(time=lambda: now[0]))
+    monkeypatch.setattr(service, "_watcher_holds", {})
+    for key in ("_watcher_suppress_refs", "_suppress_watcher_until", "_watcher_sync_until", "_watcher_baseline_until"):
+        monkeypatch.setattr(cls, key, 0)
+    service.suppress_plugin_watcher(60)
+    cls.suppress_watcher_for_sync(35)
+    now[0] += 5
+    cls.suppress_watcher_for_sync(8.5)
+    service.resume_plugin_watcher()
+    now[0] = 134
+    assert svc._watcher_suppressed()
+    now[0] = 136
+    assert not svc._watcher_suppressed()
+    cls.suppress_watcher_for_sync(5)
+    service.suppress_plugin_watcher(10)
+    now[0] += 6
+    assert svc._watcher_suppressed()
+    now[0] += 5
+    assert not svc._watcher_suppressed() and not cls._watcher_suppress_refs

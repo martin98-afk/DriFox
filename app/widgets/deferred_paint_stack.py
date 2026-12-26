@@ -38,7 +38,8 @@ class DeferredPaintStack(QStackedWidget):
     """
 
     def setCurrentWidget(self, widget) -> None:  # noqa: N802 (Qt 命名)
-        if not DEFERRED_PAINT_ENABLED:
+        # 单窗口内切项目也会重新激活当前页。冻结同一页会让父窗口只画出背景。
+        if not DEFERRED_PAINT_ENABLED or self.currentWidget() is widget:
             super().setCurrentWidget(widget)
             return
         # perf: (#25) 切页冻结 updates，下一拍合并整页首绘（paint 61.8ms 不再
@@ -50,7 +51,7 @@ class DeferredPaintStack(QStackedWidget):
             QTimer.singleShot(0, self._flush_deferred_paint)
 
     def setCurrentIndex(self, index: int) -> None:  # noqa: N802 (Qt 命名)
-        if not DEFERRED_PAINT_ENABLED:
+        if not DEFERRED_PAINT_ENABLED or self.currentIndex() == index:
             super().setCurrentIndex(index)
             return
         # perf: (#25) 同 setCurrentWidget：冻结 + 下一拍合并首绘

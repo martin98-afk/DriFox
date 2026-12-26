@@ -83,7 +83,9 @@ class PoolSpec(NamedTuple):
 
 
 def _function(value: Any) -> bool:
-    return inspect.isfunction(value) or inspect.ismethod(value) or inspect.isbuiltin(value) or isinstance(value, partial)
+    return (
+        inspect.isfunction(value) or inspect.ismethod(value) or inspect.isbuiltin(value) or isinstance(value, partial)
+    )
 
 
 def _guard_actions(actions: dict, check: Callable[[], None]) -> dict:
@@ -143,7 +145,9 @@ class CapabilityPool(Mapping):
         # 手动构建的池防御性拷贝，注册表提供的索引已冻结，可以在不同宿主间共享。
         self._providers = dict(providers) if allowed is None else providers
         self._ungated = frozenset(ungated)
-        self._legacy_providers = dict(legacy_providers or {}) if allowed is None or legacy_providers is None else legacy_providers
+        self._legacy_providers = (
+            dict(legacy_providers or {}) if allowed is None or legacy_providers is None else legacy_providers
+        )
         self._allowed_set = frozenset(providers) | self._ungated if allowed is None else allowed
         self._registry = registry
         self._scope = scope
@@ -183,8 +187,10 @@ class CapabilityPool(Mapping):
             provider = binding.provider
         # 在构造 provider 前捕获当前授权。长期使用的代理和延迟执行的动作沿用同一检查。
         check = None
-        if self._scope is not None and (spec := catalog.get(cap_id)) and (
-            spec.level is CapabilityLevel.HIGH or cap_id in ("stream.subscribe", "stream.errors")
+        if (
+            self._scope is not None
+            and (spec := catalog.get(cap_id))
+            and (spec.level is CapabilityLevel.HIGH or cap_id in ("stream.subscribe", "stream.errors"))
         ):
             check = self._access_check(legacy, cap_id, binding)
         value = None if provider is None else self._call(provider, check)
@@ -197,7 +203,9 @@ class CapabilityPool(Mapping):
                 raise CapabilityDenied(self._plugin, cap_id, self._declared, reason="replaced")
             if check is not None:
                 if _function(value):
-                    value = _guard_call(value, check, factory=cap_id in ("tool.inject", "plugin.control", "team.manage"))
+                    value = _guard_call(
+                        value, check, factory=cap_id in ("tool.inject", "plugin.control", "team.manage")
+                    )
                 elif type(value) is dict:
                     value = _guard_actions(value, check)
             return self._values.setdefault(key, value)

@@ -36,8 +36,16 @@ def providers(plugin_reload_host, monkeypatch):
         watcher.unload_plugin("probe")
 
 
-@pytest.mark.parametrize("broken", ["def register(", "raise ValueError()", "    raise ValueError()",
-                                    "import sys\nsys.modules['sys'] = None", "    registry.register(object())"])
+@pytest.mark.parametrize(
+    "broken",
+    [
+        "def register(",
+        "raise ValueError()",
+        "    raise ValueError()",
+        "import sys\nsys.modules['sys'] = None",
+        "    registry.register(object())",
+    ],
+)
 def test_failed_registration_never_replaces_any_live_definition(providers, broken):
     svc, root, reg, _ = providers
     original = reg.all()
@@ -174,3 +182,27 @@ def test_cross_root_override_changes_only_one_name(plugin_reload_host, monkeypat
     finally:
         watcher.unload_plugin("upper")
         watcher.unload_plugin("lower")
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_reload_never_overwrites_a_concurrently_replaced_module(providers, monkeypatch, fail):
+    _, _, reg, watcher = providers
+    prior = reg.get("alpha")
+    key = "_plugin_provider_probe_alpha"
+    foreign = object()
+    original = loader._ProviderRegistryProxy.register
+
+    def replace_in_flight(proxy, provider, source=""):
+        if provider.name == "beta":
+            sys.modules[key] = foreign
+            if fail:
+                raise RuntimeError("concurrent change")
+        return original(proxy, provider, source)
+
+    monkeypatch.setattr(loader._ProviderRegistryProxy, "register", replace_in_flight)
+    try:
+        assert not watcher.reload_plugin("probe")
+        assert reg.get("alpha") is prior and sys.modules.get(key) is foreign
+    finally:
+        if sys.modules.get(key) is foreign:
+            del sys.modules[key]

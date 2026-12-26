@@ -4888,9 +4888,10 @@ class MessageCard(SimpleCardWidget):
             from app.widgets.webview_pool import WebViewPool
 
             owner = chat_servo_owner(self)
-            # 独立表面不与历史页面互换，回收时按未入池的路径释放。
+            # 有可立即接管的同会话网页时优先复用，只有原本就需要建页时才分离。
+            # 显式分离实验仍强制独立新建。独立表面不归还历史池。
             pooled = None
-            if not self.__dict__.get("_separate_stream"):
+            if not self.__dict__.get("_separate_stream") or os.getenv("DRIFOX_SEPARATE_STREAM") != "1":
                 pooled = WebViewPool.get_instance().acquire(light=is_welcome, chat_owner=owner)
             if pooled is not None:
                 try:

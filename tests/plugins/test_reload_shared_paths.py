@@ -47,8 +47,16 @@ def test_shared_code_uses_longest_directory_and_component_union(plugin_reload_ho
 
 
 def test_invalid_shared_paths_cannot_route_control_events():
-    invalid = {"../sibling": ["ui"], "/abs": ["tools"], ".": ["ui"], "ui": ["tools"],
-               "lib": ["__manifest__"], "core": ["unknown"], "other": "ui", "bad": [{}]}
+    invalid = {
+        "../sibling": ["ui"],
+        "/abs": ["tools"],
+        ".": ["ui"],
+        "ui": ["tools"],
+        "lib": ["__manifest__"],
+        "core": ["unknown"],
+        "other": "ui",
+        "bad": [{}],
+    }
     data, warnings = validate_manifest({"name": "probe", "reload_paths": invalid})
     assert warnings and not data.get("reload_paths")
 
@@ -86,7 +94,9 @@ def test_prepared_tool_rechecks_runtime_ownership(plugin_reload_host, monkeypatc
     root = _setup(plugin_reload_host)
     path = root / "tools/tool.py"
     write_text_keep_eol(root / ".drifox-plugin/plugin.json", '{"name":"probe","module_prefixes":["demo_owned"]}')
-    write_text_keep_eol(path, "import sys\nsys.modules['demo_owned'] = None\ndef register(registry): pass\n" + "# padding\n" * 1000)
+    write_text_keep_eol(
+        path, "import sys\nsys.modules['demo_owned'] = None\ndef register(registry): pass\n" + "# padding\n" * 1000
+    )
     tool_preflight.prepare_changes([(2, str(path))])
     assert tool_preflight.peek(path, tool_preflight.version_of(path.stat()))
     outside = ModuleType("demo_owned")
@@ -95,3 +105,38 @@ def test_prepared_tool_rechecks_runtime_ownership(plugin_reload_host, monkeypatc
     with pytest.raises(ImportError):
         plugin_tool_loader._load_module("probe", path, strict=True)
     assert sys.modules["demo_owned"] is outside
+
+
+def test_shared_change_refreshes_a_registered_tool(plugin_reload_host, monkeypatch):
+    from app.tools.registry import ToolRegistry
+
+    pm, svc = plugin_reload_host
+    root = _setup(plugin_reload_host)
+    registry = ToolRegistry()
+    watcher = plugin_tool_loader.PluginToolWatcher(registry, roots=[pm._SYSTEM_PLUGIN_DIR])
+    monkeypatch.setattr(plugin_tool_loader, "ensure_plugin_tool_watcher", lambda: watcher)
+    helper = root / "core/api.py"
+    helper.parent.mkdir()
+    write_text_keep_eol(helper, "version = 1")
+    write_text_keep_eol(
+        root / "tools/tool.py",
+        """from pathlib import Path
+from runpy import run_path
+version = run_path(str(Path(__file__).parent.parent / 'core/api.py'))['version']
+def register(registry):
+    registry.register('helper_version', {'description':'test','parameters':{'type':'object','properties':{}}},
+                      impl=lambda: version, danger='safe')
+""",
+    )
+    seen = []
+    svc._hot_reload_requested.connect(lambda name, component: seen.append((name, component)))
+    try:
+        assert svc._do_single_reload("probe", "tools")["tools"]
+        assert registry.get("helper_version").impl() == 1
+        write_text_keep_eol(helper, "version = 2")
+        svc._emit_precise_known_changes([(2, str(helper))], svc._build_plugin_path_index())
+        assert seen == [("probe", "ui"), ("probe", "tools")]
+        assert svc._do_single_reload(*seen[-1])["tools"]
+        assert registry.get("helper_version").impl() == 2
+    finally:
+        watcher.unload_plugin("probe")

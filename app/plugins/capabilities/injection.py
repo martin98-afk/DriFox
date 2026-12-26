@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Callable, Iterable
+from contextlib import contextmanager
 from typing import Any
 
 from loguru import logger
@@ -12,6 +13,26 @@ from app.plugins.capabilities.pool import CapabilityPool
 
 Cleanup = Callable[[], object]
 Setup = Callable[[dict[str, Any]], Cleanup | None]
+
+_ui_loading = threading.local()
+
+
+@contextmanager
+def defer_ui_injections():
+    """嵌套加载共用队列。最外层 UI 加载锁释放后，只启动仍有效的依赖。"""
+    if getattr(_ui_loading, "pending", None) is not None:
+        yield
+        return
+    pending = _ui_loading.pending = []
+    try:
+        yield
+    finally:
+        del _ui_loading.pending
+        for effect in pending:
+            try:
+                effect._activate()
+            except Exception:
+                logger.exception(f"[Capability] {effect.plugin} 注册后启动 UI 依赖失败")
 
 
 def inject(pool: CapabilityPool, required: Iterable[str], setup: Setup) -> Callable[[], None]:
@@ -56,6 +77,9 @@ class _Injection:
             pending = self.scope.pending_setups
             if pending is not None:
                 pending[self._activate] = None
+                return self.dispose
+            if self._post and (queue := getattr(_ui_loading, "pending", None)) is not None:
+                queue.append(self)
                 return self.dispose
         self._activate()
         return self.dispose

@@ -43,7 +43,15 @@ def chat(ui_app, qtbot, variable_heights):
     session = stability._seed_history(mw, stability._make_messages(50, True), "scroll-stability")
     early = os.getenv("DRIFOX_CANVAS_SETTLE_MS") == "0"
     parent = psutil.Process()
-    before = {p.pid: cpu_ms(p) for p in (parent, *parent.children()) if p.is_running()}
+    # 切换前不知道哪一个子进程会接管正文，按进程标识和创建时刻保存起点。
+    memory_before = {}
+    before = {}
+    for process in (parent, *parent.children()):
+        try:
+            memory_before[process.pid, process.create_time()] = footprint_mb(process.pid)
+            before[process.pid] = cpu_ms(process)
+        except (psutil.NoSuchProcess, ProcessLookupError):
+            continue
     started = time.perf_counter()
     try:
         mw._switch_to_session_by_id(session)
@@ -54,7 +62,7 @@ def chat(ui_app, qtbot, variable_heights):
             and bar.value() == bar.maximum() > 1000
             and (early or (not mw._virtual_scroll_timer.isActive() and not mw._scroll_sync_timer.isActive()))
         ), timeout=10000)
-        mw._canvas_measurement = (before, started)
+        mw._canvas_measurement = (before, started, memory_before)
         yield mw
     finally:
         mw.__dict__.pop("_canvas_measurement", None)
@@ -80,7 +88,8 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
     host = psutil.Process(int(view._process.processId()))
     assert Path(host.exe()).samefile(servo_host_path())
     processes = (host, psutil.Process())
-    before, started = chat._canvas_measurement
+    before, started, memory_before = chat._canvas_measurement
+    opening_base = [round(memory_before.get((p.pid, p.create_time()), 0), 2) for p in processes]
     prep_before = [before.get(p.pid, 0) for p in processes]
     settle_ms = max(0, int(os.getenv("DRIFOX_CANVAS_SETTLE_MS", "500")))
     if settle_ms:
@@ -448,6 +457,8 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
     warmed = body.__dict__.get("_session_scene")
     prep = dict(wait_ms=settle_ms, elapsed_ms=round((time.perf_counter() - started) * 1000, 2),
                 cpu_ms=elapsed(prep_before), mib=footprint(), prepared=warmed.prepared if warmed else 0)
+    prep["before_mib"] = opening_base
+    prep["delta_mib"] = [round(end - base, 2) for end, base in zip(prep["mib"], opening_base)]
     scroll = run_wheel()
     scroll["preparation"] = prep
     if scene := body.__dict__.get("_session_scene"):

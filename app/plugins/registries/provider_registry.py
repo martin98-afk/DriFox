@@ -329,9 +329,7 @@ class ProviderRegistry:
 
     # ── 注册 / 查询 ─────────────────────────────────────────
 
-    def register(
-        self, provider: ProviderDef, source: str = "", *, replace: ProviderDef | None = None
-    ) -> bool:
+    def register(self, provider: ProviderDef, source: str = "", *, replace: ProviderDef | None = None) -> bool:
         """注册一个服务商定义，返回是否注册成功。
 
         同名服务商已注册时不覆盖（先注册者优先，与 tools 的同名保护一致）。

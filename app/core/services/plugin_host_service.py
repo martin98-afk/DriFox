@@ -47,9 +47,8 @@ def _has_enabled_mcp_server(servers: list[dict]) -> bool:
 # 抑制窗口提前关掉，后结束的 worker 仍在大规模写/删 plugins 目录（整树
 # rename/rmtree 产生成百上千 watchfiles 事件）→ watcher 风暴 + 半成品插件
 # 被 import + 主线程重载风暴 → UI 卡死。
-# 修复：引用计数式抑制。suppress 持有期在最后一个 release 前不会解除，
-# 截止时间戳仅作旧调用方（config_sync 直接写）的兼容叠加。操作方应使用
-# 下方模块级函数（线程安全），不要直接写类属性。
+# 每个插件实例独立持有暂停请求，超时、撤权或卸载后回收。
+# 配置同步使用单独的截止时间，安装器不能提前结束同步窗口。
 _watcher_suppress_lock = threading.Lock()
 
 # 聚合上限 500ms，给最后一批安装事件留出余量。
@@ -694,6 +693,7 @@ class PluginHostService(QObject):
     # _watcher_pending_reload: 抑制窗口内被跳过的 user-custom 变更标志，
     # 由 config_sync 下载完成后兜底合并触发一次 reload_plugin_subsystems。
     _suppress_watcher_until = 0.0
+    _watcher_sync_until = 0.0
     # 启动基线期截止时间戳（0=已结束）：watcher 启动后的一段窗口内，
     # 插件自身在装载期写的 runtime 文件（日志/状态/控制端点 token 等）
     # 会被当成外部变更触发即时重载（实测 browser 启动后 8s 被自己触发的
@@ -927,12 +927,20 @@ class PluginHostService(QObject):
         self._plugin_watcher_thread = t
         t.start()
 
+    @classmethod
+    def suppress_watcher_for_sync(cls, duration: float) -> None:
+        """同步窗口可以续期。其它插件的安装、卸载或暂停超时不改变它。"""
+        with _watcher_suppress_lock:
+            cls._watcher_sync_until = max(cls._watcher_sync_until, time.time() + duration)
+
     def _watcher_suppressed(self) -> bool:
-        """watcher 当前是否处于抑制窗口（引用计数 + 截止时间戳 + 启动基线期任一命中）"""
+        """安装、配置同步和启动基线期任一未结束时均暂存变更。"""
         now = time.time()
         if self._watcher_suppress_refs:
             _expire_watcher_holds(now)
-        return self._watcher_suppress_refs > 0 or now < max(self._suppress_watcher_until, self._watcher_baseline_until)
+        return self._watcher_suppress_refs > 0 or now < max(
+            self._suppress_watcher_until, self._watcher_sync_until, self._watcher_baseline_until
+        )
 
     def consume_watcher_pending(self) -> bool:
         """Consume suppressed file changes without falling back to a global reload."""
@@ -1458,8 +1466,12 @@ class PluginHostService(QObject):
                 groups.setdefault(real_name, set()).add((name, component))
         names = sorted(groups)
         if len(names) > 1:
-            pm = PluginManager.get_instance()
-            names = topo_order(names, {n: declared_of(pm.get_plugin(n)) for n in names})
+            try:
+                pm = PluginManager.get_instance()
+                names = topo_order(names, {n: declared_of(pm.get_plugin(n)) for n in names})
+            except Exception:
+                # 插件发现异常也应允许后续编辑继续入队，实际装载仍逐个检查依赖门禁。
+                logger.exception("[PluginHost] 依赖顺序读取失败，本批按插件名处理")
         # dict.popitem 从末尾取，空名全量请求始终在本批精准请求后执行。
         batch = {"": set()} if not targets or ("", "") in targets else {}
         batch.update((name, groups[name]) for name in reversed(names))

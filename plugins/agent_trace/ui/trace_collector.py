@@ -137,8 +137,13 @@ class TraceCollector(QObject):
         能力尚未就绪时等待注册。后端或能力实现更换时只重绑本采集器。
         """
         if backend is None:
+            self.detach()
             return
-        if self._bound_backend is backend and self._stop_streams is not None:
+        if (
+            self._bound_backend is backend
+            and self._stop_streams is not None
+            and (capabilities is None or self._caps is capabilities)
+        ):
             self._bound_main_widget = main_widget
             return
         self.detach()

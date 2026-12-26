@@ -546,6 +546,39 @@ def test_parallel_limit_queues_and_auto_dispatches(flow):
         svc.policy.max_parallel_runs = old_limit
 
 
+@pytest.mark.parametrize("streaming", [False, True])
+def test_project_switch_from_conversation_has_immediate_home(flow, monkeypatch, streaming):
+    """已有对话切到其他项目，当帧提供首页，后台流继续收消息。"""
+    mw, tm, qtbot = flow["mw"], flow["tm"], flow["qtbot"]
+    origin = mw._current_project
+    monkeypatch.setattr(type(mw), "_WELCOME_STARTUP_MERGE_S", 0)
+    monkeypatch.setattr(mw, "_first_run_enabled", False)
+    sid = "switch-project-source"
+    _seed_session(mw, sid, "切换前", [{"role": "user", "content": "旧项目的问题"}])
+    flow["seeded"].add(sid)
+    assert tm._bind_session(sid) is mw
+    qtbot.waitUntil(lambda: mw.input_area.updatesEnabled() and not mw._welcome_layout_active)
+    if streaming:
+        assert mw.backend.send_message_to_engine("继续回答")
+        assert mw._is_streaming
+
+    try:
+        tm._on_new_session_in_workspace("切换后", "")
+        flow["history_sids"].add(mw._current_session_id)
+        assert mw._current_project == "切换后" and mw._current_session_id != sid
+        assert mw.input_area.updatesEnabled() and mw._welcome_footer.showing_home
+        assert mw._welcome_card_cache[mw._window_id].viewer.isVisible()
+        if streaming:
+            engine = flow["engines"][sid]
+            assert engine.is_streaming and not engine.stop_calls
+            engine.emit("content_received", "继续输出")
+            engine.emit("stream_finished", "已完成")
+            qtbot.waitUntil(lambda: flow["svc"].activity(sid) is None)
+            assert mw._welcome_footer.showing_home
+    finally:
+        mw._on_project_selected(origin)
+
+
 def test_new_chat_while_streaming_keeps_stream_uninterrupted(flow):
     """流式中点「新建会话」（真实入口 tm.enter_new_chat）：旧会话转后台继续流，
     不得 stop_streaming 打断；新会话绑定 UI 且窗口状态复位为空闲。"""

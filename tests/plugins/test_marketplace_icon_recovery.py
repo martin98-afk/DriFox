@@ -10,18 +10,17 @@
 import base64
 import io
 import os
-import sys
 import time
-from pathlib import Path
+from importlib import import_module
+
+from tools.eol_guard import write_text_keep_eol
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-ROOT = Path(__file__).resolve().parent.parent.parent
-MARKETPLACE = ROOT / "plugins" / "plugin-marketplace"
-if str(MARKETPLACE) not in sys.path:
-    sys.path.insert(0, str(MARKETPLACE))
-
-from ui import controller as controller_mod
+# 其它插件同样提供 ui 包，用完整包名避免收集顺序决定 controller 的归属。
+controller_mod = import_module("plugins.plugin-marketplace.ui.controller")
+installer_mod = import_module("plugins.plugin-marketplace.ui.installer")
+manager_mod = import_module("plugins.plugin-marketplace.ui.marketplace_manager")
 
 
 def _png_bytes(size: int) -> bytes:
@@ -39,9 +38,9 @@ def _png_bytes(size: int) -> bytes:
 
 
 def _new_ctl(monkeypatch, plugins=None):
-    from ui.controller import MarketplaceController
-    from ui.installer import PluginInstaller
-    from ui.marketplace_manager import MarketplaceSourceManager
+    MarketplaceController = controller_mod.MarketplaceController
+    PluginInstaller = installer_mod.PluginInstaller
+    MarketplaceSourceManager = manager_mod.MarketplaceSourceManager
 
     monkeypatch.setattr(MarketplaceSourceManager, "get_sources", lambda self: [])
     monkeypatch.setattr(
@@ -91,9 +90,7 @@ def test_dark_cache_falls_back_to_light_cache(monkeypatch, tmp_path):
     """深色缓存缺失时回退 light 缓存文件"""
     cache = tmp_path / "cache" / "plugin_icons"
     cache.mkdir(parents=True)
-    (cache / "demo__light.svg").write_text("<svg/>", encoding="utf-8")
-    import ui.installer as installer_mod
-
+    write_text_keep_eol(cache / "demo__light.svg", "<svg/>")
     monkeypatch.setattr(installer_mod, "_drifox_dir", lambda: tmp_path)
     meta = {
         "name": "demo",
@@ -119,8 +116,6 @@ def test_snapshot_icon_for_large_local_plugin(monkeypatch, tmp_path):
 
 def test_remote_icon_download_uses_proxy_and_caches(monkeypatch, tmp_path):
     """远程 icon 通过代理改写 URL 拉取并写缓存，随后快照即可读到"""
-    import ui.installer as installer_mod
-
     cache = tmp_path / "cache" / "plugin_icons"
     monkeypatch.setattr(installer_mod, "_drifox_dir", lambda: tmp_path)
 
@@ -160,7 +155,8 @@ def test_remote_icon_download_uses_proxy_and_caches(monkeypatch, tmp_path):
         def httpx_kwargs(self):
             return {}
 
-    monkeypatch.setattr(controller_mod, "get_proxy_config", lambda: FakeProxy())
+    monkeypatch.setattr(manager_mod, "get_proxy_config", lambda: FakeProxy())
+    monkeypatch.setattr(controller_mod, "_is_dark", lambda: False)
     meta = {
         "name": "remote-demo",
         "icon": {"light": "icon.svg", "dark": "icon.svg"},

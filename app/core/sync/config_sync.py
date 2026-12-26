@@ -1554,9 +1554,7 @@ class ConfigSyncService(QObject):
                         logger.info("[ConfigSync] 检测到同步期间被抑制的插件变更，8s 后合并重载")
                     # 配套延长 watcher 抑制截止：延迟消费期内解压尾巴事件照旧转 pending
                     # 而不穿透热重载链；8.5s 覆盖 8s 合并消费点（max 叠加语义，见 :43）
-                    PluginHostService._suppress_watcher_until = max(
-                        PluginHostService._suppress_watcher_until, time.time() + 8.5
-                    )
+                    PluginHostService.suppress_watcher_for_sync(8.5)
                     QTimer.singleShot(12000, self._consume_watcher_pending)
             except Exception as _pe:
                 logger.warning(f"[ConfigSync] 合并插件重载调度失败: {_pe}")
@@ -2919,7 +2917,7 @@ class ConfigSyncService(QObject):
             try:
                 from app.core.services.plugin_host_service import PluginHostService
 
-                PluginHostService._suppress_watcher_until = time.time() + 35.0
+                PluginHostService.suppress_watcher_for_sync(35.0)
             except Exception:
                 pass
 

@@ -951,7 +951,9 @@ def _serialized(method):
 
     @functools.wraps(method)
     def _wrapper(self, *args, **kwargs):
-        with self._load_lock:
+        from app.plugins.capabilities.injection import defer_ui_injections
+
+        with defer_ui_injections(), self._load_lock:
             return method(self, *args, **kwargs)
 
     return _wrapper
@@ -4961,6 +4963,10 @@ class UIPluginRegistry:
                     self._loaded_plugins.add(plugin_name)
                     logger.warning(f"[UIPluginRegistry] 已回滚 {plugin_name} 至上一版本 UI 注册")
                 except Exception as re:
+                    # 旧入口也可能只注册了一部分，不能在离开加载锁时激活这些依赖。
+                    from app.plugins.capabilities.registry import CapabilityRegistry
+
+                    CapabilityRegistry.get_instance().release_plugin(plugin_name, surface="ui")
                     # 回滚也失败：保底——把旧 module 装回 sys.modules + 标记已加载，
                     # 注册表项可能为空（旧 register_ui 不可用），但不出现「黑洞」状态。
                     try:

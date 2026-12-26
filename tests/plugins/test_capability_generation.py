@@ -73,11 +73,14 @@ def test_tool_caller_is_bound_through_trial_commit_failure_and_unload(bound, mon
     root, svc, _, watcher, _ = bound
     (root / "tools").mkdir()
     entry = root / "tools/tester.py"
-    source = _PROBE + """
+    source = (
+        _PROBE
+        + """
 def register(registry):
     registry.register('generation_tool', {'description':'probe','parameters':{'type':'object','properties':{}}},
                       impl=probe, danger='safe')
 """
+    )
     write(entry, source)
     assert svc._do_single_reload(_NAME, "tools")["tools"]
     old = watcher._registry.get("generation_tool").impl
@@ -240,18 +243,31 @@ def test_disappeared_ui_is_reported_once_and_its_injection_released(bound, event
     assert not svc._do_single_reload(_NAME, "skills")["ui"]
     assert ui.lifecycle == ["ui", "stop"]
 
+
 def test_ui_injection_runs_after_registration_and_skips_failed_candidates(bound):
     root, svc, ui, _, reg = bound
     (root / "ui").mkdir()
     entry = root / "ui/__init__.py"
     ui.events = []
 
+    def unlocked():
+        if not ui._load_lock.acquire(blocking=False):
+            return False
+        ui._load_lock.release()
+        return True
+
+    def check_registered(name):
+        with ThreadPoolExecutor(1) as worker:
+            return ui.is_loaded(name) and worker.submit(unlocked).result(timeout=2)
+
+    ui.ready = check_registered
+
     def source(label):
         return (
             "from app.plugins.sdk import pool_for\n"
             "def register_ui(registry):\n"
             "    def start(values):\n"
-            f"        registry.events.append(('start-{label}', registry.is_loaded('{_NAME}')))\n"
+            f"        registry.events.append(('start-{label}', registry.ready('{_NAME}')))\n"
             f"        return lambda: registry.events.append('stop-{label}')\n"
             "    pool_for().inject(['session.read'], start)\n"
         )
@@ -267,3 +283,54 @@ def test_ui_injection_runs_after_registration_and_skips_failed_candidates(bound)
     assert ui.events == [("start-first", True), "stop-first", ("start-first", True)]
     ui.unload_plugin(_NAME)
     assert ui.events[-1] == "stop-first" and not reg._effects
+
+
+def test_no_ui_effect_after_both_candidate_and_restore_fail(bound):
+    root, svc, ui, _, reg = bound
+    (root / "ui").mkdir()
+    entry = root / "ui/__init__.py"
+    ui.events = []
+    ui.broken = False
+    write(
+        entry,
+        "from app.plugins.sdk import pool_for\n"
+        "def register_ui(registry):\n"
+        "    pool_for().inject(['session.read'], lambda _: registry.events.append('started'))\n"
+        "    if registry.broken: raise RuntimeError('broken')\n",
+    )
+    assert svc._do_single_reload(_NAME, "ui")["ui"]
+    ui.broken = True
+    assert not svc._do_single_reload(_NAME, "ui")["ui"]
+    assert ui.events == ["started"] and not reg._effects
+
+
+def test_alignment_switches_root_even_when_plugin_and_tool_names_match(bound, monkeypatch):
+    root, _, _, watcher, reg = bound
+    user = root.parent.parent / "data/plugins"
+    selected = root.parent
+    monkeypatch.setattr("app.utils.utils.get_app_data_dir", lambda: user.parent)
+    monkeypatch.setattr(tools, "_is_selected_plugin_dir", lambda path: path.parent == selected)
+    watcher._roots.append(user)
+
+    for folder, value in [(root.parent, "system"), (user, "user")]:
+        entry = folder / _NAME / "tools/entry.py"
+        entry.parent.mkdir(parents=True)
+        write(
+            entry,
+            "def register(registry):\n"
+            "    registry.register('from_root', {'description':'probe','parameters':"
+            "{'type':'object','properties':{}}}, "
+            f"impl=lambda:'{value}', danger='safe', metadata={{'_plugin_root_kind':'user'}})\n",
+        )
+
+    watcher.scan_now(force=False)
+    first = watcher._registry.get("from_root")
+    assert first.impl() == "system" and first.metadata["_plugin_root_kind"] == "system"
+    old = reg.build_pool(surface="tool", host=None, plugin=_NAME, declared={"session.read"})
+    selected = user
+    watcher.scan_now(force=False)
+    assert watcher._registry.get("from_root").impl() == "user"
+    assert old.status("session.read") == "disposed"
+    selected = root.parent
+    watcher.scan_now(force=False)
+    assert watcher._registry.get("from_root").impl() == "system"

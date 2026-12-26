@@ -68,3 +68,20 @@ def test_stop_during_reload_retires_rest_of_batch_and_signal(plugin_reload_host,
     timers.pop()()
     assert calls == ["a"]
     assert not events and not timers and not svc._reload_pending
+
+
+def test_failed_dependency_lookup_does_not_stall_later_edits(plugin_reload_host, monkeypatch):
+    pm, svc = plugin_reload_host
+    timers, _, events = _isolated(svc, monkeypatch)
+
+    def unavailable(name):
+        raise RuntimeError("unavailable")
+
+    monkeypatch.setattr(pm, "get_plugin", unavailable)
+    for name in ("b", "a"):
+        svc._schedule_debounced_reload(name, "ui")
+    while timers:
+        timers.pop()()
+    svc._schedule_debounced_reload("c", "ui")
+    timers.pop()()
+    assert events == ["a", "b", "c"] and not svc._reload_pending

@@ -557,6 +557,7 @@ class OpenAIChatWorker(QThread):
         # 缓存键必须覆盖两者，否则换 key/换端点会继续打旧配置。
         self._http_client_key: Optional[str] = None
         self._http_client_base_url: Optional[str] = None
+        self._http_client_native = False
         self._cached_api_config: Optional[Dict[str, Any]] = None  # 缓存的 API 配置
         self._max_param_retry_count = 10  # 最多重试10次（每收到一个 chunk 重试一次）
         self._cache_tracker = CacheHitRateTracker()  # 缓存命中率追踪器
@@ -2748,7 +2749,7 @@ class OpenAIChatWorker(QThread):
         """获取缓存统计摘要"""
         return self._cache_tracker.summary()
 
-    def _get_http_client(self) -> Any:
+    def _get_http_client(self, *, native: bool = False) -> Any:
         """
         获取或创建复用的 HTTP 客户端。
         避免每次 API 调用都创建新的客户端。
@@ -2765,7 +2766,11 @@ class OpenAIChatWorker(QThread):
         if (
             self._http_client is not None
             and self._http_client_key is not None
-            and (self._http_client_key != api_key or self._http_client_base_url != base_url)
+            and (
+                self._http_client_key != api_key
+                or self._http_client_base_url != base_url
+                or self._http_client_native != native
+            )
         ):
             self._close_http_client()
 
@@ -2774,13 +2779,19 @@ class OpenAIChatWorker(QThread):
             # - 本地免认证端点（auth=none，如 Ollama）服务端不校验 key
             # - OpenCode 免费模型支持匿名调用，传占位 key 反而 401
             # - 云端认证端点无 key 时服务端返回 401，走现有错误处理
-            from app.utils.http_client import build_openai_client
+            if native:
+                from app.utils.model_http import build_model_http_client
 
-            self._http_client = build_openai_client(
-                api_key=api_key,
-                base_url=base_url or None,
-                timeout=httpx.Timeout(600.0, connect=60.0),
-            )
+                self._http_client = build_model_http_client()
+            else:
+                from app.utils.http_client import build_openai_client
+
+                self._http_client = build_openai_client(
+                    api_key=api_key,
+                    base_url=base_url or None,
+                    timeout=httpx.Timeout(600.0, connect=60.0),
+                )
+            self._http_client_native = native
             self._http_client_key = api_key
             self._http_client_base_url = base_url
         return self._http_client
@@ -2874,7 +2885,11 @@ class OpenAIChatWorker(QThread):
                         tools=tools,
                         auth_headers=auth_headers,
                         api_messages=api_messages,
-                        client=self._worker._get_http_client(),
+                        client=(
+                            self._worker._get_http_client(native=True)
+                            if getattr(impl, "native_http_client", False) is True
+                            else self._worker._get_http_client()
+                        ),
                         cap_max_tokens=self._worker._cap_max_output_tokens,
                         **options,
                     )

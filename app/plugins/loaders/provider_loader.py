@@ -213,13 +213,25 @@ class _ProviderRegistryProxy:
         return ok
 
 
-def _load_module(plugin_name: str, path: Path, *, strict: bool = False, source: str | None = None):
+def _rollback_provider_modules(journal: dict) -> None:
+    """只撤回本次写入且尚未被其他加载替换的模块。"""
+    for key, (prior, candidate) in journal.items():
+        if sys.modules.get(key) is not candidate:
+            continue
+        if prior is None:
+            del sys.modules[key]
+        else:
+            sys.modules[key] = prior
+
+
+def _load_module(
+    plugin_name: str, path: Path, *, strict: bool = False, source: str | None = None, journal: dict | None = None
+):
     """加载服务商插件模块（唯一模块名，避免命名冲突；显式 compile 绕过 pyc 缓存）"""
     mod_name = f"_plugin_provider_{plugin_name}_{path.stem}"
     prior = sys.modules.get(mod_name)
-    if prior is not None and getattr(prior, "__drifox_provider_owner__", None) != plugin_name:
+    if mod_name in sys.modules and getattr(prior, "__drifox_provider_owner__", None) != plugin_name:
         raise ImportError(f"服务商模块名已被占用: {mod_name}")
-    sys.modules.pop(mod_name, None)
     # P5/P1b：exec 前 AST 聚合门（parse-once）——sys.modules 声明式放行判定
     # + register 入口检查 + 危险 import 审计，共享单次 ast.parse（原为 2 次）。
     # 服务商约定与 tool 一致：必须 register(registry)。
@@ -247,7 +259,6 @@ def _load_module(plugin_name: str, path: Path, *, strict: bool = False, source: 
         plugin_dir=path.parent.parent,
     )
     if guard.syntax_error or guard.rejected_writes or not guard.has_register:
-        sys.modules.pop(mod_name, None)
         if strict and (guard.syntax_error or guard.rejected_writes or prior is not None):
             raise ImportError(f"服务商模块校验未通过: {path.name}")
         # 拒载原因已由聚合门输出 warning
@@ -267,14 +278,20 @@ def _load_module(plugin_name: str, path: Path, *, strict: bool = False, source: 
         return None
     module = importlib.util.module_from_spec(spec)
     module.__dict__["__builtins__"] = __builtins__
-    sys.modules[mod_name] = module
     try:
         code = compile(compile_input, str(path), "exec")
         del compile_input
+        if sys.modules.get(mod_name) is not prior or (prior is None and mod_name in sys.modules):
+            raise ImportError(f"服务商模块在编译期间被替换: {mod_name}")
+        if journal is not None:
+            journal[mod_name] = (prior, module)
+        sys.modules[mod_name] = module
         exec(code, module.__dict__)
+        if sys.modules.get(mod_name) is not module:
+            raise ImportError(f"服务商模块在执行期间被替换: {mod_name}")
     except Exception as e:
         logger.warning(f"[ProviderLoader] 加载 {path} 失败: {e}")
-        sys.modules.pop(mod_name, None)
+        _rollback_provider_modules({mod_name: (prior, module)})
         if strict:
             raise
         return None
@@ -291,9 +308,10 @@ def _run_register(
     *,
     strict=False,
     source: str | None = None,
+    journal: dict | None = None,
 ) -> Set[str]:
     """执行单个 providers/*.py 的 register(registry)，返回注册成功的服务商名集合"""
-    module = _load_module(plugin_name, py_path, strict=strict, source=source)
+    module = _load_module(plugin_name, py_path, strict=strict, source=source, journal=journal)
     if module is None:
         return set()
     register_fn = getattr(module, "register", None)
@@ -309,6 +327,8 @@ def _run_register(
         register_fn(proxy)
         if strict and proxy.rejected:
             raise ValueError(f"{py_path} 服务商定义无效")
+        if strict and sys.modules.get(f"_plugin_provider_{plugin_name}_{py_path.stem}") is not module:
+            raise ImportError(f"服务商模块在注册期间被替换: {py_path}")
     except Exception:
         # 部分成功回滚：失败插件不留下半套服务商定义
         for name in proxy.registered_names:
@@ -327,7 +347,8 @@ def _run_register(
 def _owned_provider_modules(plugin_name: str) -> dict:
     prefix = f"_plugin_provider_{plugin_name}_"
     return {
-        name: module for name, module in sys.modules.copy().items()
+        name: module
+        for name, module in sys.modules.copy().items()
         if name.startswith(prefix) and getattr(module, "__drifox_provider_owner__", None) == plugin_name
     }
 
@@ -494,13 +515,9 @@ class ProviderWatcher:
                 for pname, _py in _iter_provider_modules(Path(root)):
                     disk.add(pname)
             expect = {
-                p
-                for p in disk
-                if _is_plugin_enabled(p)
-                and _is_component_enabled(p)
-                and not _is_plugin_load_blocked(p)
+                p for p in disk if _is_plugin_enabled(p) and _is_component_enabled(p) and not _is_plugin_load_blocked(p)
             }
-            actual = {s[len("plugin:"):] for s in self._registry.provider_sources()}
+            actual = {s[len("plugin:") :] for s in self._registry.provider_sources()}
             return expect != actual
         except Exception as e:
             logger.debug(f"[ProviderWatcher] 对齐差异判定失败，保守回退全量重扫: {e}")
@@ -628,10 +645,11 @@ class ProviderWatcher:
             if (plugin, path) not in _iter_provider_modules(root, only=plugin):
                 continue
             candidate = ProviderRegistry()
+            journal = {}
             try:
-                _run_register(candidate, plugin, path, root, {}, strict=True)
+                _run_register(candidate, plugin, path, root, {}, strict=True, journal=journal)
             except Exception:
-                sys.modules[key] = module
+                _rollback_provider_modules(journal)
                 logger.exception("[ProviderLoader] 恢复被覆盖的服务商失败: {}", path)
                 continue
             for name, item in candidate.snapshot().items():
@@ -663,7 +681,11 @@ class ProviderWatcher:
         """在独立表完成该插件全部模块的注册。失败时保留旧表、模块与来源记录。"""
         if not plugin_name or Path(plugin_name).name != plugin_name or plugin_name in (".", ".."):
             return False
-        if not _is_plugin_enabled(plugin_name) or not _is_component_enabled(plugin_name) or _is_plugin_load_blocked(plugin_name):
+        if (
+            not _is_plugin_enabled(plugin_name)
+            or not _is_component_enabled(plugin_name)
+            or _is_plugin_load_blocked(plugin_name)
+        ):
             self.unload_plugin(plugin_name)
             return True
 
@@ -672,6 +694,7 @@ class ProviderWatcher:
             before = self._registry.snapshot()
             old_names = {n for n, p in before.items() if p.source == source}
             old_modules = _owned_provider_modules(plugin_name)
+            journal = {}
             rank = _ROOT_KIND_PRIORITY.get(_root_kind(self._root_of_plugin(plugin_name)), 0)
             try:
                 paths = [
@@ -689,7 +712,14 @@ class ProviderWatcher:
                         # 文件集合与所有辅助源码均已核对，非入口无需重复执行加载器。
                         continue
                     names = _run_register(
-                        candidate, plugin_name, path, root, roots, strict=True, source=sources.get(path)
+                        candidate,
+                        plugin_name,
+                        path,
+                        root,
+                        roots,
+                        strict=True,
+                        source=sources.get(path),
+                        journal=journal,
                     )
                     registered.update(names)
                     if index and names:
@@ -698,14 +728,17 @@ class ProviderWatcher:
                     index.entries.update(keep)
                     try:
                         index.identities = {
-                            name: weakref.ref(item) for name, item in candidate.snapshot().items() if item.source == source
+                            name: weakref.ref(item)
+                            for name, item in candidate.snapshot().items()
+                            if item.source == source
                         }
                     except TypeError:
                         index = None  # 自定义定义不支持弱引用时保留完整试载语义。
+                if any(sys.modules.get(key) is not new for key, (_, new) in journal.items()):
+                    raise RuntimeError(f"{plugin_name} 服务商入口在试载期间被替换")
                 self._registry.publish_reload(source, before, candidate)
             except Exception:
-                _purge_provider_modules(plugin_name)
-                sys.modules.update(old_modules)
+                _rollback_provider_modules(journal)
                 logger.exception("[ProviderLoader] {} 试载失败，保留原服务商", plugin_name)
                 return False
             self._root_tracker = roots

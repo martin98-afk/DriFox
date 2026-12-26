@@ -5,6 +5,7 @@
 本文件只验证插件外壳：清单契约、设置卡对 ``get_status()`` 的呈现、
 ``register_ui`` 把服务挂进 WindowServiceRegistry 并注册设置卡。
 """
+
 from __future__ import annotations
 
 import importlib.util
@@ -163,9 +164,7 @@ def test_settings_card_refresh_reflects_service_status(monkeypatch, qtbot):
     reg = GatewayPlatformRegistry.get_instance()
     for pid, name in (("wecom", "企业微信"), ("feishu", "飞书")):
         reg.register(
-            GatewayPlatformDef(
-                platform_id=pid, display_name=name, adapter_factory=lambda cfg: None, source="test:im"
-            )
+            GatewayPlatformDef(platform_id=pid, display_name=name, adapter_factory=lambda cfg: None, source="test:im")
         )
     fake = _FakeService(
         {
@@ -205,9 +204,11 @@ def test_settings_card_refresh_reflects_service_status(monkeypatch, qtbot):
         current = card._rows["wecom"]
         before = card.sizeHint().height()
         reg.unregister_source("test:im")
-        reg.register(GatewayPlatformDef(
-            platform_id="wecom", display_name="企微", adapter_factory=lambda cfg: None, source="test:im"
-        ))
+        reg.register(
+            GatewayPlatformDef(
+                platform_id="wecom", display_name="企微", adapter_factory=lambda cfg: None, source="test:im"
+            )
+        )
         card._refresh()
         assert "feishu" not in card._rows
         assert card._rows["wecom"] is current and current.name_label.text() == "企微"

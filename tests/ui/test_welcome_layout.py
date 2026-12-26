@@ -288,6 +288,87 @@ def test_conversation_status_shares_composer_tray(ui_app, qtbot, monkeypatch):
 
 
 @pytest.mark.ui
+def test_project_switch_keeps_first_frame(ui_app, qtbot, monkeypatch):
+    """项目菜单与侧栏都复用对话视图，切换返回当帧就要能画出首页和输入框。"""
+    window = ui_app["chat_window"]
+    tm = ui_app["tm"]
+    qtbot.waitUntil(lambda: not window._initialization_in_progress, timeout=30000)
+    origin = window._current_project
+    monkeypatch.setattr(window, "_first_run_enabled", False)
+    monkeypatch.setattr(window.history_manager, "get_projects", lambda: ["切换甲", "切换乙", origin])
+    monkeypatch.setattr(type(window), "_WELCOME_STARTUP_MERGE_S", 0)
+    window._create_new_session()
+    window._show_initial_welcome()
+    qtbot.waitUntil(lambda: window._welcome_footer.showing_home and window.input_area.updatesEnabled())
+    home = window._welcome_card_cache[window._window_id]
+    created = []
+    create = window.backend.create_session
+
+    def track_create(*args, **kwargs):
+        session = create(*args, **kwargs)
+        created.append(session.session_id)
+        return session
+
+    def check_frame(project):
+        assert window._current_project == project
+        assert created == [window._current_session_id]
+        assert window.input_area.updatesEnabled() and window.input_area.isVisible()
+        assert window._welcome_card_cache.get(window._window_id) is home
+        assert home.viewer.isVisible() and window.chat_layout.indexOf(home) >= 0
+        assert home._get_welcome_window_context()["project_name"] == project
+        created.clear()
+
+    monkeypatch.setattr(window.backend, "create_session", track_create)
+    try:
+        tray = window._project_tray
+        QTest.mouseClick(tray.handle, Qt.LeftButton)
+        menu = _visible_menu(tray)
+        assert menu is not None
+        menu.search.setText("切换甲")
+        QTest.keyClick(menu.search, Qt.Key_Return)
+        check_frame("切换甲")
+        tm._on_new_session_in_workspace("切换乙", "")
+        check_frame("切换乙")
+        window._on_new_project_created("切换丙")
+        check_frame("切换丙")
+        QApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+        assert window._welcome_card_cache[window._window_id] is home
+    finally:
+        window._on_project_selected(origin)
+
+
+@pytest.mark.ui
+def test_project_switch_refreshes_plugin_with_bound_session(ui_app, qtbot, monkeypatch):
+    """插件正文依赖项目。切换期间不能把新项目和旧会话拼给插件。"""
+    window = ui_app["chat_window"]
+    qtbot.waitUntil(lambda: not window._initialization_in_progress, timeout=30000)
+    origin = window._current_project
+    registry = UIPluginRegistry.get_instance()
+    owner = "test-project-switch"
+    renders = []
+
+    def render(ctx):
+        renders.append((ctx["project_name"], ctx["session_id"]))
+        return "<p>项目内容</p>"
+
+    monkeypatch.setattr(window, "_first_run_enabled", False)
+    registry.register_welcome_tab(owner, "project-test", "项目内容", render)
+    try:
+        window._on_welcome_mode_changed("project-test")
+        window._create_new_session()
+        window._show_initial_welcome()
+        assert renders and renders[-1][0] == origin
+        renders.clear()
+        window._on_project_selected("插件切换")
+        qtbot.waitUntil(lambda: window._window_id in window._welcome_card_cache)
+        assert renders == [("插件切换", window._current_session_id)]
+    finally:
+        window._on_welcome_mode_changed("sessions")
+        registry.unload_plugin(owner)
+        window._on_project_selected(origin)
+
+
+@pytest.mark.ui
 def test_project_drafts_survive_switch_and_blocked_send(ui_app, qtbot, monkeypatch, ui_capture):
     """经过真实的项目菜单和发送按钮，覆盖切换过程中按钮复位的副作用。"""
     window = ui_app["chat_window"]

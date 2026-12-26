@@ -295,9 +295,16 @@ class CapabilityRegistry:
             return cached
         spec = self._spec_locked(sig)
         pool = CapabilityPool(
-            plugin=plugin, surface=surface, host=host, registry=self,
-            declared=sig[2], providers=spec.providers, ungated=spec.ungated,
-            legacy_providers=spec.legacy, allowed=spec.allowed, scope=scope,
+            plugin=plugin,
+            surface=surface,
+            host=host,
+            registry=self,
+            declared=sig[2],
+            providers=spec.providers,
+            ungated=spec.ungated,
+            legacy_providers=spec.legacy,
+            allowed=spec.allowed,
+            scope=scope,
         )
         if reuse:
             if len(self._hostless_pools) >= _CACHE_MAX:
@@ -324,9 +331,7 @@ class CapabilityRegistry:
         self._pool_specs[sig] = spec
         return spec
 
-    def _select(
-        self, surface: str, declared: Optional[FrozenSet[str]]
-    ) -> Tuple[Set[str], Set[str]]:
+    def _select(self, surface: str, declared: Optional[FrozenSet[str]]) -> Tuple[Set[str], Set[str]]:
         ungated = {cid for cid in self.UNGATED if (cid, surface) in self._entries}
         if declared is None:
             allowed = {cid for (cid, s) in self._entries if s == surface}
@@ -389,9 +394,7 @@ class CapabilityRegistry:
             resolved: Optional[FrozenSet[str]] = catalog.expand([str(x) for x in raw])
         elif int(manifest.get("api_version") or 1) >= 2:
             resolved = frozenset()
-            logger.warning(
-                f"[CapabilityAudit] plugin={plugin} api_version>=2 但未写 capabilities，按空清单处理"
-            )
+            logger.warning(f"[CapabilityAudit] plugin={plugin} api_version>=2 但未写 capabilities，按空清单处理")
         else:
             resolved = None
             logger.warning(f"[CapabilityAudit] plugin={plugin} 未声明能力清单，按旧语义全量注入")

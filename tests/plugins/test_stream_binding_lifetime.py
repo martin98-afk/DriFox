@@ -6,13 +6,14 @@ import pytest
 from PyQt5.QtCore import QObject, pyqtSignal
 
 from app.plugins.capabilities.pool import CapabilityDenied
-from app.plugins.capabilities.providers.ui_core import _stream_subscribe
+from app.plugins.capabilities.providers.ui_core import _stream_errors, _stream_subscribe
 from app.plugins.capabilities.registry import CapabilityRegistry
 
 
 class _Backend(QObject):
     stream_started = pyqtSignal()
     stream_finished = pyqtSignal(str)
+    conversation_error = pyqtSignal(dict)
 
     def get_current_session(self):
         return None
@@ -73,6 +74,10 @@ def test_trace_follows_dependency_and_backend_without_duplicate_receivers(qapp, 
     for _ in range(20):
         reg.register("stream.subscribe", lambda host, ctx: _stream_subscribe(host, ctx))
         assert first.receivers(first.stream_finished) == 1
+    collector.attach(None, active)
+    assert not first.receivers(first.stream_finished)
+    collector.attach(first, active, _pool(reg, first))
+    assert first.receivers(first.stream_finished) == 1
     active.backend = second
     collector.attach(second, active, _pool(reg, second))
     first.stream_finished.emit("ignored")
@@ -105,4 +110,24 @@ def test_direct_subscriptions_end_with_their_own_binding(qapp, monkeypatch, even
     assert bound._dispose is None
     bound.close()
     assert not reg._effects
+    reg.clear()
+
+
+def test_error_subscription_boolean_api_and_saved_subscriber_follow_authority(qapp, monkeypatch):
+    reg, backend = CapabilityRegistry(), _Backend()
+    reg.register("stream.errors", _stream_errors)
+    pool = reg.build_pool(
+        plugin="probe", host=SimpleNamespace(backend=backend), surface="ui", declared={"stream.errors"}
+    )
+    subscribe = pool["stream.errors"]
+    events = []
+    assert subscribe(events.append) is True
+    backend.conversation_error.emit({"message": "first"})
+    monkeypatch.setattr(reg, "resolve_declared", lambda _: set())
+    reg.invalidate_declared("probe")
+    assert not backend.receivers(backend.conversation_error)
+    backend.conversation_error.emit({"message": "late"})
+    assert events == [{"message": "first"}]
+    with pytest.raises(CapabilityDenied):
+        subscribe(events.append)
     reg.clear()

@@ -137,7 +137,9 @@ def test_invalid_target_cannot_load_outside_root(isolated):
 def test_restoring_one_id_keeps_live_sibling_from_same_module(isolated):
     _, _, (system, user), loader, reg = isolated
     entry = _entry(system, "rt-multi", "shared")
-    write_text_keep_eol(entry, entry.read_text() + '    other = Item()\n    other.id = "neighbor"\n    registry.register(other)\n')
+    write_text_keep_eol(
+        entry, entry.read_text() + '    other = Item()\n    other.id = "neighbor"\n    registry.register(other)\n'
+    )
     _entry(user, "rt-override", "shared", 2)
     loader.scan_roots([system, user])
     neighbor = reg.policies()["neighbor"]
@@ -179,3 +181,63 @@ def test_module_name_collision_preserves_both_owners(isolated):
     assert sys.modules[two.__name__] is two and not two.__drifox_runtime_scope__.closed
     loader.unload_plugin("rt-test_more")
     assert one.__name__ in sys.modules
+
+
+def test_failed_cold_entry_does_not_claim_slot_or_leak_registration(isolated):
+    _, _, (system, _), loader, reg = isolated
+    bad = _entry(system, "rt-broken", "shared", 1)
+    write_text_keep_eol(bad, bad.read_text() + '    raise ValueError("partial")\n')
+    _entry(system, "rt-working", "shared", 2)
+    assert loader.scan_roots([system]) == {"rt-working"}
+    assert reg.policies()["shared"].version == 2
+    loader.unload_plugin("rt-working")
+    assert not reg.policies()
+
+
+def test_broken_lower_priority_recovery_does_not_publish_partial_entry(isolated):
+    _, _, (system, user), loader, reg = isolated
+    path = _entry(system, "rt-lower", "shared")
+    _entry(user, "rt-higher", "shared", 3)
+    loader.scan_roots([system, user])
+    write_text_keep_eol(path, path.read_text() + '    raise ValueError("partial")\n')
+    loader.unload_plugin("rt-higher")
+    assert not reg.policies()
+    assert "shared" not in loader._occupied
+    _entry(system, "rt-lower", "shared", 4)
+    assert loader.reload_plugin("rt-lower")
+    assert reg.policies()["shared"].version == 4
+
+
+def test_runtime_module_does_not_replace_an_existing_alternate_key(isolated, monkeypatch):
+    _, _, (system, _), loader, reg = isolated
+    name = "rt-collision"
+    path = _entry(system, name, "shared")
+    key = f"drifox_rt_loop_policies_{name}_{path.stem}"
+    foreign = {key: object(), f"{key}@{len(name)}": object()}
+    for k, module in foreign.items():
+        monkeypatch.setitem(sys.modules, k, module)
+    loader.scan_roots([system])
+    assert reg.policies()["shared"].__module__ not in foreign
+    loader.unload_plugin(name)
+    assert all(sys.modules[k] is module for k, module in foreign.items())
+
+
+def test_failed_trial_never_overwrites_a_concurrent_module(isolated, monkeypatch):
+    _, _, (system, _), loader, reg = isolated
+    _entry(system, "rt-changed", "shared")
+    loader.scan_roots([system])
+    old = reg.policies()["shared"]
+    key = old.__module__
+    foreign = object()
+
+    def replace_in_flight(*args, **kwargs):
+        sys.modules[key] = foreign
+        raise RuntimeError("concurrent change")
+
+    monkeypatch.setattr(LoopPolicyRegistry, "register", replace_in_flight)
+    try:
+        assert not loader.reload_plugin("rt-changed")
+        assert reg.policies()["shared"] is old
+        assert sys.modules.get(key) is foreign
+    finally:
+        sys.modules.pop(key, None)

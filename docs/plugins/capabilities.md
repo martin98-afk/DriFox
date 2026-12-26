@@ -113,6 +113,26 @@ def watch_session(ctx, on_session_event):
 
 `on_dispose` 接受同步无参回调。可在页面关闭时主动调用返回的 `stop()`，重复调用安全。宿主在释放该插件的对应能力池时，按登记的逆序执行尚未释放的回调。单个回调报错会记录日志，其余回调继续执行。回调应快速返回，避免在 UI 线程等待网络或进程。UI 和工具分别管理资源，重载 UI 不会关闭工具池。
 
+### 按依赖启动和停止功能
+
+`InjectableCapabilityPoolView` 在上述接口上增加 `inject(required, setup)`。适合需要保持订阅的功能。下面的 UI 示例要求在插件清单中声明 `session.read` 和 `session.lifecycle`。
+
+```python
+def bind_session(ctx, render_snapshot, on_event):
+    def start(ready):
+        render_snapshot(ready["session.read"]())
+        subscription = ready["session.lifecycle"]()["subscribe"](on_event)
+        return subscription["close"]
+
+    return ctx["capabilities"].inject(["session.read", "session.lifecycle"], start)
+```
+
+- 两个提供者均可用才调用 `start`。任一提供者下线时先清理，依赖重新齐备后再启动。更换无关能力、另一个入口的同名能力或旧服务别名不会触发重建。
+- 未授权、能力名无效或入口不支持时抛出 `CapabilityDenied`。等待只适用于已授权且尚无实现的能力。撤权、卸载或调用返回的停止函数后，本次登记永久结束。重新授权需要新池和新登记。
+- 在 UI 主线程登记。后台连续更换提供者时，主线程合并处理，以执行时的有效绑定为准。初始化函数返回同步清理函数或 `None`。若初始化可能中途失败，请自行释放已申请的资源。
+- 在 UI 加载或工具定向试载期间，宿主延后执行依赖初始化。UI 注册完成并退出加载锁，或新工具表发布且旧资源释放后，仍然有效的登记才会启动。直接写在模块顶层或注册函数内的插件代码仍会立即执行。
+- 只需要一次性取值时用 `require`。只需要随卸载释放资源时用 `on_dispose`。一次取多个值时，如果后一个提供者替换了前一个，宿主会拒绝返回这组值。
+
 ### 查询能力为何不可用
 
 `caps.status("ui.notify")` 只检查当前池，不构造实现，也不会记录首次使用。可以在构建可选菜单时查询，再决定是否显示操作。真正取值时仍会核对当前授权。
@@ -132,7 +152,10 @@ def watch_session(ctx, on_session_event):
 
 - 清单收紧后，旧池下次访问会重新检查权限。新增权限需从宿主重新取池。替换能力实现后，受影响的池会在访问时更新，未变的实例继续复用。
 - 卸载使旧池失效。同名重装会拿到新的作用域。工具候选版本注册失败时只释放本次试载的资源，成功发布后才释放旧版资源。
-- 高风险能力直接返回的 Python 函数、绑定方法、内建函数和 `functools.partial` 在调用时也会检查作用域、授权与实现是否仍有效。不要把它当作进程隔离。已返回的数据、嵌套对象里的方法、已启动的任务以及插件自行创建的资源无法统一撤回。只加载可信插件，并为自建资源登记清理函数。
+- 高风险能力的函数、绑定方法、内建函数和 `functools.partial` 在调用时检查作用域、授权与实现。检查还覆盖直接返回的操作字典、`tool.inject` 与 `plugin.control` 工厂返回的操作、`team.manage` 白名单方法和 `storage.db` 数据库读写。保存旧函数后即使经历一次撤权再授权，旧函数也不能恢复权限。
+- 插件与宿主共享进程。已返回的数据、任意嵌套对象、已启动任务和插件自建资源无法统一撤回。只加载可信插件，并为自建资源登记清理函数。
+
+循环策略、序列化器等运行时入口使用 `pool_for`、`caps_for`、`tool_registry_api` 时，宿主按真实清单名和本次加载的模块确定资源归属。显式选择 `surface="tool"` 只改变可访问的能力集合。该入口换代后，旧回调无法重新取池，旧的高风险操作也会失效。同一插件的工具和 UI 仍按自己的生命周期运行。
 
 重载触发、依赖顺序和测试方法见[插件热重载](plugin-reload.md)。
 
@@ -338,8 +361,10 @@ handle["close"]()
 | `tool.read` | low | 工具注册表元数据查询 |
 | `tool.register` | **high** | 运行时注册插件工具（source 强制 `plugin:<name>`，卸载时按来源清理） |
 | `tool.unregister` | medium | 注销本插件注册的工具（仅限 source 为自己的） |
-| `tool.inject` | **high** | 向 LLM 注入工具（改变模型可见行为） |
+| `tool.inject` | **high** | UI 和工具入口均可登记、撤销本插件的工具 schema 过滤器，影响模型看到的工具列表 |
 | `tool.execute` | **high** | 执行任意工具 |
+
+`caps["tool.inject"]()` 提供 `register_schema_filter(owner, fn)`、`unregister_schema_filter(owner)` 和 `apply_schema_filters(schemas, ctx)`。前两项的 `owner` 必须与插件清单名相同。同一插件只保留一个过滤器。工具重载试运行失败时保留旧过滤器，成功后再切换。UI 经 `tool_registry_api("inject")` 注册的过滤器随 UI 卸载。宿主清理旧回调时核对对象身份，避免误删同名新版本。
 
 ### 对话引擎
 
@@ -524,6 +549,8 @@ stop = caps.inject(["stream.subscribe"], bind_stream)
 | `team.read` | low | 团队成员 / 角色 / 运行状态（只读门面，写操作不可见） |
 | `team.send` | medium | 向团队成员派发任务邮件（写对方邮箱） |
 | `team.session` | **high** | 团队历史会话恢复 / 归档 / 进入成员会话（跨窗口开标签页） |
+
+`caps["plugin.control"]()` 的 `suppress_watcher(duration=180.0)` 接受有限的非负秒数。安装流程应在 `finally` 里配对调用 `resume_watcher()`。每次恢复只释放当前插件实例的一次暂停，不能结束其它插件的安装或宿主配置同步。实例释放时宿主清理其持有的暂停，监听器也会检查超时和撤权。
 
 ### 存储
 

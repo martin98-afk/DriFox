@@ -38,6 +38,28 @@ def _drain_events(app):
         app.processEvents()
 
 
+@pytest.mark.parametrize("entry", ["widget", "index", "faded"])
+def test_reselect_current_page_keeps_painting(qapp, monkeypatch, entry):
+    """单窗口内切项目会重新激活同一页，父窗口在这一拍绘制时仍须看得到子控件。"""
+    monkeypatch.setattr(dps, "DEFERRED_PAINT_ENABLED", True)
+    stack = _make_stack()
+    host = QWidget()
+    stack.setParent(host)
+    host.show()
+    _drain_events(qapp)
+    before = host.grab().toImage()
+    if entry == "widget":
+        stack.setCurrentWidget(stack.currentWidget())
+    elif entry == "index":
+        stack.setCurrentIndex(stack.currentIndex())
+    else:
+        stack.set_current_widget_faded(stack.currentWidget())
+    # 必须在恢复绘制的 singleShot(0) 之前比对。
+    assert host.grab().toImage() == before
+    assert stack.updatesEnabled()
+    host.close()
+
+
 def test_switch_freezes_updates_then_restores(qapp):
     stack = _make_stack()
     stack.setCurrentIndex(1)

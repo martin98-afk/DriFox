@@ -13,7 +13,7 @@ chat/completions，claude 系只认 /v1/messages，打错端点报 403）。
 - 错误映射：Anthropic 错误串 → worker 自愈 kind（当前无匹配项，恒 None）
 
 无状态纪律：注册表实例全进程共享，本类不持有任何 per-request 状态
-（HTTP 连接随每次 create_stream 建立、随流关闭释放）。
+（连接池由 worker 按任务持有，独立调用时随流释放）。
 
 Auth：worker 传入的 auth_headers 只管 bce 与服务商伪装头，Bearer 不在其中
 （OpenAI 路径由 SDK 自己加）。因此本 transport 自己组装双头：
@@ -429,7 +429,7 @@ class AnthropicMessagesStream:
     - get_extra_info("socket")：供 worker 取消时定位 socket 做半关闭（不释放对象）
     """
 
-    def __init__(self, resp: httpx.Response, client: httpx.Client, supports_thinking: bool = True) -> None:
+    def __init__(self, resp: httpx.Response, client: httpx.Client | None, supports_thinking: bool = True) -> None:
         self._client = client
         self._resp = resp
         self._supports_thinking = supports_thinking
@@ -454,7 +454,8 @@ class AnthropicMessagesStream:
         try:
             self._resp.close()
         finally:
-            self._client.close()
+            if self._client is not None:
+                self._client.close()
 
     def __iter__(self) -> Iterator[StreamEvent]:
         return self._events
@@ -675,6 +676,7 @@ class AnthropicMessagesTransport:
 
     id = "anthropic_messages"
     supports_input_capture = True
+    native_http_client = True
     supports_streaming = True
 
     # ---------- 组装 ----------
@@ -744,8 +746,7 @@ class AnthropicMessagesTransport:
     ) -> Any:
         """发请求并返回产出 StreamEvent 的流（惰性迭代，调用即发请求）。
 
-        client 入参（worker 的 OpenAI 客户端）本协议用不上——Anthropic 形态
-        与 OpenAI SDK 的请求体不兼容，这里自建 httpx 连接。
+        worker 借出任务独占的 httpx 连接池。旧宿主传 OpenAI 客户端或独立调用时自行建连。
         """
         cfg = llm_config or {}
         model = str(cfg.get("模型名称", "") or "").strip()
@@ -811,12 +812,13 @@ class AnthropicMessagesTransport:
                     continue
                 headers[str(key).lower()] = value
 
-        http_client = build_model_http_client()
+        owned = None if isinstance(client, httpx.Client) else build_model_http_client()
         try:
-            resp = _post_messages(http_client, url, headers, body, request_observer)
-            return AnthropicMessagesStream(resp, http_client, supports_thinking=cfg.get("思考模式") is True)
+            resp = _post_messages(owned if owned is not None else client, url, headers, body, request_observer)
+            return AnthropicMessagesStream(resp, owned, supports_thinking=cfg.get("思考模式") is True)
         except BaseException:
-            http_client.close()
+            if owned is not None:
+                owned.close()
             raise
 
     # ---------- 错误映射 ----------
