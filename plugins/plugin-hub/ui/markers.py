@@ -162,7 +162,7 @@ class Marker(QWidget):
 
             def moved(rects):
                 if self._active() and serial == self._layout_id:
-                    self._rects.update((id(target),rect) for target,rect in zip(web,rects))
+                    self._rects.update((id(target), rect) for target, rect in zip(web, rects))
                     self._place_editor()
                     self.update()
 
@@ -201,10 +201,23 @@ class Marker(QWidget):
             anchor = note.target.point
             r = QRect(anchor, anchor)
         x = max(6, min(anchor.x() - w // 2, self.width() - w - 6))
-        y = r.bottom() + 10
-        if y + h + 6 > self.height():
-            y = r.top() - h - 14
-        card.setGeometry(x, max(6, min(y, self.height() - h - 6)), w, h)
+
+        def clamp(y):
+            return QRect(x, max(6, min(y, self.height() - h - 6)), w, h)
+
+        # 优先靠近当前元素，能放下时避开已有编号和高亮范围。
+        choices = [clamp(r.bottom() + 10), clamp(r.top() - h - 14)]
+        badges = self.badges()
+
+        def cost(box):
+            pad = box.adjusted(-11, -11, 11, 11)
+            return (
+                box.intersects(r),
+                sum(pad.contains(p) for p in badges),
+                sum(box.intersects(self.bounds(n.target)) for n in self.bar.notes),
+            )
+
+        card.setGeometry(min(choices, key=cost))
         name = f"{self.editing + 1}   {note.target.name}"
         card.title.setText(card.title.fontMetrics().elidedText(name, Qt.TextElideMode.ElideRight, w - 80))
         card.title.setToolTip(note.target.describe())
@@ -305,6 +318,7 @@ class Marker(QWidget):
     def _hover(self):
         self._request += 1
         request = self._request
+
         def found(target):
             if self._active() and self._request == request:
                 self.hover = target
@@ -367,7 +381,7 @@ class Marker(QWidget):
             if self._active() and request == self._request:
                 self._request += 1
                 self.pending = False
-                self._rects.pop(id(target),None)
+                self._rects.pop(id(target), None)
                 self.bar.notes.append(Note(target, ""))
                 self.edit(len(self.bar.notes) - 1)
 
@@ -379,7 +393,9 @@ class Marker(QWidget):
             pick(self.root, p, found)
             if self.pending:
                 # 宿主挂起或页面正在导航时，不能让发送按钮一直锁住。
-                QTimer.singleShot(800, lambda: found(Target("位置",box,p,self.size())) if self._active() and self.pending else None)
+                QTimer.singleShot(
+                    800, lambda: found(Target("位置", box, p, self.size())) if self._active() and self.pending else None
+                )
 
     def paintEvent(self, a0):  # noqa: N802
         pen = QPainter(self)

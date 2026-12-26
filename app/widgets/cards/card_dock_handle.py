@@ -160,14 +160,21 @@ class _DockPreview(QWidget):
             active = self.target == name
             action = name in self._buttons
             tone = Colors.ERROR if name == "destroy" else Colors.TEXT_ACCENT
-            if active and not action:
-                edge = QColor(tone)
-                edge.setAlpha(150)
-                tint = QColor(tone)
-                tint.setAlpha(22 if name == "full" else 36)
-                painter.setBrush(tint)
-                painter.setPen(QPen(edge, 1.5))
-                painter.drawRoundedRect(zone.adjusted(6, 6, -6, -6), 12, 12)
+            if not action:
+                frame = QRectF(zone).adjusted(6, 6, -6, -6)
+                if active:
+                    edge = QColor(tone)
+                    edge.setAlpha(210)
+                    tint = QColor(tone)
+                    tint.setAlpha(22 if name == "full" else 36)
+                    painter.setBrush(tint)
+                    painter.setPen(QPen(edge, 2))
+                else:
+                    # 细线对齐像素中心，未选中区域只描边，不叠加底色。
+                    frame.adjust(0.5, 0.5, -0.5, -0.5)
+                    painter.setBrush(Qt.BrushStyle.NoBrush)
+                    painter.setPen(QPen(QColor(255, 255, 255, 140), 1))
+                painter.drawRoundedRect(frame, 12, 12)
 
             label = self._labels[name]
             if active and name in ("destroy", "modify"):

@@ -314,6 +314,29 @@ class _PreviewWatch:
             self.panel.load(track, live=True)
 
 
+class _TrialName(QLabel):
+    """标题可用宽度也会因版本标签或安装确认变化。"""
+
+    def __init__(self):
+        super().__init__()
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.setObjectName("trialName")
+        self.set_name("")
+
+    def set_name(self, title):
+        self.setToolTip(title)
+        self.setVisible(bool(title))
+        self._elide()
+
+    def _elide(self):
+        self.setText(self.fontMetrics().elidedText(self.toolTip(), Qt.TextElideMode.ElideRight, self.width()))
+
+    def resizeEvent(self, a0):  # noqa: N802
+        super().resizeEvent(a0)
+        self._elide()
+
+
 class TrialPanel(QWidget):
     """原生和 Web 页面都挂到同一块内容区。切回列表时暂存当前控件。"""
 
@@ -345,11 +368,7 @@ class TrialPanel(QWidget):
         row.setSpacing(4)
         self.back = QPushButton()
         self.back.setFixedSize(28, 30)
-        self.name = _label()
-        self.name.setWordWrap(False)
-        self.name.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self.name.setObjectName("trialName")
-        self.name.hide()
+        self.name = _TrialName()
         self.title = _label()
         self.title.setWordWrap(False)
         self.retry = QPushButton("重载")
@@ -416,10 +435,8 @@ class TrialPanel(QWidget):
 
     def _heading(self):
         title = self.name.toolTip()
-        self.name.setVisible(bool(title))
         self.title.setVisible(not title or self.width() >= 324)
         self.top_row.setStretch(3, 0 if title else 1)
-        self.name.setText(self.name.fontMetrics().elidedText(title, Qt.TextElideMode.ElideRight, self.name.width()))
 
     def resizeEvent(self, a0):  # noqa: N802
         super().resizeEvent(a0)
@@ -510,7 +527,7 @@ class TrialPanel(QWidget):
 
     def reset(self):
         self.feedback.toggle(False)
-        self.name.setToolTip("")
+        self.name.set_name("")
         self._heading()
         self._watch.stop()
         if self.reviewing:
@@ -533,6 +550,7 @@ class TrialPanel(QWidget):
         self.track = None
 
     def leave(self):
+        self.feedback.toggle(False)
         if self.reviewing:
             self.cancel_review()
         self.hide()
@@ -804,11 +822,10 @@ class TrialPanel(QWidget):
         track.placement = PLACEMENTS.get(revision.placement, track.placement)
         self.title.setText("实时预览" if track.live else f"第 {len(track.session.revisions)} 版")
         self.toolbar.show()
-        self.name.setToolTip(track.alias or track.title)
+        self.name.set_name(track.alias or track.title)
         self.like.setVisible(not track.session.installed)
         self._favorite_icon()
         self._heading()
-        QTimer.singleShot(0, self._heading)
         self.show_hint()
         self.install.setEnabled(True)
         self.like.setEnabled(True)

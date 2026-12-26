@@ -92,7 +92,7 @@ class FeedbackBar(QFrame):
             i = layer.editing
             note = notes[i]
             text = layer.editor.input.text().strip() or note.text
-            if not text and len(notes)>1:
+            if not text and len(notes) > 1:
                 notes.pop(i)
             else:
                 notes[i] = Note(note.target, text)

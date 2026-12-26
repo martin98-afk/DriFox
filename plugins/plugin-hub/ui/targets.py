@@ -96,12 +96,12 @@ def native_target(root, p):
         caption = " ".join(node.text().split())[:48]
         name = f"按钮 · {caption}" if caption else "按钮"
         if caption:
-            same = [w for w in root.findChildren(QAbstractButton) if w.isVisibleTo(root) and w.text()==node.text()]
-            if len(same)>1 and node in same:
-                name += f"  {same.index(node)+1}/{len(same)}"
+            same = [w for w in root.findChildren(QAbstractButton) if w.isVisibleTo(root) and w.text() == node.text()]
+            if len(same) > 1 and node in same:
+                name += f"  {same.index(node) + 1}/{len(same)}"
     elif isinstance(node, (QLineEdit, QTextEdit, QPlainTextEdit)):
         name = "输入框"
-        if isinstance(node,QLineEdit) and node.echoMode()==QLineEdit.EchoMode.Normal:
+        if isinstance(node, QLineEdit) and node.echoMode() == QLineEdit.EchoMode.Normal:
             placeholder = " ".join(node.placeholderText().split())[:36]
             if placeholder:
                 name += " · " + placeholder
@@ -134,9 +134,15 @@ _PICK = r"""
   if (!n) return null;
   n = n.closest('button,a,input,textarea,select,[role=button],[role=checkbox]') || n;
   const r=n.getBoundingClientRect(), tag=n.localName;
-  let kind = ({button:'按钮',a:'链接',input:'输入框',textarea:'输入框',select:'选择框',
-               img:'图片',canvas:'画布',svg:'图形'})[tag] || tag;
-  if (n.getAttribute('role')==='button') kind='按钮';
+  const names = {button:'按钮',a:'链接',input:'输入框',textarea:'输入框',select:'选择框',
+    img:'图片',canvas:'画布',svg:'图形',label:'标签',ul:'列表',ol:'列表',li:'列表项',
+    table:'表格',tr:'表格行',td:'单元格',th:'表头',section:'内容区',header:'页头',footer:'页脚',
+    nav:'导航',video:'视频',progress:'进度条',form:'表单',checkbox:'复选框',radio:'单选框',
+    slider:'滑块',tab:'标签页',switch:'开关',textbox:'输入框',searchbox:'搜索框',heading:'标题'};
+  const role=n.getAttribute('role');
+  const type=tag==='input' ? n.getAttribute('type') : '';
+  let kind = names[role] || names[type] || names[tag] ||
+    (/^h[1-6]$/.test(tag) ? '标题' : /^(strong|b|em|span|small|i|p|time|code|pre)$/.test(tag) ? '文本' : '容器');
   if (kind==='按钮' && tag!=='input' && !n.closest('[contenteditable]') &&
       !n.querySelector('input,textarea,select,[contenteditable]')) {
     const label=(n.textContent||'').trim().replace(/\s+/g,' ').slice(0,48);
@@ -180,11 +186,12 @@ def _web_rect(web, root, values):
 
 def pick(root, p, callback):
     web = web_view(root)
-    if web is None:
+    if web is None or not web.isVisibleTo(root):
         callback(native_target(root, p))
         return
     local = web.mapFrom(root, p)
-    if not web.rect().contains(local):
+    hit = root.childAt(p)
+    if not web.rect().contains(local) or (hit and hit is not web and not web.isAncestorOf(hit)):
         callback(native_target(root, p))
         return
     xy = [local.x() / max(1, web.width()), local.y() / max(1, web.height())]
@@ -201,7 +208,7 @@ def pick(root, p, callback):
 
     try:
         web.page().runJavaScript(_PICK + "(" + json.dumps(xy) + ")", found)
-    except (RuntimeError,AttributeError):
+    except RuntimeError, AttributeError:
         found(None)
 
 
@@ -217,5 +224,5 @@ def web_bounds(root, selectors, callback):
 
         try:
             web.page().runJavaScript(_RECTS + "(" + json.dumps(selectors) + ")", found)
-        except (RuntimeError,AttributeError):
+        except RuntimeError, AttributeError:
             return

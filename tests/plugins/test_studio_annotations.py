@@ -7,8 +7,8 @@ import sys
 from unittest.mock import Mock
 
 from PyQt5.QtCore import QEvent, QPoint, QPointF, Qt
-from PyQt5.QtGui import QMouseEvent
-from PyQt5.QtWidgets import QApplication
+from PyQt5.QtGui import QMouseEvent, QWheelEvent
+from PyQt5.QtWidgets import QApplication, QListWidget
 import pytest
 
 from app.plugins.capabilities.providers import ui_core
@@ -205,3 +205,55 @@ def test_select_real_web_control_and_input(studio, qtbot):
     assert "input#pass" in bar.annotation and "secret123" not in bar.annotation
     assert "改图标" in bar.annotation and "加显示开关" in bar.annotation
     assert js("window.clicked") == 0
+
+
+def test_qt_item_view_scroll_resize_and_resume(studio, qtbot):
+    panel = _notes(studio.page, qtbot)
+    card, bar = panel.widget, panel.feedback
+    table = QListWidget(card)
+    table.addItems(["不要发到对话"] * 60)
+    table.setGeometry(10, 30, 220, 210)
+    table.show()
+    table.raise_()
+    bar.pin.click()
+    marker = bar.overlay
+
+    def point():
+        viewport = table.viewport()
+        assert viewport is not None
+        return viewport.mapTo(card, table.visualItemRect(table.item(5)).center())
+
+    original = point()
+    qtbot.mouseClick(marker, LEFT, pos=original)
+    marker.editor.input.setText("第六条加底色")
+    marker.editor.save.click()
+    assert "第 6 行" in bar.annotation and "不要发到对话" not in bar.annotation
+    assert table.currentRow() == -1
+    QApplication.sendEvent(
+        marker,
+        QWheelEvent(
+            QPointF(original),
+            QPointF(marker.mapToGlobal(original)),
+            QPoint(),
+            QPoint(0, -120),
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+            Qt.ScrollPhase.ScrollUpdate,
+            False,
+        ),
+    )
+    qtbot.waitUntil(lambda: point().y() < original.y(), timeout=1000)
+    target = bar.notes[0].target
+    assert marker.bounds(target).contains(point())
+    bar.pin.click()
+    scroll = table.verticalScrollBar()
+    assert scroll is not None
+    scroll.setValue(0)
+    table.resize(166, 230)
+    bar.pin.click()
+    assert bar.overlay.bounds(target).center() == point()
+    marker = bar.overlay
+    qtbot.mouseClick(marker, LEFT, pos=marker.badges()[0])
+    marker.editor.input.setText("给选中行加颜色")
+    panel.back.click()
+    assert bar.overlay is None and bar.notes[0].text == "给选中行加颜色"
