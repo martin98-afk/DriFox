@@ -1496,6 +1496,17 @@ class ChatBackend(QObject):
         sid = str(session_id or "")
         return bool(sid and (sid in self._owned_session_ids or self._session_by_id(sid) is not None))
 
+    def _session_location_record(self, sid: str):
+        """工具只需顶层项目和路径。流式索引的正文为空，此处无需补读消息或解压附件。"""
+        history = self._history_manager
+        peek = getattr(history, "peek_session_record", None)
+        if callable(peek):
+            record = peek(sid)
+            if isinstance(record, dict):
+                return record
+        # 索引外的历史会话，以及只实现旧读取入口的存储。
+        return history.get_session_by_session_id(sid, cache_messages=False)
+
     def get_session_project(self, session_id: str) -> str:
         """按会话读取项目，后台调用不依赖窗口当前项目。"""
         sid = str(session_id or "")
@@ -1509,7 +1520,7 @@ class ChatBackend(QObject):
                 return project
         if sid and sid in self._owned_session_ids and self._history_manager is not None:
             try:
-                record = self._history_manager.get_session_by_session_id(sid, cache_messages=False)
+                record = self._session_location_record(sid)
                 if record:
                     project = str(record.get("project") or "")
                     if project:
@@ -1540,7 +1551,7 @@ class ChatBackend(QObject):
         # worktree_path is stored as a history column in older records, outside metadata.
         if sid and sid in self._owned_session_ids and self._history_manager is not None:
             try:
-                record = self._history_manager.get_session_by_session_id(sid, cache_messages=False)
+                record = self._session_location_record(sid)
                 if record:
                     for key in ("worktree_path", "workdir"):
                         path = str(record.get(key) or "")

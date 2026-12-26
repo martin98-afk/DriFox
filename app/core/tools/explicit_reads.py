@@ -25,6 +25,13 @@ _REQUEST = re.compile(
 _READ_FIELDS = re.compile(
     rf"^(?:请\s*)?(?:查(?:看|询)?|读取|读出|提取|汇总)\s*{_FILES}\s*(?:中|里|内)?的\s*[\w-]+", re.I
 )
+# 明确要求对照多个已点名文件时，只预读比较对象。单文件和省略路径的情况交给模型。
+_COMPARE = re.compile(
+    rf"^(?:请|帮我|请帮我)?\s*(?:对比|比较|核对|比对|(?:please\s+)?compare\s+)\s*"
+    rf"({_ITEM}){_JOIN}({_ITEM})(?:{_JOIN}({_ITEM}))?(?:{_JOIN}({_ITEM}))?"
+    r"(?=\s*(?:[，。！,!\n]|的|中|里|$|\.$))",
+    re.I,
+)
 _ORDERED = re.compile(rf"^(?:请\s*)?按(?:照)?\s*{_FILES}\s*的?顺序\s*(?:读取|读出|提取|汇总)", re.I)
 _TRANSFER = re.compile(
     rf"^(?:请\s*)?(?:将|把)\s*{_FILES}\s*(?:中|里|内)?的\s*[\w-]+[^。！？\n，,]{{0,64}}?(?:写入|写到|保存到)", re.I
@@ -142,7 +149,7 @@ def _request(text, *patterns):
 
 def requested_paths(text):
     # 用完整解析得到的分组，不能按“和”等字拆文件名，也不能只取多重后缀的前半段。
-    names = _request(text, _REQUEST, _READ_FIELDS, _ORDERED, _TRANSFER, _CHANGE)
+    names = _request(text, _REQUEST, _READ_FIELDS, _ORDERED, _TRANSFER, _CHANGE, _COMPARE)
     if not names and isinstance(text, str) and len(text) <= 512 and _FIX_SOURCE.match(text.strip()):
         # 仅排除独立的禁用 Shell 条款。内置 read 直接读取文本，原指令仍完整送给模型。
         request = re.sub(r"(?<=[，,。])\s*不要(?:运行|执行)(?:任何)?命令(?=[，,。！!]|$)", "", text)
@@ -150,6 +157,26 @@ def requested_paths(text):
         if names and Path(names[0].strip("\x60")).suffix.lower() not in _SOURCE_SUFFIXES:
             return ()
     return tuple(dict.fromkeys(p.strip("`").removeprefix("./") for p in names if p))
+
+
+# 大文件必须明确点名符号，沿用 read 的 AST 定位、唯一性检查及可编辑区间。
+_SYMBOL = r"[A-Za-z_][A-Za-z_0-9]{0,79}(?:\.[A-Za-z_][A-Za-z_0-9]{0,79}){0,3}"
+_PYTHON_TARGET = re.compile(
+    rf"^(?:请|帮我|请帮我)?\s*(?:读取|查看|阅读|检查|修复|修正|修补|优化|修改)\s*({_ITEM})\s*"
+    rf"(?:(?:中|里|内)的?|的)\s*(?:函数|方法|类)?\s*(`{_SYMBOL}`|{_SYMBOL})(?:\(\))?\s*"
+    r"(?=函数|方法|类|的|[，。！,!\n]|$)"
+)
+
+
+def _python_target(text):
+    found = _request(text, _PYTHON_TARGET)
+    if not found:
+        return None
+    path, symbol = (v.strip("`") for v in found)
+    # 不能把“查找引用/调用方”扩成自动读取定义，后文中的路径不参与预读。
+    if not path.endswith(".py") or re.search("调用方|使用方|引用|调用点|示例|假设|只查|仅查|只搜|仅搜", text):
+        return None
+    return path.removeprefix("./"), symbol
 
 
 def _lookup(text):
@@ -247,6 +274,10 @@ def prepare_reads(worker, messages):
     text = msg.get("content")
     search = requested_search(text)
     paths = (search[0],) if search else requested_paths(text)
+    target = None if search else _python_target(text)
+    symbol_only = bool(target and not paths)
+    if target and symbol_only:
+        paths = (target[0],)
     lookup = None if paths else _lookup(text)
     tool = "grep" if search or lookup else "read"
     if not paths and not lookup and (listing := _request(text, _LISTING)):
@@ -299,12 +330,18 @@ def prepare_reads(worker, messages):
     remaining = _MAX_SEARCH_BYTES if search else _MAX_BYTES
     for name in paths:
         size = _size(root, name)
-        if size is None or size > remaining:
+        if size is None:
             return None
-        remaining -= size
         args = {"path": name}
-        if search:
+        if target and paths == (target[0],) and (size > remaining or symbol_only):
+            if size > _MAX_SEARCH_BYTES:
+                return None
+            args.update(mode="symbols", symbols=[target[1]])
+        elif size > remaining:
+            return None
+        elif search:
             args.update(pattern=search[1], max_matches=12)
+        remaining -= size
         calls[f"call_{tool}_" + uuid4().hex[:16]] = (args, size)
     return ReadBatch(entry, root, sid, calls)
 

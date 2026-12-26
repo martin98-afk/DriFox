@@ -103,6 +103,41 @@ _RAW_WRAPPERS = (
 )
 
 
+# 只对失败的工具看拒绝原因。文件正文和命令的正常输出即使包含相同字样也不触发。
+_DENIAL = re.compile(
+    r"permission denied by user|blocked by security center|is disabled \(set tool_toggles|"
+    r"当前角色或助手档位不允许|权限被拒|用户拒绝|禁止(?:执行|运行|调用|访问|外部操作)|"
+    r"not permitted by policy|denied by policy",
+    re.I,
+)
+
+
+def tool_feedback(results, batch):
+    """提示下轮使用已有证据，绝不插入原始工具输出、自动声明成功或替用户授权。"""
+    if not results:
+        return ""
+    for item in results:
+        if item.get("success") is not True:
+            text = item.get("content")
+            if isinstance(text, str) and _DENIAL.search(text[:256]):
+                return (
+                    "上一步被拒绝。禁止重试该操作或换方式绕过。已完成的改动不要重做。"
+                    "按已有证据回答用户原问题，说明受限步骤和未验证项。"
+                )
+    if not batch or len(results) != len(batch.calls) or any(
+        item.get("success") is not True or item.get("tool_call_id") not in batch.calls for item in results
+    ):
+        return ""
+    if batch.entry.name == "grep":
+        return "上面是用户指定范围的实际检索结果。先看命中行，所需值已给出就直接按格式作答。仅缺信息时再查。"
+    if batch.entry.name == "read":
+        return (
+            "上面是本次请求已取得的原文。信息足够就直接回答，若需修改则直接调用编辑工具。"
+            "只有缺少必要上下文才补查，勿重复读取。"
+        )
+    return ""
+
+
 def non_action(text):
     return bool(
         _SKIP.search(text) or _CAPABILITY.search(text) or (_QUESTION.search(text) and not _DELEGATE.search(text))

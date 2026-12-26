@@ -1436,6 +1436,8 @@ class ToolExecutor:
             if batch := (hook_context or {}).get("_explicit_read"):
                 if not batch.matches(reg, ctx, call_id, args):
                     return ToolResult(False, error="读取目标或权限已变更，请重新确认。")
+                if args.get("mode") == "symbols":
+                    ctx["explicit_symbol_limit"] = 4096
             # 主线程守卫：工具 impl 的正常执行面是 worker 线程 / 工具线程池，
             # 落到主线程就是 UI 冻结源（hook、能力池构建也在 _run 外，这里只量
             # impl 本身）。只告警不改行为——存量调用点（如插件自动化工具）会

@@ -268,11 +268,11 @@ def test_search_shortcut_and_enter_skip_composition(hub, qtbot):
     view.setFocus()
     qtbot.keyClick(view, Qt.Key.Key_Slash)
     qtbot.waitUntil(lambda: hub.js("document.activeElement === search.input") is True)
-    hub.js('''
+    hub.js("""
         search.input.value = '卡片';
         search.input.dispatchEvent(new Event('input'));
         search.input.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter',isComposing:true,bubbles:true}));
-    ''')
+    """)
     assert hub.js("document.querySelector('.hub-count').textContent") == "1 / 3"
     hub.reg.toggle_floating_card.assert_not_called()
     qtbot.keyClick(view, Qt.Key.Key_Return)

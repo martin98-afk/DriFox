@@ -222,6 +222,36 @@ def test_cleanup_forgets_runners_and_unhooks_service(qapp):
     assert backend._on_service_release_runtime not in svc._release_hooks
 
 
+def test_tool_location_uses_live_index_without_loading_streamed_messages(qapp, tmp_path):
+    backend, _, _, _, _ = _make_backend()
+    full_reads = []
+    first, second = tmp_path / "first", tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    index = {"sess-a": {"project": "A", "worktree_path": str(first), "messages": []}}
+
+    class History:
+        def peek_session_record(self, sid):
+            return index.get(sid)
+
+        def get_session_by_session_id(self, sid, *, cache_messages):
+            full_reads.append((sid, cache_messages))
+            return {"project": "B", "workdir": str(second)}
+
+    backend._history_manager = History()
+    assert backend.get_session_workdir("sess-a") == str(first)
+    assert backend.get_session_project("sess-a") == "A"
+    # 工作树切换立即生效，不按轮次缓存目录。未接管的会话不能走历史兜底。
+    index["sess-a"] = {"worktree_path": str(second), "project": "A2", "messages": []}
+    assert backend.get_session_workdir("sess-a") == str(second)
+    assert backend.get_session_project("sess-a") == "A2"
+    assert backend.get_session_project("foreign") == "默认项目"
+    assert not full_reads
+    assert backend.get_session_project("sess-b") == "B"
+    assert backend.get_session_workdir("sess-b") == str(second)
+    assert full_reads == [("sess-b", False), ("sess-b", False)]
+
+
 class _FakeHistory:
     def __init__(self) -> None:
         self.updated: list = []

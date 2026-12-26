@@ -3681,6 +3681,21 @@ class OpenAIChatWorker(QThread):
                 # 注意：如果 _try_inject_vision_content 已重建完整缓存，跳过追加避免重复
                 if not vision_injected:
                     self._append_to_api_cache(response_sequence)
+                    if (
+                        tool_results and interject_tool_results is None and not self._stop_hook_active
+                        and not events.steering and events.allowed_tools is None and not self._has_pending_interject()
+                        and current_messages[-1].get("role") == "tool"
+                    ):
+                        from app.core.services.capability_delivery import tool_feedback
+                        from app.plugins.session_events import context_messages
+
+                        if note := tool_feedback(tool_results, self._read_batch):
+                            # 仅追加在整批结果之后，不改变工具签名、会话历史、审批或插件回调。
+                            hints = context_messages("tool-feedback", note)
+                            for hint in hints:
+                                hint["_turn_steering"] = True
+                            current_messages.extend(hints)
+                            self._append_to_api_cache(hints)
                 self._emit_with_callback(
                     "finished_with_messages", self.finished_with_messages, current_session_messages
                 )
@@ -5980,6 +5995,7 @@ class OpenAIChatWorker(QThread):
                 {
                     "role": "tool",
                     "tool_call_id": tool_call_id,
+                    "success": False,
                     "content": f"Error: blocked by security center (sandbox): {arguments}",
                     "round_id": round_id,
                 }
@@ -6018,6 +6034,7 @@ class OpenAIChatWorker(QThread):
                 {
                     "role": "tool",
                     "tool_call_id": tool_call_id,
+                    "success": False,
                     "content": f"Error: Tool '{tool_name}' is disabled (set tool_toggles to enable)",
                     "round_id": round_id,
                 }
@@ -6093,6 +6110,7 @@ class OpenAIChatWorker(QThread):
                         {
                             "role": "tool",
                             "tool_call_id": tool_call_id,
+                            "success": False,
                             "content": deny_msg,
                             "round_id": round_id,
                         }

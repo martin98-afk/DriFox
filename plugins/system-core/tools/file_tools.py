@@ -394,7 +394,7 @@ _READ_SCHEMA = {
         "name": "read",
         "description": (
             "读取文件或本地图片（PNG/JPG 等）。#File 行仅含路径、指纹和编辑用 ref，取值只看下一行起的正文。"
-            "Python 多处代码可用 outline 再 symbols（可用 A.b）。筛选行优先 grep。"
+            "Python 已知名称直接用 mode=symbols 一次读多个函数或方法（A.b），未知再查 outline。筛选行用 grep。"
             "range 默认 500 行，has_more=true 表示未读完，需全量时用 next_startline 续读。"
         ),
         "parameters": {
@@ -501,6 +501,9 @@ def _read_impl(tool_ctx, **kwargs):
                     body = _read_engine.read_symbols(text, full_path.suffix, names, spans=spans)
                 except ValueError as exc:
                     return ToolResult(False, error=str(exc))
+                # 自动定位只交付小段正文。超限不签发可编辑引用，也不将部分内容当成完整定义。
+                if (cap := tool_ctx.get("explicit_symbol_limit")) and len(body.encode("utf-8")) > cap:
+                    return ToolResult(False, error="指定定义过长，请按需用 read 读取行区间或用 grep 定位。")
                 visible = [index[name] for name in names]
             ref = engine.issue(owner, full_path, raw, visible)
             tag = f" [ref={ref}]" if ref else ""
