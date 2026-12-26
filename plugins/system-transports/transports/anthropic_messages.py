@@ -31,6 +31,7 @@ from typing import Any, Dict, Iterator, List, Optional
 
 import httpx
 
+from app.plugins.contracts.cache_usage import cache_read_tokens
 from app.plugins.contracts.request_control import ResponseTimeout, TransportHTTPError, UploadTimeout, current_request
 from app.plugins.contracts.stream_sink import StreamEvent, StreamInterruptedError
 from app.plugins.sdk import normalize_reasoning_effort, resolve_model_capabilities
@@ -587,7 +588,7 @@ class AnthropicMessagesStream:
             details = pending_usage.get("prompt_tokens_details") or {}
             logger.debug(
                 f"[AnthropicCache] usage prompt={pending_usage.get('prompt_tokens', 0)} "
-                f"read={details.get('cached_tokens', 0)} "
+                f"read={details.get('cached_tokens', 'unknown')} "
                 f"write={pending_usage.get('cache_creation_tokens', 0)} "
                 f"out={pending_usage.get('completion_tokens', 0)}"
             )
@@ -615,18 +616,18 @@ def _usage_from_anthropic(usage: Dict[str, Any], output_key: str = "output_token
     if not isinstance(usage, dict):
         return {}
     base_input = _int_or(usage.get("input_tokens"), 0)
-    cache_read = _int_or(usage.get("cache_read_input_tokens"), 0)
+    cache_read = cache_read_tokens(usage)
     cache_creation = _int_or(usage.get("cache_creation_input_tokens"), 0)
     cc = usage.get("cache_creation")
     if isinstance(cc, dict):
         cache_creation = max(cache_creation, sum(_int_or(v, 0) for v in cc.values()))
     output = _int_or(usage.get(output_key), 0)
-    prompt = base_input + cache_read + cache_creation
+    prompt = base_input + (cache_read or 0) + cache_creation
     return {
         "prompt_tokens": prompt,
         "completion_tokens": output,
         "total_tokens": prompt + output,
-        "prompt_tokens_details": {"cached_tokens": cache_read},
+        **({"prompt_tokens_details": {"cached_tokens": cache_read}} if cache_read is not None else {}),
         # 非 OpenAI 字段：只供 [AnthropicCache] 打点，sink 与 tracker 不消费
         "cache_creation_tokens": cache_creation,
     }

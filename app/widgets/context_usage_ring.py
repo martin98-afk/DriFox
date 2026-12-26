@@ -115,6 +115,7 @@ class ContextUsageRing(QWidget):
         cache_hits: int = 0,
         cache_misses: int = 0,
         requests: int = 0,
+        cache_unknown: int = 0,
     ):
         self._cache_hit_rate = max(0.0, min(1.0, hit_rate))
         self._cache_per_request_hit_rate = max(0.0, min(1.0, per_request_hit_rate))
@@ -136,6 +137,7 @@ class ContextUsageRing(QWidget):
             "cache_hits": self._cache_hits,
             "cache_misses": self._cache_misses,
             "requests": self._requests,
+            "cache_unknown": cache_unknown,
         }
 
         self._rebuild_tooltip()

@@ -29,6 +29,7 @@ class PersonalInfoPage(SettingsWebPage):
         self._avatar_url = ""
         self._token_usage = None
         self._usage_started = False
+        self._usage_loading = False
         super().__init__(
             {"sections": [{"rows": [{"type": "personal", "key": "profile"}]}]},
             values_provider=self._values,
@@ -149,11 +150,18 @@ class PersonalInfoPage(SettingsWebPage):
     def _refresh(self, _value=None):
         self.call_js("updatePersonal", self._values()["profile"])
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not self._usage_loading:
+            self._usage_started = False
+        self._kick_token_usage()
+
     def _kick_token_usage(self):
-        """后台聚合近一年 token 用量；只跑一次，结果经信号回主线程。"""
+        """后台聚合近一年 token 用量，重新进入页面时补齐新增会话。"""
         if self._usage_started:
             return
         self._usage_started = True
+        self._usage_loading = True
         threading.Thread(target=self._load_token_usage, name="TokenUsageStats", daemon=True).start()
 
     def _load_token_usage(self):
@@ -171,6 +179,7 @@ class PersonalInfoPage(SettingsWebPage):
             pass
 
     def _on_usage_ready(self, data):
+        self._usage_loading = False
         self._token_usage = data
         self._refresh()
 

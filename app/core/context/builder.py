@@ -28,6 +28,7 @@ from app.core.context.tool_prune import (  # noqa: F401  向后兼容 re-export�
 from app.core.context.budget import resolve_context_budget
 from app.core.conversation.message_content import consolidate_messages
 from app.core.infra.token_estimator import count_messages_tokens
+from app.core.modelmeta.model_capabilities import resolve_max_output_tokens
 
 # 预算分配常量
 SYSTEM_PROMPT_RESERVE_RATIO = 0.15  # 预留 15% 给系统提示（含技能、记忆等）
@@ -208,7 +209,11 @@ class ContextBudgetAllocator:
             history_messages[0].get("timestamp", "") if history_messages else "",
             history_messages[-1].get("timestamp", "") if history_messages else "",
             budget,
-            llm_config.get("model", "") if isinstance(llm_config, dict) else "",
+            # 投影插件可使用完整窗口，导致不同输出预留得到同一个预算值。
+            # 仍需区分协议实际使用的模型、输出上限及传给投影的系统指令。
+            (llm_config or {}).get("模型名称") or (llm_config or {}).get("model", ""),
+            resolve_max_output_tokens(llm_config),
+            full_system_content,
             tool_result_max_len,
         )
         cached_prep = getattr(session, "_send_prep_cache", None)

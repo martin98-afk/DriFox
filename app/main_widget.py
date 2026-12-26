@@ -3553,6 +3553,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 total_input_hit_rate=total_input_hit_rate,
                 cache_hits=cache_hits,
                 cache_misses=cache_misses,
+                cache_unknown=stats_dict.get("cache_unknown", 0),
                 requests=stats_dict.get("requests", 0),
             )
         except Exception as e:

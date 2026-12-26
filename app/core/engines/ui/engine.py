@@ -51,6 +51,33 @@ def _tools_schema_hash(tools: List[Dict]) -> str:
     return hashlib.md5(blob.encode("utf-8")).hexdigest()[:8]
 
 
+def _restore_tool_order(session, key: tuple, tools: list, pins: set | None) -> list:
+    """只持久化顺序指纹。定义、权限、固定项和按需提示始终取当前已过滤的目录。"""
+    sid = key[0]
+    meta = getattr(session, "metadata", None)
+    if not sid or getattr(session, "session_id", None) != sid or not isinstance(meta, dict):
+        return tools
+    if not tools or len(tools) > 512:
+        return tools
+    scope = [*key, sorted(pins) if pins is not None else None]
+    scope_id = hashlib.sha256(json.dumps(scope).encode()).hexdigest()[:24]
+    order = [hashlib.sha256(t["function"]["name"].encode()).hexdigest()[:24] for t in tools]
+    if len(set(order)) != len(order):
+        return tools
+    saved = meta.get("prompt_tool_order_v1")
+    if isinstance(saved, dict) and saved.get("scope") == scope_id:
+        previous = saved.get("order")
+        if (
+            isinstance(previous, list) and len(previous) == len(order)
+            and all(isinstance(item, str) for item in previous) and set(previous) == set(order)
+        ):
+            by_name = dict(zip(order, tools))
+            tools = [by_name[item] for item in previous]
+            order = previous
+    meta["prompt_tool_order_v1"] = {"scope": scope_id, "order": order}
+    return tools
+
+
 class UIEngine(BaseEngine):
     """UI 对话引擎 — 负责组装上下文并驱动 worker。"""
 
@@ -567,6 +594,10 @@ class UIEngine(BaseEngine):
                 schemas, settings=cfg, direct_names=direct, allow_mcp=projection.get("allow_mcp", True)
             )
             pins = pinned_names(cfg) if cfg.tool_loading.value == "auto" or direct is not None else None
+            manager = getattr(self, "_session_manager", None)
+            if manager is not None and session_id:
+                session = manager.get_current_session()
+                tools = _restore_tool_order(session, key, tools, pins)
             snap = {"key": key, "tools": tools, "hash": _tools_schema_hash(tools), "pins": pins}
             self._tools_snapshot = snap
             logger.info(

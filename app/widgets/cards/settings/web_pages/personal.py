@@ -263,6 +263,7 @@ registerPage('personal', function(row) {
             <div class="pi-cache-row"><i class="pi-dot in"></i><span>缓存读取</span><b class="pi-cache-read">—</b></div>
             <div class="pi-cache-row"><i class="pi-dot cw"></i><span>缓存写入</span><b class="pi-cache-write">—</b></div>
             <div class="pi-cache-row"><i class="pi-dot miss"></i><span>未命中输入</span><b class="pi-cache-uncached">—</b></div>
+            <div class="pi-cache-row" style="display:none" title="服务商未返回缓存读取量，这部分输入不计入命中率"><span>未上报缓存明细</span><b class="pi-cache-unknown">—</b></div>
           </div>
         </div>
       </div>
@@ -687,6 +688,9 @@ registerPage('personal', function(row) {
         cacheReadEl.textContent = fmtTokens(cRead);
         cacheWriteEl.textContent = fmtTokens(cWrite);
         cacheUncachedEl.textContent = fmtTokens(cUnc);
+        const unknownEl = find('.pi-cache-unknown');
+        unknownEl.textContent = fmtTokens(+cache.unknown || 0);
+        unknownEl.parentElement.style.display = +cache.unknown > 0 ? '' : 'none';
 
         advBar.hidden = false;
         advBox.hidden = !advOpen();

@@ -27,6 +27,9 @@ from typing import Dict, List, Optional
 
 from loguru import logger
 
+from app.core.workers import prompt_prefix
+from app.plugins.contracts.cache_usage import cache_read_tokens, field_value
+
 # ============================================================
 # Anthropic 官方定价倍率 (v2025+)
 # 参考: https://platform.claude.com/docs/en/build-with-claude/prompt-caching
@@ -84,6 +87,8 @@ class CacheStats:
     # True: OpenAI 语义（prompt_tokens 已含 cached_tokens）
     # False: Anthropic 语义（input_tokens 与缓存三段并列，互不重叠）
     input_includes_cache: bool = True
+    cache_reported: bool = True
+    prefix: dict | None = None
 
     @property
     def cache_creation_tokens(self) -> int:
@@ -140,6 +145,7 @@ class CacheStats:
     def to_dict(self) -> Dict:
         return {
             "request_time": self.request_time,
+            "cache_reported": self.cache_reported,
             "model": self.model,
             "prompt_tokens": self.prompt_tokens,
             "completion_tokens": self.completion_tokens,
@@ -165,6 +171,8 @@ class AggregatedCacheStats:
     requests: int = 0
     cache_hits: int = 0
     cache_misses: int = 0
+    cache_unknown: int = 0
+    unknown_input_tokens: int = 0
     prompt_tokens: int = 0
     completion_tokens: int = 0
     cache_read_tokens: int = 0
@@ -176,7 +184,10 @@ class AggregatedCacheStats:
 
     def add(self, stats: CacheStats):
         self.requests += 1
-        if stats.is_cache_hit:
+        if not stats.cache_reported:
+            self.cache_unknown += 1
+            self.unknown_input_tokens += stats.total_input_tokens
+        elif stats.is_cache_hit:
             self.cache_hits += 1
         else:
             self.cache_misses += 1
@@ -185,7 +196,8 @@ class AggregatedCacheStats:
         self.cache_read_tokens += stats.cache_read_tokens
         self.cache_creation_5m_tokens += stats.cache_creation_5m_tokens
         self.cache_creation_1h_tokens += stats.cache_creation_1h_tokens
-        self.uncached_input_tokens += stats.uncached_input_tokens
+        if stats.cache_reported:
+            self.uncached_input_tokens += stats.uncached_input_tokens
 
         if len(self.request_logs) < 100:
             self.request_logs.append(stats)
@@ -210,9 +222,8 @@ class AggregatedCacheStats:
     @property
     def per_request_hit_rate(self) -> float:
         """按请求次数计算的命中率：多少比例的请求命中了缓存"""
-        if self.requests == 0:
-            return 0.0
-        return self.cache_hits / self.requests
+        reported = self.requests - self.cache_unknown
+        return self.cache_hits / reported if reported else 0.0
 
 
     def cost_usd(self, model: str = "") -> float:
@@ -222,7 +233,8 @@ class AggregatedCacheStats:
         w5 = self.cache_creation_5m_tokens * bi * CACHE_WRITE_5M_MULTIPLIER
         w1 = self.cache_creation_1h_tokens * bi * CACHE_WRITE_1H_MULTIPLIER
         rd = self.cache_read_tokens * bi * CACHE_READ_MULTIPLIER
-        bs = self.prompt_tokens * bi
+        bs = (self.uncached_input_tokens + self.unknown_input_tokens
+              - self.cache_creation_5m_tokens - self.cache_creation_1h_tokens) * bi
         ot = self.completion_tokens * ou
         return (w5 + w1 + rd + bs + ot) / 1_000_000
 
@@ -230,9 +242,7 @@ class AggregatedCacheStats:
         prices = _get_pricing(model)
         bi = prices["input"]
         ou = prices["output"]
-        total_input = (
-            self.cache_read_tokens + self.prompt_tokens + self.cache_creation_5m_tokens + self.cache_creation_1h_tokens
-        )
+        total_input = self.cache_read_tokens + self.uncached_input_tokens + self.unknown_input_tokens
         return (total_input * bi + self.completion_tokens * ou) / 1_000_000
 
     def summary(self, model: str = "") -> str:
@@ -266,6 +276,8 @@ class AggregatedCacheStats:
             "requests": self.requests,
             "cache_hits": self.cache_hits,
             "cache_misses": self.cache_misses,
+            "cache_unknown": self.cache_unknown,
+            "unknown_input_tokens": self.unknown_input_tokens,
             "prompt_tokens": self.prompt_tokens,
             "completion_tokens": self.completion_tokens,
             "cache_read_tokens": self.cache_read_tokens,
@@ -282,6 +294,8 @@ class AggregatedCacheStats:
         self.requests = 0
         self.cache_hits = 0
         self.cache_misses = 0
+        self.cache_unknown = 0
+        self.unknown_input_tokens = 0
         self.prompt_tokens = 0
         self.completion_tokens = 0
         self.cache_read_tokens = 0
@@ -320,6 +334,7 @@ class CacheHitRateTracker:
         self._last_model: str = ""
         # 服务商插件注入的缓存 usage 处理钩子（可选，无则走内置解析）
         self._usage_semantics: str = ""  # ""=自动检测；openai/anthropic/prompt_excludes_cache
+        self._pending_prefix: tuple[str, prompt_prefix.Prefix] | None = None
         self._usage_normalizer = None  # (usage, model) -> 标准 dict | None
 
     def enable(self):
@@ -335,6 +350,7 @@ class CacheHitRateTracker:
         return self._enabled
 
     def start_session(self):
+        self._pending_prefix = None
         self._session_stats.reset()
         self._last_stats = None
         self._last_model = ""
@@ -372,7 +388,9 @@ class CacheHitRateTracker:
         stats.request_time = datetime.now().strftime("%H:%M:%S")
         stats.prompt_tokens = int(normalized.get("prompt_tokens", 0) or 0)
         stats.completion_tokens = int(normalized.get("completion_tokens", 0) or 0)
-        stats.cache_read_tokens = int(normalized.get("cached_tokens", 0) or 0)
+        cached = cache_read_tokens(normalized)
+        stats.cache_reported = cached is not None
+        stats.cache_read_tokens = cached or 0
         stats.cache_creation_5m_tokens = int(normalized.get("cache_creation_5m", 0) or 0)
         stats.cache_creation_1h_tokens = int(normalized.get("cache_creation_1h", 0) or 0)
         stats.input_includes_cache = bool(normalized.get("input_includes_cache", True))
@@ -385,6 +403,14 @@ class CacheHitRateTracker:
         elif self._usage_semantics in ("anthropic", "prompt_excludes_cache"):
             stats.input_includes_cache = False
         return stats
+
+    def observe_request(self, session_id: str, protocol: str, config: dict, body: dict) -> None:
+        self._pending_prefix = None
+        if session_id and self._enabled:
+            try:
+                self._pending_prefix = (session_id, prompt_prefix.snapshot(protocol, config, body))
+            except Exception as exc:
+                logger.debug(f"[PromptCache] 无法采集请求指纹: {type(exc).__name__}")
 
     def record_usage(self, usage: any, model: str = "") -> Optional[CacheStats]:
         """
@@ -408,6 +434,16 @@ class CacheHitRateTracker:
             if stats and self._usage_semantics:
                 self._apply_semantics(stats)
         if stats:
+            if self._pending_prefix is not None:
+                sid, sample = self._pending_prefix
+                self._pending_prefix = None
+                stats.prefix = prompt_prefix.compare_and_store(sid, sample)
+                if stats.prefix["change"] not in ("append", "same") or stats.hit_rate < 0.8:
+                    read = stats.cache_read_tokens if stats.cache_reported else "unknown"
+                    logger.debug(
+                        f"[PromptCache] session={sid[:8]} input={stats.total_input_tokens} "
+                        f"read={read} prefix={stats.prefix}"
+                    )
             stats.model = self._last_model
             self._session_stats.add(stats)
             self._last_stats = stats
@@ -415,109 +451,40 @@ class CacheHitRateTracker:
 
     def record_usage_dict(self, usage_dict: Dict, model: str = "") -> Optional[CacheStats]:
         """直接传入 usage 字典"""
-        if not self._enabled:
+        return self.record_usage(usage_dict, model)
+
+    def _parse_usage(self, usage) -> Optional[CacheStats]:
+        if usage is None or (isinstance(usage, dict) and not usage):
             return None
 
-        if model:
-            self._last_model = model
-        stats = self._apply_normalizer(usage_dict)
-        if stats is None:
-            stats = self._parse_usage_dict(usage_dict)
-            if stats and self._usage_semantics:
-                self._apply_semantics(stats)
-        if stats:
-            stats.model = self._last_model
-            self._session_stats.add(stats)
-            self._last_stats = stats
-        return stats
+        def count(obj, key, default=0):
+            try:
+                return max(0, int(field_value(obj, key, default) or 0))
+            except (TypeError, ValueError, OverflowError):
+                return 0
 
-    def _parse_usage(self, usage: any) -> Optional[CacheStats]:
-        """解析 usage 对象"""
-        if usage is None:
-            return None
-
-        if isinstance(usage, dict):
-            return self._parse_usage_dict(usage)
-
-        stats = CacheStats()
-        stats.request_time = datetime.now().strftime("%H:%M:%S")
-
-        stats.prompt_tokens = getattr(usage, "prompt_tokens", 0) or getattr(usage, "input_tokens", 0) or 0
-        stats.completion_tokens = getattr(usage, "completion_tokens", 0) or getattr(usage, "output_tokens", 0) or 0
-        # OpenAI SDK usage 有 prompt_tokens（含 cached）；Anthropic SDK 只有 input_tokens（与缓存并列）
-        stats.input_includes_cache = getattr(usage, "prompt_tokens", None) is not None
-
-        # OpenAI: prompt_tokens_details.cached_tokens
-        details = getattr(usage, "prompt_tokens_details", None)
-        if details:
-            stats.cache_read_tokens = getattr(details, "cached_tokens", 0) or 0
-
-        # Anthropic 扁平字段
-        cache_read = getattr(usage, "cache_read_input_tokens", None)
-        cache_creation_flat = getattr(usage, "cache_creation_input_tokens", None)
-        if cache_read is not None:
-            stats.cache_read_tokens = cache_read
-        if cache_creation_flat is not None:
-            stats.cache_creation_5m_tokens = cache_creation_flat
-
-        # Anthropic 新版 SDK (0.42+) 结构: cache_creation = { ephemeral_5m_input_tokens, ephemeral_1h_input_tokens }
-        # 优先级高于扁平字段
-        cache_creation_obj = getattr(usage, "cache_creation", None)
-        if cache_creation_obj is not None:
-            e5 = getattr(cache_creation_obj, "ephemeral_5m_input_tokens", None)
-            e1 = getattr(cache_creation_obj, "ephemeral_1h_input_tokens", None)
-            if e5 is not None:
-                stats.cache_creation_5m_tokens = e5
-            if e1 is not None:
-                stats.cache_creation_1h_tokens = e1
-
+        prompt = field_value(usage, "prompt_tokens")
+        included = prompt is not None or field_value(usage, "input_tokens_details") is not None
+        read = cache_read_tokens(usage)
+        stats = CacheStats(
+            request_time=datetime.now().strftime("%H:%M:%S"),
+            prompt_tokens=count(usage, "prompt_tokens" if prompt is not None else "input_tokens"),
+            completion_tokens=count(usage, "completion_tokens", field_value(usage, "output_tokens")),
+            input_includes_cache=included,
+            cache_reported=read is not None,
+            cache_read_tokens=read or 0,
+        )
+        if not included:
+            creation = field_value(usage, "cache_creation")
+            if any(field_value(creation, k) is not None for k in ("ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens")):
+                stats.cache_creation_5m_tokens = count(creation, "ephemeral_5m_input_tokens")
+                stats.cache_creation_1h_tokens = count(creation, "ephemeral_1h_input_tokens")
+            else:
+                stats.cache_creation_5m_tokens = count(usage, "cache_creation_input_tokens")
         return stats
 
     def _parse_usage_dict(self, usage_dict: Dict) -> Optional[CacheStats]:
-        """解析 usage 字典"""
-        if not usage_dict:
-            return None
-
-        stats = CacheStats()
-        stats.request_time = datetime.now().strftime("%H:%M:%S")
-
-        # --- OpenAI 格式 ---
-        if "prompt_tokens" in usage_dict:
-            stats.prompt_tokens = usage_dict.get("prompt_tokens", 0)
-            stats.completion_tokens = usage_dict.get("completion_tokens", 0)
-            details = usage_dict.get("prompt_tokens_details", {})
-            if isinstance(details, dict):
-                stats.cache_read_tokens = details.get("cached_tokens", 0)
-            stats.input_includes_cache = True
-
-        # --- Anthropic 格式 ---
-        elif "input_tokens" in usage_dict:
-            stats.prompt_tokens = usage_dict.get("input_tokens", 0)
-            stats.completion_tokens = usage_dict.get("output_tokens", 0)
-            stats.input_includes_cache = False
-
-            # Anthropic 扁平字段
-            stats.cache_read_tokens = usage_dict.get("cache_read_input_tokens", 0) or 0
-            stats.cache_creation_5m_tokens = usage_dict.get("cache_creation_input_tokens", 0) or 0
-
-            # Anthropic 新版结构 (优先级高于扁平字段)
-            cc = usage_dict.get("cache_creation", {})
-            if isinstance(cc, dict):
-                e5 = cc.get("ephemeral_5m_input_tokens")
-                e1 = cc.get("ephemeral_1h_input_tokens")
-                if e5 is not None:
-                    stats.cache_creation_5m_tokens = e5
-                if e1 is not None:
-                    stats.cache_creation_1h_tokens = e1
-
-        # --- 通用格式: 直接尝试所有已知字段 ---
-        else:
-            stats.prompt_tokens = usage_dict.get("prompt_tokens", usage_dict.get("input_tokens", 0))
-            stats.completion_tokens = usage_dict.get("completion_tokens", usage_dict.get("output_tokens", 0))
-            stats.cache_read_tokens = usage_dict.get("cache_read_input_tokens", 0) or usage_dict.get("cached_tokens", 0)
-            stats.cache_creation_5m_tokens = usage_dict.get("cache_creation_input_tokens", 0)
-
-        return stats
+        return self._parse_usage(usage_dict)
 
     def get_session_stats(self) -> AggregatedCacheStats:
         return self._session_stats
@@ -529,15 +496,16 @@ class CacheHitRateTracker:
         return self._session_stats.hit_rate
 
 
-
+    def get_hit_rate_display(self) -> str:
         """多维度命中率显示"""
         parts = []
         tr = self._session_stats.hit_rate
         pr = self._session_stats.per_request_hit_rate
-        if tr > 0:
+        if self._session_stats.requests > self._session_stats.cache_unknown:
             parts.append(f"Token: {tr:.1%}")
-        if pr > 0:
             parts.append(f"Req: {pr:.1%}")
+        if self._session_stats.cache_unknown:
+            parts.append(f"未上报 {self._session_stats.cache_unknown} 次")
         return " | ".join(parts) if parts else "N/A"
 
     def summary(self) -> str:

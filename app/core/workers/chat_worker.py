@@ -394,6 +394,9 @@ def _build_token_usage(last_usage: Dict[str, Any], cache_stats=None) -> Dict[str
     }
     if cache_stats is not None:
         usage["cache_read"] = cache_stats.cache_read_tokens
+        usage["cache_reported"] = getattr(cache_stats, "cache_reported", True)
+        if isinstance(prefix := getattr(cache_stats, "prefix", None), dict):
+            usage["cache_prefix"] = prefix
         usage["cache_write_5m"] = cache_stats.cache_creation_5m_tokens
         usage["cache_write_1h"] = cache_stats.cache_creation_1h_tokens
         usage["input_includes_cache"] = cache_stats.input_includes_cache
@@ -2882,9 +2885,17 @@ class OpenAIChatWorker(QThread):
                     options = {}
                     backend = getattr(getattr(self._worker, "tool_executor", None), "_backend", None)
                     observe = getattr(backend, "capture_model_input", None)
-                    if getattr(impl, "supports_input_capture", False) and callable(observe):
-                        sid = self._worker.session_id
-                        options["request_observer"] = lambda body: observe(sid, self.id, body)
+                    if getattr(impl, "supports_input_capture", False):
+                        sid = getattr(self._worker, "session_id", "")
+                        tracker = getattr(self._worker, "_cache_tracker", None)
+
+                        def capture(body):
+                            if isinstance(tracker, CacheHitRateTracker):
+                                tracker.observe_request(sid, self.id, llm_config, body)
+                            if callable(observe):
+                                observe(sid, self.id, body)
+
+                        options["request_observer"] = capture
                     return impl.create_stream(
                         llm_config,
                         messages,

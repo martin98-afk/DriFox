@@ -467,9 +467,13 @@ class ContextBreakdownTooltip(QWidget):
         hit = float(cache.get("hit_rate", 0) or 0)
         savings = float(cache.get("cost_savings", 0) or 0)
         parts = []
-        if hit > 0:
+        requests = int(cache.get("requests") or 0)
+        unknown = int(cache.get("cache_unknown") or 0)
+        if hit > 0 or requests > unknown:
             parts.append(f"{int(round(hit * 100))}%")
-        if savings > 0:
+        if unknown:
+            parts.append(f"{unknown} 次未上报" if unknown < requests else "未上报")
+        if savings > 0 and not unknown:
             parts.append(f"省 ${savings:.2f}" if savings >= 0.01 else "省 < $0.01")
         has_cache = bool(parts)
         if has_cache:

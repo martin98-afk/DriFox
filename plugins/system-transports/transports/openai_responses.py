@@ -24,6 +24,7 @@ from typing import Any, Dict, Iterator, List, Optional
 
 import httpx
 
+from app.plugins.contracts.cache_usage import cache_read_tokens
 from app.plugins.contracts.request_control import current_request
 from app.plugins.contracts.stream_sink import StreamEvent, StreamInterruptedError
 from app.plugins.contracts.stream_validation import require_stream_finish
@@ -95,8 +96,7 @@ def _usage_dict(usage: Any) -> Dict[str, Any]:
     total = int(_ev_get(usage, "total_tokens", 0) or 0) or (prompt + completion)
     result: Dict[str, Any] = {"prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": total}
     # Responses 的 input_tokens 已包含缓存读取量。映射明细即可，不再加到总量。
-    details = _ev_get(usage, "input_tokens_details")
-    cached = _ev_get(details, "cached_tokens")
+    cached = cache_read_tokens(usage)
     if cached is not None:
         result["prompt_tokens_details"] = {"cached_tokens": int(cached)}
     return result
