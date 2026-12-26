@@ -762,3 +762,106 @@ def test_context_model_first_and_searchable_collapsed_groups(env, qapp, tmp_path
     assert int(store.get(name, "codex_summary_tokens")) == 4096
     assert store.get(name, "context_pipeline_layout") == "saved-layout"
     page.close()
+
+
+def test_save_reorders_existing_rows_during_batch_and_afterwards(env, qapp, tmp_path, qtbot):
+    env._plugins.extend(_info(tmp_path, f"extra-{i}") for i in range(10))
+    page = page_mod.PluginSettingsPage()
+    qtbot.addWidget(page)
+    page.resize(960, 600)
+    page.show()
+    page.reload(force=True)
+    page._append_rows()
+    original_rows = {row._entry.info.name: row for row in page._rows}
+    field = page._detail._form._rows["api_key"]
+    field.setFocus()
+    entry = page._entries[0]
+    entry.state = "ok"
+    page.refresh_entry_state(entry)
+    assert page._rows and field is page._detail._form._rows["api_key"]
+    _pump(qapp)
+    assert all(original_rows.get(row._entry.info.name, row) is row for row in page._rows)
+    assert [row._entry for row in page._rows] == page._entries
+    assert field.hasFocus()
+    before = set(page._rows)
+    entry.state = "missing"
+    page.refresh_entry_state(entry)
+    assert set(page._rows) == before and not page._row_timer.isActive()
+    assert page._rows[0]._entry is entry
+    assert [page._list_layout.itemAt(i).widget() for i in range(len(page._rows))] == page._rows
+
+
+def test_filter_reset_only_selects_once_and_cancels_pending_search(env, qtbot, monkeypatch):
+    page = page_mod.PluginSettingsPage()
+    qtbot.addWidget(page)
+    page.reload()
+    page._type_combo.setCurrentIndex(page._type_keys.index("tools"))
+    page._search.setText("not-a-plugin")
+    calls = []
+    original = page._apply_filter
+
+    def counted():
+        calls.append(True)
+        original()
+
+    monkeypatch.setattr(page, "_apply_filter", counted)
+    page._reset_filters()
+    assert len(calls) == 1 and not page._search_timer.isActive()
+    assert page._filter == "all" and page._type_filter is None and not page._keyword
+
+
+def test_selected_row_follows_layout_and_respects_motion(env, qtbot, qapp, monkeypatch):
+    from app.utils.design_tokens import Animations
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    page = page_mod.PluginSettingsPage()
+    qtbot.addWidget(page)
+    page.resize(980, 600)
+    page.show()
+    page.reload()
+    _pump(qapp)
+    mark = page._selection
+    assert mark.indicator.isVisible() and mark.indicator.geometry() == page._rows[0].geometry()
+    page._select("git-panel")
+    assert mark.running
+    page._select("voice-reply")
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
+    page._select("git-panel")
+    assert not mark.running and mark.indicator.geometry() == page._rows[1].geometry()
+    page._search.setText("not-a-plugin")
+    page._apply_filter()
+    _pump(qapp)
+    assert mark.indicator.isHidden()
+
+
+def test_keyboard_navigation_skips_hidden_plugins(env, qapp, qtbot):
+    from PyQt5.QtCore import Qt
+
+    page = page_mod.PluginSettingsPage()
+    qtbot.addWidget(page)
+    page.resize(900, 560)
+    page.reload()
+    page.show()
+    _pump(qapp)
+    first, second, hidden = page._rows
+    assert hidden.isHidden()
+    first.setFocus()
+    qtbot.keyClick(first, Qt.Key_Down)
+    assert second.hasFocus() and page._current == second._entry.info.name
+    qtbot.keyClick(second, Qt.Key_Down)
+    assert second.hasFocus() and page._current == second._entry.info.name
+    qtbot.keyClick(second, Qt.Key_Home)
+    assert first.hasFocus() and page._current == first._entry.info.name
+
+
+def test_late_save_cannot_modify_a_reloaded_plugin(env, qapp, qtbot):
+    page = page_mod.PluginSettingsPage()
+    qtbot.addWidget(page)
+    page.reload()
+    first = page._entries[0]
+    page.reload(force=True)
+    _pump(qapp)
+    first.state = "ok"
+    page.refresh_entry_state(first)
+    assert page._rows[0]._entry is not first
+    assert page._rows[0]._entry.state == "missing"

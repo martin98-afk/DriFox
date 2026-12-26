@@ -302,3 +302,52 @@ class TestElidedLabelHoverScroll:
                 if c.red() > 150 and c.green() < 100 and c.blue() < 100:
                     red_px += 1
         assert red_px > 0, "滚动自绘应使用 QSS 指定的红色（palette 前景色）"
+
+
+def test_size_hint_reuses_width_and_tracks_font_and_text(qtbot):
+    from app.widgets.elided_label import _ElidedLabel
+
+    label = _ElidedLabel("第一行\n第二行" * 10)
+    qtbot.addWidget(label)
+    label.ensurePolished()
+    original = label.sizeHint().width()
+    assert label._full_text_w == original - 2
+    label.setMaximumWidth(110)
+    assert label.sizeHint().width() == 110
+    label.setMaximumWidth(4000)
+    font = label.font()
+    font.setPixelSize(36)
+    label.setFont(font)
+    assert label.sizeHint().width() > original
+    label.setText("短")
+    assert label.sizeHint().width() == label.fontMetrics().horizontalAdvance("短") + 2
+
+
+def test_reduced_motion_and_hidden_labels_do_not_animate(qtbot, monkeypatch):
+    from PyQt5.QtCore import QEvent
+
+    from app.utils.design_tokens import Animations
+    from app.widgets.elided_label import _ElidedLabel
+
+    label = _ElidedLabel("工作区 / 标题" * 20, hover_scroll=True)
+    qtbot.addWidget(label)
+    label.resize(130, 32)
+    label.show()
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
+    label.enterEvent(QEvent(QEvent.Enter))
+    assert label._scroll_timer is None
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    label.enterEvent(QEvent(QEvent.Enter))
+    label._begin_scroll()
+    assert label._is_scrolling()
+    label._scroll_last_time = -0.07
+    label._on_scroll_tick()
+    assert 0 < label._scroll_offset < label._scroll_speed * 0.07
+    label._scroll_offset = label._scroll_overflow - 0.1
+    label._scroll_last_time = -0.07
+    label._on_scroll_tick()
+    assert label._scroll_timer.interval() > 500
+    label.hide()
+    assert not label._is_scrolling()
+    assert label._scroll_offset == 0
+    assert label._scroll_text is None

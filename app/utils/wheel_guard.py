@@ -27,6 +27,8 @@ from loguru import logger
 from PyQt5.QtCore import QEvent, QObject
 from PyQt5.QtWidgets import QAbstractScrollArea, QAbstractSpinBox, QApplication
 
+from app.utils.ui_event_guard import install_event_guard
+
 
 class _SpinBoxWheelGuard(QObject):
     """应用级事件过滤器：SpinBox 的滚轮转给外层滚动区。"""
@@ -64,6 +66,6 @@ def install_guard(app=None) -> bool:
     if getattr(app, "_drifox_spinbox_wheel_guard", None) is not None:
         return False
     guard = _SpinBoxWheelGuard(app)
-    app.installEventFilter(guard)
+    install_event_guard(app, QEvent.Wheel, guard)
     app._drifox_spinbox_wheel_guard = guard  # 挂住引用，防止被 GC 后过滤器失效
     return True

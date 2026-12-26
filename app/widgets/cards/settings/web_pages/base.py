@@ -987,46 +987,70 @@ function highlightTextNodes(root, query) {
     }
 }
 
-// Servo 不实现 text-overflow/line-clamp：按实际宽度二分截断，尾部补省略号。
-// 搜索态下若命中位置太靠后，把窗口挪到命中处附近，保证高亮可见。
-function fitTextWithQuery(node, full, query, suffix) {
-    const q = (query || '').trim();
-    node.setAttribute('data-full', full || '');
-    node.setAttribute('data-query', q);
-    let text = full || '';
-    let lead = '';
-    if (q) {
-        const idx = text.toLowerCase().indexOf(q.toLowerCase());
-        if (idx > 36) {
-            text = text.slice(idx - 12);
-            lead = '…';
-        }
-    }
-    const shown = lead + text;
-    node.textContent = shown;
-    if (node.clientWidth > 0 && node.scrollWidth > node.clientWidth + 1) {
-        let lo = 0;
-        let hi = Math.min(shown.length, 240);
-        while (lo < hi) {
-            const mid = Math.ceil((lo + hi) / 2);
-            node.textContent = shown.slice(0, mid).trimEnd() + suffix;
-            if (node.scrollWidth <= node.clientWidth + 1) lo = mid;
-            else hi = mid - 1;
-        }
-        node.textContent = shown.slice(0, lo).trimEnd() + suffix;
-    }
-    highlightInto(node, node.textContent, q);
-}
-
-function fitAll(root) {
+// Servo 缺少 text-overflow。每轮先统一写入候选文字，再集中量宽，
+// 避免每一行的每一次二分都触发一次整页排版。
+let fitRevision = 0;
+function fitAll(root, force = false) {
     if (!root) return;
+    // 主题与字号切换时，不在当前筛选结果中的行也必须在下次显示时重新测宽。
+    if (force) fitRevision++;
+    const entries = [];
+    const highlights = [];
     for (const node of root.querySelectorAll('[data-fit]')) {
-        fitTextWithQuery(
-            node,
-            node.getAttribute('data-full') || node.textContent || '',
-            node.getAttribute('data-query') || '',
-            '…'
-        );
+        const full = node.getAttribute('data-full') || node.textContent || '';
+        const query = (node.getAttribute('data-query') || '').trim();
+        const previous = node.__lastFit;
+        const reuse = previous && previous.revision === fitRevision && previous.full === full &&
+            previous.width === node.clientWidth && previous.text === node.textContent;
+        if (reuse && previous.query === query) continue;
+        const index = query ? full.toLowerCase().indexOf(query.toLowerCase()) : -1;
+        // 搜索结果保留命中前的上下文，不能从一个代理对的中间开始。
+        let start = index > 36 ? index - 12 : 0;
+        if (start && full.charCodeAt(start) >= 0xDC00 && full.charCodeAt(start) <= 0xDFFF) start--;
+        if (reuse && previous.start === start) {
+            highlights.push({node, previous, query});
+            continue;
+        }
+        const shown = start ? '…' + full.slice(start) : full;
+        entries.push({node, full, query, shown, start});
+    }
+    // 同一段省略文字只需更新匹配颜色。先读完所有宽度，再统一写入。
+    for (const {node, previous, query} of highlights) {
+        highlightInto(node, previous.text, query);
+        previous.query = query;
+    }
+    for (const {node, full, shown} of entries) {
+        if (!node.hasAttribute('data-full')) node.setAttribute('data-full', full);
+        if (node.childElementCount || node.textContent !== shown) node.textContent = shown;
+    }
+    const overflowing = entries.filter(({node}) => node.clientWidth && node.scrollWidth > node.clientWidth + 1);
+    // 按 Unicode 码点切，避免省略号前留下半个 emoji。
+    for (const e of overflowing) {
+        e.chars = Array.from(e.shown.slice(0, 480)).slice(0, 240);
+        e.low = 0;
+        e.high = e.chars.length;
+    }
+    let pending = overflowing;
+    while (pending.length) {
+        for (const e of pending) {
+            e.mid = Math.ceil((e.low + e.high) / 2);
+            e.node.textContent = e.chars.slice(0, e.mid).join('').trimEnd() + '…';
+        }
+        pending = pending.filter(e => {
+            if (e.node.scrollWidth <= e.node.clientWidth + 1) e.low = e.mid;
+            else e.high = e.mid - 1;
+            return e.low < e.high;
+        });
+    }
+    for (const e of overflowing) {
+        if (e.low !== e.mid) e.node.textContent = e.chars.slice(0, e.low).join('').trimEnd() + '…';
+    }
+    for (const {node, query} of entries) {
+        if (query) highlightInto(node, node.textContent, query);
+    }
+    // 高度回报、折叠和父级布局会重复触发 ResizeObserver。只重测宽度或内容变化的项。
+    for (const {node, full, query, start} of entries) {
+        node.__lastFit = {full, query, start, revision:fitRevision, width:node.clientWidth, text:node.textContent};
     }
 }
 
@@ -1837,10 +1861,13 @@ window.connectSettings = function (transport) {
 if (window.qt && qt.webChannelTransport) window.connectSettings(qt.webChannelTransport);
 // 主题/字号变更：只改写变量，不重建文档（不闪、不重启管道）
 window.__applyTheme = function (css, scheme) {
-    document.getElementById('theme').textContent = css;
-    if (scheme) document.documentElement.setAttribute('data-scheme', scheme);
+    const theme = document.getElementById('theme');
+    const changed = theme.textContent !== css;
+    const modeChanged = scheme && document.documentElement.getAttribute('data-scheme') !== scheme;
+    if (changed) theme.textContent = css;
+    if (modeChanged) document.documentElement.setAttribute('data-scheme', scheme);
     if (window.updatePersonal && state.values.profile) window.updatePersonal(state.values.profile);
-    fitAll(document.getElementById('root'));
+    fitAll(document.getElementById('root'), changed || modeChanged);
     reportHeight();
 };
 // 插件组件列表：懒加载的细项回填

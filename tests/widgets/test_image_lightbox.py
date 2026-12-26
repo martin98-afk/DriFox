@@ -35,7 +35,7 @@ def test_zoom_anchor_pan_and_reset(qapp):
     owner.close()
 
 
-def test_gallery_nav_buttons_and_keyboard(qapp, tmp_path):
+def test_gallery_nav_buttons_and_keyboard(qapp, qtbot, tmp_path):
     owner = QWidget()
     owner.resize(600, 450)
     owner.show()
@@ -60,13 +60,17 @@ def test_gallery_nav_buttons_and_keyboard(qapp, tmp_path):
     assert abs(view._nav_next.geometry().center().y() - view.height() / 2) <= 1
     view.annotations.marks.append(Mark(QPainterPath(), QPen(), QBrush()))
     QTest.keyClick(view, Qt.Key_Right)
+    qtbot.waitUntil(lambda: view.index == 1)
     assert view.index == 1 and view.image.size() == pix_b.size()
     assert view.annotations.marks == []
     QTest.mouseClick(view._nav_next, Qt.LeftButton)
+    qtbot.waitUntil(lambda: view.index == 0)
     assert view.index == 0 and view.image.size() == pix_a.size()
     QTest.keyClick(view, Qt.Key_Left)
+    qtbot.waitUntil(lambda: view.index == 1)
     assert view.index == 1
     QTest.keyClick(view, Qt.Key_PageDown)
+    qtbot.waitUntil(lambda: view.index == 0)
     assert view.index == 0
     QTest.keyClick(view, Qt.Key_Escape)
     owner.close()

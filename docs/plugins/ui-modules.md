@@ -153,6 +153,11 @@ registry.unload_plugin("my-plugin")
 
 ## 6. 编写自定义模块检查清单
 
+- [ ] 内置模块使用主程序的明暗图标和主题色。Qt 控件通过 `app.utils.design_tokens.ControlMetrics` 获取尺寸，嵌入页通过 `BorderRadius.CSS_VARS` 获取 `--r-control`、`--control-h`、`--switch-w` 和 `--switch-h`。外置插件继续使用 SDK 下发的主题变量。
+- [ ] 用宽窗、窄分屏和深色主题检查搜索输入、长路径与下拉菜单。保留常用按钮和键盘操作，菜单应贴近触发控件，且在可见区域内。
+- [ ] 频繁刷新的列表先移走旧控件，再延迟销毁。相同内容复用时要检查主题、字体和头像变更。隐藏页暂停纯显示计时器，后台任务继续接收输出。
+- [ ] Servo 页面暂停时视口会缩至 1 × 1，跳过此时的文字适配和高度回报。恢复后检查选择状态和滚动位置。参考 `tests/widgets/test_settings_visual_layout.py`。
+
 - [ ] 属性契约：grep 系统模块 `host.<attr>` 列表，确保子类 setattr 全部覆盖
 - [ ] qapp 测试模板：
 

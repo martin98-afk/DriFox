@@ -22,6 +22,8 @@ def test_welcome_viewport_and_session_header(ui_app, qtbot, monkeypatch):
     window = ui_app["chat_window"]
     qtbot.waitUntil(lambda: not window._initialization_in_progress, timeout=30000)
     registry = UIPluginRegistry.get_instance()
+    # ui_app 在整组测试中共享，短窗口的滚动范围不能带入后续的首屏用例。
+    original_size = ui_app["tm"].size()
     owner = "test-welcome-layout"
     registry.register_welcome_tab(owner, "long-page", "长页", lambda ctx: "<p>插件正文</p>" * 200)
     monkeypatch.setattr(window, "_first_run_enabled", False)
@@ -146,6 +148,7 @@ def test_welcome_viewport_and_session_header(ui_app, qtbot, monkeypatch):
         if bar._is_mac:
             assert window._session_bar.title_row.parentWidget() is window._session_bar
     finally:
+        ui_app["tm"].resize(original_size)
         registry.unload_plugin(owner)
         if fallback_branch:
             branch.hide()

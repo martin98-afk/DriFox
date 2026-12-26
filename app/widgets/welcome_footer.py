@@ -244,6 +244,12 @@ class WelcomeFooter(QWidget):
             if obj is self._card and event.type() in (QEvent.Type.HideToParent, QEvent.Type.DeferredDelete):
                 self.detach(keep_space=True)
             elif event.type() == QEvent.Type.Resize:
+                if obj is self._window and self._outgoing is not None:
+                    # 旧快照和冻结的正文高度都基于切页前的视口。缩窗时立即归还布局，
+                    # 避免旧首页的最小高度撑出外层滚动条，把插件正文向上推。
+                    self._settle()
+                    self._window.layout().activate()
+                    return False
                 if self._card is not None and obj is self._card._welcome_tab_host:
                     self._card._sync_welcome_tab_host_height()
                 if self._outgoing is None:

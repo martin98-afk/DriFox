@@ -57,6 +57,8 @@ class GlobalCardController:
         # QCoreApplication.processEvents()，事件重入可能再次进入 ensure_settings_popup。
         # 若不加保护，会在 _settings_popup 赋值前递归构建多张设置卡（P024：重叠显示）。
         self._settings_popup_building = False
+        self._settings_request_timer = None
+        self._settings_request = None
         self._provider_edit_card = None
         self._return_to_settings_after_picker = True
         self._provider_picker_card = None
@@ -252,7 +254,9 @@ class GlobalCardController:
         try:
             from app.widgets.cards.settings.llm_settings_card import LLMSettingsCard
 
-            self._settings_popup = LLMSettingsCard(self._tab_manager)
+            # 直接在整窗宿主中构建，避免首次显示先后挂到主窗、覆盖层和整窗宿主。
+            host = getattr(self._tab_manager, "_settings_fullwindow_host", None)
+            self._settings_popup = LLMSettingsCard(host if host is not None else self._tab_manager)
             self._settings_popup.setVisible(False)
             self._settings_popup.configChanged.connect(self.on_settings_config_changed)
             self._settings_popup.closed.connect(lambda: self._card_manager.hide_card("settings", GLOBAL_WINDOW_ID))
@@ -267,7 +271,10 @@ class GlobalCardController:
             # 注册到 CardManager 与全局容器（system_card=True 仅做全局互斥，不隐藏输入区）
             mgr = self._card_manager
             mgr.register_card(GLOBAL_WINDOW_ID, ContainerType.TOP, "settings", self._settings_popup, system_card=True)
-            self._global_card_container.add_card("settings", self._settings_popup)
+            if host is None:
+                self._global_card_container.add_card("settings", self._settings_popup)
+            else:
+                self._global_card_container.add_card("settings", self._settings_popup, host_layout=host.layout())
             # Phase D：构建插件设置分区（无注册卡片时整体隐藏，存量布局零变化）
             try:
                 self._settings_popup.rebuild_plugin_cards()
@@ -280,8 +287,34 @@ class GlobalCardController:
     # 显示入口
     # ───────────────────────────────────────────────────────────
 
+    def _defer_settings_request(self, action) -> bool:
+        """拖动或重入时保留最后一次显式打开意图，预热完成不能代替显示。"""
+        from app.utils import window_drag_state
+
+        if self._settings_popup is not None or not (
+            window_drag_state.any_window_dragging or self._settings_popup_building
+        ):
+            if self._settings_request_timer is not None:
+                self._settings_request_timer.stop()
+                self._settings_request = None
+            return False
+        if self._settings_request_timer is None:
+            timer = self._settings_request_timer = QTimer(self._tab_manager)
+            timer.setSingleShot(True)
+            timer.timeout.connect(self._resume_settings_request)
+        self._settings_request = action
+        self._settings_request_timer.start(50)
+        return True
+
+    def _resume_settings_request(self):
+        action, self._settings_request = self._settings_request, None
+        if action is not None:
+            action()
+
     def toggle_settings(self):
         """切换设置卡片的显示"""
+        if self._defer_settings_request(self.toggle_settings):
+            return
         self.ensure_settings_popup()
         # Phase D：每次打开重建插件分区（插件增删/热重载后内容最新）
         try:
@@ -297,6 +330,8 @@ class GlobalCardController:
             initial_tab: 打开后切换到的导航页 tab_id（如 "appearance"/"plugins"），
                 None 保持上次停留页；未知 tab_id 由 _set_active_page 内部守卫静默忽略
         """
+        if self._defer_settings_request(lambda: self.open_settings(initial_tab)):
+            return
         self.ensure_settings_popup()
         # 先切页再显示：已打开时切 tab 不闪；show_card 只开不关（原 toggle_card 语义
         # 会在「设置卡已打开」时把跳转点击吞成关闭，用户被迫点两次）
@@ -313,10 +348,14 @@ class GlobalCardController:
             self._settings_popup.activateWindow()
 
     def open_personal_settings(self):
+        if self._defer_settings_request(self.open_personal_settings):
+            return
         self.open_settings("personal")
         self._settings_popup.personalInfoPage.setFocus()
 
     def open_secret_settings(self):
+        if self._defer_settings_request(self.open_secret_settings):
+            return
         self.open_settings("personal")
         page = self._settings_popup.personalInfoPage
         page.call_js("openEncryption")

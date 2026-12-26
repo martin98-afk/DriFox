@@ -101,16 +101,25 @@ def test_incremental_layout_growth(qtbot, stream_card, mixed):
                     const last = range.getBoundingClientRect();
                     records.push([box.offsetHeight, last.left, last.top, last.width]);
                 }
-                return JSON.stringify([performance.now() - from, records]);
+                const elapsed = performance.now() - from;
+                // 用额外行内盒强制普通排版，在计时结束后核对相同文本的实际高度。
+                const span = document.createElement('span');
+                box.replaceChildren(span);
+                span.appendChild(node);
+                return JSON.stringify([elapsed, records, box.offsetHeight]);
             } finally { box.remove(); delete window.layoutReady; }
         })()
     """.replace("MIXED", json.dumps(mixed)), timeout_ms=30000)
-    elapsed, records = json.loads(result)
+    elapsed, records, reference_height = json.loads(result)
     assert len(records) == 400 and records[-1][0] > records[0][0]
     missing = [(i, row) for i, row in enumerate(records) if row[-1] <= 0]
     assert not missing, (len(missing), missing[:10])
     digest = hashlib.sha256(json.dumps(records).encode()).hexdigest()
-    print("LAYOUT_RESULT", json.dumps(dict(mixed=mixed, ms=elapsed, geometry=digest)), flush=True)
+    # 本版 Servo 的局部 Range 可能覆盖整个文本节点，另存发生换行的追加序号。
+    assert reference_height == records[-1][0]
+    wraps = [n for n in range(1, len(records)) if records[n][0] != records[n - 1][0]]
+    assert len(wraps) > 1
+    print("LAYOUT_RESULT", json.dumps(dict(mixed=mixed, ms=elapsed, geometry=digest, wraps=wraps)), flush=True)
 
 
 def test_progress_reflows_on_wrap(qtbot, stream_card):

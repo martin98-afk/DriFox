@@ -1049,14 +1049,7 @@ class ProviderEditCard(QWidget):
             self._emit_if_alive("fetchFailed", "")
 
     def _on_fetch_success(self, models: list):
-        """获取成功（主线程）。
-
-        波8 重构：不再弹「合并 / 替换」三选弹窗，而是把拉取结果**整体注入候选区**
-        （与词典/被过滤项同区），由用户点击加回所需模型。理由：三选弹窗强制用户
-        在「看不到当前列表」的情况下做决策，而候选区让两边的差异一目了然、可逐个取舍。
-
-        默认模型失效判定随星标语义退役（P1-9）；拉取结果只进候选区。
-        """
+        """获取成功后直接合入主列表，保留已有模型和开关状态。"""
         if self._disposed:
             return
         self.fetchBtn.setEnabled(True)
@@ -1066,7 +1059,7 @@ class ProviderEditCard(QWidget):
         # 不想要的模型用行内开关关闭即可（opencode 同款流程，用户反馈候选区太绕）
         added = self.modelListEditor.add_models(self._fetched_models)
 
-        # 波7 状态元数据：在候选注入完成之后写（与刷新服务同键）
+        # 波7 状态元数据：在列表合并完成之后写（与刷新服务同键）
         from app.core.modelmeta.model_refresh_service import STATUS_OK, now_ts_str
 
         self._fetch_meta = {"ts": now_ts_str(), "status": STATUS_OK}
@@ -1105,7 +1098,7 @@ class ProviderEditCard(QWidget):
     def _apply_fetched(self, models: list, mode: str = "replace"):
         """兼容入口：把拉取结果写入主列表（旧三选弹窗的合并/替换语义）。
 
-        波8 起默认路径走 `_on_fetch_success` → 候选区；本方法保留供测试与
+        默认路径走 `_on_fetch_success` → 主列表头部；本方法保留供测试与
         插件/外部直接调用（合并 = 现有在前去重追加；替换 = 覆盖）。
         """
         new_list = list(models or [])

@@ -495,3 +495,31 @@ def test_tool_completion_and_live_slice_arrive_together(monkeypatch):
     blocks[1]["text"] += "\n\n last"
     assert viewer._perform_update_v2()
     assert "_v2LiveSplit(" in _all_js(viewer)
+
+
+@pytest.mark.parametrize(("kind", "field"), [("text", "text"), ("reasoning", "content")])
+def test_appending_to_one_live_node_skips_html_rebuild(monkeypatch, kind, field):
+    blocks = [{"type": kind, field: "开头" * 800}]
+    viewer = _make_viewer(monkeypatch, blocks)
+    sizes = []
+    original = CodeWebViewer._v2_live_html
+
+    def counted(text, *args, **kwargs):
+        sizes.append(len(text))
+        return original(text, *args, **kwargs)
+
+    monkeypatch.setattr(CodeWebViewer, "_v2_live_html", staticmethod(counted))
+    assert viewer._perform_update_v2()
+    viewer._page.js_calls.clear()
+    for _ in range(8):
+        blocks[0][field] += "新增片段"
+        assert viewer._perform_update_v2()
+    assert len(sizes) == 1
+    assert "新增片段" in _all_js(viewer)
+    assert viewer._v2_live_sent == blocks[0][field]
+    viewer._needs_full_render = True
+    assert viewer._perform_update_v2()
+    assert sizes[-1] == len(blocks[0][field])
+    blocks[0][field] = "改写后的另一段文字"
+    assert viewer._perform_update_v2()
+    assert sizes[-1] == len(blocks[0][field])

@@ -24,6 +24,7 @@ from app.utils.color_parse import parse_color
 from app.utils.design_tokens import Animations, Colors
 from app.utils.motion import retarget
 from app.utils.utils import get_unified_font
+from app.widgets.composer_buttons import HoverMotion
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,6 +37,20 @@ class _EdgeItem:
         if not all(isinstance(field, str) for field in (self.key, self.title, self.excerpt)):
             raise TypeError("刻度条目的 key、title 和 excerpt 必须为字符串")
 
+
+# 祖先链上绝大多数事件是重绘、布局通知或输入，避免每次都跨 PyQt 查询多组枚举。
+_LAYER_EVENTS = frozenset(
+    (
+        QEvent.WindowActivate,
+        QEvent.WindowDeactivate,
+        QEvent.WindowStateChange,
+        QEvent.Resize,
+        QEvent.Move,
+        QEvent.Show,
+        QEvent.ParentChange,
+        QEvent.Hide,
+    )
+)
 
 _RAIL_WIDTH = 44
 _PITCH = 12
@@ -187,15 +202,43 @@ class _BookmarkButton(QAbstractButton):
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setAccessibleName("书签")
         self.setToolTip("切换书签")
+        self._hover = HoverMotion(self)
+        self._level = 0.0
+        self._fill = QVariantAnimation(self)
+        self._fill.valueChanged.connect(self._set_level)
+
+    def _set_level(self, value):
+        self._level = value
+        self.update()
+
+    def set_marked(self, marked, *, animate=False):
+        self.setChecked(marked)
+        target = float(marked)
+        if not animate or not self.isVisible():
+            self._fill.stop()
+            self._set_level(target)
+        elif not retarget(
+            self._fill,
+            self._level,
+            target,
+            duration=Animations.HOVER_MS,
+            curve=Animations.EASE_HOVER,
+            epsilon=1 / 255,
+        ):
+            self._set_level(target)
+
+    def hideEvent(self, event):
+        self.set_marked(self.isChecked())
+        super().hideEvent(event)
 
     def paintEvent(self, e):
         nav = self.nav
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
         painter.setOpacity(nav.progress)
-        if self.underMouse():
-            tint = QColor(nav.ink)
-            tint.setAlpha(18)
+        if self._hover.progress or self.isDown():
+            tint = QColor(nav.accent)
+            tint.setAlpha(round(22 * self._hover.progress) + (16 if self.isDown() else 0))
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(tint)
             painter.drawRoundedRect(QRectF(0, 0, 26, 26), 7, 7)
@@ -209,8 +252,12 @@ class _BookmarkButton(QAbstractButton):
         path.lineTo(7.5, 20)
         path.closeSubpath()
         painter.setPen(QPen(nav.accent if self.isChecked() else nav.secondary, 1.4))
-        painter.setBrush(nav.accent if self.isChecked() else Qt.BrushStyle.NoBrush)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawPath(path)
+        if self._level:
+            # 从下往上填色。点击立即更新真实状态，浏览到另一条时不重播。
+            painter.setClipRect(QRectF(6, 20 - 14 * self._level, 14, 15))
+            painter.fillPath(path, nav.accent)
 
 
 class _Preview(_Surface):
@@ -265,7 +312,7 @@ class _Preview(_Surface):
         if self.scrub_rect.isValid():
             self.anchor_height = min(max_height, 36 + self.title_height + self.caption_height + max(0, limit))
         self.bookmark.move(width - 42, 15)
-        self.bookmark.setChecked(row.key in nav.bookmarks)
+        self.bookmark.set_marked(row.key in nav.bookmarks)
         self.setAccessibleName(row.title)
         self.setAccessibleDescription(self.body)
 
@@ -544,7 +591,7 @@ class EdgeNavigator(QWidget):
         self.bookmarks = set(keys)
         self._index_bookmarks()
         if self.rows and self.preview and self.surface:
-            self.preview.bookmark.setChecked(self.rows[self.current].key in self.bookmarks)
+            self.preview.bookmark.set_marked(self.rows[self.current].key in self.bookmarks)
             self.surface.update()
 
     def toggle_bookmark(self):
@@ -553,8 +600,9 @@ class EdgeNavigator(QWidget):
             self.bookmarks.symmetric_difference_update({key})
             self._index_bookmarks()
             checked = key in self.bookmarks
-            self.preview.bookmark.setChecked(checked)
-            self.surface.update()
+            self.preview.bookmark.set_marked(checked, animate=True)
+            slot = self.slot_for_row(self.current)
+            self.surface.update(0, _PAD + slot * _PITCH, self.surface.width(), _PITCH)
             cast(pyqtBoundSignal, self.bookmarkToggled).emit(key, checked)
 
     def _index_bookmarks(self):
@@ -968,6 +1016,8 @@ class EdgeNavigator(QWidget):
             return False
         obj, event = a0, a1
         typ = event.type()
+        if typ not in _LAYER_EVENTS:
+            return False
         if typ in (QEvent.Type.WindowActivate, QEvent.Type.WindowDeactivate) and obj is self.window():
             # 弹窗抢到激活 → 收起；弹窗关闭/主窗口重新激活 → 恢复刻度。
             if self.occlusion_timer.isActive():

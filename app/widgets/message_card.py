@@ -63,8 +63,6 @@ from PyQt5.QtGui import (
     QFontMetrics,
     QPainter,
     QPixmap,
-    QTextCharFormat,
-    QTextCursor,
     QTextDocument,
     QWheelEvent,
 )
@@ -78,7 +76,6 @@ from PyQt5.QtWidgets import (
     QLabel,
     QMenu,
     QSizePolicy,
-    QTextEdit,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -121,7 +118,7 @@ from app.widgets.flow_layout import FlowLayout
 from app.widgets.height_commit_batch import SELF_WRITE_GUARD_S as _SELF_WRITE_GUARD_S
 from app.widgets.height_commit_batch import write_viewer_height
 from app.widgets.inline_disclosure import DisclosureMotion, InlinePanelSection
-from app.widgets.message_footer import FooterActions, footer_font_size
+from app.widgets.message_footer import FooterActions, UserFooterActions, footer_font_size
 from app.widgets.modules.identity_header import _qcolor
 from app.widgets.modules.message_bubble import MessageBubble, ensure_bubble_contrast
 from app.widgets.render_helpers import (
@@ -136,6 +133,7 @@ from app.widgets.render_helpers import (
 from app.utils.session_preview import format_relative_time
 from app.utils.scroll_tuning import is_scroll_active, scroll_wheel_to
 from app.widgets.simple_hover_tooltip import install_hover_tooltip
+from app.widgets.waiting_dots import DOTS_WIDTH, PERIOD_MS, paint_waiting_dots
 
 # [T-010] 高度提交合并开关：1 = 流式/落高期走 HeightCommitBatch 帧级合并
 # （同帧多次上报收敛为每帧最多一次 setFixedHeight）；**默认 0（关闭）**，
@@ -470,15 +468,13 @@ class _WaitingIndicator(QWidget):
     """
 
     _HEIGHT = 40
-    _DOT_R = 2.5
-    _DOT_GAP = 5.0
-    _DOT_LEAD = 12.0
-    _TEXT_GAP = 8.0
+    _DOT_LEAD = 12
+    _TEXT_GAP = 13
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._elapsed = 0.0
-        self._phase = 0.0
+        self._phase: float | None = None
         self._text_color = QColor("#888888")
         self._dot_color = QColor("#888888")
         self._timer = QTimer(self)
@@ -494,47 +490,46 @@ class _WaitingIndicator(QWidget):
 
     def set_elapsed(self, elapsed: float) -> None:
         self._elapsed = elapsed
+        self._sync_motion()
         self.update()
+
+    def _sync_motion(self) -> None:
+        # 借用每秒更新的耗时，在滚出视口或关闭动效后停止短周期唤醒。
+        active = self.isVisible() and Animations.motion_enabled() and not self.visibleRegion().isEmpty()
+        if active and not self._timer.isActive():
+            self._timer.start()
+        elif not active:
+            self._timer.stop()
+            self._phase = None
 
     def showEvent(self, event):
         super().showEvent(event)
-        self._timer.start()
+        self._sync_motion()
 
     def hideEvent(self, event):
         self._timer.stop()
         super().hideEvent(event)
 
     def _advance(self):
-        # 1.2s 一周期（60ms × 20 拍），三点相位差 0.125
-        self._phase = (self._phase + 0.05) % 1.0
-        self.update()
+        if self.visibleRegion().isEmpty() or not Animations.motion_enabled():
+            self._sync_motion()
+        else:
+            self._phase = time.monotonic() * 1000 / PERIOD_MS % 1
+        self.update(self._DOT_LEAD - 1, self.height() // 2 - 6, DOTS_WIDTH + 2, 12)
 
     def paintEvent(self, event):
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
         cy = self.height() / 2.0
-        x = self._DOT_LEAD
-        r = self._DOT_R
-        gap = self._DOT_GAP
-        painter.setPen(Qt.NoPen)
-        for i in range(3):
-            p = (self._phase - i * 0.125) % 1.0
-            if p < 0.4:
-                k = p / 0.4
-            elif p < 0.8:
-                k = 1.0 - (p - 0.4) / 0.4
-            else:
-                k = 0.0
-            dot = QColor(self._dot_color)
-            dot.setAlphaF(0.25 + 0.75 * k)
-            painter.setBrush(dot)
-            painter.drawEllipse(QPointF(x + i * (2 * r + gap) + r, cy - 2.0 * k), r, r)
+        paint_waiting_dots(painter, self._dot_color, self._DOT_LEAD, cy, self._phase)
+        text_x = self._DOT_LEAD + DOTS_WIDTH + self._TEXT_GAP
+        if event.rect().right() < text_x:
+            painter.end()
+            return
         font = QFont(_get_global_font())
         font.setPixelSize(scale_font_size(13))
         painter.setFont(font)
         fm = painter.fontMetrics()
         baseline = cy + (fm.ascent() - fm.descent()) / 2.0
-        text_x = x + 3 * (2 * r + gap) + self._TEXT_GAP
         painter.setPen(self._text_color)
         painter.drawText(QPointF(text_x, baseline), "等待响应")
         timer_color = QColor(self._text_color)
@@ -823,7 +818,7 @@ class MessageCard(SimpleCardWidget):
         self._viewer_layout.setContentsMargins(0, 0, 0, 0)
         self._setup_ui()
         if animate_entry:
-            fade_in_widget(self, 200)
+            fade_in_widget(self, Animations.ENTER_MS)
         # 订阅欢迎卡片插件 tab 异步刷新事件（通用机制，与具体 mode_key 解耦）；
         # fetcher / 数据源完成时插件通过 UIEventBus 通知，订阅者对当前 mode 重渲染。
         # 仅 welcome 角色启用订阅，其他角色不必白订阅。
@@ -2482,11 +2477,8 @@ class MessageCard(SimpleCardWidget):
         footer = QHBoxLayout(self._footer_wrap)
         footer.setContentsMargins(6, 0, 6, 0)
         footer.addStretch()
-        btns = QWidget(self._footer_wrap)
+        btns = UserFooterActions(self._footer_wrap)
         self._user_action_btns = btns
-        bl = QHBoxLayout(btns)
-        bl.setContentsMargins(0, 0, 0, 0)
-        bl.setSpacing(2)
         for info in self._user_footer_actions:
             try:
                 from PyQt5.QtGui import QIcon
@@ -2500,13 +2492,8 @@ class MessageCard(SimpleCardWidget):
                 path = (
                     info.icon_light_path if (is_light and info.icon_light_path) else info.icon_path
                 )
-                b = LiteIconButton(QIcon(str(path)) if path else QIcon(), self)
-                if info.tooltip:
-                    b.setToolTip(info.tooltip)
-                    install_hover_tooltip(b, delay_ms=200)
-                b.setFixedSize(26, 26)  # 与内置按钮同尺寸（弱化处理）
+                b = btns.add_button(QIcon(str(path)) if path else QIcon(), info.tooltip or "")
                 b.clicked.connect(lambda _c=False, _info=info: self._on_footer_plugin_action(_info))
-                bl.addWidget(b)
             except Exception as e:
                 logger.warning(
                     f"[MessageCard] 用户按钮栏插件按钮 {getattr(info, 'action_id', '?')} 构建失败: {e}"
@@ -2516,19 +2503,13 @@ class MessageCard(SimpleCardWidget):
             (get_icon("撤销"), "撤销到这里", self.undoRequested.emit),
             (get_icon("删除"), "删除", self.deleteRequested.emit),
         ]:
-            b = LiteIconButton(ic, self)
-            b.setToolTip(tp)
+            b = btns.add_button(ic, tp)
             if cb is None:
                 b.clicked.connect(lambda _c=False, _b=b: self._copy_user_message(_b))
             else:
                 b.clicked.connect(cb)
-            b.setFixedSize(26, 26)  # 弱化处理：比助手卡 32px 更小
-            install_hover_tooltip(b, delay_ms=200)
-            bl.addWidget(b)
 
-        # 固定尺寸 = 全部按钮都显示时的尺寸。这样 hover 显隐子按钮时容器尺寸
-        # 恒定、布局不重排（否则宽度 0↔82 来回变，表现为「hover 撑大气泡」）。
-        btns.setFixedSize(bl.sizeHint())
+        btns.setFixedSize(btns.layout().sizeHint())
         footer.addWidget(btns)
         self._user_footer_actions = ()
 
@@ -4455,40 +4436,19 @@ class MessageCard(SimpleCardWidget):
         # 用户气泡悬停显示操作，助手操作由生成状态控制。
         if self.role == "user":
             self._ensure_user_actions()
-            self._set_actions_visible(self._user_action_btns, True)
+            self._user_action_btns.set_revealed(True)
         super().enterEvent(event)
 
     def hideEvent(self, event):
         self._anim_timer.stop()
+        if self.role == "user" and self._user_action_btns is not None:
+            self._user_action_btns.hide()
         super().hideEvent(event)
 
     def leaveEvent(self, event):
         if self.role == "user" and getattr(self, "_user_action_btns", None) is not None:
-            self._set_actions_visible(self._user_action_btns, False)
+            self._user_action_btns.set_revealed(False)
         super().leaveEvent(event)
-
-    @staticmethod
-    def _set_actions_visible(container, visible: bool) -> None:
-        """用**子按钮显隐**控显隐（容器常驻布局，不用 graphicsEffect）。
-
-        两条踩过的经验：
-        1. `container.setVisible(False)` 会让容器退出布局计算 → 父级 sizeHint
-           变小 → 卡片宽度重排，hover 瞬间气泡被“撑长/变形”。
-        2. 容器上用 `QGraphicsOpacityEffect` 控透明度同样不可取：卡片自身有
-           fade_in 的 effect（见 fade_in_widget），**Qt 在父级已有 effect 时对
-           子级 effect 的合成不可靠** —— 表现为控件「先显示一瞬间随后消失」。
-
-        故改为：容器保持可见且尺寸固定（占位不变），只切换其内部按钮的
-        setVisible，既不改布局尺寸，也不引入任何 effect。
-        """
-        try:
-            for child in container.findChildren(QWidget):
-                # 只切换直接承载内容的按钮（有 sizeHint 的子控件）
-                if child.parent() is container:
-                    child.setVisible(visible)
-            container.setAttribute(Qt.WA_TransparentForMouseEvents, not visible)
-        except RuntimeError:
-            pass
 
     def wheelEvent(self, event: QWheelEvent):
         # MessageCard 的 wheelEvent 仅在子 widget（viewer）未消费事件时被调用。
@@ -4550,7 +4510,14 @@ class MessageCard(SimpleCardWidget):
         # 修 #2：用户气泡 viewer 懒加载——若已暂存待显示文本且 viewer 尚未创建，补建
         if self.role == "user" and self.viewer is None and getattr(self, "_viewer_pending_text", None):
             self._ensure_user_viewer()
-        if getattr(self, "_render_deferred", False) and not getattr(self, "_lazy_rendered", False):
+        # 首页只有原生头像和问候语。首个可见帧直接布局，插件正文仍走网页懒队列。
+        native_home = (
+            self.role == "welcome"
+            and not self._lazy_rendered
+            and self._pending_content is None
+            and self._is_builtin_empty_welcome(self._pending_welcome_md)
+        )
+        if native_home or (getattr(self, "_render_deferred", False) and not getattr(self, "_lazy_rendered", False)):
             self.ensure_rendered()
         # 内嵌插件面板补刷（主题切换时不可见 → 只置脏）
         if self._inline_panels:
@@ -4671,45 +4638,9 @@ class MessageCard(SimpleCardWidget):
         if viewer is None:
             return 0
         if self.role == "user" and hasattr(viewer, "text_edit"):
-            edit = viewer.text_edit
-            selections = []
-            total = 0
-            if query:
-                document = edit.document()
-                text = document.toPlainText()
-                fmt = QTextCharFormat()
-                fmt.setBackground(QColor("#ffe08a"))
-                fmt.setForeground(QColor("#1f2937"))
-                # 只为当前命中附近创建选区。Qt 的位置按 UTF-16 计数，遇到 emoji
-                # 从上次落点增量换算，不能把 Python 字符下标直接交给 QTextCursor。
-                start = max(0, occurrence_index - 128) if scroll else 0
-                offset = last = 0
-                wide = document.characterCount() - 1 != len(text)
-                for total, match in enumerate(re.finditer(re.escape(query), text, re.IGNORECASE), 1):
-                    if not start < total <= start + 256:
-                        continue
-                    if wide:
-                        offset += len(text[last:match.start()].encode("utf-16-le")) // 2
-                        length = len(match.group().encode("utf-16-le")) // 2
-                        last = match.start()
-                    else:
-                        offset, length = match.start(), len(query)
-                    cursor = QTextCursor(document)
-                    cursor.setPosition(offset)
-                    cursor.setPosition(offset + length, QTextCursor.KeepAnchor)
-                    selection = QTextEdit.ExtraSelection()
-                    selection.cursor = cursor
-                    selection.format = fmt
-                    if scroll and total == occurrence_index + 1:
-                        active_format = QTextCharFormat(fmt)
-                        active_format.setBackground(QColor("#ffad42"))
-                        selection.format = active_format
-                        cursor.clearSelection()
-                        edit.setTextCursor(cursor)
-                        edit.ensureCursorVisible()
-                    selections.append(selection)
-            edit.setExtraSelections(selections)
-            return total
+            from app.widgets.message_search import highlight_user_text
+
+            return highlight_user_text(viewer.text_edit, query, occurrence_index if scroll else -1)
         if not hasattr(viewer, "page"):
             return 0
         from app.widgets.message_search import search_highlight_script
@@ -4868,6 +4799,8 @@ class MessageCard(SimpleCardWidget):
             if is_welcome and self._pending_content is None and self._is_builtin_empty_welcome(self._pending_welcome_md):
                 self.viewer = _EmptyWelcomeViewer(self)
                 self._viewer_layout.addWidget(self.viewer)
+                # showEvent 中加入的子控件已错过本轮子树显示，不能等下一轮布局再露出。
+                self.viewer.show()
                 self._content_data = self._pending_welcome_md
                 self._pending_welcome_md = None
                 self._viewer_async_height = False
@@ -7485,7 +7418,9 @@ def create_welcome_card(
             渲染插件 tab 时注入当前窗口的 project_root / project_name /
             window_id，避免插件回读全局状态导致多标签页内容串项目。
     """
-    card = MessageCard(role="welcome", timestamp="就绪", parent=parent)
+    # 首页已有狐狸的局部动效，页签过渡由 WelcomeFooter 接管。避免再将整张
+    # 首页从透明开始合成，保证窗口首次绘制就能读到问候语。
+    card = MessageCard(role="welcome", timestamp="就绪", parent=parent, animate_entry=mode != "sessions")
     # 一次性把数据 + 模式交给卡片：tabs 在 PyQt 层；body 由卡片内部渲染
     card.set_welcome_content(
         recent_sessions=recent_sessions,

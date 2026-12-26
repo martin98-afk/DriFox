@@ -38,6 +38,14 @@ html,body,#root,#root>.section,#root>.section>.section-body,.caps{height:100%;mi
 .ca-quick{display:flex;align-items:center;justify-content:center;gap:14px;flex:1 1 130px;white-space:nowrap}
 .ca-quick+.ca-quick{border-left:1px solid var(--border)}
 .ca-quick .switch{flex-shrink:0}
+.ca-selection{padding:10px 12px 12px;border:1px solid var(--border);border-radius:9px;margin-bottom:8px}
+.ca-selection-row,.ca-model-picker{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px}
+.ca-selection .ca-segments{flex-wrap:wrap}
+.ca-selection-hint{margin-top:7px;line-height:1.55;font-size:.9em;color:var(--text-secondary)}
+.ca-model-picker{margin-top:7px;font-size:.94em}
+.ca-model-picker[hidden]{display:none}
+.ca-model-picker .dropdown{max-width:100%;min-width:0}
+.ca-model-picker .select{max-width:100%}
 .ca-top>.ca-search[hidden],.ca-top>.ca-btn[hidden]{display:none}
 .ca-top>.ca-btn{margin-left:auto}
 .ca-history{padding:4px 2px 12px}

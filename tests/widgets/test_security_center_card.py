@@ -504,10 +504,12 @@ def test_open_backup_dir_reuses_cross_platform_helper(isolated_cfg):
 
 
 def test_approval_group_defaults(isolated_cfg):
-    """默认：人工审批 / 超时 120s / 超时拒绝 / 模型跟随主模型"""
+    """默认人工审批持续等待，设置正数超时后默认拒绝，模型跟随主模型。"""
+    from app.tools.sandbox import read_approval_policy
+
     card = _make_card()
     assert card.approval_mode_combo.currentData() == "manual"
-    assert card.approval_timeout_spin.value() == 120
+    assert card.approval_timeout_spin.value() == read_approval_policy(isolated_cfg)["timeout_sec"] == 0
     assert card.approval_timeout_action_combo.currentData() == "deny"
     assert card.approval_model_combo.currentData() == ""
 

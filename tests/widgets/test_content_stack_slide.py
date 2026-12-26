@@ -92,7 +92,7 @@ def test_slide_over_nudge(qtbot, stack):
 
 
 def test_slide_swap_two_phase(qtbot, stack):
-    """两段式：段1 旧画面向出场侧滑出（可见），段间切换内容，段2 新画面滑入归位"""
+    """同层卡片先退让 5% 宽度，再从另一侧进场。"""
     s, p0, p1 = stack
     s.setCurrentIndex(1, direction=0)
     swapped = []
@@ -100,7 +100,7 @@ def test_slide_swap_two_phase(qtbot, stack):
     assert s.currentIndex() == 1
     assert s.slide_in_progress()
     s._on_slide_tick(0.5)
-    assert p1.x() == round(-s.width() * 0.5)  # 段1：旧画面向左（出场侧）滑出，全程可见
+    assert p1.x() == -10  # 400px 宽的同层页退让 20px，中点左移 10px
     assert not swapped  # 段间未到，内容未切换
     _wait_slide_done(qtbot, s)
     assert swapped  # swap 已执行

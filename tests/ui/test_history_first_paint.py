@@ -851,10 +851,24 @@ def test_small_wheel_keeps_visible_reply_when_history_height_settles(ui_session,
 
     mw = ui_session
     bar = mw.chat_scroll_area.verticalScrollBar()
-    qtbot.waitUntil(lambda: not mw._loading_session and not mw._pending_lazy_cards)
+    # 懒队列出清时，相邻批次仍可能是占位，或正在用实测高度替换估高。
+    # 让整窗先贴底落定，再单独施加下面的 2000px 变化。
+    def ready():
+        batches = mw._batch_cards
+        return (
+            not mw._loading_session
+            and not mw._pending_lazy_cards
+            and not mw._history_first_paint_gate().is_waiting
+            and not mw._virtual_scroll_timer.isActive()
+            and not mw._scroll_sync_timer.isActive()
+            and bar.value() == bar.maximum() > 0
+            and len(batches) >= 3
+            and all(batches[i] and batches[i][0].is_layout_height_settled() for i in (-3, -1))
+        )
+
+    qtbot.waitUntil(ready, timeout=10000)
     history = mw._batch_cards[-3][0]
     tail = mw._batch_cards[-1][0]
-    qtbot.waitUntil(lambda: history.is_layout_height_settled() and tail.is_layout_height_settled())
     # 控制上方历史回复从占位高度落定的时间，让真实滚轮输入落在两次布局之间。
     minimum, maximum = history.minimumHeight(), history.maximumHeight()
     initial_max = bar.maximum()

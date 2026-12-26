@@ -4,12 +4,14 @@
 from __future__ import annotations
 
 import json
+import re
 from bisect import bisect_right
+from dataclasses import dataclass
 from typing import Any, cast
 
 from PyQt5.QtCore import QEvent, QRectF, Qt, QTimer, QVariantAnimation, pyqtSignal
-from PyQt5.QtGui import QKeyEvent, QPainter
-from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QLineEdit, QSizePolicy
+from PyQt5.QtGui import QColor, QKeyEvent, QPainter, QTextCharFormat, QTextCursor, QTextDocument
+from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QLineEdit, QSizePolicy, QTextEdit
 
 from app.utils.design_tokens import Animations, Colors, font_size_css, qcolor_from_token
 from app.utils.motion import retarget
@@ -89,6 +91,86 @@ def collect_message_search_hits(batches: list, query: str):
     return hits.results()
 
 
+@dataclass(slots=True)
+class _UserMatchWindow:
+    document: QTextDocument
+    revision: int
+    query: str
+    first: int
+    selections: list[QTextEdit.ExtraSelection]
+    normal: QTextCharFormat
+    total: int = 0
+    active: int = -1
+
+    @classmethod
+    def build(cls, document, query, index):
+        # 只保留当前位置附近的 256 个选区。Qt 下标以 UTF-16 编码单元计数。
+        text = document.toPlainText()
+        fmt = QTextCharFormat()
+        fmt.setBackground(QColor("#ffe08a"))
+        fmt.setForeground(QColor("#1f2937"))
+        window = cls(document, document.revision(), query, max(0, index - 128), [], fmt)
+        offset = last = 0
+        wide = document.characterCount() - 1 != len(text)
+        for i, match in enumerate(re.finditer(re.escape(query), text, re.IGNORECASE)):
+            window.total = i + 1
+            if not window.first <= i < window.first + 256:
+                continue
+            if wide:
+                offset += len(text[last : match.start()].encode("utf-16-le")) // 2
+                length = len(match.group().encode("utf-16-le")) // 2
+                last = match.start()
+            else:
+                offset, length = match.start(), len(query)
+            cursor = QTextCursor(document)
+            cursor.setPosition(offset)
+            cursor.setPosition(offset + length, QTextCursor.KeepAnchor)
+            selection = QTextEdit.ExtraSelection()
+            selection.cursor = cursor
+            selection.format = fmt
+            window.selections.append(selection)
+        return window
+
+    def contains(self, document, query, index):
+        return (
+            self.document is document
+            and self.revision == document.revision()
+            and self.query == query
+            and self.first <= index < self.first + len(self.selections)
+        )
+
+    def show(self, edit, index):
+        if self.active >= 0:
+            self.selections[self.active].format = self.normal
+            self.active = -1
+        if self.first <= index < self.first + len(self.selections):
+            self.active = index - self.first
+            active = self.selections[self.active]
+            fmt = QTextCharFormat(self.normal)
+            fmt.setBackground(QColor("#ffad42"))
+            active.format = fmt
+            cursor = QTextCursor(active.cursor)
+            cursor.clearSelection()
+            edit.setTextCursor(cursor)
+            edit.ensureCursorVisible()
+        edit.setExtraSelections(self.selections)
+
+
+def highlight_user_text(edit, query: str, index: int) -> int:
+    """只为正在定位的气泡保留一段匹配，切到其他卡片或清空时释放。"""
+    window = getattr(edit, "_dfx_find_matches", None)
+    if not query:
+        edit._dfx_find_matches = None
+        edit.setExtraSelections([])
+        return 0
+    document = edit.document()
+    if window is None or not window.contains(document, query, index):
+        window = _UserMatchWindow.build(document, query, index)
+    window.show(edit, index)
+    edit._dfx_find_matches = window if index >= 0 and window.total > 1 else None
+    return window.total
+
+
 class _MatchCount(QLabel):
     """数字立即更新，底部细线显示当前匹配在全部结果中的位置。"""
 
@@ -97,24 +179,34 @@ class _MatchCount(QLabel):
         self._progress = 0.0
         self._slide = QVariantAnimation(self)
         self._slide.valueChanged.connect(self._set_progress)
-        self.setMinimumWidth(60)
+        self.setMinimumWidth(66)
         self.setFixedHeight(28)
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
     def _set_progress(self, value):
+        was_empty = not self._progress
         self._progress = value
-        self.update(0, self.height() - 5, self.width(), 5)
+        if was_empty:
+            self.update()
+        else:
+            self.update(0, self.height() - 5, self.width(), 5)
 
     def clear(self):
         self._slide.stop()
         self._progress = 0.0
+        self.setMinimumWidth(66)
         super().clear()
 
     def hideEvent(self, event):
-        self._slide.stop()
+        if self._slide.state() == QVariantAnimation.Running:
+            self._slide.stop()
+            self._progress = self._slide.endValue()
         super().hideEvent(event)
 
     def show_match(self, current, total):
+        # 同一轮查找跨过 9、99 等位数时，输入区和按钮保持原位。
+        width = self.fontMetrics().horizontalAdvance(f"{total}/{total}") + 16
+        self.setMinimumWidth(max(66, width))
         self.setText(f"{current}/{total}")
         target = current / total
         if not retarget(
@@ -128,6 +220,15 @@ class _MatchCount(QLabel):
             self._set_progress(target)
 
     def paintEvent(self, event):
+        if self.text():
+            painter = QPainter(self)
+            painter.setRenderHint(QPainter.Antialiasing)
+            color = qcolor_from_token(Colors.TEXT_ACCENT if self._progress else Colors.TEXT_SECONDARY)
+            color.setAlpha(18)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(color)
+            painter.drawRoundedRect(QRectF(self.rect()), 8, 8)
+            painter.end()
         super().paintEvent(event)
         if not self._progress:
             return
@@ -135,7 +236,7 @@ class _MatchCount(QLabel):
         painter.setRenderHint(QPainter.Antialiasing)
         painter.setPen(Qt.PenStyle.NoPen)
         accent = qcolor_from_token(Colors.TEXT_ACCENT)
-        track = QRectF(6, self.height() - 4, self.width() - 12, 2)
+        track = QRectF(9, self.height() - 4, self.width() - 18, 2)
         accent.setAlpha(38)
         painter.setBrush(accent)
         painter.drawRoundedRect(track, 1, 1)
@@ -162,6 +263,7 @@ class MessageSearchBar(QFrame):
         self.setWindowFlags(Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.setFixedHeight(42)
+        self.setMinimumWidth(180)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(8, 4, 8, 4)
         layout.setSpacing(5)
@@ -169,7 +271,8 @@ class MessageSearchBar(QFrame):
         self.input = QLineEdit(self)
         self.input.setPlaceholderText("搜索当前会话消息")
         self.input.setAccessibleName("搜索当前会话消息")
-        self.input.addAction(get_icon("Search"), QLineEdit.LeadingPosition)
+        self.input.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self._lens = self.input.addAction(get_icon("Search"), QLineEdit.LeadingPosition)
         self.input.setClearButtonEnabled(True)
         self.input.setObjectName("messageSearchInput")
         # 搜索命中要遍历全部消息并对每张卡片执行 runJavaScript，按 200ms 防抖
@@ -203,8 +306,35 @@ class MessageSearchBar(QFrame):
         self.previous_button = button("上一个匹配", "上一个匹配（Shift+Enter）", lambda: self._navigate(-1))
         self.next_button = button("下一个匹配", "下一个匹配（Enter）", lambda: self._navigate(1))
         self.close_button = button("关闭搜索", "关闭搜索（Esc）", self._on_closed)
+        self._set_navigation(False)
         self.refresh_theme()
         self.hide()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        # 侧栏挤压聊天区时，优先保留输入、清除和三个操作按钮。
+        width = event.size().width()
+        compact = width < 235
+        mode = (width >= 280, compact)
+        if mode == getattr(self, "_layout_mode", None):
+            return
+        self._layout_mode = mode
+        self.result_label.setVisible(width >= 280)
+        self._lens.setVisible(not compact)
+        margin = 4 if compact else 8
+        self.layout().setContentsMargins(margin, 4, margin, 4)
+        self.layout().setSpacing(2 if compact else 5)
+        self.layout().activate()
+        self._describe_results()
+
+    def _set_navigation(self, enabled):
+        self.previous_button.setEnabled(enabled)
+        self.next_button.setEnabled(enabled)
+
+    def _describe_results(self):
+        description = self.result_label.text()
+        self.input.setAccessibleDescription(description)
+        self.input.setToolTip(description if self.result_label.isHidden() else "")
 
     def _cancel_work(self):
         self._work_timer.stop()
@@ -224,6 +354,7 @@ class MessageSearchBar(QFrame):
             return
         if more:
             self.result_label.setText("查找中…")
+            self._describe_results()
             self._work_timer.start(1)
         else:
             self._work = None
@@ -245,6 +376,8 @@ class MessageSearchBar(QFrame):
         self._cancel_work()
         self.direction = 1
         self.result_label.clear()
+        self._describe_results()
+        self._set_navigation(bool(text.strip()))
         if not text.strip():
             # 清空立即同步，避免高亮残留 200ms
             self._search_debounce.stop()
@@ -294,6 +427,8 @@ class MessageSearchBar(QFrame):
         self._search_debounce.stop()
         self.result_label.clear()
         self.input.setText(query)
+        self._set_navigation(bool(query.strip()))
+        self._describe_results()
         self.input.setFocus()
         self.input.selectAll()
 
@@ -303,6 +438,8 @@ class MessageSearchBar(QFrame):
         else:
             self.result_label.clear()
             self.result_label.setText(f"{count} 处命中" if count else "未找到")
+        self._set_navigation(count > 0)
+        self._describe_results()
 
     def refresh_theme(self) -> None:
         self.close_button.setIcon(get_icon("关闭"))
@@ -326,6 +463,31 @@ def search_highlight_script(query: str, index: int, tool_call_id: str | int | No
 _SEARCH_JS = r"""((q, index, toolId) => {
     const root = document.body;
     if (!root) return null;
+    function position(mark) {
+        reveal(mark);
+        mark.scrollIntoView?.({block: 'center'});
+        return mark.getBoundingClientRect().top;
+    }
+    function highlight(mark, selected) {
+        mark.style.background = selected ? '#ffad42' : '#ffe08a';
+        if (selected) mark.dataset.dfxFindActive = 'true';
+        else mark.removeAttribute('data-dfx-find-active');
+    }
+    // 同一条回复内反复查找时只移动当前高亮。新文本、工具正文或整卡替换后作废。
+    const cache = root._dfxFindWindow;
+    if (cache) {
+        const next = cache.hits.get(index);
+        if (cache.query === q && cache.tool === toolId && next && !cache.observer.takeRecords().length) {
+            if (next !== cache.current) {
+                for (const mark of cache.current) highlight(mark, false);
+                for (const mark of next) highlight(mark, true);
+                cache.current = next;
+            }
+            return position(next[0]);
+        }
+        cache.observer.disconnect();
+        delete root._dfxFindWindow;
+    }
     const parents = new Set();
     for (const mark of root.querySelectorAll('mark.dfx-find-hit')) {
         parents.add(mark.parentNode);
@@ -377,17 +539,30 @@ _SEARCH_JS = r"""((q, index, toolId) => {
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
     let node, lastBlock, text = '';
     const parts = [];
-    while ((node = walker.nextNode())) {
+    // 批量找出结构节点，长代码段里不为每个着色 span 重复解析选择器。
+    const skip = new Set(root.querySelectorAll(
+        'script,style,button,textarea,input,summary,.tool-block__header,.args-key,[aria-hidden="true"]'));
+    const blocks = new Set(root.querySelectorAll('p,div,li,td,th,pre,h1,h2,h3,h4,h5,h6,blockquote'));
+    const tools = new Map(Array.from(root.querySelectorAll('.tool-block'), el => [el, !!el.querySelector('.result-row')]));
+    const results = new Set(root.querySelectorAll('.result-row'));
+    const args = new Set(root.querySelectorAll('.result-row .args-value'));
+    walk: while ((node = walker.nextNode())) {
         const parent = node.parentElement;
-        if (!parent || parent.closest('script,style,button,textarea,input,summary,.tool-block__header,.args-key,[aria-hidden="true"]')) continue;
-        const tool = parent.closest('.tool-block');
-        if (tool && tool.querySelector('.result-row') && !parent.closest('.result-row')) continue;
-        if (parent.matches('.result-row .args-value') && parent.querySelector('details')) continue;
-        const block = parent.closest('p,div,li,td,th,pre,h1,h2,h3,h4,h5,h6,blockquote');
+        if (!parent || (args.has(parent) && parent.querySelector('details'))) continue;
+        let tool = null, block = null, result = false;
+        for (let el = parent; el; el = el.parentElement) {
+            if (skip.has(el)) continue walk;
+            if (!block && blocks.has(el)) block = el;
+            if (!tool && tools.has(el)) tool = el;
+            if (results.has(el)) result = true;
+        }
+        if (tools.get(tool) && !result) continue;
         if (block !== lastBlock) text += '\n';
         lastBlock = block;
-        parts.push({node, start: text.length, eligible: tool === target});
-        text += node.data;
+        // Servo 的 Text.length 需按 UTF-16 计算。长日志不可在每次命中时重新跨 DOM 读取。
+        const source = node.data;
+        parts.push({node, source, start: text.length, eligible: tool === target});
+        text += source;
     }
 
     // 每个文本节点独立替换，避免 Range.extractContents 拆开链接、丢失事件监听器。
@@ -395,17 +570,21 @@ _SEARCH_JS = r"""((q, index, toolId) => {
     // 当前项跨越多个内联元素时，保留其所有片段。
     let count = 0, painted = 0, active = null, match = re.exec(text);
     const first = Math.max(0, index - 128);
-    for (const {node, start, eligible} of parts) {
-        const end = start + node.length;
-        if (!match) break;
+    const hits = new Map();
+    let pieces = [];
+    for (const {node, source, start, eligible} of parts) {
+        const end = start + source.length;
+        if (!match || (painted >= 256 && count > index)) break;
         if (match.index >= end) continue;
         let fragment = null;
         let pos = 0;
         while (match && match.index < end) {
+            if (painted >= 256 && count > index) break;
             const from = Math.max(0, match.index - start);
-            const to = Math.min(node.length, re.lastIndex - start);
+            const to = Math.min(source.length, re.lastIndex - start);
             const selected = eligible && count === index;
             if (!selected && (painted >= 256 || count < first)) {
+                pieces = []; // 上限可能刚好落在一个跨节点匹配的中间。
                 if (re.lastIndex > end) break;
                 if (eligible) count++;
                 match = re.exec(text);
@@ -413,15 +592,19 @@ _SEARCH_JS = r"""((q, index, toolId) => {
             }
             if (!fragment) fragment = document.createDocumentFragment();
             painted++;
-            if (from > pos) fragment.append(node.data.slice(pos, from));
+            if (from > pos) fragment.append(source.slice(pos, from));
             const mark = document.createElement('mark');
             mark.className = 'dfx-find-hit';
-            mark.textContent = node.data.slice(from, to);
-            mark.style.background = selected ? '#ffad42' : '#ffe08a';
+            mark.textContent = source.slice(from, to);
             mark.style.color = '#1f2937';
-            if (selected) {
-                mark.dataset.dfxFindActive = 'true';
-                if (!active) active = mark;
+            highlight(mark, selected);
+            if (selected && !active) active = mark;
+            if (eligible && index >= 0) {
+                pieces.push(mark);
+                if (re.lastIndex <= end) {
+                    hits.set(count, pieces);
+                    pieces = [];
+                }
             }
             fragment.append(mark);
             pos = to;
@@ -430,11 +613,21 @@ _SEARCH_JS = r"""((q, index, toolId) => {
             match = re.exec(text);
         }
         if (!fragment) continue;
-        if (pos < node.length) fragment.append(node.data.slice(pos));
+        if (pos < source.length) fragment.append(source.slice(pos));
         node.replaceWith(fragment);
     }
     if (!active) return null;
-    reveal(active);
-    active.scrollIntoView?.({block: 'center'});
-    return active.getBoundingClientRect().top;
+    if (hits.has(index) && hits.size > 1 && typeof MutationObserver === 'function') {
+        // 一旦内容发生变化就释放节点引用，不能把流式更新前的旧 DOM 留到下一次查找。
+        const observer = new MutationObserver(() => {
+            observer.disconnect();
+            if (root._dfxFindWindow?.observer === observer) delete root._dfxFindWindow;
+        });
+        observer.observe(root, {
+            subtree:true, childList:true, characterData:true, attributes:true,
+            attributeFilter:['class', 'aria-hidden', 'data-tool-call-id', 'data-lazy-body']
+        });
+        root._dfxFindWindow = {query:q, tool:toolId, hits, current:hits.get(index), observer};
+    }
+    return position(active);
 })"""

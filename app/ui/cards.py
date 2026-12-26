@@ -1,6 +1,7 @@
 """设置与列表卡片，使用原生布局和宿主的高度动画。"""
 
 from PyQt5.QtCore import Qt, pyqtSignal
+from PyQt5.QtGui import QPainter, QPalette
 from PyQt5.QtWidgets import (
     QButtonGroup,
     QFrame,
@@ -13,7 +14,7 @@ from PyQt5.QtWidgets import (
 )
 
 from .config import qconfig
-from .controls import BodyLabel, CaptionLabel, PushButton, SwitchButton, TransparentToolButton, _Styled
+from .controls import BodyLabel, CaptionLabel, PushButton, SwitchButton, TransparentToolButton, _draw_chevron, _Styled
 from .icon import IconWidget
 
 
@@ -117,9 +118,35 @@ class SwitchSettingCard(SettingCard):
 
 
 class _ExpandButton(TransparentToolButton):
+    _progress = 0.0
+
+    @property
+    def progress(self):
+        return self._progress
+
     def setExpand(self, expanded):
-        self.setArrowType(Qt.UpArrow if expanded else Qt.DownArrow)
         self.setAccessibleName("收起" if expanded else "展开")
+
+    def keyPressEvent(self, event):
+        if event.modifiers() == Qt.NoModifier and event.key() in (Qt.Key_Return, Qt.Key_Enter):
+            if not event.isAutoRepeat():
+                self.click()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def setProgress(self, progress):
+        if self.progress != progress:
+            self._progress = progress
+            self.update()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.translate(self.width() / 2, self.height() / 2)
+        painter.rotate(-180 * self.progress)
+        painter.translate(-self.width() / 2, -self.height() / 2)
+        _draw_chevron(painter, self.rect(), up=False, color=self.palette().color(QPalette.ButtonText))
 
 
 class ExpandSettingCard(QScrollArea):
@@ -142,6 +169,7 @@ class ExpandSettingCard(QScrollArea):
         self.card = SettingCard(icon, title, content, container)
         self.card.setFixedHeight(max(self.card.minimumHeight(), self.card.sizeHint().height()))
         self.card.expandButton = _ExpandButton(self.card)
+        self.card.expandButton.setFixedSize(28, 28)
         self.card.expandButton.setExpand(False)
         self.card.hBoxLayout.addWidget(self.card.expandButton)
         self.card.clicked.connect(self.toggleExpand)
@@ -185,7 +213,14 @@ class ExpandSettingCard(QScrollArea):
     def _target_height(self, is_expand):
         return self.card.height() + (self.viewLayout.sizeHint().height() if is_expand else 0)
 
+    def hideEvent(self, event):
+        animation = getattr(self, "_expand_height_ani", None)
+        if animation is not None and animation.state() == animation.Running:
+            animation.setCurrentTime(animation.duration())
+        super().hideEvent(event)
+
     def _finish_expand(self):
+        self.card.expandButton.setProgress(float(self.isExpand))
         self.view.setVisible(self.isExpand)
         self.setFixedHeight(self._target_height(self.isExpand))
 

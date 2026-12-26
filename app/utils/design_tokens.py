@@ -8,12 +8,11 @@
 
 import ctypes
 import sys
-from typing import TYPE_CHECKING, Optional
+from functools import lru_cache
+from typing import Optional
 
 from PyQt5.QtCore import QEasingCurve, QPropertyAnimation, QSize, pyqtSlot
-
-if TYPE_CHECKING:
-    from PyQt5.QtGui import QColor
+from PyQt5.QtGui import QColor
 
 
 # ─── 字体/字号缓存 ──────────────────────────────────────────
@@ -331,7 +330,7 @@ class Colors:
 
     # 缓存：记录上一次实际刷新的主题条目，避免 100+ 次冗余调用
     # 同一个主题文件加载期内，Colors.refresh() 只执行一次有效刷新
-    _cached_theme_items: Optional[frozenset] = None
+    _cached_theme_items: Optional[dict] = None
 
     # 默认值（fallback，用于主题未加载时）
     CARD_BG = "rgba(33, 33, 38, {alpha})"
@@ -562,10 +561,10 @@ class Colors:
             return
 
         # 幂等检查：主题 dict 未变化时跳过刷新
-        current_items = frozenset(theme.items())
-        if cls._cached_theme_items == current_items:
+        if cls._cached_theme_items == theme:
             return
-        cls._cached_theme_items = current_items
+        # 只在切换时复制快照，同时识别同一字典内的颜色更新。
+        cls._cached_theme_items = theme.copy()
 
         # YAML 的可选项未声明时使用类定义的默认值，避免沿用上一个主题的覆盖值。
         for attr, default in _THEME_TOKEN_DEFAULTS.items():
@@ -1444,6 +1443,7 @@ class _EntryFade(QPropertyAnimation):
         # 摘除后卡片回到常规绘制路径，也消除「父级常驻 effect + 子级 effect
         # 合成不可靠」这一历史坑的前提（2026-09-16「先显示随后消失」同因）。
         widget._fade_anim = None
+        widget._fade_effect = None
         if widget.graphicsEffect() is self.targetObject():
             widget.setGraphicsEffect(None)
         self.deleteLater()
@@ -1458,10 +1458,12 @@ def fade_in_widget(widget, duration: int = Animations.NORMAL_MS):
     effect = QGraphicsOpacityEffect(widget)
     widget.setGraphicsEffect(effect)
     anim = _EntryFade(effect, b"opacity", widget)
+    anim.setEasingCurve(Animations.EASE_ENTER)
     anim.setDuration(duration)
     anim.setStartValue(0.0)
     anim.setEndValue(1.0)
 
+    widget._fade_effect = effect
     widget._fade_anim = anim
     anim.finished.connect(anim.drop_effect)
     anim.start()
@@ -1478,13 +1480,17 @@ def _rgba_to_qcolor(value: str) -> "QColor":
     QColor 构造函数不认 CSS rgba()/rgb() 写法，主题 YAML 中大量使用
     rgba(r,g,b,a)，直接丢给 QColor 会退化为黑色。此处手动解析。
     """
-    from PyQt5.QtGui import QColor
-
     s = str(value or "").strip()
+    if s.startswith("#"):
+        return QColor(s)
+    # 调用端常对返回值 setAlpha，不能把缓存对象本身交给绘制代码。
+    return QColor(_parsed_token(s))
+
+
+@lru_cache(maxsize=256)
+def _parsed_token(s: str) -> QColor:
     try:
-        if s.startswith("#"):
-            return QColor(s)
-        elif s.lower().startswith(("rgba(", "rgb(")):
+        if s.lower().startswith(("rgba(", "rgb(")):
             inner = s[s.index("(") + 1 : s.rindex(")")]
             parts = [p.strip() for p in inner.split(",")]
             if len(parts) >= 3:

@@ -600,6 +600,53 @@ Slider = QSlider
 ListWidget = QListWidget
 
 
+class _PivotButton(TransparentPushButton):
+    def _style(self, c):
+        from app.utils.design_tokens import opaque_surface_color, readable_text_on
+
+        # 滑块还在移动时，前景色已能标明当前项。选中底色与标题栏相同。
+        surface = opaque_surface_color(c.TEXT_ACCENT, 36, c.CONTENT_BG).name()
+        active = readable_text_on(surface, c.TEXT_ACCENT, min_ratio=4.5)
+        idle = opaque_surface_color(c.TEXT_PRIMARY, 194, c.CONTENT_BG).name()
+        return super()._style(c) + f"""
+        QAbstractButton:!checked:!hover:!pressed:enabled {{color:{idle};}}
+        QAbstractButton:checked:!pressed {{background:transparent;}}
+        QAbstractButton:checked:enabled {{color:{active};}}"""
+
+    def nextCheckState(self):
+        # 再点选中项仍发送 clicked，但不来回触发两次 toggled。
+        if not self.isChecked():
+            super().nextCheckState()
+
+    def showEvent(self, a0):
+        super().showEvent(a0)
+        nav = self.parentWidget()
+        if self.isChecked() and isinstance(nav, Pivot):
+            nav._selection.snap_to_active()
+
+    def hideEvent(self, a0):
+        nav = self.parentWidget()
+        if self.isChecked() and isinstance(nav, Pivot):
+            nav._selection.reset()
+        super().hideEvent(a0)
+
+    def keyPressEvent(self, a0):
+        event = a0
+        if event is None:
+            return
+        key = event.key()
+        nav = self.parentWidget()
+        if (
+            isinstance(nav, Pivot)
+            and event.modifiers() == Qt.KeyboardModifier.NoModifier
+            and key in (Qt.Key.Key_Left, Qt.Key.Key_Right, Qt.Key.Key_Home, Qt.Key.Key_End)
+        ):
+            nav._navigate(self, key)
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+
 class Pivot(QWidget):
     currentItemChanged = pyqtSignal(str)
 
@@ -611,8 +658,35 @@ class Pivot(QWidget):
         self.hBoxLayout.setContentsMargins(2, 2, 2, 2)
         self.hBoxLayout.setSpacing(3)
 
+        from app.utils.design_tokens import ControlMetrics
+        from app.widgets.custom_title_bar import TabIndicatorController
+
+        self._selection = TabIndicatorController(self, self, self._active_geometry)
+        self._selection.indicator.set_accent_tint(True)
+        self._selection.indicator.set_radius(ControlMetrics.RADIUS)
+        self._selection.reset()
+
+    def _active_geometry(self):
+        button = self.items.get(self._key)
+        if button is not None and button.isVisible():
+            return button.geometry()
+        return None
+
+    def _navigate(self, source, key):
+        buttons = [button for button in self.items.values() if button.isVisible() and button.isEnabled()]
+        if source not in buttons:
+            return
+        if key in (Qt.Key.Key_Home, Qt.Key.Key_End):
+            target = buttons[0 if key == Qt.Key.Key_Home else -1]
+        else:
+            forward = (key == Qt.Key.Key_Right) != (self.layoutDirection() == Qt.LayoutDirection.RightToLeft)
+            target = buttons[(buttons.index(source) + (1 if forward else -1)) % len(buttons)]
+        target.setFocus(Qt.FocusReason.TabFocusReason)
+        if target is not source or not target.isChecked():
+            target.click()  # 同时支持依赖 onClick 的助手页和依赖 currentItemChanged 的停靠卡。
+
     def addItem(self, routeKey, text, onClick=None, icon=None):
-        button = TransparentPushButton(text, self)
+        button = _PivotButton(text, self)
         if icon is not None:
             button.setIcon(icon)
         button.setCheckable(True)
@@ -626,11 +700,17 @@ class Pivot(QWidget):
     def setCurrentItem(self, routeKey):
         if routeKey not in self.items:
             return
-        changed = routeKey != self._key
+        previous = self.items.get(self._key)
+        button = self.items[routeKey]
         self._key = routeKey
-        for key, btn in self.items.items():
-            btn.setChecked(key == routeKey)
-        if changed:
+        if previous is not None and previous is not button:
+            previous.setChecked(False)
+        button.setChecked(True)
+        if previous is not button:
+            if button.isVisible():
+                self._selection.move_to(button.geometry(), animate=previous is not None)
+            else:
+                self._selection.reset()
             self.currentItemChanged.emit(routeKey)
 
     def currentRouteKey(self):
@@ -643,6 +723,7 @@ class Pivot(QWidget):
         button.deleteLater()
         if self._key == routeKey:
             self._key = None
+            self._selection.reset()
 
     def clear(self):
         for key in list(self.items):
@@ -650,4 +731,15 @@ class Pivot(QWidget):
 
 
 class SegmentedWidget(Pivot):
-    pass
+    def paintEvent(self, a0):
+        from app.utils.design_tokens import Colors, ControlMetrics, qcolor_from_token
+
+        super().paintEvent(a0)
+        tint = qcolor_from_token(Colors.TEXT_PRIMARY)
+        tint.setAlpha(12)
+        radius = ControlMetrics.RADIUS + self.hBoxLayout.contentsMargins().left()
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(tint)
+        painter.drawRoundedRect(self.rect(), radius, radius)

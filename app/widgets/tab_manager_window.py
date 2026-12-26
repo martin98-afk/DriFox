@@ -47,6 +47,7 @@ from app.utils._startup_probe import mark as _probe
 from app.utils.config import Settings
 from app.utils.design_tokens import Animations, Colors, font_size_css
 from app.utils.motion import retarget
+from app.widgets.slide_tab_animator import tab_slide_distance
 from app.utils.theme_manager import theme_manager
 from app.utils.utils import get_font_family_css, get_unified_font
 from app.widgets.custom_title_bar import _MacTrafficLightCenterMixin
@@ -679,10 +680,13 @@ class _DockSideWrapper(QWidget):
         已为 True 而不再发 sidebarToggled(True)，阻断「伙伴收窄 → 宿主把
         frame 压到收起宽 → 卡片被挤没」的回路。
         """
-        if self.isHidden():
-            self._pending_host_hide = False  # 反向开合：上一轮延后的 hide 作废
+        # 退场途中 wrapper 仍然可见。再次打开必须让宿主从当前宽度反向展开，
+        # 否则旧动画会继续把仍在显示的卡片压到零宽。
+        reopening = self._pending_host_hide
+        if self.isHidden() or reopening:
+            self._pending_host_hide = False
             self.show()
-            # 预置展开宽度（仅槽位为 0 的全收起重开）：
+            # 预置展开宽度：
             # - primary（CardContainer）有可见卡片：用容器 dock 协议已算好
             #   的展开目标（_last_expand_target，按插件独立记忆），wrapper
             #   单值记忆会覆盖 per-card 记忆造成二次弹跳；splitter 对
@@ -697,7 +701,7 @@ class _DockSideWrapper(QWidget):
                 if self._expanded_width == 0:
                     self._expanded_width = self.DEFAULT_EXPANDED_WIDTH
                 expand_w = self._expanded_width
-            if idx < len(sizes) and sizes[idx] == 0:
+            if idx < len(sizes) and (reopening or sizes[idx] == 0):
                 self.expandedChanged.emit(True)  # 宿主先备 TabPanel 收起态
                 if self._host_animating:
                     # 宿主动画逐帧接管：此处只记伙伴宽度（关闭时恢复基准）
@@ -999,11 +1003,18 @@ class _WorkbenchFrame(_ThemedPanel):
         self.update()
 
     def set_min_hint_disabled(self, disabled: bool) -> None:
-        """切换「最小尺寸提示归零」；幂等，切换后主动 updateGeometry 让 splitter 重算"""
+        """宽度动画只改变外框，正常结束和中途打断都要恢复内容布局。"""
         disabled = bool(disabled)
         if self._min_hint_disabled == disabled:
             return
         self._min_hint_disabled = disabled
+        # setUpdatesEnabled(False) 只停绘制，内部页和 Web 视图仍会逐帧收到 resize。
+        layout = self.layout()
+        layout.setEnabled(not disabled)
+        if not disabled:
+            layout.invalidate()
+            if self.isVisible():
+                layout.activate()
         self.updateGeometry()
 
     def minimumSizeHint(self):
@@ -1200,6 +1211,10 @@ class _ContentStack(QWidget):
         """是否有滑动动画在途（供调用方避免叠加动画）"""
         return self._slide_anim.state() == QVariantAnimation.Running
 
+    def swap_pending(self) -> bool:
+        """新页尚未交接时，外部不能从旧页可见性推断选中项。"""
+        return self._swap_cb is not None
+
     def _start_slide(self, old: QWidget, new: QWidget, direction: int) -> None:
         """双页 push 滑动：长条模型下视口在两页间平移（旧页滑出 + 新页滑入等速）。
 
@@ -1227,15 +1242,7 @@ class _ContentStack(QWidget):
         self._start_anim()
 
     def slide_over(self, direction: int = 1) -> None:
-        """覆盖层内容切换的整页滑入（页 index 不变，无 swap 回调的轻量路径）:
-        当前顶层页从进场侧滑入归位，露出区透传 chatFrame 背景（不垫底）。
-
-        ⚠️ 不垫底是刻意的：垫对话页会让切换期间对话页在整个动画期间可见
-        （新卡首建阻塞主线程时动画帧被饿），用户实测不可接受。
-
-        用途：切对话标签页恢复卡片等无法提供 swap 时机的事件链。
-        卡间互斥切换走 slide_swap（两段式，旧卡画面真实滑出）。
-        """
+        """已切好卡片时只做短距离进场。保持聊天页隐藏，不为过渡激活后台页面。"""
         top = self.widget(self._current)
         if top is None or not self.isVisible() or not Animations.motion_enabled():
             return
@@ -1247,20 +1254,11 @@ class _ContentStack(QWidget):
         self._slide_kind = "over"
         r = self.rect()
         top.raise_()
-        top.setGeometry(r.translated(r.width() * self._slide_dir, 0))
+        top.setGeometry(r.translated(tab_slide_distance(r.width()) * self._slide_dir, 0))
         self._start_anim()
 
     def slide_swap(self, direction: int, swap) -> None:
-        """卡间互斥切换的两段式滑动（长条模型「视口滑过相邻卡片」）：
-
-        段1：顶层页带旧卡画面向出场侧整体滑出（完全出画）；
-        段间：页在画外时执行 swap()（hide 旧卡 + show 新卡，构建阻塞被画外掩蔽）；
-        段2：页瞬移到进场侧后滑入归位。
-
-        旧卡画面真实跟随滑动（区别于 slide_over 的「新卡滑入+背景露出」）。
-        swap 在动画收尾/打断时保证被执行（resizeEvent 快进等路径统一走
-        _finish_slide），杜绝「高亮已切、卡片未切」的状态漂移。
-        """
+        """同层卡片与工作台共用短距离退让和进场。中断时也必须交接一次。"""
         top = self.widget(self._current)
         if self.slide_in_progress():
             self._finish_slide(interrupted=True)
@@ -1278,26 +1276,28 @@ class _ContentStack(QWidget):
     def _start_anim(self, start: float = 0.0) -> None:
         self._slide_progress = start
         outgoing = self._slide_kind == "swap"
-        duration = Animations.EXIT_MS if outgoing else round(self.SLIDE_MS * (1.0 - start))
+        if self._slide_kind == "push":
+            duration = round(self.SLIDE_MS * (1.0 - start))
+        else:
+            duration = Animations.PRESS_MS if outgoing else Animations.HOVER_MS
         if not retarget(
-            self._slide_anim, start, 1.0, duration=duration,
+            self._slide_anim,
+            start,
+            1.0,
+            duration=duration,
             curve=Animations.EASE_IN if outgoing else Animations.EASE_ENTER,
-            epsilon=1 / max(1, self.width()), on_finished=self._finish_slide,
+            epsilon=1 / max(1, self.width()),
+            on_finished=self._finish_slide,
         ):
             self._finish_slide()
 
     def _on_slide_tick(self, t: float) -> None:
-        """每帧位移（长条模型）：
-
-        push：视口右移时旧页 0→-w（左出）、新页 +w→0（右进），反向对称；
-        over：仅顶层页从进场侧 +w→0 滑入；
-        swap 段1：顶层页 0→-d*w（旧画面向出场侧滑出，段2 由 _finish_slide 接力）。
-        """
+        """双页推移共用接缝。同层卡片只移动小段距离，重排时按新宽度续接。"""
         old, new = self._slide_old, self._slide_new
         if new is None:
             return
         self._slide_progress = t
-        w = self.width()
+        w = self.width() if self._slide_kind == "push" else tab_slide_distance(self.width())
         d = self._slide_dir
         if self._slide_kind == "swap":
             new.move(round(w * d * -t), 0)
@@ -1309,18 +1309,11 @@ class _ContentStack(QWidget):
             old.move(edge - w * d, 0)
 
     def _finish_slide(self, interrupted: bool = False) -> None:
-        """滑动收尾/切段（幂等，可重复调用）
-
-        swap 段1 完成（自然结束）：画外执行 swap 内容切换，页瞬移到进场侧后
-        接力段2 滑入；被打断快进（resize/新切换接管几何）时 interrupted=True：
-        仍执行 swap（保高亮/卡片状态一致）但直接归位不接段2。其余路径统一
-        归位：new（新页/顶层页）置顶归位，old 按 _current 决定 hide（_current≠0）
-        或 lower 保活（=0）。
-        """
+        """动画交接时消费回调。新动画或切页已接管时，不再重复归位。"""
         self._slide_anim.stop()
         old, new = self._slide_old, self._slide_new
         if self._slide_kind == "swap" and new is not None:
-            # 段1 完成：画外切换内容（cb 内含打断守卫：意图已变则跳过切换）
+            # 回调内部检查目标是否仍是用户最后选择的卡片。
             cb = self._swap_cb
             self._swap_cb = None
             self._slide_kind = "over"
@@ -1332,8 +1325,8 @@ class _ContentStack(QWidget):
             if self.currentWidget() is not new:
                 new.setGeometry(self.rect())
                 new = None
-            elif not interrupted and self.isVisible():
-                new.setGeometry(self.rect().translated(self.width() * self._slide_dir, 0))
+            elif not interrupted and self.isVisible() and Animations.motion_enabled():
+                new.setGeometry(self.rect().translated(tab_slide_distance(self.width()) * self._slide_dir, 0))
                 self._start_anim()
                 return
         self._slide_kind = ""
@@ -1592,11 +1585,10 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self._plugin_titlebar_tab_infos: dict = {}
         # 标题栏高亮重算合并标志（见 _schedule_replace_highlight）
         self._replace_highlight_pending = False
-        # tab 点击重活队列：show/hide 卡片链路是主线程长任务（WebEngine 卡片
-        # 首建 + 系统卡互斥批量显隐），同步执行会饿死滑动指示器的动画帧；
-        # 点击后动画先跑，重活延到动画结束后逐项执行（项间让一帧）
-        self._tab_switch_queue: list = []
+        # 一次只派发一项。插件可能在回调内进入嵌套事件循环。
+        self._tab_switch_queue: list[str] = []
         self._tab_switch_timer: Optional[QTimer] = None
+        self._tab_switch_dispatching = False
 
         _probe("p4.setup_ui.start")
         self._setup_ui()
@@ -1821,52 +1813,50 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         """顶栏 tab 点击：「聊天」→ 对话视图；full 卡片 tab → 切换/显示；
         插件常驻 tab 由注册回调展示内容，并同步左侧列表。
 
-        ★ 重活延后：show/hide 卡片链路是主线程长任务（WebEngine 卡片首次
-        创建 + 系统卡互斥批量显隐），同步执行会饿死滑动指示器的动画帧
-        （实测「点 tab 看不到滑动、直接跳变」，内容轻时偶现正常）。
-        对话和临时卡片的切换由 _drain_tab_switch_work 在动画结束后执行。
-        连点不取消只顺延：toggle 语义依赖执行时的卡片状态，乱序取消会
-        产生与点击序列相反的最终状态。
-
-        无论走哪条分支，最后都调度一次高亮收敛（见 ``_sync_replace_highlight``）：
-        插件常驻 tab 的 on_click 内部若把卡片 toggle 成隐藏，高亮必须回退，
-        而这条路径此前完全没有同步点。
+        指示器和页面交接并行。插件卡有切换开关语义，连点保持顺序。
         """
         logger.debug(f"[TitleBar] tab clicked: {tab_id}")
         # 普通常驻入口在没有待处理切页时保持即时响应；快速连点按点击顺序派发。
         info = self._plugin_titlebar_tab_infos.get(tab_id)
-        if info is not None and not self._tab_switch_queue:
-            self._activate_plugin_titlebar_tab(info)
+        if info is not None and not self._tab_switch_queue and not self._tab_switch_dispatching:
+            self._dispatch_tab_switch(tab_id)
         else:
             self._enqueue_tab_switch_work(tab_id)
         self._schedule_replace_highlight()
 
     def _enqueue_tab_switch_work(self, tab_id: str) -> None:
-        """tab 切换重活入队，定时器对齐滑动动画结束（减少动态效果时立即执行）"""
-        from app.widgets.custom_title_bar import TabIndicatorController
-
+        """仅给正在滑动的指示器留一个绘制节拍，不等整段动画结束。"""
         self._tab_switch_queue.append(tab_id)
+        if not self._tab_switch_dispatching:
+            self._schedule_tab_switch()
+
+    def _schedule_tab_switch(self) -> None:
         if self._tab_switch_timer is None:
             self._tab_switch_timer = QTimer(self)
+            self._tab_switch_timer.setTimerType(Qt.PreciseTimer)
             self._tab_switch_timer.setSingleShot(True)
             self._tab_switch_timer.timeout.connect(self._drain_tab_switch_work)
         if not self._tab_switch_timer.isActive():
-            delay = 0 if not Animations.motion_enabled() else TabIndicatorController.ANIM_MS + 30
-            self._tab_switch_timer.start(delay)
+            moving = self.titleBar._indicator_ctl.running and Animations.motion_enabled()
+            self._tab_switch_timer.start(16 if moving else 0)
 
     def _drain_tab_switch_work(self) -> None:
-        """依次执行排队的 tab 切换重活；相邻两项之间让出一帧，避免同帧连发集中阻塞"""
-        if not self._tab_switch_queue:
-            return
-        tab_id = self._tab_switch_queue.pop(0)
-        if tab_id == CHAT_TAB_ID:
-            self._show_conversation_view()
-        elif info := self._plugin_titlebar_tab_infos.get(tab_id):
-            self._activate_plugin_titlebar_tab(info)
-        elif tab_id in self.titleBar._tabs:
-            self._on_replace_tab_clicked(tab_id)
-        if self._tab_switch_queue:
-            QTimer.singleShot(0, self._drain_tab_switch_work)
+        if self._tab_switch_queue and not self._tab_switch_dispatching:
+            self._dispatch_tab_switch(self._tab_switch_queue.pop(0))
+
+    def _dispatch_tab_switch(self, tab_id: str) -> None:
+        self._tab_switch_dispatching = True
+        try:
+            if tab_id == CHAT_TAB_ID:
+                self._show_conversation_view()
+            elif info := self._plugin_titlebar_tab_infos.get(tab_id):
+                self._activate_plugin_titlebar_tab(info)
+            elif tab_id in self.titleBar._tabs:
+                self._on_replace_tab_clicked(tab_id)
+        finally:
+            self._tab_switch_dispatching = False
+            if self._tab_switch_queue:
+                self._schedule_tab_switch()
 
     def _activate_plugin_titlebar_tab(self, info) -> None:
         """一次点击内完成右侧页面和配套列表的切换。"""
@@ -2438,26 +2428,23 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         frame 关闭态在 splitter 里本就 0 宽、摘出后 chatFrame 仍占满不 resize，
         也就不切 chatFrame margin、不写会话宽度记忆 → 消除消息卡闪 + 宽度重置。
         """
-        from app.widgets.workbench_panel import PANEL_WIDTH_MIN
-
         frame = self._workbench_frame
-        panel = self.workbench_panel
         self._wb_in_preview = True
-        self._wb_visible_target = False  # 预览≠打开：is_workbench_visible() 保持 False，不污染
-        w = self._workbench_preferred_width()
-        self._wb_overlay.set_content(frame)
+        self._wb_visible_target = False  # 预览不改变常驻状态
+        target = min(self._workbench_preferred_width(), self.width() - self._wb_overlay.EDGE_INSET)
         frame.set_preview_style(True)
+        # 预览只移动裁剪边界，内部页面从首帧就按最终尺寸绘制。
+        self._wb_overlay.set_content(frame, target_width=target)
+        panel = self.workbench_panel
         panel.set_panel_visible(True)
-        panel.setMinimumWidth(0)  # 滑入期放开下限，避免 panel 最小宽顶住浮层展开
-        panel.setUpdatesEnabled(False)  # 滑入期冻结内容重绘（对齐嵌入展开"先滑后显"观感）
-        target = min(w, self.width())
-
-        def _shown() -> None:
-            panel.setUpdatesEnabled(True)
-            panel.setMinimumWidth(PANEL_WIDTH_MIN)
+        # 当前页仍在时直接揭示，停留到展开完成才让插件取数。离开会撤销该回调。
+        # 切过会话或清单有变化时先定位，避免预览短暂露出其他页。
+        saved = self._wb_tab_for_scope(self._wb_scope_key())
+        reuse = saved is not None and saved == panel.current_tab_id()
+        self._wb_overlay.slide_in(target, on_done=self.refresh_workbench if reuse else None)
+        self._refresh_theme_dirty_frames()
+        if not reuse:
             self.refresh_workbench()
-
-        self._wb_overlay.slide_in(target, on_done=_shown)
 
     def _wb_preview_leave(self) -> None:
         """控制器 on_leave：浮层滑出后把 frame 以 0 宽 hide 回挂 splitter 第三窗格。
@@ -3777,6 +3764,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self._sidebar_splitter.setStretchFactor(0, 0)
         self._sidebar_splitter.setHandleWidth(4)
         self._sidebar_splitter.setChildrenCollapsible(False)
+        if _IS_MAC:
+            # 内部分隔条只改变卡片左缘，外层尺寸不变，标题栏收不到 resize。
+            self._sidebar_splitter.splitterMoved.connect(self._sync_mac_sidebar_toggle_visibility)
         tab_frame_layout.addWidget(self._sidebar_splitter)
         # 右侧内容区
         # perf: (#25) DeferredPaintStack：切页首绘推迟下一拍合并（paint 61.8ms 实测），
@@ -4183,7 +4173,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             #      此前手动收起），关闭卡片后必须回到折叠态，不能无条件展开
             #      （否则「折叠态 → 开插件 → 关插件」会意外变成展开态）。
             self._left_card_prev_collapsed = bool(panel._collapsed)
-            if not panel._collapsed:
+            wrapper = getattr(self, "_global_left_wrapper", None)
+            if not panel._collapsed and not getattr(wrapper, "_host_animating", False):
                 self._left_card_saved_panel_frame_w = max(
                     tab_w, max(_EXPANDED_MIN_FRAME_WIDTH, _DEFAULT_PANEL_WIDTH + _FRAME_PADDING_X)
                 )
@@ -4340,6 +4331,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             anim.setStartValue(0.0)
             anim.setEndValue(1.0)
             anim.setCurrentTime(0)
+        # 复用动画时第 0 帧可能没有 valueChanged。先覆盖内层 splitter
+        # 在卡片隐藏期间记住的旧比例，避免首帧先变窄、下一拍又反弹。
+        self._apply_left_card_geometry(start_w, panel_from)
         anim.start()
 
     def _on_left_card_anim_value(self, value) -> None:
@@ -5113,6 +5107,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         #   落位会把卡片编排冲掉（表现为卡片打开后 TabPanel 又弹回展开态）。
         if self._left_card_area_active() or self._tab_panel._animating:
             return
+        # 启动补刷不能把已为工作台让位的左栏撑开，关闭工作台时会自行恢复。
+        if getattr(self, "_sidebar_auto_collapsed_by_workbench", False) and self.is_workbench_visible():
+            return
         # 实时读当前会话的折叠意图（补射跟随最新操作）；尚无会话 scope 记录时
         # （启动早期）回退持久化偏好。
         _sb_mem = getattr(self, "_sidebar_collapsed_by_scope", None) or {}
@@ -5320,7 +5317,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         except Exception:
             pass
         try:
-            host._layout.addWidget(card)
+            if host._layout.indexOf(card) < 0:
+                host._layout.addWidget(card)
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[TabManager] 系统设置整窗宿主接管失败: {e}")
             self._settings_fullwindow_active = False
@@ -5383,23 +5381,13 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 deleted = _sip.isdeleted(card)
             except Exception:
                 deleted = True
-            was_hidden = True
             if not deleted:
                 try:
-                    was_hidden = card.isHidden()
-                except RuntimeError:
-                    deleted = True
-            if not deleted:
-                try:
-                    if host is not None and host._layout.indexOf(card) >= 0:
+                    # 注册和互斥由全局容器管理。卡片留在隐藏的整窗宿主内，
+                    # 避免每次开关重复换父对象、传播样式并触发两轮 show/hide。
+                    registered = container is not None and getattr(container, "_cards", {}).get("settings") is card
+                    if not registered and host is not None:
                         host._layout.removeWidget(card)
-                    registered = (
-                        container is not None
-                        and getattr(container, "_cards", {}).get("settings") is card
-                    )
-                    if registered:
-                        container._layout.addWidget(card)
-                    card.setVisible(not was_hidden)
                     setter = getattr(card, "set_fullwindow_mode", None)
                     if callable(setter):
                         setter(False)
@@ -5529,7 +5517,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
 
             self.titleBar.set_tab_badge(card_id, parse_sidebar_badge(getattr(info, "metadata", None)))
             self._set_replace_active(card_id)
-            # 覆盖层内互斥切换（页已在前台且无在途切换动画）：整页按 tab 位置差
+            # 覆盖层内互斥切换（页已在前台且无在途切换动画）：按 tab 位置差
             # 方向滑入（助手→左侧的轨迹 tab = 从左滑出），无事件时兜底右滑。
             # 首次从对话进覆盖层由 push 动画负责（在途检测跳过），
             # 事件先于切页到达时 currentIndex 仍为 0，同样自然跳过。
@@ -5736,7 +5724,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
 
     def _run_replace_highlight(self) -> None:
         self._replace_highlight_pending = False
-        self._sync_replace_highlight()
+        # 退让段内目标卡还未显示，不能按旧页面把指示器拉回。
+        if not self._content_stack.swap_pending():
+            self._sync_replace_highlight()
 
     def _current_window_id(self) -> str:
         """当前活跃对话标签页的 window_id（用于隔离 replace tab 栏状态）"""
@@ -5889,21 +5879,16 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             wid = getattr(self, "_window_id", None) or GLOBAL_WINDOW_ID
             cur_wid = self._current_scope_key()
 
-            # 卡间互斥切换（覆盖层前台 + 动效开启）：两段式滑动——旧卡画面
-            # 整体滑出画外 → swap 闭包在画外执行互斥切换（新卡构建阻塞被掩蔽）
-            # → 新卡画面从进场侧滑入。方向现场按 old/new 位置差算（此时
-            # _set_replace_active 尚未执行，缓存不可用）。
+            # 同层短距离交接，整窗设置独占宿主时直接换卡。
             if (
                 self._content_stack.currentIndex() == 1
                 and not self._content_stack.slide_in_progress()
+                and not self._settings_fullwindow_active
                 and Animations.motion_enabled()
             ):
                 direction = self._direction_between(self._replace_active.get(cur_wid), card_id) or 1
                 self._pending_slide_direction = 0
-                # 胶囊高亮与胶囊滑动立即跟随点击：卡片内容在画外切换（离场后才
-                # 完成），但标题栏反馈必须即时，否则胶囊要等滑动结束才跳位，观感
-                # 是「点了没反应，然后突然跳」。配合 _do_swap 里的打断守卫，
-                # 期间若用户改点「对话」，此处的高亮会被随后的逻辑纠正。
+                # 高亮立即跟随，段间再切换内容。
                 self._replace_active[cur_wid] = card_id
                 self.titleBar.set_active_tab(card_id)
 
@@ -5922,8 +5907,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                         _cm.show_card(_cid, _wid)
                     except Exception:
                         pass
-                    # 高亮已在点击时同步过（见上），这里只做幂等收敛
                     self._set_replace_active(_cid)
+                    self._schedule_replace_highlight()
 
                 self._content_stack.slide_swap(direction=direction, swap=_do_swap)
                 return
@@ -6255,10 +6240,6 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             stack.setUpdatesEnabled(True)
             stack.updateGeometry()
             window.update()
-        try:
-            window.windowTitleChanged.connect(self._sync_window_title, Qt.ConnectionType.UniqueConnection)
-        except Exception:
-            pass
         with self._suppress_fade_activation():
             self._apply_active_window_switch(window, -1)
         try:
@@ -6639,6 +6620,10 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 pass
         self._windows = [view]
         self._window_to_index = {id(view): 0}
+        try:
+            view.windowTitleChanged.connect(self._sync_window_title, Qt.ConnectionType.UniqueConnection)
+        except (AttributeError, TypeError, RuntimeError):
+            pass
         return 0
 
     def _current_view_session_id(self) -> str:
@@ -6794,7 +6779,14 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 #   展开态以意图宽为恢复基准：即时宽度可能已被工作台挤压
                 #   污染（切回后空间释放，意图宽仍有效且可达）；saved 缺省
                 #   （从未拖拽）时退化为即时宽。折叠态用折叠宽。
-                if _prev_collapsed:
+                # 左侧卡片的进退场由两个 splitter 同步控制。此时截到的宽度
+                # 包含临时槽位，延迟还原会在退场后把 308px 的侧栏重新拉到 420px。
+                wrapper = getattr(self, "_global_left_wrapper", None)
+                if getattr(wrapper, "_host_animating", False):
+                    _prev_left_w = 0
+                elif getattr(self._tab_panel, "_left_card_present", False):
+                    _prev_collapsed = bool(self._tab_panel._collapsed)
+                elif _prev_collapsed:
                     _prev_left_w = self._tab_panel._collapsed_min_width + _FRAME_PADDING_X
                 else:
                     _prev_left_w = self._tab_switch_baseline_width(_prev_left_w, False)
@@ -6808,7 +6800,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                     f"[TSW] 切页 idx={index} raw={_sizes[0] if _sizes else 0} collapsed={_prev_collapsed} "
                     f"baseline={_prev_left_w} saved={self._tab_switch_saved_snapshot}"
                 )
-                self._tab_panel.set_auto_collapse_suppressed(True)
+                self._tab_panel.set_auto_collapse_suppressed(_prev_left_w > 0)
                 # ★ 卡片态快照：记录切页瞬间（目标页投影前）left 卡片区显隐。
                 #   restore 执行时与此刻不一致 → 宽度基准不可迁移（见守卫）。
                 self._tab_switch_card_active_snapshot = bool(self._left_card_area_active())
@@ -6827,10 +6819,20 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             self.activeTabChanged.emit(index)
             # 左侧边栏折叠态按目标会话意图瞬切（与右侧工作台同款会话独立）
             try:
-                if bool(self._tab_panel._collapsed) != _target_collapsed:
+                if getattr(self._tab_panel, "_left_card_present", False):
+                    # 让位期间只记录关闭卡片后的目标，不能把切会话当成用户点击收起。
+                    self._left_card_prev_collapsed = _target_collapsed
+                elif bool(self._tab_panel._collapsed) != _target_collapsed:
                     self._tab_panel._collapsed_by_squeeze = False
                     self._tab_panel.set_collapsed(_target_collapsed)
-                    self._on_sidebar_toggled(_target_collapsed, animate=False, auto=True)
+                    wrapper = getattr(self, "_global_left_wrapper", None)
+                    if getattr(wrapper, "_pending_host_hide", False):
+                        # 退场途中换到不同折叠态的会话，重定向同一动画。
+                        # 普通折叠入口会把尚含卡片槽位的当前宽度存成用户宽度。
+                        self._left_card_prev_collapsed = _target_collapsed
+                        self._on_left_card_area_toggled(False)
+                    else:
+                        self._on_sidebar_toggled(_target_collapsed, animate=False, auto=True)
             except Exception:
                 pass
             # UI 插件浮动卡片按标签页投影显隐（per-tab 隔离）：
@@ -6971,6 +6973,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         for mem in (
             getattr(self, "_wb_visible_by_scope", None),
             getattr(self, "_wb_tab_by_scope", None),
+            getattr(self, "_wb_auto_expanded_by_scope", None),
             getattr(self, "_sidebar_collapsed_by_scope", None),
         ):
             if isinstance(mem, dict):
@@ -7249,8 +7252,6 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 except Exception:
                     pass
             view._create_new_session(close_history=True, force_in_place=True)
-            with self._suppress_fade_activation():
-                self._apply_active_window_switch(view, -1)
             return view
         except Exception as e:
             logger.warning(f"[TabManagerWindow] spawn_tab 失败: {e}")
@@ -7481,18 +7482,44 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         if not self.isVisible() and getattr(self, "_boot_placeholder", None) is None:
             self.show()
 
+    def _activate_new_session(self, window) -> None:
+        """新建完成后立即绑定工作台，覆盖启动、切项目和普通新建入口。"""
+        if window is self._draft_window:
+            # 首窗先挂草稿，延迟创建会话。两者是同一个新建页，保留现场。
+            self._adopt_draft_workbench()
+            self._sync_team_tray()
+            return
+        with self._suppress_fade_activation():
+            self._apply_active_window_switch(window, -1)
+
+    def _adopt_draft_workbench(self) -> None:
+        """草稿获得会话 ID 后原地交接工作台，不摘挂或重建页签。"""
+        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+        sid = self._current_view_session_id()
+        panel = getattr(self, "workbench_panel", None)
+        if not sid or panel is None:
+            return
+        previous = panel.adopt_draft_scope(sid)
+        if not previous:
+            return
+        for memory in (self._wb_visible_by_scope, self._wb_tab_by_scope, self._wb_auto_expanded_by_scope):
+            if previous in memory:
+                # 若已在新会话 ID 下操作过，以最新的选择为准。
+                memory.setdefault(sid, memory.pop(previous))
+        if getattr(self, "_wb_squeeze_scope", None) == previous:
+            self._wb_squeeze_scope = sid
+        UIPluginRegistry.get_instance().adopt_draft_workbench(previous, sid)
+
     def promote_draft(self, window) -> int:
-        """草稿发出首条消息 → 转正为普通标签页（加入 _windows + 左侧列表）。"""
-        draft = getattr(self, "_draft_window", None)
-        if window is None or draft is not window:
+        """首发只登记已经显示的草稿，避免重复切页打断工作台布局和页签状态。"""
+        if window is None or window is not self._draft_window:
             return -1
-        self._draft_window = None
-        self._draft_active = False
-        try:
-            window._is_new_chat_draft = False
-        except Exception:
-            pass
-        return self.add_window(window)
+        self._adopt_draft_workbench()
+        idx = self._ensure_view_registered(window)
+        self._sync_window_title()
+        self.tabCountChanged.emit(len(self._windows))
+        return idx
 
     def _new_chat_is_noop(
         self,
@@ -7607,8 +7634,6 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 except Exception as e:
                     logger.warning(f"[TabManagerWindow] 新建页切换临时态失败: {e}")
             view._create_new_session(close_history=True, force_in_place=True)
-            with self._suppress_fade_activation():
-                self._apply_active_window_switch(view, -1)
             strip = getattr(self, "_activity_strip", None)
             if strip is not None:
                 strip.set_active_session(self._current_view_session_id())
@@ -8012,7 +8037,13 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             # FramelessWindow.__init__ 内部 resize/winId 会同步触发 move 事件，
             # 早于本类 __init__ 创建 _suppress_drag_detection/_window_dragging_timer，
             # 此时跳过（与 _save_geometry 的 hasattr 守卫同理）
-            if hasattr(self, "_suppress_drag_detection") and not self._suppress_drag_detection:
+            # Qt 首次显示前也会投递 moveEvent，此时还没有可拖动的窗口。
+            # 误进节流会让首 100 ms 的系统卡片开合、输入框高度通知被丢弃。
+            if (
+                self.isVisible()
+                and event.pos() != event.oldPos()
+                and not getattr(self, "_suppress_drag_detection", True)
+            ):
                 if not self._window_dragging_timer.isActive():
                     self._on_window_drag_start()
                 self._window_dragging_timer.start()  # 持续重置防抖
@@ -8020,6 +8051,14 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self._save_geometry()
         # hover 浮层跟随（独立 Tool 顶层窗口，全局坐标手动同步）
         self._sync_wb_overlay_geometry()
+
+    def hideEvent(self, event):
+        # 隐藏到托盘或销毁时可能还在等待最后一次移动的防抖回调。
+        timer = getattr(self, "_window_dragging_timer", None)
+        if timer is not None and timer.isActive():
+            timer.stop()
+            self._on_window_drag_end()
+        super().hideEvent(event)
 
     def _sync_wb_overlay_geometry(self) -> None:
         """主窗口 move/resize 后同步工作台 hover 浮层全局坐标（未装配/隐藏时跳过）
@@ -8776,6 +8815,13 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         _tab_panel = getattr(self, "_tab_panel", None)
         if _tab_panel is not None and sip.isdeleted(_tab_panel):
             return
+        # 两拍之间若工作台已开合，旧布局的左右栏宽度都已失效。
+        if (
+            saved_splitter_sizes
+            and len(saved_splitter_sizes) >= 3
+            and bool(saved_splitter_sizes[2]) != self.is_workbench_visible()
+        ):
+            saved_splitter_sizes = None
         # 启用子控件绘制
         if _tab_panel is not None:
             _tab_panel.setUpdatesEnabled(True)

@@ -281,20 +281,67 @@ def _ranked_page(ctx, schemas, steps, denied, in_team, discover, skip, page, siz
     learning = prepare(steps, resolve, checks) if prepare else None
     if checks is not None and not learning:
         raise ValueError("本轮未启用验收，请去掉 checks 搜索并自行核验结果。")
+    select = ctx.get("select_candidates") if not skip else None
     rankings = []
+    scores = []
     for i, step in enumerate(steps):
         weights = learning.advice.weights[i] if learning else None
         explore = bool(
             learning and discover and weights and size >= 2 and len(steps) == 1 and not learning.advice.recipe
         )
-        relevance = {} if explore else None
+        relevance = {} if explore or select else None
         ranked = local.rank(step, dynamic, strict=not discover, feedback=weights, relevance=relevance)
         if explore:
             _surface_alternative(ranked, relevance, learning, size, get, resolve, skip)
         # 只在没有可见结果时扩大一次。精确名不参与回退，不把近似命中当成定义。
         if discover and not any(resolve(key) for key in ranked):
             ranked = list(dict.fromkeys((*local.expanded(step), *dynamic.expanded(step))))
-        rankings.append((i + 1, iter(ranked)))
+        rankings.append(ranked)
+        scores.append(relevance)
+
+    if select:
+        def shortlist(step, keys, relevance, limit):
+            # 与普通搜索共用可见性检查，经验只给权重，不传历史任务、参数和结果。
+            rows = []
+            weights = learning.advice.weights[step - 1] if learning else {}
+            for key in keys:
+                kind, name = key
+                if kind == "tool":
+                    entry = get(name)
+                    if not entry or not _visible(entry, denied, in_team, ctx.get("allow_deferred")):
+                        continue
+                    fn = entry.schema["function"]
+                    risk = getattr(entry, "danger", "")
+                elif key in items:
+                    fn = items[key]["function"]
+                    risk = ""
+                else:
+                    continue
+                rows.append((step, kind, fn, risk, relevance.get(key, 0), weights.get(key, 0)))
+                if len(rows) == limit:
+                    break
+            return rows
+
+        def recall(step, query):
+            # 追加检索只访问同一份索引，不能递归委派、建连或执行插件。
+            relevance = {}
+            keys = local.rank(query, dynamic, relevance=relevance)
+            return shortlist(step, keys, relevance, 4)
+
+        try:
+            rows = []
+            for i, ranked in enumerate(rankings):
+                rows.extend(shortlist(i + 1, ranked, scores[i], max(1, 8 // len(steps))))
+            selected = select(steps, rows, recall, page=page, discover=discover)
+            for step, kind, name in selected:
+                key = kind, name
+                if kind == "tool" and not resolve(key) or kind != "tool" and key not in items:
+                    continue
+                # 放在分页前，后续翻页仍沿用同一轮的选择。去重由原来的 seen 统一处理。
+                rankings[step - 1].insert(0, key)
+        except Exception as exc:
+            logger.debug(f"[tool_search] 保留本地候选 {type(exc).__name__}")
+    rankings = [(i + 1, iter(ranked)) for i, ranked in enumerate(rankings)]
     start = (page - 1) * size
     results = []
     seen = set()
@@ -696,7 +743,8 @@ def _search_impl(tool_ctx=None, **kw):
             steps = CapabilityIndex.intents(queries)[:8]
             if steps:
                 matches, more, advice = _ranked_page(
-                    tool_ctx or {}, mcp_schemas, steps, denied, in_team, True, set(), 1, min(top_k, 3), None
+                    {**(tool_ctx or {}), "select_candidates": None},
+                    mcp_schemas, steps, denied, in_team, True, set(), 1, min(top_k, 3), None
                 )
                 if matches:
                     output = _discover_result(matches, more, 1, steps, advice)
@@ -786,8 +834,9 @@ _SCHEMA = {
     "function": {
         "name": _SELF_NAME,
         "description": (
-            "已加载工具直接调用。多个工具难选时先用 mode=experience 查历史方法，按需展开。未知能力用 mode=discover 按任务步骤找工具、技能、MCP、子代理。"
-            "未加载时用 tool_names 查参数，tool_execute 调用。检索不等于执行，按实际结果答复。DriFox 用法查 drifox-help。"
+            "已加载工具直接调用。单步只用 search，queries 按用途检索并返回首选定义，已知名称用 tool_names。"
+            "仅多步组合用 discover，难选时用 experience 查历史，list 查看实时目录。"
+            "按需工具用 tool_execute 执行，按实际结果答复。DriFox 用法查 drifox-help。"
         ),
         "parameters": {
             "type": "object",

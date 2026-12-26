@@ -34,9 +34,11 @@ from typing import Any, Callable, Dict, Optional
 
 from PyQt5.QtCore import QObject, Qt, QTimer, QVariantAnimation
 from PyQt5.QtGui import QPainter, QPixmap
-from PyQt5.QtWidgets import QGraphicsOpacityEffect, QLabel, QWidget
+from PyQt5.QtWidgets import QLabel, QWidget
 
-from app.utils.motion import Animations, fade_widget, retarget
+from app.utils.design_tokens import Colors, qcolor_from_token, scale_font_size
+from app.utils.motion import Animations, retarget
+from app.widgets.waiting_dots import DOTS_WIDTH, PERIOD_MS, paint_waiting_dots
 
 # 轮询节奏：25ms 对齐 40Hz 感知帧，一次采样成本 ~O(屏内卡片数)
 POLL_INTERVAL_MS = 25
@@ -44,6 +46,7 @@ POLL_INTERVAL_MS = 25
 HINT_TEXT_DELAY_MS = 320
 # 有旧画面时让过渡覆盖屏外排版的 450ms 静默窗口，避免就绪前短暂闪出加载文字。
 FRAME_FADE_MS = 500
+_MAX_FRAME_PIXELS = 8 * 1024 * 1024
 # 硬超时：慢卡 / 渲染失败不得永久遮挡聊天区
 MAX_WAIT_MS = 1500
 # 整屏高度需要连续静止这么久才揭示：屏外卡片落高会把可见内容顶走，
@@ -67,8 +70,6 @@ ENABLED = _load_enabled()
 
 def _cover_background() -> str:
     """遮罩底色：跟随主题聊天区实底（纯色主题色优先，其次 Colors.CONTENT_BG）。"""
-    from app.utils.design_tokens import Colors
-
     Colors.refresh()
     base = None
     try:
@@ -84,8 +85,6 @@ def _cover_background() -> str:
 
 
 def _hint_color() -> str:
-    from app.utils.design_tokens import Colors
-
     Colors.refresh()
     return Colors.TEXT_MUTED
 
@@ -97,7 +96,7 @@ def capture_chat_frame(viewport: QWidget) -> QPixmap | None:
     dpr = viewport.devicePixelRatioF()
     size = viewport.size() * dpr
     # 超大屏幕避免在切换热路径分配超过 32 MiB 的单帧。
-    if size.width() * size.height() > 8 * 1024 * 1024:
+    if size.width() * size.height() > _MAX_FRAME_PIXELS:
         return None
     frame = QPixmap(size)
     if frame.isNull():
@@ -123,7 +122,12 @@ class _FirstPaintCover(QLabel):
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.setWordWrap(True)
         self._frame: QPixmap | None = None
+        self._composited = False
         self._frame_opacity = 1.0
+        self._opacity = 1.0
+        self._hint_phase: float | None = None
+        self._background = self.palette().window().color()
+        self._dot_color = self.palette().highlight().color()
         self._frame_anim: QVariantAnimation | None = None
         self.apply_theme()
 
@@ -145,32 +149,91 @@ class _FirstPaintCover(QLabel):
         self._frame_opacity = opacity
         self.update()
 
-    def paintEvent(self, a0) -> None:
-        super().paintEvent(a0)
+    def _set_opacity(self, value: float) -> None:
+        self._opacity = value
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        # 自绘遮罩避免对整个视口使用 QGraphicsOpacityEffect。等待时仍完整盖住新卡片。
+        painter = QPainter(self)
+        painter.setOpacity(self._opacity)
+        if self._frame is None or not self._composited:
+            painter.fillRect(event.rect(), self._background)
         if self._frame is not None:
-            painter = QPainter(self)
+            painter.setOpacity(self._frame_opacity * self._opacity)
+            painter.drawPixmap(0, 0, self._frame)
+        elif self.text():
+            y = self.height() // 2
+            if self.height() > self.fontMetrics().height() + 46:
+                paint_waiting_dots(painter, self._dot_color, (self.width() - DOTS_WIDTH) / 2, y - 15, self._hint_phase)
+                if event.rect().bottom() < y + 9 - self.fontMetrics().height() // 2:
+                    painter.end()
+                    return
+                bounds = self.rect().translated(0, 9)
+                caption = self.text().removesuffix("…")
+            else:
+                bounds = self.rect()
+                caption = self.text()
+            painter.setPen(self.palette().windowText().color())
+            painter.drawText(bounds, Qt.AlignCenter | Qt.TextWordWrap, caption)
+        painter.end()
+
+    def advance_hint(self, elapsed_ms: float) -> None:
+        # 复用就绪检测节拍。短会话不启动加载动效，慢会话仅重绘三个点。
+        phase = elapsed_ms / PERIOD_MS % 1 if Animations.motion_enabled() else None
+        if self._hint_phase != phase:
+            self._hint_phase = phase
+            self.update((self.width() - DOTS_WIDTH) // 2 - 1, self.height() // 2 - 21, DOTS_WIDTH + 3, 12)
+
+    def fade_out(self, finished: Callable[[], None]) -> None:
+        # 新会话就绪即允许操作。直接绘制淡出，不再为每一帧申请全屏临时表面。
+        self._stop_frame_animation()
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        if self._frame is not None:
+            # 先按正在显示的透明度合一次底色。分别对底色和旧图淡出会在中途闪白。
+            dpr = self._frame.devicePixelRatioF()
+            size = self.size() * dpr
+            if size.width() * size.height() > _MAX_FRAME_PIXELS:
+                finished()
+                return
+            composite = QPixmap(size)
+            if composite.isNull():
+                finished()
+                return
+            composite.setDevicePixelRatio(dpr)
+            composite.fill(self._background)
+            painter = QPainter(composite)
             painter.setOpacity(self._frame_opacity)
             painter.drawPixmap(0, 0, self._frame)
             painter.end()
-
-    def fade_out(self, finished: Callable[[], None]) -> None:
-        # 从揭示这一刻起即可操作新会话。只合成遮罩，不给 WebEngine 或消息树挂 effect。
-        # 一旦新会话就绪，整层淡出即可，不再同时逐帧重画旧会话截图。
-        self._stop_frame_animation()
-        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-        self._fade_effect = QGraphicsOpacityEffect(self)
-        self._fade_effect.setOpacity(1.0)
-        self.setGraphicsEffect(self._fade_effect)
-        fade_widget(self, 0.0, duration=Animations.HOVER_MS, on_finished=finished)
+            self._frame = composite
+            self._composited = True
+            self._frame_opacity = 1.0
+        anim = self._fade_anim = QVariantAnimation(self)
+        anim.valueChanged.connect(self._set_opacity)
+        if not retarget(
+            anim,
+            1.0,
+            0.0,
+            duration=Animations.HOVER_MS,
+            curve=Animations.EASE_EXIT,
+            epsilon=1 / 255,
+            on_finished=finished,
+        ):
+            finished()
 
     def apply_theme(self) -> None:
         """按当前主题重刷底色/字色（主题切换随时可能落在等待窗口内）。"""
         try:
             self._stop_frame_animation()
             self._frame = None
-            bg = _cover_background()
-            fg = _hint_color()
-            self.setStyleSheet(f"#historyFirstPaintCover {{ background-color: {bg}; color: {fg}; font-size: 13px; }}")
+            self._background = qcolor_from_token(_cover_background())
+            self._dot_color = qcolor_from_token(Colors.TEXT_ACCENT)
+            self.setStyleSheet(
+                f"#historyFirstPaintCover {{ background: transparent; color: {_hint_color()};"
+                f" font-size: {scale_font_size(13)}px; }}"
+            )
+            self.update()
         except Exception:
             pass  # 主题系统未就绪：保持上一次样式，不阻塞加载
 
@@ -447,11 +510,11 @@ class HistoryFirstPaintGate(QObject):
             self.reveal(stick_bottom=not at_reading_position)
             return
 
-        if not self._hint_visible and elapsed >= self._hint_delay_ms:
-            self._hint_visible = True
-            cover = self._cover
-            if cover is not None:
-                try:
-                    cover.set_hint_visible(True)
-                except RuntimeError:
-                    pass
+        if elapsed >= self._hint_delay_ms and self._cover is not None:
+            try:
+                if not self._hint_visible:
+                    self._hint_visible = True
+                    self._cover.set_hint_visible(True)
+                self._cover.advance_hint(elapsed - self._hint_delay_ms)
+            except RuntimeError:
+                pass

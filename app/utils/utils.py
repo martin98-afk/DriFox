@@ -195,6 +195,8 @@ class _ThemeIconEngine(QIconEngine):
 
     def _load_uncached(self, is_light: bool) -> QIcon:
         """真正执行一次图标加载（缓存未命中时调用）。"""
+        # 首个请求可能早于 AppIcon 导入，否则会把应用图标当作搜索等控件图标缓存。
+        from app.utils import icons_light_rc, icons_rc  # noqa: F401
         from app.utils.icon_name_map import ICON_NAME_TO_FILE
 
         prefix = ":/icons_light" if is_light else ":/icons"

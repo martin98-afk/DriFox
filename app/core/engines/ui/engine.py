@@ -504,18 +504,31 @@ class UIEngine(BaseEngine):
                     pass
         return (session_id, self._current_agent or "", bool(in_team))
 
-    def _aggregate_tools(self, session_id: str) -> List[Dict]:
+    def _aggregate_tools(self, session_id: str) -> tuple[List[Dict], dict]:
         """聚合工具 schema（含 MCP/LSP/subagent 动态注入 + schema 过滤器）"""
         builtin_tools = getattr(self._tool_executor, "_builtin_tools", None) if self._tool_executor else None
         agent_manager = self._get_agent_manager()
+        projection = {}
+        if self._current_agent and agent_manager is None:
+            return [], projection
         if self._current_agent:
-            return agent_manager.get_agent_tools_schema(
+            schemas = agent_manager.get_agent_tools_schema(
                 self._current_agent,
                 builtin_tools=builtin_tools,
                 session_id=session_id,
+                projection=projection,
             )
-        schemas = get_builtin_tools_schema(agent_manager, builtin_tools=builtin_tools, session_id=session_id)
-        return compact_tool_schemas(schemas)
+        else:
+            schemas = get_builtin_tools_schema(
+                agent_manager, builtin_tools=builtin_tools, session_id=session_id, projection=projection
+            )
+            if not self._tools_snapshot_key(session_id)[2]:
+                from app.tools.registry import ToolRegistry
+
+                team_only = ToolRegistry.get_instance().team_only_tools()
+                schemas = [s for s in schemas if s["function"]["name"] not in team_only]
+            schemas = compact_tool_schemas(schemas)
+        return schemas, projection
 
     def _get_tools_snapshot(self, session_id: str) -> Dict[str, Any]:
         """取（或建立）当前会话的工具 schema 快照，返回快照字典（调用方只读）"""
@@ -547,8 +560,13 @@ class UIEngine(BaseEngine):
             from app.utils.config import Settings
 
             cfg = Settings.get_instance()
-            tools = conversation_tools(self._aggregate_tools(session_id), settings=cfg)
-            pins = pinned_names(cfg) if cfg.tool_loading.value == "auto" else None
+            catalog = self._aggregate_tools(session_id)
+            schemas, projection = catalog if isinstance(catalog, tuple) else (catalog, {})
+            direct = projection.get("direct")
+            tools = conversation_tools(
+                schemas, settings=cfg, direct_names=direct, allow_mcp=projection.get("allow_mcp", True)
+            )
+            pins = pinned_names(cfg) if cfg.tool_loading.value == "auto" or direct is not None else None
             snap = {"key": key, "tools": tools, "hash": _tools_schema_hash(tools), "pins": pins}
             self._tools_snapshot = snap
             logger.info(
@@ -689,7 +707,7 @@ class UIEngine(BaseEngine):
             window_workdir=_window_workdir,
             agent_manager=self._get_agent_manager(),
             tool_executor=self._tool_executor,
-            tools_provider=lambda sid: self.get_session_tools_schema(sid, llm_config),
+            tools_provider=lambda sid: self._model_tools_snapshot(sid, llm_config),
             hook_event=hook_event,
             delivery_id=delivery_id,
             hook_injected=hook_injected,
@@ -777,13 +795,15 @@ class UIEngine(BaseEngine):
         llm_config: Dict,
     ) -> List[Dict]:
         """委托给 ContextBudgetAllocator 构建消息"""
-        messages = self._conversation_core.context_builder.build_messages(
+        from app.tools.tool_loading import discovery_rule
+
+        snapshot = self._get_tools_snapshot(session.session_id)
+        return self._conversation_core.context_builder.build_messages(
             session=session,
             llm_config=llm_config,
             current_agent=self._current_agent,
+            tool_guidance=discovery_rule(snapshot),
         )
-
-        return messages
 
     def get_context_usage_snapshot(
         self,
@@ -866,6 +886,13 @@ class UIEngine(BaseEngine):
                             pass
             except Exception:
                 system_prompt = ""
+        from app.tools.tool_loading import discovery_rule
+
+        sid = str(getattr(session, "session_id", "") or "")
+        # 预算裁剪保留搜索和中转入口。统一缓存命中时无需重复对工具分词。
+        frozen = self._get_tools_snapshot(sid)
+        if rule := discovery_rule(frozen):
+            system_prompt = f"{system_prompt}\n\n{rule}" if system_prompt else rule
         model = str(llm_config.get("模型名称", "gpt-4o") or "gpt-4o")
         # 本地估算校正系数（除数）：服务商能力 > app.config 覆盖 > 模型名兜底
         ratio = resolve_token_ratio(llm_config, model)
@@ -887,7 +914,7 @@ class UIEngine(BaseEngine):
         if api_message_count > len(session.messages):
             # 撤回或分支已越过上次请求的计量边界。
             api_prompt_tokens = 0
-        tools_key = self._tools_snapshot_key(str(getattr(session, "session_id", "") or ""))
+        tools_key = frozen["key"]
 
         # [PERF] 快照级缓存：键含消息版本/模型/权威值/系统提示/预算，命中即返回拷贝。
         # 背景：下方 project_for_ui（全量消息过 8 层 tier）+ 逐条 token 估算 +
@@ -941,7 +968,7 @@ class UIEngine(BaseEngine):
         # 快照本身冻结，故不再需要 TTL：指纹不变即内容不变。
         import time as _time
 
-        _tools_snap = self._model_tools_snapshot(str(getattr(session, "session_id", "") or ""), llm_config)
+        _tools_snap = self._model_tools_snapshot(sid, llm_config)
         available_tools = _tools_snap["tools"]
         _cache = self._tools_schema_cache
         _token_key = (_tools_snap["hash"], model, ratio)
@@ -1359,7 +1386,7 @@ class UIEngine(BaseEngine):
 class _PreSendWorker(QThread):
     """在后台线程执行消息预处理的 Worker。
 
-    负责：hook 触发 + session 注入 + build_messages + tool schema 获取。
+    负责：hook 触发、session 注入、工具快照获取和请求消息构建。
     所有操作不涉及 GUI，可以在非主线程安全执行。
 
     QEventLoop + QThread 模式：主线程通过 loop.exec() 等待，
@@ -1522,25 +1549,21 @@ class _PreSendWorker(QThread):
         if not self._hook_injected:
             _trigger_and_inject("PostUserMessage", self._post_user_ctx, session)
 
-        # ---- 5. build_messages ----
-        if self.isInterruptionRequested():
-            return
-        self._messages = self._adapter.build_messages(
-            self._session,  # 使用捕获的 session，避免 loop.exec() 期间会话切换导致不一致
-            self._llm_config,
-            current_agent=self._current_agent,
-        )
-        if self._ephemeral and self._user_text:
-            # session 里没有这条消息（未写盘），但本轮请求需要一条 user 消息驱动生成
-            self._messages.append({"role": "user", "content": self._user_text})
-
-        # ---- 6. 获取 tool schema ----
+        # ---- 5. 获取 tool schema ----
         session_id = str(getattr(self._session, "session_id", "") or "")
         # 防御式取值：__new__ 构造的测试桩不经过 __init__
         _tools_provider = getattr(self, "_tools_provider", None)
+        rule = ""
         if _tools_provider is not None:
             # 引擎会话级快照：会话内冻结，保证 tools 前缀稳定（不随热重载漂移）
-            self._available_tools = _tools_provider(session_id)
+            snapshot = _tools_provider(session_id)
+            if isinstance(snapshot, dict):
+                from app.tools.tool_loading import discovery_rule
+
+                rule = discovery_rule(snapshot)
+                self._available_tools = copy.deepcopy(snapshot["tools"])
+            else:
+                self._available_tools = snapshot
         elif self._current_agent:
             self._available_tools = self._agent_manager.get_agent_tools_schema(
                 self._current_agent,
@@ -1554,3 +1577,16 @@ class _PreSendWorker(QThread):
                 session_id=session_id,
             )
             self._available_tools = compact_tool_schemas(schemas)
+
+        # ---- 6. build_messages ----
+        if self.isInterruptionRequested():
+            return
+        self._messages = self._adapter.build_messages(
+            self._session,  # 使用捕获的 session，避免 loop.exec() 期间会话切换导致不一致
+            self._llm_config,
+            current_agent=self._current_agent,
+            **({"tool_guidance": rule} if rule else {}),
+        )
+        if self._ephemeral and self._user_text:
+            # session 里没有这条消息（未写盘），但本轮请求需要一条 user 消息驱动生成
+            self._messages.append({"role": "user", "content": self._user_text})

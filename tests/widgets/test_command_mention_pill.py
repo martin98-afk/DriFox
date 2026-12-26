@@ -276,6 +276,10 @@ class _StubCard(QObject):
         self.detail_cmd_name = None
         self._current_selected_type = ""
         self.select_count = 0
+        self.synced_text = None
+
+    def update_active_params(self, active, *, full_text, cursor_pos):
+        self.synced_text = full_text[:cursor_pos]
 
     def select_current(self):
         self.select_count += 1
@@ -297,21 +301,17 @@ def test_tab_selects_param_in_detail_after_collapsed(editor):
         event = QKeyEvent(QEvent.KeyPress, Qt.Key_Tab, Qt.NoModifier)
         editor.keyPressEvent(event)
 
+        assert card.synced_text == "/cmd "
         assert card.select_count == 1
         assert editor.toPlainText() == "/cmd "
     finally:
         editor._command_card_ref = None
 
 
-def test_tab_still_completes_before_collapse(editor, monkeypatch):
+def test_tab_still_completes_before_collapse(editor):
     """未折叠阶段 Tab 补全路径保留：/ 开头仍触发 slashTriggered"""
     fired = []
     editor.slashTriggered.connect(lambda q: fired.append(q))
-    # Tab 后 10ms 的延迟选中依赖事件循环，测试里只断言信号本身
-    monkeypatch.setattr(
-        "app.widgets.bottom_input_area.QTimer.singleShot", lambda ms, fn: None
-    )
-
     editor.setPlainText("/cm")
     cursor = editor.textCursor()
     cursor.movePosition(cursor.End)

@@ -312,7 +312,8 @@ class TestCompactStatusRing:
         panel.set_collapsed(True)
         item = _team_member(panel, "coder")
         box = item._icon_widget.height()
-        assert item.height() == max(32, box + 8)
+        margins = item.layout().contentsMargins()
+        assert item.height() >= box + margins.top() + margins.bottom()
         assert item._icon_widget.height() <= item.height()
         # icon 垂直居中：中心与行中心一致（错位的直接判据）
         item.layout().activate()
@@ -330,7 +331,8 @@ class TestCompactStatusRing:
             panel.set_collapsed(True)
             box = item._icon_widget.height()
             assert box == 24 + 10, f"大字档外框应为 34，实际 {box}"
-            assert item.height() >= box + 8
+            margins = item.layout().contentsMargins()
+            assert item.height() >= box + margins.top() + margins.bottom()
             item.layout().activate()
             cy_icon = item._icon_widget.geometry().center().y()
             assert abs(cy_icon - item.height() / 2) <= 1

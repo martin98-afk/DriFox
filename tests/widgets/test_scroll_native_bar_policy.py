@@ -51,14 +51,7 @@ def test_policy_setter_controls_native_bar(qtbot):
 
 
 def test_sidebar_scrollbar_policies(qtbot):
-    """侧栏滚动条策略（2026-11-18 用户定案）。
-
-    - 自定义插件区垂直条 AlwaysOn：恒显恒占位。换原生条后 AsNeeded 的出现/
-      消失会让 viewport 宽度跳变 8px，行内容左右横移（用户感知为「横向移动
-      的滚轮」）；恒占位压掉跳变，且条恒可见（用户诉求一「看不见」）。
-    - 树区 / 对话列表区 AsNeeded：保持既有观感。
-    - 三区横向条均 AlwaysOff：无横向滚动需求。
-    """
+    """插件已移入独立的网格弹窗。网格、项目树和会话列表都只允许纵向按需滚动。"""
     from unittest.mock import patch
 
     with patch("app.core.sync.config_sync.ConfigSyncService.resume_if_bound"):
@@ -66,10 +59,17 @@ def test_sidebar_scrollbar_policies(qtbot):
 
         p = TabPanel()
     qtbot.addWidget(p)
-    assert p._custom_plugin_scroll.verticalScrollBarPolicy() == Qt.ScrollBarAlwaysOn
-    assert p._scroll_area.verticalScrollBarPolicy() == Qt.ScrollBarAsNeeded
-    assert p._tree_scroll.verticalScrollBarPolicy() == Qt.ScrollBarAsNeeded
-    for attr in ("_custom_plugin_scroll", "_scroll_area", "_tree_scroll"):
-        area = getattr(p, attr)
-        assert area.horizontalScrollBarPolicy() == Qt.ScrollBarAlwaysOff, attr
-        assert not area.horizontalScrollBar().isVisible(), attr
+    from PyQt5.QtWidgets import QScrollArea
+
+    from app.widgets.tab_panel import _PluginGridMenu
+
+    items = [(None, f"插件 {i}", i) for i in range(24)]
+    grid = _PluginGridMenu(p._custom_plugin_row, items, lambda *_: None, lambda: None, max_height=240)
+    grid_scroll = grid.findChild(QScrollArea)
+    assert grid_scroll is not None
+    assert grid_scroll.widget().layout().count() == len(items)
+    assert grid_scroll.widget().minimumSizeHint().height() > grid_scroll.height()
+    for area in (grid_scroll, p._scroll_area, p._tree_scroll):
+        assert area.verticalScrollBarPolicy() == Qt.ScrollBarAsNeeded
+        assert area.horizontalScrollBarPolicy() == Qt.ScrollBarAlwaysOff
+        assert not area.horizontalScrollBar().isVisible()

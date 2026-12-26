@@ -11,10 +11,10 @@ from datetime import datetime
 from typing import Optional
 
 from PyQt5.QtCore import (
-    QEasingCurve,
     QMimeData,
     QObject,
     QPointF,
+    QRect,
     QRectF,
     QSize,
     QSizeF,
@@ -61,11 +61,20 @@ from app.ui import (
 )
 from app.utils.app_icon import AppIcon
 
+from app.utils.motion import retarget
 from app.utils.scroll_tuning import install_fast_wheel
 
+from app.widgets.composer_surface import update_outline
 from app.widgets.stop_button import SendStopButton
 
-from app.utils.design_tokens import Animations, Colors, font_size_css, qcolor_from_token, readable_text_on
+from app.utils.design_tokens import (
+    Animations,
+    Colors,
+    font_size_css,
+    qcolor_from_token,
+    readable_text_on,
+    set_style_sheet_if_changed,
+)
 from app.utils.utils import get_app_data_dir, get_font_family_css
 from app.widgets.simple_hover_tooltip import (
     get_hover_filter,
@@ -305,6 +314,8 @@ class SendableTextEdit(TextEdit):
         self.send_btn.clicked.connect(self._on_send_click)
         self.send_btn.set_send_enabled(False)
 
+        self._plain_snapshot = None
+        self.document().contentsChange.connect(self._track_plain_tail)
         self.textChanged.connect(self._on_text_changed)
         # 草稿缓存复用 _on_text_changed 已取的 toPlainText 快照，避免每键多次全文拷贝
         self.textChanged.connect(self._on_slash_trigger_check)
@@ -435,7 +446,7 @@ class SendableTextEdit(TextEdit):
     def set_file_mention_card(self, card):
         """注入文件提及卡片引用（由 main_widget 创建并注册）"""
         self._file_mention_card_ref = card
-        card.dismissed.connect(self._on_card_dismissed)
+        card.dismissed.connect(self._cancel_at_throttle)
         # 目录进/退联动：卡片浏览层变化 → 同步输入框 @ 后文本（如 "src/sub/"）
         card.browseChanged.connect(self.set_at_query)
 
@@ -521,7 +532,6 @@ class SendableTextEdit(TextEdit):
 
             # 空格 → 检查是否是已知命令或技能后跟参数
             if " " in query:
-                self._cancel_slash_throttle()
                 cmd_name = query.split(" ", 1)[0]
                 # 检测类别过滤器（#agent, #skill, #prompt, #cmd, #ui 等）
                 # 如果是类别过滤器 + 空格 + 搜索文本 → 保持列表模式，不尝试进入 detail 模式
@@ -531,6 +541,7 @@ class SendableTextEdit(TextEdit):
                     self._apply_slash_throttle(query)
                     return
 
+                self._cancel_slash_throttle()
                 # 🚀 性能优化：已处于同一命令的 detail 模式时跳过
                 # 避免每次敲键都触发 get_skill_by_name（扫描文件系统）和 signal 发射
                 card = self._get_card()
@@ -552,10 +563,13 @@ class SendableTextEdit(TextEdit):
                 # （它会内部剥后缀），避免 display_name 后缀导致 check_name 传入带后缀的假名，
                 # 使 show_command_detail 在命令字典中找不到条目而直接 return 不显示参数。
                 cmd_mgr = CommandManager.get_instance()
-                exact_cmd_match = cmd_mgr.has_command(cmd_name)  # 精确匹配（不剥后缀）
-                exact_skill_match = bool(get_skill_by_name(cmd_name))  # 精确技能匹配
-                exact_match = exact_cmd_match or exact_skill_match
-                raw_match = bool(raw_cmd) and (cmd_mgr.has_command(raw_cmd) or bool(get_skill_by_name(raw_cmd)))
+                exact_match = cmd_mgr.has_command(cmd_name) or bool(get_skill_by_name(cmd_name))
+                raw_match = (
+                    not exact_match
+                    and raw_cmd
+                    and raw_cmd != cmd_name
+                    and (cmd_mgr.has_command(raw_cmd) or bool(get_skill_by_name(raw_cmd)))
+                )
 
                 if exact_match or raw_match:
                     # 已知命令/技能 + 参数 → 切换到 detail 模式
@@ -593,18 +607,17 @@ class SendableTextEdit(TextEdit):
         except Exception:
             pass
 
-    def _apply_slash_throttle(self, query: str):
-        """/ 触发节流：统一防抖合并快速敲键，减少过滤+渲染次数
+    # 第一次 / 等当前编辑事件完成再弹出，后续输入合并在同一窗口内。
+    # 连续输入不重启计时，避免长按按键时一直等到松手才更新。
+    _COMPLETION_INTERVAL_MS = 32
 
-        与 _apply_at_throttle 实现一致：始终走 100ms 防抖，
-        去除旧版「正常速度立即发射」路径，避免每次敲键触发完整命令卡片渲染。
-        """
-        # 连续输入相同 query → 跳过
-        if self._pending_slash_query is not None and query == self._pending_slash_query:
+    def _apply_slash_throttle(self, query: str):
+        if query == self._pending_slash_query:
             return
+        first = self._pending_slash_query is None
         self._pending_slash_query = query
-        self._slash_throttle_timer.stop()
-        self._slash_throttle_timer.start(100)
+        if not self._slash_throttle_timer.isActive():
+            self._slash_throttle_timer.start(0 if first else self._COMPLETION_INTERVAL_MS)
 
     def _on_slash_throttle_timeout(self):
         """节流定时器超时：发射最终的 query"""
@@ -620,15 +633,7 @@ class SendableTextEdit(TextEdit):
     # ==================== @ 文件提及节流 ====================
 
     def _apply_at_throttle(self, query: str):
-        """@ 触发节流：首次弹出立即响应，卡片展开后的连续输入走 100ms 防抖
-
-        [PERF] 旧实现对每一次 @ 触发都统一加 100ms 防抖，于是「按下 @ → 卡片出现」
-               永远有至少 100ms 的固定等待。实测热路径端到端 130ms，其中 100ms
-               纯属等待，用户体感就是"按了 @ 要愣一下"。
-               首次弹出时列表还没显示，一次过滤+渲染的实测成本仅 ~2ms（远低于
-               100ms 防抖窗口），立即发射可以让卡片真正"跟手"出现；
-               等卡片展开后再敲键，才需要防抖来避免每敲一个字符都重建整份列表。
-        """
+        """首次 @ 立即弹出，后续输入与命令列表使用相同节奏。"""
         # 连续输入相同 query（如按方向键/退格到原位置）→ 跳过
         # 注意：初始 _pending_at_query = None，此时空字符串 query = "" 是合法首次触发
         if self._pending_at_query is not None and query == self._pending_at_query:
@@ -638,15 +643,16 @@ class SendableTextEdit(TextEdit):
             return
 
         self._pending_at_query = query
-        self._at_throttle_timer.stop()
 
         # 卡片尚未显示 = 用户正在等列表出现 → 立即发射，不进防抖窗口
         file_card = self._get_file_mention_card()
         if file_card is None or not file_card.is_card_visible:
+            self._at_throttle_timer.stop()
             self.atTriggered.emit(query)
             return
 
-        self._at_throttle_timer.start(100)
+        if not self._at_throttle_timer.isActive():
+            self._at_throttle_timer.start(self._COMPLETION_INTERVAL_MS)
 
     def _on_at_throttle_timeout(self):
         """@ 节流定时器超时：发射最终的 query"""
@@ -789,6 +795,27 @@ class SendableTextEdit(TextEdit):
         self.setFocus()
         return True
 
+    def _track_plain_tail(self, pos: int, removed: int, added: int):
+        """纯文本长草稿连续尾写时，只从 Qt 取新增段。其它编辑由下一次读取重建。"""
+        snapshot = self._plain_snapshot
+        self._plain_snapshot = None
+        if snapshot is None or removed or not 0 < added <= 256:
+            return
+        doc, revision, end, text = snapshot
+        # Qt 的偏移量是 UTF-16 单元，不能用 Python len(text) 代替。
+        if pos != end or doc is not self.document() or doc.revision() != revision + 1:
+            return
+        if doc.characterCount() != pos + added + 1:
+            return
+        cursor = QTextCursor(doc)
+        cursor.setPosition(pos)
+        cursor.setPosition(pos + added, QTextCursor.KeepAnchor)
+        tail = cursor.selectedText()
+        if _OBJECT_REPLACEMENT in tail or "\ufdd0" in tail or "\ufdd1" in tail:
+            return
+        tail = tail.replace("\u2029", "\n").replace("\u2028", "\n").replace("\xa0", " ")
+        self._plain_snapshot = (doc, doc.revision(), pos + added, text + tail)
+
     def _expand_mention_objects(self) -> str:
         """把文档中的 inline 胶囊展开为纯文本
 
@@ -798,11 +825,18 @@ class SendableTextEdit(TextEdit):
         # 原始正文保留不换行空格、软换行。Qt 用 U+2029 分段，表格和
         # 文本框边界也各占一个块分隔符。只有含对象的块需要跨 Qt 读取格式。
         doc = self.document()
+        snapshot = self._plain_snapshot
+        if snapshot is not None and snapshot[0] is doc and snapshot[1] == doc.revision():
+            return snapshot[3]
+        self._plain_snapshot = None
         raw = doc.toRawText().replace("\ufdd0", "\u2029").replace("\ufdd1", "\u2029")
         # 只从 Qt 拷贝一次全文。无对象时遵守 QTextEdit.toPlainText 的空格和换行语义；
         # 有胶囊时保持原始软换行和不换行空格，避免额外构建一份随即丢弃的纯文本。
         if _OBJECT_REPLACEMENT not in raw:
-            return raw.replace("\u2029", "\n").replace("\u2028", "\n").replace("\xa0", " ")
+            text = raw.replace("\u2029", "\n").replace("\u2028", "\n").replace("\xa0", " ")
+            if len(text) >= 8192:
+                self._plain_snapshot = (doc, doc.revision(), doc.characterCount() - 1, text)
+            return text
         # 只处理含对象的段落，普通正文按整片复制，长草稿无需为每行分配字符串。
         output: list[str] = []
         start = index = 0
@@ -1310,7 +1344,8 @@ class SendableTextEdit(TextEdit):
         return None
 
     def _on_card_dismissed(self):
-        """卡片被关闭时的清理"""
+        """取消还未显示的查询，避免点击关闭后旧列表又弹出。"""
+        self._cancel_slash_throttle()
         self._slash_trigger_pos = -1
 
     # ==================== Detail 模式参数交互 ====================
@@ -2258,6 +2293,21 @@ class SendableTextEdit(TextEdit):
         send_btn_y = self.height() - btn_size.height() - 4
         self.send_btn.move(max(0, send_btn_x), max(0, send_btn_y))
 
+    def _flush_completion_query(self, key):
+        """导航或确认前同步最新查询，避免按下 Tab 时选到上一批结果。"""
+        if key in (Qt.Key_Down, Qt.Key_Up, Qt.Key_PageDown, Qt.Key_PageUp, Qt.Key_Return, Qt.Key_Enter, Qt.Key_Tab):
+            if self._slash_throttle_timer.isActive():
+                self._slash_throttle_timer.stop()
+                self._on_slash_throttle_timeout()
+            if self._detail_sync_timer.isActive():
+                self._detail_sync_timer.stop()
+                self._on_detail_sync_timeout()
+        elif key not in (Qt.Key_Home, Qt.Key_End):
+            return
+        if self._at_throttle_timer.isActive():
+            self._at_throttle_timer.stop()
+            self._on_at_throttle_timeout()
+
     def keyPressEvent(self, event: QKeyEvent):
         # 强制 / 键直接输入 /，不受中文输入法影响（防止变成、）
         # 仅在光标在输入框第一个字符位置时生效，中间位置仍交给输入法处理
@@ -2284,6 +2334,35 @@ class SendableTextEdit(TextEdit):
         in_history_mode = self._history_index >= 0
 
         card = self._get_card()
+        if not in_history_mode:
+            if event.key() == Qt.Key_Escape:
+                pending = self._slash_throttle_timer.isActive()
+                self._cancel_slash_throttle()
+                self._cancel_at_throttle()
+                self._detail_sync_timer.stop()
+                if pending and not (card and card.is_card_visible):
+                    event.accept()
+                    return
+            elif event.key() == Qt.Key_Tab and self._slash_throttle_timer.isActive() and not (
+                card and card.is_card_visible
+            ):
+                # 首次 Tab 走下方显式补全分支，使用当前文本，只触发一次。
+                self._cancel_slash_throttle()
+            elif (
+                self._slash_throttle_timer.isActive()
+                or self._at_throttle_timer.isActive()
+                or self._detail_sync_timer.isActive()
+            ):
+                confirming = event.key() in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Tab)
+                selecting = confirming and card and card.is_card_visible and not card.is_detail_mode
+                self._flush_completion_query(event.key())
+                # 首次查询的信号槽可能刚刚按需创建卡片，旧引用仍是 None。
+                card = self._get_card()
+                if selecting and not (card and card.is_card_visible):
+                    # 确认时最后一个字符使结果变空，不把原本的选中按键当作发送。
+                    event.accept()
+                    return
+
         # 先检查命令卡片是否可见（但历史浏览模式时跳过）
         if card and card.is_card_visible and not in_history_mode:
             if event.key() == Qt.Key_Down:
@@ -2390,8 +2469,8 @@ class SendableTextEdit(TextEdit):
                 # 模拟 / 触发，然后选择当前项
                 self._slash_trigger_pos = 0
                 self.slashTriggered.emit(text[1:] if len(text) > 1 else "")
-                # 延迟选中（等待卡片加载）
-                QTimer.singleShot(10, lambda: self._tab_complete_if_card_visible())
+                # 宿主同线程创建并筛选卡片。延迟确认可能误选下一次输入的结果。
+                self._tab_complete_if_card_visible()
                 event.accept()
                 return
 
@@ -2723,7 +2802,7 @@ class SendableTextEdit(TextEdit):
                 background: none;
             }}
         """
-        self.setStyleSheet(qss)
+        set_style_sheet_if_changed(self, qss)
 
         # 同步文档默认字体：inline 文件胶囊（FileMentionObject）用
         # document().defaultFont() 计算尺寸并绘制文件名。QSS 的 font 只作用于
@@ -2735,7 +2814,7 @@ class SendableTextEdit(TextEdit):
 
     def _apply_agent_combo_style(self):
         qss = self._build_combo_style()
-        self._agent_combo.setStyleSheet(qss)
+        set_style_sheet_if_changed(self._agent_combo, qss)
 
     def _build_combo_style(self) -> str:
         """构建智能体下拉框样式"""
@@ -3020,10 +3099,20 @@ class InputGlowUnderlay(QWidget):
         self._glow_anim: Optional[QVariantAnimation] = None
         self._ring_key = None
         self._ring_image: QPixmap | None = None
+        self._draft_height = 0
+        self._toolbar_height = 0
+        self._surface = QColor()
         self._glow_from: tuple = (0, 0, 0, 0)
         self._glow_target: tuple = (0, 0, 0, 0)
 
-    def set_color(self, color: QColor, *, dark: bool = False):
+    def set_draft_fade(self, full_height: int = 0, toolbar_height: int = 0):
+        """复用透明的焦点环图层，让草稿随实际高度淡出，不给编辑器挂图形效果。"""
+        self._draft_height = full_height
+        self._toolbar_height = toolbar_height
+        self.update()
+
+    def set_color(self, color: QColor, *, dark: bool = False, surface: str = ""):
+        self._surface = QColor(surface)
         c = QColor(color)
         if c.rgb() == self._color.rgb() and dark == self._dark:
             return
@@ -3051,7 +3140,7 @@ class InputGlowUnderlay(QWidget):
         self._primary_blur = max(0, int(primary_blur))
         self._ambient_alpha = max(0, int(ambient_alpha))
         self._ambient_blur = max(0, int(ambient_blur))
-        self.update()
+        update_outline(self, QRect(self._pill_x, self._pill_y, self._pill_w, self._pill_h), self._radius)
 
     def animate_glow_to(
         self,
@@ -3078,26 +3167,25 @@ class InputGlowUnderlay(QWidget):
             self._ambient_alpha,
             self._ambient_blur,
         )
-        # 快速切回原焦点时，旧动画可能还没推进第一帧。
+        # 同一轮焦点/主题通知可能多次到达，重复目标不能重置时钟。
         if self._glow_anim is not None:
+            if (
+                self._glow_anim.state() == QVariantAnimation.Running
+                and self._glow_target == target
+                and duration > 0
+                and Animations.motion_enabled()
+            ):
+                return
             self._glow_anim.stop()
         if target == current:
             return
-        if not Animations.motion_enabled() or duration <= 0:
-            self.set_glow(*target)
-            return
         if self._glow_anim is None:
-            anim = QVariantAnimation(self)
-            anim.setEasingCurve(QEasingCurve(Animations.EASE_OUT))
-            anim.valueChanged.connect(self._on_glow_anim_tick)
-            self._glow_anim = anim
-        anim = self._glow_anim
+            self._glow_anim = QVariantAnimation(self)
+            self._glow_anim.valueChanged.connect(self._on_glow_anim_tick)
         self._glow_from = current
         self._glow_target = target
-        anim.setDuration(int(duration))
-        anim.setStartValue(0.0)
-        anim.setEndValue(1.0)
-        anim.start()
+        if not retarget(self._glow_anim, 0, 1, duration=duration, curve=Animations.EASE_HOVER):
+            self.set_glow(*target)
 
     def _on_glow_anim_tick(self, t: float):
         t = max(0.0, min(1.0, float(t)))
@@ -3153,6 +3241,16 @@ class InputGlowUnderlay(QWidget):
             return
 
         rect = QRectF(self._pill_x, self._pill_y, self._pill_w, self._pill_h)
+        if self._draft_height and self._surface.isValid():
+            # 输入卡内边距 8px。草稿在上方约三分之一的行程内渐隐，避免文字被腰斩。
+            visible = self._pill_h - self._toolbar_height
+            if 8 < visible < self._draft_height:
+                color = QColor(self._surface)
+                color.setAlphaF(min(1.0, 3 * (1 - visible / self._draft_height)))
+                fade = QPainter(self)
+                fade.fillRect(self._pill_x + 8, self._pill_y + 8, self._pill_w - 16, visible - 8, color)
+                fade.end()
+
         # 文字或光标只弄脏圆角内侧时，外圈没有任何像素需要绘制。
         dirty = QRectF(event.rect())
         inset = self._radius + 1
@@ -3197,6 +3295,9 @@ class InputGlowUnderlay(QWidget):
         painter.end()
 
     def hideEvent(self, event):
+        if self._glow_anim is not None and self._glow_anim.state() == QVariantAnimation.Running:
+            self._glow_anim.stop()
+            self.set_glow(*self._glow_target)
         self._ring_image = self._ring_key = None
         super().hideEvent(event)
 

@@ -1695,6 +1695,10 @@ def render_batch_to_assistant_card(assistant_card, batch: list, immediate_render
             # 独立 reasoning 块走 v2 patchBlocks 保序，与工具块按到达顺序交错。
             reasoning_content = msg.get("reasoning_content", "")
             content = msg.get("content", "")
+            if not immediate_render and isinstance(content, str):
+                from app.widgets.card_render_core import prewarm_history_lexer
+
+                prewarm_history_lexer(content)
             if reasoning_content:
                 assistant_card.append_reasoning(
                     reasoning_content, defer_render=True, force_new_block=True
@@ -2163,7 +2167,7 @@ def delete_widgets_from_layout(widgets_to_remove: list, chat_layout, call_cleanu
     [PERF] 布局成员一次性建索引：原实现对每个待删 widget 都从头线性扫描
     ``chat_layout``（O(n×m)）。批量回收场景下（``_recycle_out_of_view_batches``
     一次传入几十张卡）卡片数上千时是滚动卡顿的隐性来源。
-    改为先建一次 ``id(widget)`` 索引集合，整体降为 O(n+m)。
+    大批量先建一次成员快照，小批量交给 Qt 查询，避免逐项跨越 Python / Qt 边界。
     """
     # 🐛 焦点摘除必须先于任何 hide()：焦点在待删子树内时 hide() 会触发
     # Qt 焦点链自动转移 + 滚动区自动滚动（视口瞬跳，见辅助函数注释）。
@@ -2171,12 +2175,15 @@ def delete_widgets_from_layout(widgets_to_remove: list, chat_layout, call_cleanu
 
     deleted = 0
     # 一次性快照布局成员（removeWidget 会改变布局索引，故必须预先建索引）
-    layout_member_ids = set()
-    for i in range(chat_layout.count()):
-        item = chat_layout.itemAt(i)
-        w = item.widget() if item is not None else None
-        if w is not None:
-            layout_member_ids.add(id(w))
+    if len(widgets_to_remove) <= 6 and callable(getattr(chat_layout, "indexOf", None)):
+        layout_member_ids = {id(w) for w in widgets_to_remove if is_widget_alive(w) and chat_layout.indexOf(w) >= 0}
+    else:
+        layout_member_ids = set()
+        for i in range(chat_layout.count()):
+            item = chat_layout.itemAt(i)
+            w = item.widget() if item is not None else None
+            if w is not None:
+                layout_member_ids.add(id(w))
 
     for widget in widgets_to_remove:
         if not is_widget_alive(widget):

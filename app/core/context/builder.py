@@ -89,6 +89,8 @@ class ContextBudgetAllocator:
         session,
         llm_config: Dict,
         current_agent: Optional[str] = None,
+        *,
+        tool_guidance: str = "",
     ) -> List[Dict]:
         """
         构建发送给 LLM 的消息列表。
@@ -149,6 +151,10 @@ class ContextBudgetAllocator:
             session.system_prompt = full_system_content
             session._system_prompt_workdir = workdir
             session._system_prompt_agent = current_agent
+
+        # 保持会话中缓存的基础提示原样，仅在请求投影和预算计算时拼入冻结的规则。
+        if tool_guidance:
+            full_system_content = f"{full_system_content}\n\n{tool_guidance}" if full_system_content else tool_guidance
 
         messages.append(
             {

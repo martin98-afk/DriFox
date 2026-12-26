@@ -3534,6 +3534,9 @@ class OpenAIChatWorker(QThread):
                 # ingest stage 允许副作用（写盘），send/ui 两个投影入口不会触发本层。
                 if review and tool_results and interject_tool_results is None:
                     review.observe(tool_results)
+                selection = getattr(self._session_events, "selection", None)
+                if selection and tool_results and interject_tool_results is None:
+                    selection.observe(tool_results)
                 self._last_persist_stats = None
                 try:
                     if tool_results:

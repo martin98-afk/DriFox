@@ -116,6 +116,7 @@ registerPage('capabilities', function (row) {
     }
     const originalSet=window.__setValue;
     window.__setValue=(key,value)=>{
+        if(key==='tool_selection_model'||key==='tool_selection')return originalSet(key,value);
         const next=value==='true'||value===true;
         originalSet(key,next);state.values[key]=next;syncAllSwitches(key,next);
         for(const group of data?.groups||[]){
@@ -165,6 +166,32 @@ registerPage('capabilities', function (row) {
         control('按需调用','tool_loading',info.mode==='auto',
             info.ready?'新对话中只常驻基础和固定工具，其余按需查找':'需先启用工具搜索和中转，当前仍加载全部工具');
         main.append(line);
+        const box=el('section','ca-selection'), header=el('div','ca-selection-row');
+        const choices=[
+            ['fast','极速','仅用本地索引和已有经验，不发起额外模型请求。'],
+            ['auto','智能','优先本地搜索。候选接近、未命中或任务复杂时请子代理复核。'],
+            ['precise','精准','自然语言搜索由子代理选工具，必要时换词检索。'],
+            ['deep','深度','子代理选定后再次核对用途与参数，等待时间更长。']
+        ];
+        const strategy=info.selection||'auto';
+        const note=el('div','ca-selection-hint');
+        function describe(mode){
+            const option=choices.find(v=>v[0]===mode)||choices[1];
+            note.textContent=option[2]+(mode==='fast'?'':' 会发送本轮任务片段和候选摘要，可能额外计费。');
+        }
+        const models=info.selectorModels||{}, active=info.selectorModel||'';
+        const picker=el('div','ca-model-picker');
+        const label=el('span','','子代理模型');label.id='ca-select-model';
+        const options=[{value:'',label:'跟随主模型'},...Object.entries(models).map(([value,label])=>({value,label}))];
+        if(active&&!models[active])options.push({value:active,label:'模型不可用，已回退本地'});
+        picker.append(label,makeSelect({key:'tool_selection_model',options},active,label.id));
+        picker.hidden=strategy==='fast';
+        header.append(el('strong','','工具选择'),segments('工具选择策略',choices,strategy,key=>{
+            describe(key);picker.hidden=key==='fast';bridge.setValue('tool_selection',key);
+        }));
+        describe(strategy);
+        box.append(header,note,picker);
+        main.append(box);
     }
     function openLearning(){
         ++request;

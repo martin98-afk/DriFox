@@ -1113,6 +1113,11 @@ class TabIndicatorController(QObject):
         self._snap_pending = False
         self.snap_to_active()
 
+    def reset(self) -> None:
+        """条目被移除或宿主隐藏时，终止旧位置的过渡。"""
+        self._anim.stop()
+        self._indicator.hide()
+
     def snap_to_active(self) -> None:
         """把胶囊钉到当前 active 按钮的几何（不动画；无效几何则跳过）"""
         target = self._active_geometry()
@@ -1191,6 +1196,9 @@ class _TopRowDragFilter(QObject):
         self._dragging = False
 
     def install_tree(self, root: QWidget) -> None:
+        # 正文滚动、流式更新和插卡不需要交给窗口拖动处理。
+        if getattr(root, "_exclude_title_drag", False):
+            return
         root.installEventFilter(self)
         for child in root.children():
             if isinstance(child, QWidget):
@@ -1219,7 +1227,7 @@ class _TopRowDragFilter(QObject):
             if isinstance(child, QWidget):
                 self.install_tree(child)
             return False
-        if isinstance(obj, QLineEdit) and kind == QEvent.MouseButtonPress:
+        if kind == QEvent.MouseButtonPress and isinstance(obj, QLineEdit):
             self._ignore_drag = True
             QTimer.singleShot(0, lambda: setattr(self, "_ignore_drag", False))
             return False

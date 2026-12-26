@@ -12,6 +12,7 @@ from PyQt5.QtWidgets import QScrollArea, QVBoxLayout, QWidget
 import pytest
 
 from app.widgets.message_card import MessageCard
+from app.widgets.modules.chat_area_module import install_chat_scrolling
 from app.widgets.servo_view import servo_host_path
 from tools.eol_guard import write_text_keep_eol
 
@@ -34,6 +35,7 @@ def test_prose_frames_during_tool_rounds_and_charts(qtbot, monkeypatch, tmp_path
     layout.addWidget(card)
     layout.addStretch()
     area.setWidget(body)
+    install_chat_scrolling(area)
     area.show()
     card.ensure_rendered()
     view = card.viewer
@@ -68,6 +70,7 @@ def test_prose_frames_during_tool_rounds_and_charts(qtbot, monkeypatch, tmp_path
             return [r.x, r.y - document.body.getBoundingClientRect().y, r.width, parseFloat(getComputedStyle(p).lineHeight), devicePixelRatio];
         }})()""")
         first = len(frames) - 1
+        initial_width = area.viewport().width()
         arrivals.append(round((time.perf_counter() - started) * 1000, 2))
         for chunk in chunks:
             card.append_text(chunk, output_phase=phase)
@@ -75,6 +78,7 @@ def test_prose_frames_during_tool_rounds_and_charts(qtbot, monkeypatch, tmp_path
         expected = anchor + "".join(chunks)
         qtbot.waitUntil(lambda: js(f"{paragraph}?.textContent") == expected, timeout=10000)
         qtbot.wait(100)
+        assert area.viewport().width() == initial_width
         checks.append((first, len(frames) - 1, rect))
 
     def tool(action, key, path):

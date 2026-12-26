@@ -806,6 +806,41 @@ def _drive_sticky_lifecycle(win, clock):
     assert win._bottom_anchor_deadline == 0.0
 
 
+@pytest.mark.parametrize("sticky_ms", [0, 900])
+def test_bottom_follows_landed_height_before_retry(qapp, monkeypatch, sticky_ms):
+    """150ms 兜底回调尚未执行时，首屏屏外回复增长也不能顶走可见消息。"""
+    import app.main_widget as mw
+
+    clock = _FakeClock()
+    win = _make_sticky_window()
+    win._ensure_ab_active = False
+    win._ensure_ab_active_until = 0.0
+    bar = win.chat_scroll_area.verticalScrollBar()
+    container = win.chat_scroll_area.widget()
+    container.height.return_value = 1200
+    monkeypatch.setattr(mw, "time", clock)
+    monkeypatch.setattr(mw.QTimer, "singleShot", staticmethod(lambda ms, cb: None))
+    if sticky_ms:
+        _drive_sticky_lifecycle(win, clock)
+    else:
+        win._scroll_to_bottom()
+        win._do_scroll_to_bottom()
+    clock.advance(0.016)
+    bar._max = 1064
+    win._on_scroll_range_changed(0, 1064)
+    assert bar.value() == 1000  # 仅预抬上限，消息还没变高。
+    container.height.return_value = 1264
+    win._follow_landed_bottom()
+    assert bar.value() == 1064
+
+    win._user_intentionally_away_from_bottom = True
+    bar._val = 700
+    container.height.return_value = 1328
+    bar._max = 1128
+    win._on_scroll_range_changed(0, 1128)
+    assert bar.value() == 700
+
+
 def test_sticky_anchor_expiry_relays_bottom_guard(qapp):
     """sticky 900ms 到期后晚到的高度上报必须仍被追平（加载不置底根因）
 
@@ -832,6 +867,26 @@ def test_sticky_anchor_expiry_relays_bottom_guard(qapp):
         for _ms, cb in list(singles):
             cb()
     assert bar.value() == 1400  # 修复前停 1000（红），修复后追平（绿）
+
+
+def test_old_bottom_recheck_cannot_move_a_new_session(qapp, monkeypatch):
+    from app.widgets.conversation import scroll_follow_mixin as follow
+
+    win = _make_sticky_window()
+    calls = []
+    monkeypatch.setattr(follow.QTimer, "singleShot", lambda delay, cb: calls.append(cb))
+    follow._schedule_bottom_recheck(win, 150, retries=8)
+    win._reset_bottom_follow()
+    bar = win.chat_scroll_area.verticalScrollBar()
+    bar._max = 1400
+    calls.pop()()
+    assert bar.value() == 1000
+    follow._schedule_bottom_recheck(win, 150, retries=2)
+    follow._schedule_bottom_recheck(win, 150, retries=8)
+    calls[0]()
+    assert bar.value() == 1000
+    calls[1]()
+    assert bar.value() == 1400
 
 
 def test_sticky_anchor_expiry_relay_respects_away(qapp):

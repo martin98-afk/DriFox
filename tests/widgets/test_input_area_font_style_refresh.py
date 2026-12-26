@@ -9,44 +9,27 @@ setFont 而不重建 QSS，导致输入框字体样式不随字体配置更新�
 
 修复：字体变化分支改为调用 refresh_style() 重建 QSS。
 """
+
+import pytest
+
 import app.utils.config as config_mod
-import app.utils.utils as utils_mod
 from app.utils.design_tokens import invalidate_font_cache
 from app.utils.utils import invalidate_font_family_css_cache
 from app.widgets.bottom_input_area import SendableTextEdit
 
 
-class _FakeValue:
-    def __init__(self, value):
-        self.value = value
-
-
-class _FakeSettings:
-    _family = "Segoe UI"
-
-    @classmethod
-    def get_instance(cls):
-        return cls()
-
-    @property
-    def llm_font_family(self):
-        return _FakeValue(self._family)
-
-    @property
-    def canvas_font_selected(self):
-        return _FakeValue(self._family)
-
-    @property
-    def ui_font_size(self):
-        return _FakeValue("medium")
+@pytest.fixture(autouse=True)
+def reset_font_cache(qapp):
+    yield
+    invalidate_font_cache()
+    invalidate_font_family_css_cache()
 
 
 def _set_font_config(monkeypatch, family="Segoe UI"):
-    """把字体配置打桩为指定值并失效缓存。"""
-    _FakeSettings._family = family
-    monkeypatch.setattr(utils_mod, "Settings", _FakeSettings)
-    # design_tokens 在函数内 from app.utils.config import Settings，需 patch 源模块
-    monkeypatch.setattr(config_mod, "Settings", _FakeSettings)
+    """只替换界面字体配置，保留真实主题和正文设置。"""
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(config_mod.Settings, "ui_font_family", SimpleNamespace(value=family))
     invalidate_font_cache()
     invalidate_font_family_css_cache()
 

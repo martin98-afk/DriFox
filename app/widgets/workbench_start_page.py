@@ -157,8 +157,15 @@ def theme_snapshot() -> Tuple[str, bool]:
         (f"--fs-{name}", f"{max(8, round(size + delta))}px")
         for name, size in _FONT_SIZES
     ]
+    from app.utils.design_tokens import Animations
+
+    motion = Animations.motion_enabled()
+    pairs.append(("--feedback", f"{Animations.HOVER_MS if motion else 0}ms"))
     body = "; ".join(f"{name}: {value}" for name, value in pairs)
-    return f":root {{ {body}; }}", dark
+    css = f":root {{ {body}; }}"
+    if not motion:
+        css += ".start .pcard:hover { transform:none } .start * { transition:none !important }"
+    return css, dark
 
 
 # ── 页面资源（内联，无外部依赖）──────────────────────────────────────
@@ -170,10 +177,11 @@ _START_HTML = """
       <div class="search-wrap">
         <div class="search-box">
           <span class="s-ic"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg></span>
-          <input id="q" type="text" placeholder="搜索网页、插件…" autocomplete="off" spellcheck="false">
+          <input id="q" type="text" role="combobox" aria-controls="pop" aria-expanded="false" aria-autocomplete="list"
+            placeholder="搜索网页、插件…" autocomplete="off" spellcheck="false">
           <span class="kbd">Ctrl K</span>
         </div>
-        <div class="pop" id="pop"></div>
+        <div class="pop" id="pop" role="listbox"></div>
       </div>
       <div class="sec-head">
         <span class="sec-title">插件</span>
@@ -223,7 +231,7 @@ button{font-family:inherit}
 .search-wrap{position:relative;flex:0 0 auto}
 .search-box{display:flex;align-items:center;gap:10px;height:46px;padding:0 12px 0 14px;
   background:var(--surface);border:1px solid var(--divider);border-radius:12px;
-  transition:border-color .14s,box-shadow .14s}
+  transition:border-color var(--feedback,120ms) ease-out,box-shadow var(--feedback,120ms) ease-out}
 .search-box:focus-within{border-color:var(--accent);box-shadow:0 0 0 3px var(--hover)}
 .search-box .s-ic{display:inline-flex;color:var(--text-3);flex:0 0 auto}
 .search-box input{flex:1;min-width:0;border:0;outline:0;background:transparent;
@@ -236,11 +244,17 @@ button{font-family:inherit}
   background:var(--surface);border:1px solid var(--border);border-radius:10px;
   box-shadow:0 12px 30px rgba(0,0,0,.22);padding:5px}
 .pop.open{display:block}
+.pop-results{position:relative;max-height:min(360px,40vh);overflow-y:auto;overscroll-behavior:contain}
 .pop-label{font-size:var(--fs-10-5);color:var(--text-3);padding:5px 8px 3px}
 .pop-item{appearance:none;border:0;background:transparent;width:100%;text-align:left;
   display:flex;align-items:center;gap:8px;padding:6px 8px;border-radius:7px;
   font-size:var(--fs-12-5);color:var(--text);cursor:pointer}
-.pop-item:hover,.pop-item.sel{background:var(--selected)}
+.pop-item:hover{background:var(--hover)}
+.pop-item.sel{background:var(--selected);box-shadow:inset 3px 0 var(--accent)}
+.pop-item>span:nth-child(2){min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pop-item,.ghost-btn{transition:background-color var(--feedback,120ms) ease-out}
+.pcard:focus-visible,.ghost-btn:focus-visible,.eye:focus-visible,.done-btn:focus-visible{
+  outline:2px solid var(--accent);outline-offset:-2px}
 .pop-ic{display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;
   color:var(--text-2);flex:0 0 auto}
 .pop-ic img.ic{width:15px;height:15px}
@@ -256,7 +270,7 @@ button{font-family:inherit}
 .pcard{appearance:none;font-family:inherit;display:flex;flex-direction:row;align-items:center;
   justify-content:flex-start;gap:10px;padding:10px 12px;border:1px solid var(--divider);
   border-radius:12px;background:var(--surface);color:var(--text);cursor:pointer;text-align:left;
-  transition:border-color .14s,transform .14s}
+  transition:border-color var(--feedback,120ms) ease-out,transform var(--feedback,120ms) ease-out}
 .pcard:hover{border-color:var(--accent);transform:translateY(-1px)}
 .pcard:active{transform:translateY(0)}
 .pcard .pic{width:32px;height:32px;border-radius:8px;background:var(--hover);color:var(--accent);
@@ -306,6 +320,8 @@ _START_JS = r"""
   var entries = [];
   var query = '';
   var sel = 0;
+  var hits = [];
+  var options = [];
   var bridge = null;
   var mgrSort = null;
 
@@ -352,7 +368,7 @@ _START_JS = r"""
     var style = $('theme');
     if (style) style.textContent = css;
     document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
-    if (query.trim()) renderPop();
+    if ($('pop').classList.contains('open')) renderPop();
   };
 
   function send(action) {
@@ -423,46 +439,79 @@ _START_JS = r"""
   function renderPop() {
     var pop = $('pop');
     var q = query.trim();
-    if (!q) { pop.className = 'pop'; pop.innerHTML = ''; return; }
-    var hits = matchEntries();
+    if (!q) { hidePop(); return; }
+    // 清单热更新时跟随原条目，避免索引变化后回车打开无关插件或网页。
+    var previous = hits[sel], web = options.length && sel === hits.length;
+    hits = matchEntries();
+    if (previous) sel = Math.max(0, hits.findIndex(function (e) { return e.key === previous.key; }));
+    else if (web) sel = hits.length;
     var html = '';
     var idx = 0;
     if (hits.length) {
-      html += '<div class="pop-label">插件</div>';
+      html += '<div class="pop-label">插件</div><div class="pop-results" id="popResults">';
       hits.forEach(function (e) {
-        html += '<button type="button" class="pop-item' + (sel === idx ? ' sel' : '') + '" data-pick="' + idx + '">' +
+        html += '<button type="button" class="pop-item" role="option" id="hit-' + idx + '" data-pick="' + idx + '">' +
           '<span class="pop-ic">' + popIcon(e) + '</span>' +
           '<span>' + esc(e.title) + '</span>' +
         '</button>';
         idx++;
       });
-      html += '<div class="pop-divider"></div>';
+      html += '</div><div class="pop-divider"></div>';
     }
     html += '<div class="pop-label">网页</div>' +
-      '<button type="button" class="pop-item' + (sel === idx ? ' sel' : '') + '" data-pick="' + idx + '">' +
+      '<button type="button" class="pop-item" role="option" id="hit-' + idx + '" data-pick="' + idx + '">' +
         '<span class="pop-ic">' + ICON_GLOBE + '</span>' +
         '<span>在浏览器中搜索“' + esc(q) + '”</span>' +
       '</button>' +
       '<div class="pop-foot">↑↓ 选择 · ↵ 打开 · Esc 关闭</div>';
     pop.innerHTML = html;
     pop.className = 'pop open';
+    options = pop.querySelectorAll('.pop-item');
+    $('q').setAttribute('aria-expanded', 'true');
+    selectHit(sel);
+  }
+
+  // 搜索结果变化后才重建列表。方向键只移动当前项，并且只滚动弹层。
+  function selectHit(index) {
+    var prev = options[sel], row = options[index];
+    if (!row) return;
+    if (prev && prev !== row) {
+      prev.classList.remove('sel');
+      prev.setAttribute('aria-selected', 'false');
+    }
+    sel = index;
+    row.classList.add('sel');
+    row.setAttribute('aria-selected', 'true');
+    $('q').setAttribute('aria-activedescendant', row.id);
+    // 仅插件结果滚动，网页搜索和底部键盘提示始终留在原位。
+    if (index === hits.length) return;
+    var list = $('popResults'), top = row.offsetTop, end = top + row.offsetHeight;
+    if (top < list.scrollTop) list.scrollTop = top;
+    else if (end > list.scrollTop + list.clientHeight) list.scrollTop = end - list.clientHeight;
   }
 
   function renderAll() {
-    renderGrid();
-    renderManager();
-    if (query.trim()) renderPop();
+    if ($('app').classList.contains('managing')) renderManager();
+    else renderGrid();
+    if ($('pop').classList.contains('open')) renderPop();
   }
 
   // ── 交互 ──
 
+  function hidePop() {
+    sel = 0;
+    hits = [];
+    options = [];
+    $('q').setAttribute('aria-expanded', 'false');
+    $('q').removeAttribute('aria-activedescendant');
+    $('pop').className = 'pop';
+    $('pop').replaceChildren();
+  }
+
   function closePop() {
     query = '';
-    sel = 0;
-    var input = $('q');
-    if (input) input.value = '';
-    var pop = $('pop');
-    if (pop) { pop.className = 'pop'; pop.innerHTML = ''; }
+    $('q').value = '';
+    hidePop();
   }
 
   function openEntry(e) {
@@ -470,7 +519,6 @@ _START_JS = r"""
   }
 
   function pick(idx) {
-    var hits = matchEntries();
     if (idx < hits.length) {
       openEntry(hits[idx]);
       return;
@@ -485,18 +533,20 @@ _START_JS = r"""
     input.addEventListener('input', function () {
       query = input.value;
       sel = 0;
+      hits = [];
+      options = [];
       renderPop();
     });
     input.addEventListener('focus', function () {
       if (query.trim()) renderPop();
     });
     input.addEventListener('keydown', function (ev) {
-      if (!query.trim()) return;
-      var total = matchEntries().length + 1;
-      if (ev.key === 'ArrowDown') {
-        ev.preventDefault(); sel = (sel + 1) % total; renderPop();
-      } else if (ev.key === 'ArrowUp') {
-        ev.preventDefault(); sel = (sel - 1 + total) % total; renderPop();
+      if (ev.isComposing || ev.keyCode === 229 || !query.trim()) return;
+      if (!options.length) renderPop();
+      if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+        ev.preventDefault();
+        var step = ev.key === 'ArrowDown' ? 1 : -1;
+        selectHit((sel + step + options.length) % options.length);
       } else if (ev.key === 'Enter') {
         ev.preventDefault(); pick(sel);
       } else if (ev.key === 'Escape') {
@@ -515,7 +565,7 @@ _START_JS = r"""
       var wrap = document.querySelector('.search-wrap');
       if (wrap && wrap.contains(ev.target)) return;
       var pop = $('pop');
-      if (pop && pop.className.indexOf('open') !== -1) { pop.className = 'pop'; }
+      if (pop && pop.classList.contains('open')) hidePop();
     });
 
     $('grid').addEventListener('click', function (ev) {
@@ -545,7 +595,6 @@ _START_JS = r"""
       if (!e) return;
       e.hidden = !e.hidden;
       renderManager();
-      renderGrid();
       savePrefs();
     });
 
@@ -672,6 +721,7 @@ class WorkbenchStartPage(QWidget):
         self._ready = False
         self._entries: List[Dict[str, Any]] = []
         self._theme_css, self._dark = theme_snapshot()
+        self._theme_dirty = self._entries_dirty = True
         self._push_pending = False
         self._idle_release_timer = QTimer(self)
         self._idle_release_timer.setSingleShot(True)
@@ -688,12 +738,19 @@ class WorkbenchStartPage(QWidget):
 
     def set_entries(self, entries: List[Dict[str, Any]]) -> None:
         """更新插件条目（顺序即网格/管理视图的显示顺序）"""
+        if self._entries == entries:
+            return
         self._entries = [dict(e) for e in (entries or [])]
+        self._entries_dirty = True
         self._schedule_push()
 
     def refresh_theme(self) -> None:
         """主题切换：重新取主题令牌并刷到页面（不重建文档）"""
-        self._theme_css, self._dark = theme_snapshot()
+        theme = theme_snapshot()
+        if theme == (self._theme_css, self._dark):
+            return
+        self._theme_css, self._dark = theme
+        self._theme_dirty = True
         self._schedule_push()
 
     # 面板切页/刷新沿用的通用协议名
@@ -769,7 +826,7 @@ class WorkbenchStartPage(QWidget):
     # ── 推送（合并到下一事件循环，避免在 QWebChannel 槽里重入 JS）──
 
     def _schedule_push(self) -> None:
-        if not self._ready or self._push_pending:
+        if not self._ready or self._push_pending or not (self._theme_dirty or self._entries_dirty):
             return
         self._push_pending = True
         QTimer.singleShot(0, self._flush_push)
@@ -778,16 +835,20 @@ class WorkbenchStartPage(QWidget):
         self._push_pending = False
         if not self._ready:
             return
-        state = json.dumps({"entries": self._entries}, ensure_ascii=False)
-        self._run_js(
-            "window.__startApplyTheme && window.__startApplyTheme("
-            + json.dumps(self._theme_css) + ", " + ("true" if self._dark else "false") + ");"
-            "window.__startApplyState && window.__startApplyState(" + json.dumps(state) + ");"
-        )
+        scripts = []
+        if self._theme_dirty:
+            scripts.append(f"window.__startApplyTheme({json.dumps(self._theme_css)}, {json.dumps(self._dark)});")
+        if self._entries_dirty:
+            state = json.dumps({"entries": self._entries}, ensure_ascii=False)
+            scripts.append(f"window.__startApplyState({json.dumps(state)});")
+        self._theme_dirty = self._entries_dirty = False
+        self._run_js("".join(scripts))
 
     # ── JS 回调 ──
 
     def _on_bridge_ready(self) -> None:
+        # 隐藏超时后创建的是全新文档，需要重新发送完整快照。
+        self._theme_dirty = self._entries_dirty = True
         self._ready = True
         self._schedule_push()
 

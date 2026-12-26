@@ -8,9 +8,9 @@ from app.tools.registry import GROUP_DEFAULT_DANGEROUS, GROUP_DEFAULT_SAFE, Tool
 
 # 固定文本，不插入用户目标、模型名、时间或插件提供的字符串。
 DISCOVERY_RULE = (
-    "工具列表可能不完整。实际操作缺少合适工具时，先用 tool_search(mode=\"discover\", queries=[任务描述]) "
-    "按用途或步骤查找，勿直接断言无能力。优先专用工具，未命中换关键词。"
-    "按需工具用 tool_names 查参数，再用 tool_execute 调用。遵守权限，核验实返，避免重复执行。普通问答无需搜索。"
+    "工具按需加载。实际操作缺少工具时，先调用一次 tool_search(mode=search, queries=[用途关键词])，"
+    "未命中再换词，勿直接断言无法完成。查到参数后用 tool_execute 执行。"
+    "遵守权限，核验实际结果，避免重复操作。普通问答无需搜索。"
 )
 OVERVIEW_PREFIX = "按需能力概览"
 _LABEL = re.compile(r"[\w.+\-\u00b7 ]{1,32}")
@@ -25,24 +25,22 @@ def _label(value):
 
 
 def _topic(entry, name, description):
-    # 优先保留插件声明的语义分组，缺少分组时使用领域词、显示名、说明首句。
+    # 优先保留插件声明的语义分组，缺少分组时使用显示名或公开说明。检索专用词保持本地。
     if entry:
         group = _label(entry.group)
         if group and group not in (GROUP_DEFAULT_SAFE, GROUP_DEFAULT_DANGEROUS):
             return group
-        terms = (entry.metadata or {}).get("discovery_terms")
-        if isinstance(terms, (list, tuple)):
-            for term in terms[:8]:
-                if label := _label(term):
-                    return label
         if entry.cn_name != name and (label := _label(entry.cn_name)):
             return label
         description = entry.description or description
     if isinstance(description, str):
-        phrase = re.split(r"[\n。，,;；:：!?！？(（]", description[:64], 1)[0].strip()
-        if label := _label(re.sub(r"\s*\d+\s*", "", phrase)):
+        phrase = re.split(r"[\n。，,;；:：!?！？(（]", description[:64], maxsplit=1)[0].strip()
+        phrase = re.sub(r"\s*\d+\s*", "", phrase)
+        if len(phrase) > 32 and " " in phrase[:33]:
+            phrase = phrase[:33].rsplit(" ", 1)[0]
+        if label := _label(phrase):
             return label
-    return _label(re.split(r"[_\-.]", name, 1)[0])
+    return _label(re.split(r"[_\-.]", name, maxsplit=1)[0])
 
 
 def overview(local, connected, servers):
@@ -58,12 +56,15 @@ def overview(local, connected, servers):
     def labels(values):
         return sorted({label for v in values if (label := _label(v))})
 
+    active = labels(connected)
+    pending = sorted(set(labels(servers)).difference(active))
+
     # 每类独立限额，避免大插件的一批同类能力挤掉其他服务。
     parts = []
     for prefix, values, limit, budget in (
         ("", sorted(groups, key=lambda g: (-groups[g], g)), 12, 144),
-        ("MCP ", labels(connected), 6, 72),
-        ("待连接 MCP ", labels(servers), 4, 48),
+        ("MCP ", active, 6, 72),
+        ("待连接 MCP ", pending, 4, 48),
     ):
         if not values:
             continue
@@ -78,4 +79,4 @@ def overview(local, connected, servers):
             parts.append(prefix + "、".join(shown) + ("…" if len(shown) < len(values) else ""))
     if not parts:
         return ""
-    return OVERVIEW_PREFIX + "（快照，仅作检索线索）：" + "；".join(parts) + "。实时目录用 mode=list。"
+    return OVERVIEW_PREFIX + "（快照，仅作检索线索）：" + "；".join(parts) + "。"

@@ -2,6 +2,8 @@
 
 from collections.abc import Iterable
 
+from app.tools.capability_overview import DISCOVERY_RULE, OVERVIEW_PREFIX, overview
+
 _DISCOVERY = {"tool_search", "tool_execute"}
 _DIRECT = _DISCOVERY | {
     "programmatic",
@@ -55,19 +57,33 @@ def can_discover(name: str, session_id: str, denied, *, child=False) -> bool:
     return any(s.get("function", {}).get("name") == name for s in visible)
 
 
-def project_tools(schemas: list[dict], settings, *, servers: Iterable[str] = ()) -> list[dict]:
+def discovery_rule(snapshot: dict) -> str:
+    """与工具快照共用模式和权限判断，绝不重新读取运行中变化的设置。"""
+    if snapshot.get("pins") is None or not can_defer(s["function"]["name"] for s in snapshot["tools"]):
+        return ""
+    return DISCOVERY_RULE
+
+
+def project_tools(
+    schemas: list[dict], settings, *, servers: Iterable[str] = (), direct_names=None, summarize=False
+) -> list[dict]:
     """保留常用和固定工具，在搜索说明里提供短目录。缺少任一中转工具时保留原列表。"""
     if not getattr(getattr(settings, "ai_capability_management", None), "value", False):
         schemas = [s for s in schemas if s["function"]["name"] != "manage_capabilities"]
     names = [s["function"]["name"] for s in schemas]
     discoverable = can_defer(names)
     direct = _DIRECT | pinned_names(settings) if discoverable and settings.tool_loading.value == "auto" else set(names)
+    if direct_names is not None and discoverable:
+        direct = direct_names
     kept, catalog, connected = [], [], set()
+    local = []
     for name, schema in zip(names, schemas):
         if name in direct:
             kept.append(schema)
         elif name.startswith("mcp__"):
             connected.add(name.split("__", 2)[1])
+        elif summarize:
+            local.append(schema["function"])
         else:
             brief = (schema["function"].get("description") or "").strip().partition("\n")[0][:24].strip()
             catalog.append(f"{name}（{brief}）" if brief else name)
@@ -84,11 +100,14 @@ def project_tools(schemas: list[dict], settings, *, servers: Iterable[str] = ())
         return label + "、".join(shown) + tail
 
     hints = []
+    if summarize and discoverable and (local or connected or servers):
+        if line := overview(local, connected, servers):
+            hints.append(line)
     if catalog:
         hints.append(describe("按需工具（先搜索再用 tool_execute 调用）：", catalog, 480))
-    if connected:
+    if connected and not summarize:
         hints.append(describe("已连接的 MCP（按服务名和动作搜索）：", connected))
-    if servers and discoverable and "mcp_manage" in names:
+    if servers and not summarize and discoverable and "mcp_manage" in names:
         hints.append(describe("按需 MCP（用 mcp_manage 的 enable 连接，用完 disable）：", servers))
     if not hints:
         return kept
@@ -123,7 +142,14 @@ def fit_tool_budget(tools: list[dict], config: dict, pins: set[str] | None) -> l
         line
         for line in description.splitlines()
         if not line.startswith(
-            ("按需工具（", "可搜索的工具：", "当前工具快照的 MCP 服务：", "已连接的 MCP（", "按需 MCP（")
+            (
+                OVERVIEW_PREFIX,
+                "按需工具（",
+                "可搜索的工具：",
+                "当前工具快照的 MCP 服务：",
+                "已连接的 MCP（",
+                "按需 MCP（",
+            )
         )
     ]
     if len(lines) < len(description.splitlines()):
@@ -140,36 +166,38 @@ def fit_tool_budget(tools: list[dict], config: dict, pins: set[str] | None) -> l
             keep.add(name)
             remaining -= cost
     deferred = [name for name in by_name if name not in keep]
-    if not deferred:
-        return list(by_name.values())
     shown = []
     for name in deferred:
         if sum(map(len, shown)) + len(shown) + len(name) > 220:
             break
         shown.append(name)
-    hint = "窗口较小，以下工具也请按需搜索：" + "、".join(shown)
-    selected = []
-    for name, schema in by_name.items():
-        if name not in keep:
+    hint = "窗口较小，以下工具也请按需搜索：" + "、".join(shown) if shown else ""
+    preview = next((s for s in description.splitlines() if s.startswith(OVERVIEW_PREFIX)), "")
+    selected = [s for name, s in by_name.items() if name in keep]
+    # 按实测剩余空间恢复概览，放不下时只保留延后项提示，绝不截断参数定义。
+    base = by_name["tool_search"]
+    fn = base["function"]
+    for extra in dict.fromkeys(("\n".join(filter(None, (preview, hint))), hint, preview)):
+        if not extra:
             continue
-        if name == "tool_search":
-            fn = schema["function"]
-            schema = {**schema, "function": {**fn, "description": (fn.get("description") or "") + "\n" + hint}}
-        selected.append(schema)
-    # 不能为提示本身挤掉必需的工具；固定项已超预算时交给最终请求预算检查。
-    if count_tools_tokens(selected, model) > budget:
-        return [s for name, s in by_name.items() if name in keep]
+        desc = (fn.get("description") or "") + "\n" + extra
+        updated = {**base, "function": {**fn, "description": desc}}
+        candidate = [updated if s is base else s for s in selected]
+        if count_tools_tokens(candidate, model) <= budget:
+            return candidate
     return selected
 
 
-def conversation_tools(schemas: list[dict], *, settings=None) -> list[dict]:
+def conversation_tools(schemas: list[dict], *, settings=None, direct_names=None, allow_mcp=True) -> list[dict]:
     """快照建立时只读取服务名，不建连、不启动 MCP SDK。"""
     from app.utils.config import Settings
 
     cfg = settings if settings is not None else Settings.get_instance()
+    if not allow_mcp or not cfg.mcp_enabled.value:
+        schemas = [s for s in schemas if not s["function"]["name"].startswith("mcp__")]
     names = {s["function"]["name"] for s in schemas}
     servers = []
-    if cfg.mcp_enabled.value and "mcp_manage" in names and can_defer(names):
+    if allow_mcp and cfg.mcp_enabled.value and "mcp_manage" in names and can_defer(names):
         from app.plugins.managers.plugin_manager import PluginManager
 
         manager = PluginManager.get_instance()
@@ -177,4 +205,5 @@ def conversation_tools(schemas: list[dict], *, settings=None) -> list[dict]:
             servers = [
                 s["name"] for s in manager.get_mcp_servers() if not s.get("enabled", True) and s.get("onDemand") is True
             ]
-    return project_tools(schemas, cfg, servers=servers)
+    summarize = direct_names is not None or cfg.tool_loading.value == "auto"
+    return project_tools(schemas, cfg, servers=servers, direct_names=direct_names, summarize=summarize)

@@ -228,6 +228,75 @@ def _seed_session(mw, sid: str, title: str, messages: list) -> None:
     mw.history_manager.flush()
 
 
+@pytest.mark.parametrize("entry", ["startup", "startup_early", "project", "new_chat"])
+def test_first_send_preserves_draft_workbench(flow, monkeypatch, entry):
+    """首发保留新建页的插件页、动态页签和选中项，切走后仅本会话能恢复。"""
+    from PyQt5.QtWidgets import QLabel
+
+    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+    tm, mw, qtbot = flow["tm"], flow["mw"], flow["qtbot"]
+    tm.resize(1500, 800)
+    panel = tm.workbench_panel
+    registry = UIPluginRegistry.get_instance()
+    plugin = "test-draft-workbench"
+    page_id = "draft-files"
+    preview_id = registry._plugin_tab_key(plugin, "preview")
+    monkeypatch.setattr(mw, "_get_session_model_config", lambda sid: {"模型名称": "ui-test-model"})
+    if entry in ("startup", "startup_early"):
+        # ui_app 默认直接登记窗口。还原 main.py 先挂草稿、再延迟建会话的顺序。
+        monkeypatch.setattr(tm, "_windows", [])
+        monkeypatch.setattr(tm, "_window_to_index", {})
+        tm.adopt_draft_window(mw)
+        if entry == "startup":
+            mw._create_new_session(defer_session_start_hook=True)
+    elif entry == "project":
+        mw._on_project_selected("工作台测试项目")
+    else:
+        _seed_session(mw, "wb-previous", "已有对话", [{"role": "user", "content": "之前的问题"}])
+        flow["seeded"].add("wb-previous")
+        assert tm._bind_session("wb-previous") is mw
+        assert tm.enter_new_chat() is mw
+    registry.register_workbench_tab(plugin, page_id, "文件", QLabel)
+    try:
+        tm.set_workbench_visible(True, animate=False, auto=False)
+        assert tm.open_workbench_tab(page_id)
+        files = panel._plugin_widgets[page_id]
+        preview = QLabel("预览内容")
+        assert registry.open_workbench_plugin_tab(plugin, "preview", "预览", preview)
+        assert panel.current_tab_id() == preview_id
+        before = list(panel._tab_order)
+        if entry == "startup_early":
+            mw._create_new_session(defer_session_start_hook=True)
+        sid = tm._current_view_session_id()
+        flow["seeded"].add(sid)
+        mw._on_send_clicked("保留工作台")
+        qtbot.waitUntil(lambda: bool(flow["engines"][sid].sent))
+        assert tm.is_workbench_visible()
+        assert panel._tab_order == before
+        assert panel.current_tab_id() == preview_id
+        assert panel._plugin_widgets[page_id] is files
+        qtbot.waitUntil(lambda: panel._stack.currentWidget() is preview and preview.isVisible())
+        assert panel._scope == registry._resolve_tab_scope() == sid
+        assert not tm.collapse_workbench_if_auto()
+
+        assert tm.enter_new_chat() is mw
+        flow["seeded"].add(tm._current_view_session_id())
+        assert not tm.is_workbench_visible()
+        assert page_id not in panel._tab_order and not panel.has_card_tab(preview_id)
+        assert tm.activate_session_window(sid)
+        qtbot.waitUntil(lambda: panel.current_tab_id() == preview_id)
+        assert tm.is_workbench_visible()
+        assert page_id in panel._tab_order
+        assert panel._stack.currentWidget() is preview
+    finally:
+        registry.close_workbench_plugin_tab(plugin, "preview")
+        registry.unregister_workbench_tabs(plugin)
+        tm.set_workbench_visible(False, animate=False)
+        if tm._draft_window is mw:
+            tm.promote_draft(mw)
+
+
 def test_switch_away_keeps_background_stream_and_switch_back_restores_ui(flow):
     from app.core.conversation.activity import ActivityState
 

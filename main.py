@@ -1039,7 +1039,9 @@ def main():
                 pass
 
         QTimer.singleShot(8000, _check_last_crash)
-        QTimer.singleShot(8000, _freeze_startup_objects)
+        from app.core.infra.startup_idle import StartupFreezeTimer
+
+        StartupFreezeTimer(tm, _freeze_startup_objects)
         QTimer.singleShot(1500, _preheat_svg_icons)
         QTimer.singleShot(8000, _auto_start_config_sync)
         QTimer.singleShot(0, _deferred_startup)

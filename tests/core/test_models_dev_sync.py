@@ -238,6 +238,47 @@ def test_invalid_remote_catalog_uses_next_source(monkeypatch, bad_catalog):
     assert catalog[0] == {"Custom": ["m"]}
 
 
+def test_catalog_transforms_each_provider_before_decoding_the_next(monkeypatch):
+    import msgspec
+
+    # 按插件顺序合并，同名模型的能力不能因响应中的服务商顺序变化而漂移。
+    mapping = {"First": "a", "Second": "b", "Alias": "a"}
+    monkeypatch.setattr(sync, "_get_models_dev_map", lambda: mapping)
+    raw = b'{"b":{"models":{"m":{"limit":{"context":16}}}},"a":{"models":{"m":{"limit":{"context":32}},"second":{"limit":{"context":8}}}}}'
+    expected = sync._parse_models_dev_data(json.loads(raw))
+    steps = []
+    decode = msgspec.json.decode
+    transform = sync._transform_model
+
+    def track_decode(value, **kwargs):
+        result = decode(value, **kwargs)
+        if isinstance(result, dict) and "limit" in result:
+            steps.append("decode")
+        return result
+
+    def track_transform(provider, model, info):
+        steps.append(provider)
+        return transform(provider, model, info)
+
+    monkeypatch.setattr(msgspec.json, "decode", track_decode)
+    monkeypatch.setattr(sync, "_transform_model", track_transform)
+    assert sync._parse_models_dev_data(raw) == expected
+    assert steps[:4] == ["decode", "a", "decode", "a"]
+
+
+def test_catalog_skips_invalid_providers_and_preserves_empty_partitions(monkeypatch):
+    monkeypatch.setattr(sync, "_get_models_dev_map", lambda: {"A": "a", "B": "b", "C": "c", "D": "d"})
+    raw = b'{"a":false,"b":{"models":["bad"]},"c":{"models":null},"d":{"models":{}}}'
+    for data in (raw, json.loads(raw)):
+        assert sync._parse_models_dev_data(data)[2] == {"c": {}, "d": {}}
+
+
+def test_catalog_deferred_decode_keeps_legacy_values(monkeypatch):
+    monkeypatch.setattr(sync, "_get_models_dev_map", lambda: {"Test": "p"})
+    raw = br'{"p":{"models":{"m":{"description":"\ud800","limit":{"context":128}}}}}'
+    assert sync._parse_models_dev_data(raw) == sync._parse_models_dev_data(json.loads(raw))
+
+
 def test_parse_models_dev_data_filters_whitelist(monkeypatch):
     # 白名单来自 providers 插件（运行时变化），mock 固定映射避免依赖插件环境
     monkeypatch.setattr(sync, "_get_models_dev_map", lambda: {"OpenAI": "openai", "OpenCode Zen": "opencode"})

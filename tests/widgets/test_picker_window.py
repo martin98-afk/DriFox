@@ -1,0 +1,134 @@
+"""真实 Servo 选模，覆盖长列表、滚动、切换参数与减少动效。"""
+
+import pytest
+from PyQt5.QtCore import QPoint, QPointF, Qt
+from PyQt5.QtGui import QWheelEvent
+from PyQt5.QtWidgets import QApplication
+
+from app.utils.motion import Animations
+from app.widgets.cards.settings import model_selector_card as picker
+from app.widgets.servo_view import servo_host_path
+
+pytestmark = pytest.mark.skipif(servo_host_path() is None, reason="需要本地 Servo 宿主")
+
+
+@pytest.fixture
+def page(qtbot, monkeypatch):
+    monkeypatch.setattr(picker, "resolve_capabilities_for_model", lambda *args: {"supports_vision": True})
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
+    card = picker.ModelSelectorCardContent()
+    qtbot.addWidget(card)
+    card.resize(562, 450)
+    rows = [(p, [f"model-{i:03}" for i in range(200)], p == "B") for p in ["A", "B", "C"]]
+    card.set_providers_data(rows, "B", "model-166")
+    card.show()
+    qtbot.waitUntil(lambda: card._ready and card._web_height > 0, timeout=10000)
+
+    def js(script):
+        result = []
+        card._view.runJavaScript(script, result.append)
+        qtbot.waitUntil(lambda: bool(result), timeout=5000)
+        return result[0]
+
+    yield card, js
+    card.hide()
+    card._release()
+
+
+def test_scroll_and_keyboard_use_same_rows(page, qtbot):
+    card, js = page
+    assert js("visible.length") == 600
+    assert js("document.querySelector('[aria-selected=true]').id") == "row-366"
+    before = js("list.scrollTop")
+    for _ in range(4):
+        pos = QPointF(180, 160)
+        event = QWheelEvent(pos, pos, QPoint(0, -180), QPoint(), Qt.NoButton, Qt.NoModifier, Qt.ScrollUpdate, False)
+        QApplication.sendEvent(card._view, event)
+        qtbot.wait(30)
+    qtbot.waitUntil(lambda: js("list.scrollTop") > before + 400)
+    assert js("document.elementFromPoint(130,180).closest('.model')!==null")
+    assert js("list.querySelectorAll('.model').length") < 80
+    js("list.scrollTop=list.scrollHeight")
+    qtbot.waitUntil(lambda: js("!!byId('row-599')"))
+    assert js("byId('row-599').getBoundingClientRect().bottom <= list.getBoundingClientRect().bottom")
+    with qtbot.waitSignal(card.modelSelected, timeout=3000) as signal:
+        js("byId('row-599').click()")
+    assert signal.args == ["C", "model-199"]
+    js("input.value='model-099';input.oninput()")
+    assert js("visible.length") == 3
+    with qtbot.waitSignal(card.modelSelected, timeout=3000) as signal:
+        js("""for (const key of ['ArrowUp','Enter'])
+              input.dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true}))""")
+    assert signal.args == ["C", "model-099"]
+
+
+def test_param_keys_and_instant_return(page, qtbot):
+    card, js = page
+    js("input.value='model-1';input.oninput()")
+    card.show_params("B", {"温度": 0.6}, "model-166")
+    assert js("!ppage.hidden && !ppage.classList.contains('enter')")
+    js("""pbody.querySelector('input').focus();
+          document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowDown',bubbles:true}))""")
+    assert js("ppage.contains(document.activeElement)")
+    with qtbot.waitSignal(card.paramsApplied, timeout=3000):
+        js("""const field = pbody.querySelector('input');
+              field.value='0.8'; field.dispatchEvent(new Event('input'));
+              field.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}))""")
+    qtbot.waitUntil(lambda: not card.showing_params)
+    assert js("ppage.hidden && document.activeElement===input && input.value==='model-1'")
+
+
+def test_escape_menu_then_return_and_reverse_transition(page, qtbot, monkeypatch):
+    card, js = page
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    card.refresh_style()
+    config = {"上下文长度": 200000, "温度": 0.6}
+    card.show_params("B", config, "model-166")
+    qtbot.waitUntil(lambda: js("!ppage.hidden && !ppage.classList.contains('enter')"))
+    js("pbody.querySelector('.pcaret').click()")
+    assert js("!!pbody.querySelector('.pmenu:not([hidden])')")
+    qtbot.keyClick(card._view, Qt.Key_Escape)
+    qtbot.waitUntil(lambda: js("!pbody.querySelector('.pmenu:not([hidden])')"))
+    assert card.showing_params and js("document.activeElement.classList.contains('pcaret')")
+    qtbot.keyClick(card._view, Qt.Key_Escape)
+    qtbot.waitUntil(lambda: not card.showing_params)
+    card.show_params("C", config, "model-042")
+    qtbot.wait(260)
+    assert js("!ppage.hidden && psub.textContent.includes('model-042')")
+    card.hide()
+    card.show()
+    qtbot.waitUntil(lambda: js("ppage.hidden && !document.body.classList.contains('in-params')"))
+    assert not card.showing_params
+
+
+def test_list_visible_until_parameter_frame_arrives(page, qtbot, monkeypatch):
+    card, js = page
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    card.refresh_style()
+    # 故意不交付下一帧，验证切入参数页不依赖另一个动画回调。
+    js("window.realFrame=window.requestAnimationFrame; window.requestAnimationFrame=()=>0")
+    try:
+        card.show_params("B", {"温度": 0.6}, "model-166")
+        qtbot.waitUntil(lambda: js("!ppage.hidden"))
+        qtbot.wait(220)
+        assert js("getComputedStyle(list).opacity==='1'")
+        assert js("list.querySelectorAll('.model').length>0")
+        assert js("!ppage.classList.contains('enter')")
+    finally:
+        js("window.requestAnimationFrame=window.realFrame")
+
+
+def test_slider_updates_track_and_saved_value(page, qtbot):
+    card, js = page
+    card.show_params("B", {"温度": 0.6}, "model-166")
+    qtbot.waitUntil(lambda: js("!!pbody.querySelector('.pslider')"))
+    x, y = js("""(() => {
+        const rect = pbody.querySelector('input[type=range]').getBoundingClientRect();
+        return [rect.left+rect.width*.8, rect.top+rect.height/2];
+    })()""")
+    with qtbot.waitSignal(card.paramsApplied, timeout=3000) as signal:
+        qtbot.mouseClick(card._view, Qt.LeftButton, pos=QPoint(round(x), round(y)))
+    fraction, value = js("""[parseFloat(pbody.querySelector('.ptrack').style.getPropertyValue('--value')),
+                             Number(pbody.querySelector('.prange b').textContent)]""")
+    assert 74 < fraction < 86
+    assert value == pytest.approx(signal.args[0]["温度"], abs=0.005)

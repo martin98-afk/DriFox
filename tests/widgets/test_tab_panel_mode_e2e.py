@@ -1,13 +1,11 @@
 # -*- coding: utf-8 -*-
 """端到端：模拟真实 host + windows + items，验证切到树模式实际渲染"""
-from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 from PyQt5.QtWidgets import QWidget
 
 from app.widgets.tab_panel import PANEL_MODE_LIST, PANEL_MODE_TREE, TabPanel
-from app.widgets.workspace_tree import KIND_PROJECT, KIND_WORKTREE
 
 
 def _make_host(projects, workdirs_per_project):
@@ -46,7 +44,9 @@ def panel_with_host(qtbot):
     # 把 TabPanel 的 host 解析路径走通：覆盖 _resolve_tab_host 返回 host
     p._resolve_tab_host = lambda: host
     qtbot.addWidget(p)
-    return p
+    # 开发模式提示另有专测，离屏测试不能等待人工关闭模态弹窗。
+    with patch.object(p, "_warn_tree_mode_in_dev"):
+        yield p
 
 
 def test_tree_widget_has_content_after_mode_switch(panel_with_host):

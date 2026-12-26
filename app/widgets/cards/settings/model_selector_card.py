@@ -18,6 +18,13 @@ from app.widgets.servo_channel import LocalDocumentTransport
 from app.widgets.servo_view import ServoView, chat_servo_owner
 
 
+def _provider_icon_uri(name: str) -> str:
+    # 输入区初始化时不提前加载整套供应商编辑页。
+    from app.widgets.cards.settings.provider_edit_web_card import _provider_icon_uri as resolve_icon
+
+    return resolve_icon(name)
+
+
 def _format_cost_number(value) -> str:
     """输入栏和选择卡共用，最多三位小数。"""
     if value is None:
@@ -202,11 +209,24 @@ class _PickerBridge(QObject):
     def dismiss(self):
         self.card.closeRequested.emit()
 
-    @pyqtSlot(int)
-    def height(self, value):
-        """网页量出的 header+list+footer 高度，用来把卡片收回内容高度。"""
-        if self is self.card._bridge:
+    @pyqtSlot(int, int)
+    def height(self, epoch, value):
+        """恢复视口时可能先收到旧搜索结果的高度，仅接受本次展开后的测量。"""
+        if self is self.card._bridge and epoch == self.card._show_epoch:
             self.card._on_web_height(int(value))
+
+
+def _same_catalog(previous, current):
+    """仅选中状态可增量下发。价格、能力、顺序或图标变化都需要新快照。"""
+    if len(previous) != len(current):
+        return False
+    for old, new in zip(previous, current):
+        if old["name"] != new["name"] or old["icon"] != new["icon"] or len(old["models"]) != len(new["models"]):
+            return False
+        for before, after in zip(old["models"], new["models"]):
+            if before != after and before | {"selected": after["selected"]} != after:
+                return False
+    return True
 
 
 class ModelSelectorCardContent(QWidget):
@@ -227,6 +247,8 @@ class ModelSelectorCardContent(QWidget):
         self._view = self._bridge = None
         self._ready = False
         self._revision = 0
+        self._catalog_revision = 0
+        self._show_epoch = 0
         self._sent = -1
         self._web_height = 0
         self._groups = []
@@ -238,9 +260,8 @@ class ModelSelectorCardContent(QWidget):
         self._idle.timeout.connect(self._release)
 
     def set_providers_data(self, provider_models, current_provider, current_model, display_to_provider_name=None):
-        from app.widgets.cards.settings.provider_edit_web_card import _provider_icon_uri
-
         names = display_to_provider_name or {}
+        current_key = current_model.strip().casefold() if current_model else ""
         groups, choices, icons = [], [], []
         empty_provider = ""
         for display, models, _ in provider_models:
@@ -253,7 +274,7 @@ class ModelSelectorCardContent(QWidget):
                 if not key or key in seen:
                     continue
                 seen.add(key)
-                selected = display == current_provider and key == current_model.strip().casefold()
+                selected = display == current_provider and key == current_key
                 rows.append(_model_row(model, provider, selected, len(choices)))
                 choices.append((display, model))
             if rows:
@@ -263,9 +284,11 @@ class ModelSelectorCardContent(QWidget):
         if groups:
             empty_provider = ""
         if groups != self._groups or empty_provider != self._empty_provider:
+            self._revision += 1
+            if empty_provider != self._empty_provider or not _same_catalog(self._groups, groups):
+                self._catalog_revision = self._revision
             self._empty_provider = empty_provider
             self._groups, self._choices = groups, choices
-            self._revision += 1
             self._push(reset=False)
 
     def _push(self, *, reset):
@@ -274,9 +297,17 @@ class ModelSelectorCardContent(QWidget):
         changed = self._sent != self._revision
         if not changed and not reset:
             return
-        payload = json.dumps(self._groups, ensure_ascii=False) if changed else "null"
+        # 隐藏期允许多次更新。只要有未发送的目录变更，就不能只发勾选项。
+        full = self._sent < self._catalog_revision
+        payload = json.dumps(self._groups, ensure_ascii=False) if full else "null"
+        selection = "null"
+        if changed and not full:
+            selection = json.dumps([m["id"] for group in self._groups for m in group["models"] if m["selected"]])
         provider = json.dumps(self._empty_provider)
-        self._view.runJavaScript(f"window.renderPicker({self._revision},{payload},{json.dumps(reset)},{provider})")
+        self._view.runJavaScript(
+            f"window.renderPicker({self._revision},{payload},{json.dumps(reset)},"
+            f"{provider},{self._show_epoch},{selection})"
+        )
         self._sent = self._revision
 
     def prepare_view(self):
@@ -299,6 +330,7 @@ class ModelSelectorCardContent(QWidget):
 
     def showEvent(self, event):
         super().showEvent(event)
+        self._show_epoch += 1
         self._idle.stop()
         self._web_height = 0
         self.prepare_view()
@@ -306,6 +338,11 @@ class ModelSelectorCardContent(QWidget):
         self._push(reset=True)
 
     def hideEvent(self, event):
+        # 浮层常驻时也要结束二级页，避免重开时焦点在被遮住的搜索框。
+        if self._params_open:
+            self._params_open = False
+            if self._ready and self._view is not None:
+                self._view.runJavaScript("window.showList(true)")
         super().hideEvent(event)
         # 保活 5 分钟：Servo 进程冷启动到出首帧约 250ms，30s 就回收会让
         # 用户每次点开模型选择都重走一遍「点了没内容」。空闲期仍会按时释放。
@@ -322,7 +359,6 @@ class ModelSelectorCardContent(QWidget):
     def refresh_style(self):
         if not self._view:
             return
-        from app.widgets.cards.settings.provider_edit_web_card import _provider_icon_uri
         from app.widgets.cards.settings.web_pages import model_selector
 
         if self._ready:
@@ -333,6 +369,7 @@ class ModelSelectorCardContent(QWidget):
             if group["icon"] != icon:
                 group["icon"] = icon
                 self._revision += 1
+                self._catalog_revision = self._revision
         self._push(reset=False)
 
     def _on_web_height(self, value: int):

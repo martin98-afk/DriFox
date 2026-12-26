@@ -10,6 +10,7 @@ from PyQt5.QtWidgets import QSizePolicy
 
 from app.core.services.capability_experience import records
 from app.core.services.capability_management import manual_override
+from app.core.services.tool_selection import MODES, model_choices
 from app.plugins.contracts.plugin_display import plugin_display_name
 from app.utils.config import Settings
 from app.utils.utils import get_app_data_dir
@@ -149,6 +150,12 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
 
                 set_management_enabled(self.cfg, raw == "true")
                 self._reload.start()
+        elif key in ("tool_selection", "tool_selection_model"):
+            if key == "tool_selection" and raw in MODES:
+                self.cfg.set(self.cfg.tool_selection, raw, save=True)
+            elif key == "tool_selection_model" and (raw == "" or raw in model_choices(self.cfg)):
+                self.cfg.set(self.cfg.tool_selection_model, raw, save=True)
+            self._reload.start()
         elif key == "tool_loading":
             if raw in ("true", "false"):
                 self.cfg.set(self.cfg.tool_loading, "auto" if raw == "true" else "full", save=True)
@@ -553,6 +560,9 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
             loading = {
                 "mode": self.cfg.tool_loading.value,
                 "ready": can_defer(names),
+                "selection": self.cfg.tool_selection.value,
+                "selectorModel": self.cfg.tool_selection_model.value,
+                "selectorModels": model_choices(self.cfg),
                 "managed": bool(self.cfg.ai_capability_management.value),
                 "managerAvailable": pm.is_item_enabled("capability-manager", "tools", "manage_capabilities"),
             }

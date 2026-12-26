@@ -1059,12 +1059,87 @@ class _ProviderListBridge(QObject):
     showAddProviderCard = pyqtSignal()
     showEditProviderCard = pyqtSignal(str, dict)
     presetPicked = pyqtSignal(str)
+    _registry_ready = pyqtSignal()
 
     def __init__(self, card) -> None:
         super().__init__(card)
         self._card = card
         self.cfg = Settings.get_instance()
         self._is_deleting = False
+        self._pending_refresh = True
+        self.wall_pending = True
+        self._icons_to_warm: list[str] = []
+        self._icon_timer = QTimer(self)
+        self._icon_timer.setInterval(16)
+        self._icon_timer.timeout.connect(self._warm_icons)
+        self._warming_registry = False
+        self._registry_ready.connect(self._resume_icon_warmup, Qt.QueuedConnection)
+
+    def _load_templates(self, registry) -> None:
+        """与启动队列共用注册表的并发去重。后台只加载插件，不碰 Qt 图像。"""
+        import weakref
+
+        from PyQt5.QtCore import QThreadPool
+
+        if self._warming_registry:
+            return
+        self._warming_registry = True
+        owner = weakref.ref(self)
+
+        def load():
+            try:
+                registry.ensure_loaded()
+            except Exception:
+                logger.exception("[ProviderPage] 供应商模板预加载失败")
+            finally:
+                bridge = owner()
+                if bridge is not None:
+                    try:
+                        bridge._registry_ready.emit()
+                    except RuntimeError:
+                        pass  # 设置卡已被销毁
+
+        QThreadPool.globalInstance().start(load)
+
+    def _resume_icon_warmup(self) -> None:
+        self._warming_registry = False
+        if not self.wall_pending:
+            return
+        section = self._section()
+        if section is None or not section.isVisible():
+            self._pending_refresh = True
+            return
+        if self._card.__dict__.get("_provider_view_request") == "wall":
+            self._refresh_items()
+            return
+        from app.plugins.registries.provider_registry import ProviderRegistry
+
+        if ProviderRegistry.get_instance().is_ready():
+            self._icon_timer.start()
+
+    def _warm_icons(self) -> None:
+        """只在列表停留期间分批准备图标，Qt 图像操作留在主线程。"""
+        import time
+
+        section = self._section()
+        if section is None or not section.isVisible() or not self.wall_pending:
+            self._icon_timer.stop()
+            self._icons_to_warm.clear()
+            return
+        if not self._icons_to_warm:
+            from app.plugins.registries.provider_registry import ProviderRegistry
+
+            registry = ProviderRegistry.get_instance()
+            if not registry.is_ready():
+                self._icon_timer.stop()
+                self._load_templates(registry)
+                return
+            self._icons_to_warm = [p.name for p in registry.all()]
+        deadline = time.perf_counter() + 0.002
+        while self._icons_to_warm and time.perf_counter() < deadline:
+            self._card._provider_icon_uri(self._icons_to_warm.pop())
+        if not self._icons_to_warm:
+            self._icon_timer.stop()
 
     def _section(self):
         return self._card.__dict__.get("providerWebSection")
@@ -1087,12 +1162,23 @@ class _ProviderListBridge(QObject):
         section = self._section()
         if section is None:
             return
-        schema = self._card._provider_schema()
+        # 设置通常打开在个人页。隐藏期间合并配置变更，避免反复解析供应商墙图标。
+        if self._card.__dict__.get("_current_tab", "provider") != "provider":
+            self._pending_refresh = True
+            return
+        include_wall = self._card.__dict__.get("_provider_view_request") == "wall"
+        if include_wall and self.__dict__.get("_warming_registry", False):
+            self._pending_refresh = True
+            return
+        schema = self._card._provider_schema(include_wall=include_wall)
         rows = (schema.get("sections") or [{}])[0].get("rows") or []
         row = rows[0] if rows else {}
-        if row.get("key") and section.push_row(row, "__setProviderList"):
-            return
-        section.set_schema(schema)
+        if not (row.get("key") and section.push_row(row, "__setProviderList")):
+            section.set_schema(schema)
+        self._pending_refresh = False
+        self.wall_pending = not include_wall
+        if self.wall_pending and not self._icon_timer.isActive():
+            self._icon_timer.start()
 
     @staticmethod
     def _provider_group_key(config_id: str, info: dict) -> str:
@@ -2325,16 +2411,17 @@ class CapabilityActions:
                 dirnames[:] = sorted(
                     d for d in dirnames if not d.startswith(".") and d != "__pycache__"
                 )
-                current_path = Path(current)
+                # 同一目录的相对前缀只计算一次，避免每个文件都重新构造并拆解 Path。
+                relative = Path(current).relative_to(root).as_posix()
+                prefix = "" if relative == "." else relative + "/"
                 for filename in sorted(filenames):
                     if filename.startswith("."):
                         continue
-                    path = current_path / filename
                     try:
-                        size = path.stat().st_size
+                        size = os.stat(os.path.join(current, filename)).st_size
                     except OSError:
                         size = 0
-                    files.append({"path": path.relative_to(root).as_posix(), "size": size})
+                    files.append({"path": prefix + filename, "size": size})
                     if len(files) >= 1000:
                         break
                 if len(files) >= 1000:
@@ -2618,7 +2705,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         # 供应商列表：Servo 渲染
         self.llmProviderCard = _ProviderListBridge(self)
         self.providerWebSection = SettingsWebPage(
-            self._provider_schema(),
+            {"sections": []},
             values_provider=lambda: {},
             writers={"*": self._provider_write_value},
             actions={"*": self._provider_action_dispatch},
@@ -2705,6 +2792,9 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         """同一 Web 页切到供应商墙视图（搜索框位置不变）。"""
         self.close_provider_form()
         self._provider_view_request = "wall"
+        bridge = self._provider_bridge()
+        if getattr(bridge, "wall_pending", False) and not bridge._warming_registry:
+            bridge._refresh_items()
         self._provider_inline_active = True
         self._call_provider_view("wall")
         self._scroll_provider_page_to_top()
@@ -2774,7 +2864,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             if bar is not None:
                 bar.setValue(0)
 
-    def _provider_schema(self) -> dict:
+    def _provider_schema(self, *, include_wall: bool = True) -> dict:
         from app.core.modelmeta.provider_profile import resolve_capability_type
         from app.core.modelmeta.provider_save_plan import filter_disabled_models
         from app.widgets.cards.settings.provider_setting_card import (
@@ -2852,7 +2942,9 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                     "items": [_item(cid, info) for cid, info in rows],
                 }
             )
-        for cap_type, label in capability_sections_for_wall():
+        # 普通列表无能力型配置时，无需为一组空标题等待插件注册完成。
+        sections = capability_sections_for_wall() if capability_rows else ()
+        for cap_type, label in sections:
             rows = capability_rows.get(cap_type)
             if not rows:
                 continue
@@ -2881,7 +2973,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                             "add_label": "添加供应商",
                             "add_action": "provider:add",
                             "total_text": f"共 {len(providers)} 个",
-                            "wall_groups": self._provider_wall_groups(),
+                            "wall_groups": self._provider_wall_groups() if include_wall else [],
                             "catalog": self._model_catalog_payload(),
                         }
                     ],
@@ -5445,6 +5537,9 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             if self.is_provider_inline_active():
                 self.end_provider_inline(refresh=False)
         self._current_tab = tab_id
+        if tab_id == "provider" and self.llmProviderCard._pending_refresh:
+            # 在页面 showEvent 恢复 WebView 之前送入最新数据，避免先显示空列表。
+            self.llmProviderCard._refresh_items()
         self._pages_stack.setCurrentWidget(self._ensure_page_container(tab_id))
         if tab_id == "appearance":
             from app.plugins.startup_animation import animation_options
@@ -5475,6 +5570,11 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         if bool(self.__dict__.get("_fullwindow_mode", False)) == enabled:
             return
         self._fullwindow_mode = enabled
+        # 工作台撑满期间宿主不可见，显式重开也不会立即收到 showEvent。
+        if enabled:
+            self._reset_inline_on_reopen()
+        elif self.isHidden():
+            self._hidden_by_self_or_ancestor_explicit_hide = True
         try:
             # 整窗模式 paintEvent 自绘整块不透明底色：标 opaque 省掉 Qt 的背景擦除
             self.setAttribute(Qt.WA_OpaquePaintEvent, enabled)
@@ -6514,6 +6614,16 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             return
         super().paintEvent(event)
 
+    def _reset_inline_on_reopen(self) -> None:
+        """只在真正关闭后重开时退出供应商表单，工作台临时遮挡时保留编辑状态。"""
+        if not self.__dict__.get("_hidden_by_self_or_ancestor_explicit_hide", False):
+            return
+        self._hidden_by_self_or_ancestor_explicit_hide = False
+        if self.is_provider_inline_active():
+            self.providerInlineLeaveRequested.emit()
+            if self.is_provider_inline_active():
+                self.end_provider_inline(refresh=False)
+
     def hideEvent(self, event):  # noqa: N802 - Qt 回调
         # WA_WState_Hidden=True 仅在自己或祖先被显式 hide 时置位：
         #   - 关闭设置卡 / 互斥切卡（CardManager 直接 hide 本卡）→ True
@@ -6531,18 +6641,8 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         if getattr(self, "_theme_needs_refresh", False):
             self._theme_needs_refresh = False
             self._refresh_appearance_from_config()
-        # 只有外部显式 hide 过设置卡（关闭卡片/互斥切卡后通过 CardManager 重开）才重置，
-        # 判据来自 hideEvent 记录的 WA_WState_Hidden（父宿主让位触发本类 hideEvent 时
-        # WA_WState_Hidden 恒为 False，不会置位）。窗口最小化等 spontaneous 恢复同理保留。
-        if (
-            self.is_provider_inline_active()
-            and not event.spontaneous()
-            and getattr(self, "_hidden_by_self_or_ancestor_explicit_hide", False)
-        ):
-            self._hidden_by_self_or_ancestor_explicit_hide = False
-            self.providerInlineLeaveRequested.emit()
-            if self.is_provider_inline_active():
-                self.end_provider_inline(refresh=False)
+        if not event.spontaneous():
+            self._reset_inline_on_reopen()
         if hasattr(self, "llmProviderCard"):
             self.llmProviderCard._refresh_items()
         # 订阅热重载广播（放这里而非 __init__：避免过早拉起 PluginHostService，

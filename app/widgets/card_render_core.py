@@ -298,10 +298,49 @@ def current_icon_prefix() -> str:
 _unescape_html = unescape  # 别名，保持语义清晰
 
 
+# 只预热内置语言。Pygments 首次构造会在类上编译正则，同一语言的别名共用一把初始化锁。
+_LEXER_GUARDS: dict[str, threading.Lock] = {}
+for _aliases in (
+    "python py python3 py3", "javascript js", "typescript ts", "json", "bash sh", "rust rs", "go", "cpp c++"
+):
+    _LEXER_GUARDS.update(dict.fromkeys(_aliases.split(), threading.Lock()))
+_lexer_warmup: concurrent.futures.Future | None = None
+
+
+def prewarm_history_lexer(text: str) -> None:
+    """懒渲染前只看正文开头的第一个代码围栏。线程池只接收语言名，不持有消息或卡片。"""
+    global _lexer_warmup
+    if _lexer_warmup is not None and not _lexer_warmup.done():
+        return
+    start = text.find("```", 0, 2048)
+    if start < 0:
+        return
+    end = text.find("\n", start + 3, start + 24)
+    if end < 0:
+        return
+    language = text[start + 3 : end].strip()
+    if language not in _LEXER_GUARDS or language in _LEXER_CACHE:
+        return
+    try:
+        _lexer_warmup = _RENDER_POOL.submit(_get_lexer_cached, language)
+    except RuntimeError:
+        pass  # 线程池已关闭，正式绘制仍能按需构造。
+
+
 def _get_lexer_cached(lang: str):
-    """按语言名缓存 lexer 实例（lexer 构造开销大，含完整词法分析器初始化）"""
+    """缓存命中直接返回。尚未开始的预热任务不阻塞当前绘制。"""
     if not lang:
         return _TEXT_LEXER
+    if (lexer := _LEXER_CACHE.get(lang)) is not None:
+        return lexer
+    guard = _LEXER_GUARDS.get(lang)
+    if guard is None:
+        return _load_lexer(lang)
+    with guard:
+        return _load_lexer(lang)
+
+
+def _load_lexer(lang: str):
     lex = _LEXER_CACHE.get(lang)
     if lex is None:
         try:
@@ -2159,7 +2198,38 @@ def _should_use_qt_renderer(content: Any, streaming: bool = False) -> bool:
     return True
 
 
-def _has_unclosed_chart_fence(text: str) -> bool:
+class LiveFenceScan:
+    """只复用换行处且所有围栏已配对的前缀。未闭合段仍从开栏之前重新判定。"""
+
+    __slots__ = ("_closed",)
+
+    def __init__(self):
+        self._closed = ""
+
+    def scan(self, text: str) -> tuple[int, bool]:
+        if not text.startswith(self._closed):
+            self._closed = ""
+        offset = len(self._closed)
+        if offset == len(text):
+            return -1, False
+        if text.find("~~~", offset) < 0 and text.find("```", offset) < 0:
+            pos, inside = -1, False
+        else:
+            pos, inside = _scan_chart_fences(text[offset:])
+        # 必须等到整行确定。分包可能补上语言名、另一个反引号或闭合行。
+        if not inside:
+            if text.endswith("\n"):
+                self._closed = text
+            elif len(text) - offset >= 1024:
+                # 分包可能始终停在半行。跳过不含围栏的尾行时，前一行仍在栏外。
+                # 隔一段再更新，避免每个 token 都复制长前缀。
+                end = text.rfind("\n", offset) + 1
+                if end > offset and not _CHART_FENCE_MARK_RE.search(text, end):
+                    self._closed = text[:end]
+        return (offset + pos if pos >= 0 else -1), inside
+
+
+def _has_unclosed_chart_fence(text: str, *, fences: LiveFenceScan | None = None) -> bool:
     """检测文本是否停在未闭合的渲染型 fence（图表/卡片类）内部。
 
     fence 开闭按行首 ``` / ~~~ 判定（与 _extract_fenced_code 同语义）。
@@ -2175,7 +2245,7 @@ def _has_unclosed_chart_fence(text: str) -> bool:
         return True
     if "```" not in text and "~~~" not in text:
         return False
-    chart_pos, inside = _scan_chart_fences(text)
+    chart_pos, inside = fences.scan(text) if fences is not None else _scan_chart_fences(text)
     # 单独三个围栏符也可能是新开栏。已经配对的闭合行则立即撤掉占位。
     return chart_pos >= 0 or (inside and partial_tail is not None)
 
@@ -4269,26 +4339,26 @@ def _last_unpaired_open_pos(md: str, open_tag: str, close_tag: str) -> int:
     """返回最后一个**未闭合**开标签的起始偏移（无未闭合块 → -1）。"""
     depth = 0
     first_open = -1
-    i = 0
-    n = len(md)
+    # 只有标签处会改变嵌套深度。跳过长正文和首个开标签之前的孤立闭标签。
+    i = md.find(open_tag)
     o_len, c_len = len(open_tag), len(close_tag)
-    while i < n:
+    while i >= 0:
         if md.startswith(open_tag, i):
             if depth == 0:
                 first_open = i
             depth += 1
             i += o_len
-            continue
-        if md.startswith(close_tag, i):
+        elif md.startswith(close_tag, i):
             if depth > 0:
                 depth -= 1
             i += c_len
-            continue
-        i += 1
+        else:
+            i += 1
+        i = md.find("<", i)
     return first_open if depth > 0 else -1
 
 
-def _tail_before_unclosed_block(md: str, state=None) -> str:
+def _tail_before_unclosed_block(md: str, state=None, *, fences: LiveFenceScan | None = None) -> str:
     """截取 md 中第一个**未闭合** `<think>` / `<tool>` / 注册 tag / 渲染型 fence 之前的部分。
 
     `state` 为 `StreamScan` 时直接取增量扫描的 tail_cut（与全量结果逐项相等，
@@ -4307,7 +4377,9 @@ def _tail_before_unclosed_block(md: str, state=None) -> str:
         return md if cut >= len(md) else md[:cut]
     if not md:
         return md
-    _fence_pos = _first_unclosed_chart_fence_pos(md)
+    _fence_pos = fences.scan(md)[0] if fences is not None else _first_unclosed_chart_fence_pos(md)
+    if "<" not in md:
+        return md if _fence_pos < 0 else md[:_fence_pos]
     if not _has_unclosed_think_or_tool(md) and _fence_pos == -1:
         return md
     cut = len(md)
@@ -5879,6 +5951,10 @@ def _collect_and_strip_asks(md_text: str) -> tuple[str, list[str]]:
     2. **删掉的必须展示出来**——摘除集合 ≡ 文末区块的展示集合。凡是「删了但不上区块」
        的形态（占位词 / 超出条数上限）一律原样保留，否则就是纯粹的正文丢字。
     """
+    # 流式片段通常没有完整追问，跳过全文围栏、行内代码和协议块扫描。
+    if "<ask>" not in md_text or "</ask>" not in md_text:
+        return md_text, []
+
     # 受保护区间：这些位置里的 <ask> 是示例 / 非正文文本，一律不摘（摘了等于删内容）
     #   - ``` 围栏（_CODE_BLOCK_PATTERN）与 ~~~ 围栏：代码块内容原样展示
     #   - 缩进代码块（4 空格 / Tab）：markdown 的另一种代码块形态
@@ -6013,7 +6089,8 @@ def _inject_context_links(md_text: str) -> str:
 
         return f'<span class="context-tag" data-type="{action}" data-content="{escape(content)}" data-action="{action}">{content}</span>'
 
-    md_text = _CONTEXT_LINK_PATTERN.sub(replacer, md_text)
+    if "](" in md_text:
+        md_text = _CONTEXT_LINK_PATTERN.sub(replacer, md_text)
 
     # 追问统一收拢到文末：正文里的 <ask> 全部摘除（去重）后集中渲染成一个区块。
     md_text, ask_items = _collect_and_strip_asks(md_text)

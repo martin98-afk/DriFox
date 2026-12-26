@@ -430,6 +430,7 @@ def resolve_denied_tools(
         agent_name,
         registry.version(),
         _perm_fingerprint(permission),
+        _perm_fingerprint(global_permission or {}),
         _perm_fingerprint(tools_cfg),
     )
     hit = _DENIED_CACHE.get(key)
@@ -440,6 +441,10 @@ def resolve_denied_tools(
     # 已连接 MCP 的定义由会话动态注入，未必有本地注册项。
     if resolver.resolve("mcp") == "deny":
         denied.add("mcp")
+    for permissions in (permission, global_permission or {}):
+        for name in permissions:
+            if isinstance(name, str) and name.lower().startswith("mcp__") and resolver.resolve(name) == "deny":
+                denied.add(name.lower())
     for reg in registry.list():
         native = ToolNameMapper.to_native(reg.name).lower()
         probe = "mcp" if native.startswith("mcp__") else native
@@ -1058,6 +1063,8 @@ class AgentManager:
         except Exception as e:
             logger.warning(f"[SchemaPrune] 计算 denied 失败，保持全量: {e}")
 
+        if projection is not None and "mcp" in denied:
+            projection["allow_mcp"] = False
         filtered_tools = []
         for tool in all_tools:
             tool_name = ToolNameMapper.to_native(tool["function"]["name"]).lower()

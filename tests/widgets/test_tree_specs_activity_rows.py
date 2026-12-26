@@ -117,3 +117,33 @@ def test_item_sids_shift_on_activity_remove(panel):
     strip.apply("s1", None)
     assert panel._item_sids == ["s2"]
     assert len(panel._items) == 1
+
+
+def test_collect_limits_worktree_probes_to_displayed_paths(panel):
+    history = MagicMock()
+    history.get_projects.return_value = ["项目甲"]
+    history.get_history_list.return_value = [
+        dict(_rec(f"s{i}", f"记录 {i}", pinned=i == 80), worktree_path=("/shared" if i < 50 else f"/root{i}"))
+        for i in range(90)
+    ]
+    host = _host(history, current_sid="")
+    with patch.object(panel, "_resolve_worktree", return_value="") as resolve:
+        specs = _collect(panel, history, host)
+        assert [s.key for s in specs if s.kind == KIND_SESSION][0] == "session:s80"
+        assert sorted(call.args[0] for call in resolve.call_args_list) == ["/root80", "/shared"]
+        # 下一次刷新重新校验，已删除的工作树不能沿用旧结果。
+        _collect(panel, history, host)
+        assert resolve.call_count == 4
+
+
+def test_pin_change_alone_refreshes_tree(panel):
+    from app.widgets.workspace_tree import TreeNodeSpec
+
+    rec = _rec("session", "历史")
+    specs = [TreeNodeSpec("session", KIND_SESSION, "历史", record=rec)]
+    with patch.object(panel, "_collect_tree_specs", return_value=specs):
+        panel._rebuild_tree_layout()
+        assert not panel._tree_widget._rows["session"]._pinned
+        rec["pinned"] = True
+        panel._rebuild_tree_layout()
+        assert panel._tree_widget._rows["session"]._pinned

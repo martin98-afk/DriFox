@@ -59,7 +59,7 @@ def _make_scene():
     chat = QWidget()
     chat.setMinimumHeight(400)
     splitter = QSplitter()
-    splitter.setOrientation(1)  # Vertical
+    splitter.setOrientation(Qt.Vertical)
     splitter.addWidget(chat)
     splitter.setStretchFactor(0, 1)
     container = BottomCardContainer()
@@ -93,9 +93,9 @@ def _filter_and_check(container, card, query, expect_items):
     assert len(card._filtered_items) == expect_items, (
         f"query={query!r} 过滤结果 {len(card._filtered_items)} != {expect_items}"
     )
-    gap = container.height() - card.height()
-    assert gap <= 4, (
-        f"query={query!r}: 容器 {container.height()}px vs 卡片 {card.height()}px, 留白 {gap}px（应为 ≤4px）"
+    gap = container.layout().contentsRect().height() - card.height()
+    assert gap == 0, (
+        f"query={query!r}: 容器 {container.height()}px vs 卡片 {card.height()}px, 留白 {gap}px（扣除外边距后应为 0）"
     )
 
 
@@ -105,7 +105,8 @@ def test_container_follows_card_height_after_filter():
     win, container, card = _make_scene()
 
     # 全量 10 项 → 8 可见 = 288
-    assert container.height() == card.height() == 8 * 36, (
+    # 停靠容器上下各有设计留白，只比较内侧可用高度。
+    assert container.layout().contentsRect().height() == card.height() == 8 * 36, (
         f"初始高度异常: container={container.height()} card={card.height()}"
     )
 

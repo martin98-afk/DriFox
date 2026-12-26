@@ -5,10 +5,9 @@ from time import perf_counter_ns
 
 import pytest
 from PyQt5.QtCore import QCoreApplication, QEvent
-from PyQt5.QtWidgets import QScrollArea, QWidget
+from PyQt5.QtWidgets import QVBoxLayout, QWidget
 
 from app.widgets.project_tray import ProjectTray, _ProjectMenu
-from app.widgets.workspace_tree import KIND_PROJECT, KIND_SESSION, TreeNodeSpec, WorkspaceTree
 from tests.widgets.test_workbench_tab_drag import _make_panel
 
 pytestmark = pytest.mark.perf
@@ -26,39 +25,6 @@ def _measure(qapp, name, action, reset, rounds=16):
         qapp.processEvents()
     samples = sorted(times[2:])
     print(f"{name} P50 {median(samples):.2f} ms  P95 {samples[round(0.95 * (rounds - 1))]:.2f} ms")
-
-
-def test_expand_history_group(qapp, qtbot):
-    viewport = QScrollArea()
-    qtbot.addWidget(viewport)
-    viewport.resize(290, 620)
-    tree = WorkspaceTree()
-    viewport.setWidgetResizable(True)
-    viewport.setWidget(tree)
-    specs = [TreeNodeSpec("project", KIND_PROJECT, "DriFox", is_project=True, subtitle="50 个会话")]
-    specs.extend(
-        TreeNodeSpec(
-            str(i), KIND_SESSION, f"第 {i} 个长会话 · 流式回复", indent=24, record={"session_id": str(i)},
-            subtitle="更新本地文件，检查渲染和滚动位置。" * 3, subtitle_time="2 小时前",
-        )
-        for i in range(50)
-    )
-    tree.rebuild(specs)
-    viewport.show()
-    qapp.processEvents()
-
-    def expand():
-        tree._on_header_toggled("project")
-        tree.layout().activate()
-        viewport.grab()
-
-    def collapse():
-        if tree.expansion_state().get("project"):
-            tree._on_header_toggled("project")
-
-    _measure(qapp, "展开 50 条历史", expand, collapse)
-    assert len(tree._rows) == 50
-    print(f"树子控件 {len(tree.findChildren(QWidget))}")
 
 
 def test_more_tabs_menu(qapp, qtbot):
@@ -86,6 +52,14 @@ def test_project_search(qapp, qtbot):
     tray = ProjectTray(names[0], lambda: names, None)
     qtbot.addWidget(tray)
     tray.show()
+
+    def open_menu():
+        popup = _ProjectMenu(tray)
+        popup.show()
+        popup.grab()
+        popup.close()
+
+    _measure(qapp, "打开 2000 个项目", open_menu, lambda: None)
     menu = _ProjectMenu(tray)
     menu.show()
 
@@ -95,4 +69,68 @@ def test_project_search(qapp, qtbot):
 
     _measure(qapp, "2000 个项目过滤", search, menu.search.clear)
     assert menu.projects.currentItem().text() == "设计项目 0199"
+    _measure(qapp, "清空项目过滤", lambda: (menu.search.clear(), menu.grab()), search)
+    menu.close()
+
+
+def test_command_navigation(qapp, qtbot):
+    from app.widgets.cards.floating.command_card import CommandCard
+
+    host = QWidget()
+    qtbot.addWidget(host)
+    host.resize(760, 550)
+    card = CommandCard()
+    QVBoxLayout(host).addWidget(card)
+    card._all_items = [
+        {"type": kind, "name": f"{kind}-{i:04}", "description": "查询项目历史记录"}
+        for kind in ("command", "skill", "agent")
+        for i in range(1000)
+    ]
+    host.show()
+    card.load_items("")
+    card.show()
+    assert len(card._filtered_items) == 3000
+    qapp.processEvents()
+
+    def move_next():
+        card.select_next()
+        card.grab()
+
+    def jump():
+        card.select_group(1)
+        card.grab()
+
+    _measure(qapp, "命令下一项", move_next, card.select_prev)
+    assert card._selected_index == 1
+    card.select_prev()
+    _measure(qapp, "命令跨组", jump, lambda: card.select_group(-1))
+    assert card._selected_index == 1000
+    card.dismiss()
+
+
+def test_local_branch_population(qapp, qtbot, monkeypatch, tmp_path):
+    """隔离 Git 执行时间，只测分支到达主线程后装入菜单和筛选的成本。"""
+    from importlib import import_module
+    from types import SimpleNamespace
+
+    module = import_module("plugins.worktree-manager.ui.branch_menu")
+    section = import_module("plugins.worktree-manager.ui.worktree_section")
+    anchor = QWidget()
+    qtbot.addWidget(anchor)
+    host = SimpleNamespace(_current_project="demo", _resolve_project_workdir=lambda: str(tmp_path))
+    current = dict(main=True, branch="main", label="main", path=str(tmp_path), current=True)
+    jobs = []
+    branches = [f"feature/view-{i:04d}" for i in range(2000)]
+    monkeypatch.setattr(module, "_collect_worktrees", lambda path: ([current], path, path))
+    monkeypatch.setattr(section, "_WORKTREE_POOL", SimpleNamespace(start=jobs.append))
+    monkeypatch.setattr(section, "list_local_branches", lambda _: branches)
+    menu = module.WorktreeMenu(anchor, host)
+    menu.show()
+
+    def populate():
+        jobs.pop().run()
+        menu.grab()
+
+    _measure(qapp, "补齐 2000 个分支", populate, menu._load_workspace)
+    assert menu.list.count() == 2001
     menu.close()

@@ -11,10 +11,10 @@
 """
 
 from loguru import logger
-from PyQt5.QtCore import QEasingCurve, QObject, QPropertyAnimation, QTimer, pyqtProperty
-from PyQt5.QtWidgets import QApplication, QScrollArea, QWidget
+from PyQt5.QtCore import QTimer, QVariantAnimation
+from PyQt5.QtWidgets import QLayout, QScrollArea
 
-from app.utils.design_tokens import Animations
+from app.utils.motion import Animations, retarget
 
 # 高度校正的最大帧数。新挂载的行要等布局跑完才会被 sizeHint() 计入，
 # 分批构建期间每批都会改变高度，因此校正到「连续两帧高度一致」为止。
@@ -25,96 +25,50 @@ _RESYNC_ROUNDS = 6
 _EXPAND_DURATION = Animations.ENTER_MS
 
 
-def _invoke_card_callback(card, attr: str) -> None:
-    """调用卡片上挂着的动画回调（未挂 / 控件已销毁时静默跳过）"""
-    cb = getattr(card, attr, None)
-    if cb is None:
-        return
-    try:
-        cb()
-    except RuntimeError as e:
-        # 卡片已被销毁（设置面板关闭）时 Qt 对象失效，忽略即可
-        logger.debug(f"[ExpandHeightMixin] 高度动画回调跳过（控件已销毁）: {e}")
-
-
-class _CardHeightDriver(QObject):
-    """高度动画驱动对象：把动画值逐帧写回卡片的 fixedHeight
-
-    为什么不用 `QPropertyAnimation(card, b"maximumHeight")`：改上限只让父布局
-    有机会重排，控件脱离布局（或尚无父级）时高度纹丝不动，动画等于没跑。
-    这里用中间对象的属性驱动，逐帧 `setFixedHeight`，与 mixin 的高度定格
-    方式完全一致，不依赖外部布局。
-    """
+class _CardHeightAnimation(QVariantAnimation):
+    """高度和箭头共用一个动画时钟，改向时从当前帧继续。"""
 
     def __init__(self, card):
         super().__init__(card)
         self._card = card
-        self._value = 0
+        self._button = getattr(getattr(card, "card", None), "expandButton", None)
+        self.valueChanged.connect(self._apply_frame)
 
-    def _get_value(self) -> int:
-        return self._value
+    def move_to(self, target: int, on_finished) -> bool:
+        start = self._card.height()
+        opening = target > start
+        self._initial = getattr(self._button, "progress", 0.0)
+        self._goal = float(getattr(self._card, "isExpand", opening)) if hasattr(self._button, "setProgress") else None
+        # 即使同一拍连点两次、目标高度已经相同，也必须先取消上一段动画。
+        running = retarget(
+            self,
+            start,
+            target,
+            duration=_EXPAND_DURATION if opening else Animations.EXIT_MS,
+            curve=Animations.EASE_ENTER if opening else Animations.EASE_EXIT,
+            on_finished=on_finished,
+        )
+        if not running and self._goal is not None:
+            self._button.setProgress(self._goal)
+        return running
 
-    def _set_value(self, value) -> None:
-        self._value = int(value)
-        try:
-            self._card.setFixedHeight(self._value)
-        except RuntimeError:
-            pass  # 卡片已销毁（设置面板关闭）
-
-    value = pyqtProperty(int, _get_value, _set_value)
-
-
-def _card_height_animation(card) -> QPropertyAnimation:
-    """取（或惰性创建）卡片的高度动画对象
-
-    动画逐帧把卡片高度写到目标值，结束后由调用方 `setFixedHeight` 定格。
-    对象挂在卡片上复用，避免每次展开都新建。
-    """
-    ani = getattr(card, "_expand_height_ani", None)
-    if ani is None:
-        driver = _CardHeightDriver(card)
-        ani = QPropertyAnimation(driver, b"value", card)
-        ani.setDuration(_EXPAND_DURATION)
-        ani.setEasingCurve(QEasingCurve.OutCubic)
-        ani.finished.connect(lambda: _invoke_card_callback(card, "_expand_height_finish"))
-        ani.valueChanged.connect(lambda _v: _invoke_card_callback(card, "_expand_height_tick"))
-        card._expand_height_driver = driver
-        card._expand_height_ani = ani
-    return ani
+    def _apply_frame(self, value):
+        height = round(value)
+        if height != self._card.height():
+            self._card.setFixedHeight(height)
+        if self._goal is not None:
+            start = self.startValue()
+            fraction = (value - start) / (self.endValue() - start)
+            self._button.setProgress(self._initial + (self._goal - self._initial) * fraction)
 
 
 def animate_expand_height(card, target: int, on_finished=None) -> bool:
-    """把卡片高度从当前值动画到 `target`
-
-    动画期间逐帧 `setFixedHeight`（收紧 min/max，不留回弹空间）；调用方在
-    `on_finished` 里重新定格实际高度（此时内容高度可能仍在变）。
-
-    Args:
-        card: 目标卡片（ExpandSettingCard 或其子类）
-        target: 目标高度（px）
-        on_finished: 动画结束回调
-
-    Returns:
-        True = 已启动动画；False = 高度已等于目标（调用方直接定格即可）
-
-    Notes:
-        系统「减少动态效果」时直接返回 False，由调用方 ``setFixedHeight``
-        定格 —— 本函数的动画对象是**长期复用**的（``card._expand_height_ani``，
-        finished 为长期连接），所以不走 ``motion.retarget``（它会断开 finished）。
-    """
-    target = max(0, int(target))
-    start = int(card.height())
-    if target == start:
-        return False
-    if not Animations.motion_enabled():
-        return False
-    card._expand_height_finish = on_finished
-    ani = _card_height_animation(card)
-    ani.stop()
-    ani.setStartValue(start)
-    ani.setEndValue(target)
-    ani.start()
-    return True
+    """从实际高度过渡到目标。返回 False 时由调用方同步完成布局。"""
+    animation = getattr(card, "_expand_height_ani", None)
+    if animation is None:
+        animation = _CardHeightAnimation(card)
+        card._expand_height_ani = animation
+    return animation.move_to(max(0, int(target)), on_finished)
 
 
 class DynamicHeightExpandCardMixin:
@@ -147,7 +101,7 @@ class DynamicHeightExpandCardMixin:
             return
         self.isExpand = isExpand
         self.setProperty("isExpand", isExpand)
-        self.setStyle(QApplication.style())
+        # 表头自己绘制展开状态。重设整卡样式会让每个子控件重新解析样式表。
         self.card.expandButton.setExpand(isExpand)
         if isExpand:
             # 量高度前内容必须可见（QLayout.sizeHint 忽略隐藏控件）
@@ -205,8 +159,9 @@ class DynamicHeightExpandCardMixin:
         """高度过渡到 target；高度已就位则直接定格"""
         self._expanding = True
         self._resync_rounds = 0  # 动画期间不做逐帧收敛校正
-        # 回调懒挂：热重载后已存在的旧实例同样能接上
-        self._expand_height_tick = self._on_expand_height_tick
+        # 表头和箭头在同一滚动区内。收起时若逐帧滚到底部，表头会移出视口，
+        # 直到最后一帧才跳回，用户也无法在原位置连点反向展开。
+        self.verticalScrollBar().setValue(0)
         if not animate_expand_height(self, target, self._finish_height_anim):
             self._finish_height_anim()
 
@@ -224,20 +179,7 @@ class DynamicHeightExpandCardMixin:
                 self.view.setVisible(False)
             except RuntimeError:
                 return
-        self._sync_height_now()
         self._adjust_view_size()
-
-    def _on_expand_height_tick(self) -> None:
-        """动画每帧：让内容随高度变化滚动（展开贴顶 / 折叠贴底）
-
-        基类动画驱动的是滚动条、视觉上内容滑出视口；高度动画不滚动内容，
-        故每帧手动跟随，保持同款观感。
-        """
-        try:
-            bar = self.verticalScrollBar()
-            bar.setValue(0 if self.isExpand else bar.maximum())
-        except RuntimeError:
-            pass
 
     # ── 高度同步 ──
 
@@ -248,6 +190,8 @@ class DynamicHeightExpandCardMixin:
         不够，分批构建期间每批都会让高度变化。故这里做「收敛式校正」：
         本帧同步一次，再排至多 `_RESYNC_ROUNDS` 帧，高度不再变化就停。
         """
+        if self._expanding:
+            return  # 动画结束统一按最终内容重新测量
         self._sync_height_now()
         self._resync_rounds = _RESYNC_ROUNDS
         if not self._height_resync_queued:
@@ -275,11 +219,8 @@ class DynamicHeightExpandCardMixin:
         （分组小节 / 行容器）的布局缓存，读出来的 sizeHint 仍带着已隐藏行的
         高度——表现为「收起后残留一截空白」。
         """
-        self.viewLayout.invalidate()
-        for child in self.view.findChildren(QWidget):
-            lay = child.layout()
-            if lay is not None:
-                lay.invalidate()
+        for layout in self.view.findChildren(QLayout):
+            layout.invalidate()
 
     def _sync_height_now(self):
         if getattr(self, "_expanding", False):
@@ -291,8 +232,9 @@ class DynamicHeightExpandCardMixin:
                 target = self.card.height()
             else:
                 target = self._expanded_height()
-            if target != self.height():
-                self.setFixedHeight(target)
+            if target == self.height():
+                return
+            self.setFixedHeight(target)
             area = self._ancestor_scroll_area(self)
             if area is not None:
                 inner = area.widget()
@@ -305,7 +247,7 @@ class DynamicHeightExpandCardMixin:
     def resizeEvent(self, e):
         """宽度变化会改变文本换行 → 内容高度跟着变，需重新同步"""
         super().resizeEvent(e)
-        if self.isExpand and not self._adjusting:
+        if self.isExpand and not self._expanding and not self._adjusting and e.oldSize().width() != e.size().width():
             self._adjusting = True
             try:
                 self._adjust_view_size()

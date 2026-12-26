@@ -133,33 +133,27 @@ def test_snapshot_100_messages_under_50ms():
 
 def test_snapshot_with_summary_message():
     """compaction.active 路径：compacted_tokens = per_message_tokens(summary_msg)。"""
-    summary_msg = {"role": "user", "content": "[摘要] 早期对话的摘要..."}
+    from app.core.context.pipeline import ContextPipeline
+    from app.plugins.registries.context_policy_registry import ContextPolicyRegistry
+
     messages = [
         {"role": "user", "content": "问题"},
-        {"role": "assistant", "content": "回答", "tool_calls": [{"id": "c1", "function": {"name": "bash", "arguments": "{}"}}]},
-        summary_msg,
-        {"role": "tool", "content": "out", "tool_call_id": "c1"},
+        {"role": "assistant", "content": " response" * 8000},
+        {"role": "user", "content": "继续"},
     ]
-    session = _make_session(messages)
-    session.compaction_state = {"active": True}
-    session.compaction_cache = {"summary_message": summary_msg}
-
-    engine = _make_engine_with_session.__wrapped__ if hasattr(_make_engine_with_session, '__wrapped__') else _make_engine_with_session
-    # 直接构造
-    from app.core.engines.ui.engine import UIEngine
-    engine = UIEngine.__new__(UIEngine)
-    engine._get_model_config = lambda: {"模型名称": "gpt-4"}
-    engine._get_agent_manager = MagicMock(return_value=None)
-    engine._current_agent = "build"
-    engine._session_manager = MagicMock()
-    engine._session_manager.get_current_session.return_value = session
-    core = MagicMock()
-    core.context_builder.get_context_budget.return_value = 8000
-    engine._conversation_core = core
-    engine._tools_snapshot = {"key": ("", "build", False), "tools": [], "hash": "empty"}
-    engine._tools_schema_cache = {"timestamp": 1e18, "tools": ["x"], "tokens": 100}
-    engine._tool_executor = None
-    engine._backend = None
+    engine = _make_engine_with_session(messages, system_prompt="你是助手")
+    session = engine._session_manager.get_current_session()
+    if ContextPolicyRegistry.get_instance().projects_requests():
+        # 整次请求投影会验证历史前缀和策略，使用真实发送流程产生的检查点。
+        config = {"模型名称": "gpt-4", "context_limit": 8192}
+        engine._get_model_config = lambda: config
+        view = ContextPipeline().project_for_send(messages, config, system_content=session.system_prompt)
+        session.compaction_cache = view.compaction_cache
+        session.compaction_state = view.compaction_state
+    else:
+        session.compaction_state = {"active": True}
+        session.compaction_cache = {"summary_message": {"role": "user", "content": "[摘要] 早期对话的摘要..."}}
+    assert session.compaction_cache["summary_message"]
 
     snap = engine.get_context_usage_snapshot()
     assert snap["compaction"]["active"] is True

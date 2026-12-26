@@ -17,6 +17,8 @@ import sys
 
 from PyQt5.QtWidgets import QApplication, QVBoxLayout, QWidget
 
+from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
 
 def _ensure_qapp():
     """确保 QApplication 可用"""
@@ -44,6 +46,7 @@ def _make_card(items):
     parent.setLayout(QVBoxLayout())
     card = CommandCard()
     parent.layout().addWidget(card)
+    card._ui_cmds_version = UIPluginRegistry.get_instance().get_ui_commands_version()
     card._all_items_cache = list(items)
     card._cache_dirty = False
     card._refresh_data()
@@ -209,6 +212,7 @@ class TestVirtualization:
         card = CommandCard()
         parent.layout().addWidget(card)
         items = _make_items(30)
+        card._ui_cmds_version = UIPluginRegistry.get_instance().get_ui_commands_version()
         card._all_items_cache = list(items)
         card._cache_dirty = False
         card._refresh_data()

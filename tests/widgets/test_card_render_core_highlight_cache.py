@@ -130,3 +130,59 @@ def test_repeated_code_blocks_share_toolbar_styles():
     assert html.count(base64.b64encode(b"a < b").decode()) >= 20
     assert html.count('class="line-numbers">1<') == 20
     assert "box-shadow:" not in html and "justify-content:" not in html
+
+
+def test_history_lexer_preparation_is_bounded_and_only_for_deferred_code(monkeypatch):
+    from concurrent.futures import Future
+    from unittest.mock import Mock
+
+    from app.widgets import card_render_core as core
+    from app.widgets.ui_helpers import render_batch_to_assistant_card
+
+    monkeypatch.setattr(core, "_LEXER_CACHE", {})
+    monkeypatch.setattr(core, "_lexer_warmup", None)
+    pending = Future()
+    submit = Mock(return_value=pending)
+    monkeypatch.setattr(core._RENDER_POOL, "submit", submit)
+    code = "```python\nprint('你好')\n```"
+    card = Mock(_output_mode=None)
+
+    def render(text, immediate=False):
+        render_batch_to_assistant_card(card, [{"role": "assistant", "content": text}], immediate_render=immediate)
+
+    render("只有文字")
+    render(code, immediate=True)
+    render("a" * 10000 + code)
+    render("```custom-plugin\n内容\n```")
+    submit.assert_not_called()
+    render(code)
+    render(code)
+    submit.assert_called_once_with(core._get_lexer_cached, "python")
+    pending.set_result(None)
+    core._LEXER_CACHE["python"] = object()
+    render(code)
+    assert submit.call_count == 1
+
+
+def test_history_lexer_worker_preserves_markup_and_copy_text(monkeypatch):
+    import threading
+
+    from app.widgets import card_render_core as core
+
+    html = '<pre><code class="language-python">if x &lt; 3: print(x)</code></pre>'
+    expected = core._wrap_code_blocks_with_copy_button_web(html)
+    core._highlight_block_cached.cache_clear()
+    monkeypatch.setattr(core, "_LEXER_CACHE", {})
+    monkeypatch.setattr(core, "_lexer_warmup", None)
+    loads = []
+    load = core.get_lexer_by_name
+
+    def track(*args, **kwargs):
+        loads.append(threading.get_ident())
+        return load(*args, **kwargs)
+
+    monkeypatch.setattr(core, "get_lexer_by_name", track)
+    core.prewarm_history_lexer("回答如下\n\n```python\nif x < 3: print(x)\n```")
+    core._lexer_warmup.result(timeout=5)
+    assert core._wrap_code_blocks_with_copy_button_web(html) == expected
+    assert len(loads) == 1 and loads[0] != threading.get_ident()

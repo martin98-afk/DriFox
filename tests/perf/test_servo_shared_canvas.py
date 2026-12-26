@@ -215,6 +215,10 @@ def test_history_scroll_and_stream(qtbot):
         layout.addStretch()
         qtbot.waitUntil(lambda: all(v._is_js_ready for v in views), timeout=45000)
         qtbot.wait(1400)
+        # 记录冷启动额外等待。在并发构建的机器上也只比较高度已落定的 32 卡。
+        start_settle = time.perf_counter()
+        qtbot.waitUntil(lambda: all(c.is_layout_height_settled() for c in cards[:-1]), timeout=12000)
+        settle_ms = round((time.perf_counter() - start_settle) * 1000, 2)
         assert all(v._shared_canvas == enabled for v in views)
         pids = {int(v._process.processId()) for v in views}
         assert len(pids) == 1
@@ -272,6 +276,11 @@ def test_history_scroll_and_stream(qtbot):
             elif count > capacity:
                 assert any(slot["canvas_size"] == [1, 1] and slot["paused"] for slot in slots)
             assert all(slot["frame_buffer_bytes"] == 0 for slot in slots if slot["paused"])
+        # 记录首批停放时缺少可复用像素的页数，区分回收时序与实际滚动丢帧。
+        uncovered = sum(
+            v._frames_paused and not v._canvas_visibility.has_snapshot()
+            for v in views if enabled and v.__dict__.get("_canvas_visibility") is not None
+        )
         marker = views[0]
         marker.runJavaScript(
             "let dot=document.createElement('div');dot.style='position:fixed;top:0;left:0;width:24px;"
@@ -328,6 +337,7 @@ def test_history_scroll_and_stream(qtbot):
             "cpu_ms": [cpu_ms(p) - t for p, t in zip((host, parent), cpu)],
             "host_mib": round(statistics.median(x[0] for x in memory), 2),
             "host_peak_mib": round(max(x[0] for x in memory), 2),
+            "memory_samples_mib": [[round(h, 2), round(q, 2)] for h, q in memory],
             "combined_peak_mib": round(max(map(sum, memory)), 2),
             "qt_mib": round(statistics.median(x[1] for x in memory), 2),
         }
@@ -401,6 +411,8 @@ def test_history_scroll_and_stream(qtbot):
                     metric=MEMORY_METRIC,
                     parked=parked,
                     initial_readback_bytes=readback_bytes,
+                    uncovered=uncovered,
+                    extra_settle_ms=settle_ms,
                     peaks=peak.samples if peak else None,
                     scroll=scroll,
                     stream=stream,

@@ -150,6 +150,7 @@ class _ViewerStub:
     """CodeWebViewer 桩：绑定真实方法，提供最小接口（无 WebEngine）。"""
 
     _sync_streaming_dock = CodeWebViewer._sync_streaming_dock
+    _svg_progress = CodeWebViewer._svg_progress
     finish_streaming = CodeWebViewer.finish_streaming
     _should_incremental_finalize = CodeWebViewer._should_incremental_finalize
     _will_collapse_tool_section = CodeWebViewer._will_collapse_tool_section
@@ -183,6 +184,9 @@ class _ViewerStub:
     def page(self):
         return self._page
 
+    def runJavaScript(self, script):
+        self._page.runJavaScript(script)
+
     def _schedule_render(self, immediate=False):
         self.render_calls += 1
 
@@ -215,7 +219,10 @@ def test_sync_streaming_dock_skips_when_js_not_ready():
 def test_finish_streaming_turns_dock_off():
     """finish_streaming 必须关闭坞态并触发最终渲染。"""
     stub = _ViewerStub()
+    stub._svg_pending = 512
     stub.finish_streaming()
+    assert stub._svg_pending == 0
+    assert any("dfx-svg-progress" in js and "remove()" in js for js in stub._page.js_calls)
     assert stub._streaming is False
     assert any("_setStreamingDock(false,true)" in js for js in stub._page.js_calls)
     assert stub.render_calls >= 1

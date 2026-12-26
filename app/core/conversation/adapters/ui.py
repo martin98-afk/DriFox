@@ -43,12 +43,13 @@ class UIConversationAdapter(QObject):
         # 组合 BaseConversationAdapter（用于 get_callbacks）
         self._adapter = BaseConversationAdapter(core, executor)
 
-    def build_messages(self, session, llm_config, current_agent=None):
+    def build_messages(self, session, llm_config, current_agent=None, *, tool_guidance=""):
         """委托 ContextBudgetAllocator 构建消息"""
         return self._core.context_builder.build_messages(
             session=session,
             llm_config=llm_config,
             current_agent=current_agent,
+            tool_guidance=tool_guidance,
         )
 
     def on_content_received(self, piece: str):

@@ -1,7 +1,6 @@
 """通过工作台侧栏打开内置浏览器，覆盖旧插件 setPage 崩溃的实际入口。"""
 
 from pathlib import Path
-import sys
 
 import pytest
 
@@ -104,25 +103,40 @@ def test_reload_removes_legacy_unregistered_browser(ui_app, qtbot):
 
 
 @pytest.mark.ui
-def test_video_routing_accepts_only_bilibili_playback_pages(ui_app):
+@pytest.mark.skipif(servo_host_path() is None, reason="需要本地 Servo 宿主")
+def test_video_routing_uses_same_servo_view_as_other_remote_pages(ui_app, qtbot, monkeypatch):
+    """视频、普通网页共用远程视图。本地文档切回隔离视图。"""
     from PyQt5.QtCore import QUrl
+
+    from app.widgets.servo_view import ServoView
 
     registry = UIPluginRegistry.get_instance()
     if "browser" not in registry._floating_cards:
         assert registry.load_plugin(
             "system-browser", Path(__file__).resolve().parents[2] / "plugins" / "system-browser"
         )
-    from ui_plugin_system_browser.browser_view import is_video_page
+    from ui_plugin_system_browser.browser_view import BrowserView
 
-    for url in ("https://www.bilibili.com/video/BV1Ntxr6xE7Y/", "https://m.bilibili.com/bangumi/play/ep1"):
-        assert is_video_page(QUrl(url))
-    for url in (
+    opened = []
+    monkeypatch.setattr(ServoView, "setUrl", lambda self, url: opened.append((self, url.toString())))
+    view = BrowserView()
+    qtbot.addWidget(view)
+    local = view.focusProxy()
+    urls = [
+        "https://www.bilibili.com/video/BV1Ntxr6xE7Y/",
+        "https://m.bilibili.com/bangumi/play/ep1",
         "https://www.bilibili.com/",
         "https://www.youtube.com/watch?v=example",
         "https://www.bilibili.com.example.org/video/id",
-        "file:///video/index.html",
-    ):
-        assert not is_video_page(QUrl(url))
+    ]
+    for url in urls:
+        view.setUrl(QUrl(url))
+    remote = view.focusProxy()
+    assert isinstance(remote, ServoView) and remote is not local
+    assert opened == [(remote, url) for url in urls]
+    view.setUrl(QUrl("file:///video/index.html"))
+    assert view.focusProxy() is not remote
+    assert opened[-1] == (view.focusProxy(), "file:///video/index.html")
 
 
 @pytest.mark.ui
@@ -162,7 +176,7 @@ def test_history_panel_delivers_results_and_query_errors(qtbot, monkeypatch, tmp
 
 
 @pytest.mark.ui
-@pytest.mark.skipif(sys.platform != "darwin", reason="macOS WKWebView 嵌入")
+@pytest.mark.skipif(servo_host_path() is None, reason="需要本地 Servo 宿主")
 def test_video_link_keeps_workbench_non_native(ui_app, qtbot, monkeypatch):
     from PyQt5.QtCore import QPoint, Qt
     from PyQt5.QtTest import QTest
@@ -174,12 +188,19 @@ def test_video_link_keeps_workbench_non_native(ui_app, qtbot, monkeypatch):
         )
     from ui_plugin_system_browser import browser_window
     from ui_plugin_system_browser.browser_window import _get_current_card
-    from ui_plugin_system_browser.native_player import NativePlayerView, _Controller
+    from app.widgets.servo_view import ServoView
 
-    # offscreen 的 winId 不能传给 AppKit，保留 Qt 创建、挂载原生子控件的实际路径。
-    handles = []
-    monkeypatch.setattr(_Controller, "open", lambda self, handle, message: handles.append(handle))
-    monkeypatch.setattr(_Controller, "command", lambda self, op, **fields: True)
+    # 保留实际的标签创建、远程视图挂载和工具栏命中，不向外部视频网站发请求。
+    opened = []
+    set_url = ServoView.setUrl
+
+    def open_page(self, url):
+        if url.scheme() in {"http", "https"}:
+            opened.append((self, url.toString()))
+            return
+        set_url(self, url)
+
+    monkeypatch.setattr(ServoView, "setUrl", open_page)
     panel = registry._workbench_panel()
     assert panel is not None
     if not _get_current_card() or not _get_current_card().isVisible():
@@ -192,8 +213,9 @@ def test_video_link_keeps_workbench_non_native(ui_app, qtbot, monkeypatch):
     active = _get_current_card()
     assert active is not card
     player = active._current_view()._view
-    assert isinstance(player, NativePlayerView)
-    assert handles == [int(player._surface.winId())]
+    assert isinstance(player, ServoView)
+    assert (player, "https://www.bilibili.com/video/BV1NskvzwE7n/") in opened
+    assert not player.testAttribute(Qt.WA_NativeWindow)
     assert not panel.testAttribute(Qt.WA_NativeWindow)
     assert not start.testAttribute(Qt.WA_NativeWindow)
     # 经过主窗坐标命中测试，确认视频区域外的工具栏仍能接收点击。
@@ -215,9 +237,11 @@ def test_video_link_keeps_workbench_non_native(ui_app, qtbot, monkeypatch):
     qtbot.waitUntil(lambda: window.childAt(menu_position()) is active._shell.focusProxy(), timeout=5000)
     QTest.mouseClick(window.windowHandle(), Qt.LeftButton, pos=menu_position())
     qtbot.waitUntil(lambda: active._panel == "menu")
-    qtbot.waitUntil(player._container.isHidden)
+    center = active._stack.geometry().center()
+    qtbot.waitUntil(lambda: active.childAt(center) is active._shell.focusProxy())
     QTest.mouseClick(window.windowHandle(), Qt.LeftButton, pos=menu_position())
-    qtbot.waitUntil(player._container.isVisible)
+    qtbot.waitUntil(lambda: not active._panel)
+    qtbot.waitUntil(lambda: active.childAt(center) is player)
     active._close_card()
     qtbot.waitUntil(lambda: _get_current_card() is card)
 

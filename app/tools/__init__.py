@@ -302,6 +302,7 @@ def get_builtin_tools_schema(
         agent_manager: AgentManager 实例，用于动态注入可用子智能体列表
         builtin_tools: BuiltinTools 实例，用于动态注入 MCP 工具 schema
         session_id: 当前会话 id（供过滤器按会话归属解析，空走全局默认）
+        projection: 主对话传入的空字典，收集常驻范围。调用方须在权限过滤后执行最终投影。
     """
     global _CACHE_RESULT, _CACHE_TIMESTAMP, _CACHE_VERSION, _CACHE_AGENT_REF
 
@@ -388,7 +389,7 @@ def _session_schemas(result: List[Dict], builtin_tools, session_id: str, project
 
     # 对话前 schema 过滤（缓存之后应用，助手权限档位等按 owner 裁剪）
     try:
-        ctx = {"session_id": session_id}
+        ctx: Dict[str, Any] = {"session_id": session_id}
         if projection is not None:
             ctx["tool_projection"] = projection
         result = ToolRegistry.get_instance().apply_schema_filters(result, ctx)

@@ -4,7 +4,7 @@ import re
 from functools import lru_cache
 
 from PyQt5.QtCore import QFile, QIODevice, QRectF, Qt
-from PyQt5.QtGui import QColor, QIcon, QIconEngine, QPainter, QPixmap
+from PyQt5.QtGui import QColor, QIcon, QIconEngine, QPainter, QPixmap, QPixmapCache
 from PyQt5.QtSvg import QSvgRenderer
 from PyQt5.QtWidgets import QWidget
 
@@ -51,13 +51,25 @@ class _Engine(QIconEngine):
         if self.color is None:
             self.source.render(painter, rect)
             return
-        pix = QIcon(self.source).pixmap(rect.size() * painter.device().devicePixelRatioF())
+        size = rect.size() * painter.device().devicePixelRatioF()
+        # 只缓存内置资源，磁盘上的插件 SVG 允许热替换。复用 Qt 的有界缓存，
+        # 不固定占用像素内存。主题路径、颜色（含透明度）和物理尺寸共同决定像素。
+        key = None
+        if isinstance(self.source, str) and self.source.startswith((":/icons/", ":/icons_light/")):
+            key = f"drifox.tint:{size.width()}x{size.height()}:{self.color.rgba()}:{self.source}"
+            cached = QPixmapCache.find(key)
+            if cached is not None:
+                painter.drawPixmap(rect, cached)
+                return
+        pix = QIcon(self.source).pixmap(size)
         if pix.isNull():
             return
         brush = QPainter(pix)
         brush.setCompositionMode(QPainter.CompositionMode_SourceIn)
         brush.fillRect(pix.rect(), self.color)
         brush.end()
+        if key:
+            QPixmapCache.insert(key, pix)
         painter.drawPixmap(rect, pix)
 
 

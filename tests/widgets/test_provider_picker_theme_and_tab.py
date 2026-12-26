@@ -119,16 +119,17 @@ class TestPickerTitlebarTab:
         from app.widgets.tab_manager_window import GLOBAL_REPLACE_TITLES, KNOWN_GLOBAL_REPLACE_CARDS
 
         assert "provider_picker" in KNOWN_GLOBAL_REPLACE_CARDS
-        assert GLOBAL_REPLACE_TITLES["provider_picker"] == "服务商"
+        assert GLOBAL_REPLACE_TITLES["provider_picker"] == "供应商"
 
     def test_visibility_event_adds_tab(self, qtbot, monkeypatch):
-        """卡片显示 → 标题栏出现「添加服务商」tab"""
+        """卡片显示 → 标题栏出现「供应商」tab"""
         from app.widgets.cards.card_manager import GLOBAL_WINDOW_ID
         from app.widgets.tab_manager_window import TabManagerWindow
 
         TabManagerWindow._instance = None
         tm = TabManagerWindow.create_instance()
         qtbot.addWidget(tm)
+        tm.complete_construction()
         tm._replace_open.clear()
         tm._replace_active.clear()
         tm._replace_timers.clear()
@@ -144,8 +145,8 @@ class TestPickerTitlebarTab:
 
         try:
             tm._on_card_visibility_changed({"card_id": "provider_picker", "visible": True})
-            assert tm._replace_open.get(GLOBAL_WINDOW_ID, {}).get("provider_picker") == "服务商"
-            assert tm.titleBar._tabs["provider_picker"]._label.text() == "服务商"
+            assert tm._replace_open.get(GLOBAL_WINDOW_ID, {}).get("provider_picker") == "供应商"
+            assert tm.titleBar._tabs["provider_picker"]._label.text() == "供应商"
         finally:
             for t in list(tm._replace_timers.values()):
                 t.stop()
@@ -342,7 +343,7 @@ class TestProviderCardNav:
             for i in range(cc._provider_picker_card._breadcrumb_layout.count())
             if cc._provider_picker_card._breadcrumb_layout.itemAt(i).widget() is not None
         ]
-        assert texts == ["服务商", "›", "添加: DeepSeek"]
+        assert texts == ["供应商", "›", "添加: DeepSeek"]
         # 同一张卡：不再打开 provider_edit
         from app.widgets.cards.card_manager import GLOBAL_WINDOW_ID
 

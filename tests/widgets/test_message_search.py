@@ -387,3 +387,133 @@ def test_dense_web_highlights_preserve_text_and_reach_final_match(search_page):
     assert evaluate("document.querySelector('[data-dfx-find-active]').nextSibling.textContent") == " "
     MessageCard.apply_search_highlight(card, "")
     assert evaluate("document.querySelector('p').textContent === 'ab '.repeat(10000)") is True
+
+
+def test_find_next_reuses_complete_inline_hits_and_invalidates_on_mutation(search_page):
+    from app.widgets.message_search import search_highlight_script
+
+    load, js = search_page
+    load("<p>a<b>bc</b> a<i>bc</i> abc</p>")
+    assert js(search_highlight_script("abc", 0)) is not None
+    js("window.firstPart=document.querySelector('mark');window.secondPart=document.querySelector('i mark')")
+    assert js(search_highlight_script("abc", 1)) is not None
+    assert js("firstPart.isConnected && secondPart.isConnected")
+    assert js("!firstPart.hasAttribute('data-dfx-find-active')")
+    assert js("document.querySelectorAll('mark[data-dfx-find-active]').length") == 2
+    assert js("secondPart.hasAttribute('data-dfx-find-active')")
+    js("document.querySelector('p').prepend('abc ');")
+    assert js(search_highlight_script("abc", 1)) is not None
+    assert js("document.querySelector('b mark').hasAttribute('data-dfx-find-active')")
+    js(search_highlight_script("", -1))
+    assert js("document.querySelector('p').innerHTML") == "abc a<b>bc</b> a<i>bc</i> abc"
+
+
+def test_dense_next_handles_partial_hit_at_paint_limit(search_page):
+    from app.widgets.message_search import search_highlight_script
+
+    load, js = search_page
+    load("<p>" + "ab " * 255 + "a<b>b</b> ab</p>")
+    js(search_highlight_script("ab", 0))
+    js(search_highlight_script("ab", 255))
+    assert js("Array.from(document.querySelectorAll('mark[data-dfx-find-active]'),m=>m.textContent).join('')") == "ab"
+    js(search_highlight_script("ab", 256))
+    assert js("document.querySelectorAll('mark[data-dfx-find-active]').length") == 1
+
+
+def test_user_find_reuses_current_window_and_refreshes_after_edit(qtbot):
+    from app.widgets.message_card import MessageCard
+
+    edit = QTextEdit()
+    qtbot.addWidget(edit)
+    edit.setPlainText("🐾 a " * 600)
+    card: Any = SimpleNamespace(role="user", viewer=SimpleNamespace(text_edit=edit))
+
+    def locate(i):
+        return MessageCard.apply_search_highlight(card, "a", occurrence_index=i, scroll=True)
+
+    assert locate(389) == 600
+    cached = edit._dfx_find_matches
+    assert locate(390) == 600
+    assert edit._dfx_find_matches is cached
+    assert edit.textCursor().position() == 390 * 5 + 4
+    assert locate(10) == 600 and edit._dfx_find_matches is not cached
+    assert edit.textCursor().position() == 54
+    edit.setPlainText("abc a")
+    assert locate(1) == 2 and edit.textCursor().position() == 5
+    assert not edit.textCursor().hasSelection()
+    MessageCard.apply_search_highlight(card, "")
+    assert not edit.extraSelections() and edit._dfx_find_matches is None
+
+
+def test_find_excludes_hidden_labels_and_tool_metadata(search_page):
+    from app.widgets.message_search import search_highlight_script
+
+    load, js = search_page
+    load(
+        '<div aria-hidden="true"><em>needle</em></div><button>needle</button>'
+        '<div class="tool-block"><span>needle</span><div class="result-row"><b>needle</b></div></div>'
+        "<p><i>needle</i></p>"
+    )
+    js(search_highlight_script("needle", 0))
+    assert js("document.querySelectorAll('mark').length") == 2
+    assert js("document.querySelector('p i mark').hasAttribute('data-dfx-find-active')")
+    js(search_highlight_script("needle", 0, 0))
+    assert js("document.querySelector('.result-row b mark').hasAttribute('data-dfx-find-active')")
+
+
+def test_search_at_minimum_width_keeps_navigation_and_exposes_count(qtbot):
+    bar = MessageSearchBar()
+    qtbot.addWidget(bar)
+    bar.resize(180, 42)
+    bar.show_search()
+    assert not bar.next_button.isEnabled() and not bar.previous_button.isEnabled()
+    bar.input.setText("代码审查")
+    assert bar.next_button.isEnabled() and bar.previous_button.isEnabled()
+    bar.set_result_count(17030, 17000)
+    assert bar.width() == 180 and bar.input.width() >= 78
+    assert bar.result_label.isHidden() and not bar._lens.isVisible()
+    assert bar.input.accessibleDescription() == bar.input.toolTip() == "17000/17030"
+    assert bar.close_button.geometry().right() < bar.width()
+    bar.resize(510, 42)
+    assert bar.result_label.isVisible() and bar._lens.isVisible()
+    assert bar.input.toolTip() == "" and bar.result_label.text() == "17000/17030"
+    bar.set_result_count(0)
+    assert not bar.next_button.isEnabled() and not bar.previous_button.isEnabled()
+    assert bar.close_button.isEnabled()
+    bar.input.clear()
+    assert bar.input.accessibleDescription() == ""
+
+
+def test_search_progress_retargets_without_moving_the_input(qtbot, monkeypatch):
+    from app.utils.design_tokens import Animations
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    bar = MessageSearchBar()
+    qtbot.addWidget(bar)
+    bar.resize(482, 42)
+    bar.show_search("fox")
+    width = bar.input.width()
+    label = bar.result_label
+    bar.set_result_count(60, 59)
+    label._slide.setCurrentTime(label._slide.duration() // 3)
+    frame = label._progress
+    assert 0 < frame < 59 / 60
+    bar.set_result_count(60, 1)
+    assert label._progress == frame
+    label._slide.setCurrentTime(label._slide.duration())
+    assert label._progress == pytest.approx(1 / 60) and bar.input.width() == width
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
+    bar.set_result_count(60, 45)
+    assert not label._slide.state() and label._progress == 0.75
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    bar.set_result_count(10000, 1)
+    bar.resize(210, 42)
+    assert not label._slide.state() and label._progress == pytest.approx(0.0001)
+    bar.resize(482, 42)
+    bar.layout().activate()
+    wide_count = bar.input.width()
+    bar.set_result_count(10000, 10000)
+    bar.layout().activate()
+    assert bar.input.width() == wide_count
+    bar.reset_search()
+    assert not label._slide.state() and label._progress == 0

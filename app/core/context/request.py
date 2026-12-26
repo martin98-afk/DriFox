@@ -67,6 +67,7 @@ def collect_summary(
     transport: Any,
     cancelled: Callable[[], bool],
     stream_guard: Callable | None = None,
+    attempts: int = 3,
     **options: Any,
 ) -> str:
     """使用传入的协议、模型与连接，不启工具，不把摘要流混入聊天正文。"""
@@ -105,7 +106,7 @@ def collect_summary(
         return create_api_call_with_retry(
             options.get("client"),
             create_and_consume,
-            max_retries=3,
+            max_retries=attempts,
             retry_delay=1.0,
             cancel_check=cancelled,
         )
@@ -117,8 +118,11 @@ def collect_summary(
 
 
 @contextmanager
-def _selected_summary(config: dict, session_id: str, cancelled: Callable, stream_guard: Callable | None):
-    """单批摘要共用所选模型的连接，禁止复用聊天模型的认证头和已绑定的 transport。"""
+def isolated_completion(
+    config: dict, session_id: str, cancelled: Callable, stream_guard: Callable | None = None,
+    *, timeout: float = 120.0, attempts: int = 3,
+):
+    """摘要和只读选择子代理共用隔离传输。无工具，按目标配置独立建连及鉴权。"""
     from app.core.modelmeta.provider_profile import resolve_extra_headers
     from app.core.workers.protocol_dispatch import resolve_transport_target
     from app.plugins.registries.model_adapter_registry import ModelAdapterRegistry
@@ -143,7 +147,7 @@ def _selected_summary(config: dict, session_id: str, cancelled: Callable, stream
 
         headers["Authorization"] = "Basic " + base64.b64encode(f"{key}:{key}".encode()).decode()
     headers.update(resolve_extra_headers(config, session_id) or {})
-    client = build_openai_client(api_key=key, base_url=url, timeout=120.0)
+    client = build_openai_client(api_key=key, base_url=url, timeout=timeout)
     try:
         yield partial(
             collect_summary,
@@ -151,6 +155,7 @@ def _selected_summary(config: dict, session_id: str, cancelled: Callable, stream
             transport=transport,
             cancelled=cancelled,
             stream_guard=stream_guard,
+            attempts=attempts,
             auth_headers=headers or None,
             client=client,
         )
@@ -211,7 +216,7 @@ class RequestContext:
             source = (
                 nullcontext(summarize)
                 if target is None
-                else _selected_summary(target, self.session_id, cancelled, stream_guard)
+                else isolated_completion(target, self.session_id, cancelled, stream_guard)
             )
             # 各候选独立分段。失败时丢弃整批，不与下一模型的摘要拼接。
             parts = []

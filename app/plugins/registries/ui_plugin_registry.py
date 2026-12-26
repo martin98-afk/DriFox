@@ -3901,6 +3901,8 @@ class UIPluginRegistry:
             if card_info.metadata.get("stack"):
                 try:
                     widget.setProperty("stackInDock", True)
+                    if card_info.title and not widget.windowTitle():
+                        widget.setWindowTitle(card_info.title)
                 except Exception:
                     pass
 
@@ -4167,6 +4169,21 @@ class UIPluginRegistry:
             logger.warning(
                 "[UIPluginRegistry] 面板回应该页签不存在，可能已与实际显示脱节 (card_id=%s)", card_id
             )
+
+    def adopt_draft_workbench(self, previous: str, session_id: str) -> None:
+        """草稿转成新会话，保持工作台卡片与动态插件页签的挂载和顺序。"""
+        if not previous or not session_id or previous == session_id:
+            return
+        if self._active_tab_scope == previous:
+            self._active_tab_scope = session_id
+        cards = self._workbench_card_scopes.pop(previous, None)
+        if cards:
+            self._workbench_card_scopes.setdefault(session_id, set()).update(cards)
+        for key in self._plugin_tab_scopes.pop(previous, ()):
+            entry = self._plugin_tabs.get(key)
+            if entry is not None and entry.get("scope") == previous:
+                entry["scope"] = session_id
+                self._plugin_tab_scopes.setdefault(session_id, []).append(key)
 
     def sync_workbench_cards_to_tab(self, scope: Optional[str]) -> None:
         """切换对话标签页时按目标标签页投影工作台卡片 tab（per-tab 隔离）
@@ -4643,6 +4660,17 @@ class UIPluginRegistry:
         target = self._tab_card_visibility.get(scope, set())
         instances = self._card_widget_instances.get(host_wid, {})
         with self.tab_sync_guard():
+            # 非当前页仍然属于旧会话。先移除无需保留的后台页，避免关掉当前页时
+            # 先唤醒一个即将被关闭的 Web 页面，或把它留在新会话的侧栏。
+            opened = set()
+            if hasattr(cm, "get_visible_cards"):
+                from app.widgets.cards.card_manager import DOCK_CONTAINER_TYPES
+
+                for side in DOCK_CONTAINER_TYPES:
+                    opened.update(cm.get_visible_cards(host_wid, side))
+                for cid in opened.difference(target):
+                    if cid in instances and not cm.is_card_visible(cid, host_wid):
+                        cm.hide_card(cid, host_wid)
             for card_id in list(self._floating_cards.keys()):
                 if card_id not in instances:
                     # 从未实例化的卡片无需投影（首次打开时才创建）
@@ -4653,7 +4681,7 @@ class UIPluginRegistry:
                 try:
                     want = card_id in target
                     now = cm.is_card_visible(card_id, host_wid)
-                    if want and not now:
+                    if want and not now and card_id not in opened:
                         cm.show_card(card_id, host_wid)
                     elif not want and now:
                         cm.hide_card(card_id, host_wid)
@@ -5340,13 +5368,9 @@ class UIPluginRegistry:
                     # 如果卡片当前可见，先隐藏
                     if card_manager.is_card_visible(card_id, window_id):
                         card_manager.hide_card(card_id, window_id)
-                    # 从 CardManager 注册表中移除（不保留引用）
-                    if hasattr(card_manager, "_window_data") and window_id in card_manager._window_data:
-                        win_data = card_manager._window_data[window_id]
-                        container_type = win_data.get("containers", {}).get(card_id)
-                        if container_type:
-                            win_data["cards"].get(container_type, {}).pop(card_id, None)
-                            win_data["containers"].pop(card_id, None)
+                    # 移动卡片时一并摘掉旧页签和回调。卸载路径可能已先注销。
+                    if hasattr(card_manager, "unregister_card"):
+                        card_manager.unregister_card(card_id, window_id)
 
             # 2. 从容器布局移除
             # 🛡️ 热重载防崩（2026-11-03 crash_20261103_152810）：先 hide 再脱父树。

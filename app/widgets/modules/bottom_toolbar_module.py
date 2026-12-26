@@ -44,6 +44,7 @@ class BottomToolbarModule(UIModule):
         from app.widgets.bottom_input_area import InputGlowUnderlay
         from app.widgets.simple_hover_tooltip import batch_install_hover_tooltips
         from app.widgets.composer_buttons import ComposerButton, EffortButton
+        from app.widgets.composer_surface import ComposerSurface
         from app.widgets.elided_label import _ElidedLabel
 
         # bottom_layout 由 input_card 段创建并挂到 _bottom_input_container
@@ -53,13 +54,11 @@ class BottomToolbarModule(UIModule):
         # 关键：工具栏从 _input_card 中拆出，作为 _input_card 的 sibling
         # 放在主 layout 自己的容器里。这样 _input_card 缩小到 0 时，
         # 工具栏的窗口绝对坐标不变——按钮栏不出现视觉跳动。
-        # 视觉上是独立第二张卡：下方圆角 + 渐变 + 边框；颜色使用专属
-        # TOOLBAR_STRIP_BG/TOOLBAR_STRIP_BORDER token（与输入卡片解耦，
-        # 主题可分别调控）。
+        # 工具栏和输入卡共用表面色和外轮廓。输入卡完全收起后单独绘制四个圆角。
         # 工具栏作为 host 的直接子控件（不放在任何 layout 里），
         # 通过 resizeEvent 绝对定位到窗口底部。这样输入卡折叠/展开时
         # 工具栏的窗口绝对 Y 坐标完全不变，不再被 VBoxLayout 推上/推下。
-        host._bottom_toolbar_strip = QWidget(host)
+        host._bottom_toolbar_strip = ComposerSurface(host, toolbar=True)
         host._bottom_toolbar_strip.setObjectName("bottomToolbarStrip")
         host._bottom_toolbar_strip.setFixedHeight(44)
         strip_layout = QHBoxLayout(host._bottom_toolbar_strip)
@@ -74,10 +73,7 @@ class BottomToolbarModule(UIModule):
         # 30px 高度匹配 strip 内部 30px 内容区，配合 VCenter 完美居中
         toolbar_widget.setFixedHeight(30)
         # 聚合静态样式为一条容器级表。
-        # 宿主选 toolbar_widget 而非 :67 的 bottomToolbarStrip —— 后者样式表由
-        # main_widget._apply_bottom_input_stack_style 在 build 尾与每次焦点变化时
-        # 整体重设（setStyleSheet 是整体替换），挂 strip 会在首次刷新即被清空。
-        # toolbar_widget 无任何重设点。
+        # 静态样式仅作用于内部控件，外层 ComposerSurface 单独绘制焦点和边框。
         # 硬纪律：容器级 QSS 一律 objectName 选择器，禁裸类选择器（避免误伤
         # 后代中同类型控件）。
         toolbar_widget.setStyleSheet(f"""
@@ -261,6 +257,5 @@ class BottomToolbarModule(UIModule):
         except Exception:
             pass
 
-        # 统一安装自绘 hover tooltip，替换所有原生 QToolTip
-        # （批1：延迟到首帧之后安装，移出窗口同步构造段）
-        QTimer.singleShot(100, lambda: batch_install_hover_tooltips(host))
+        # 只补齐较早创建的提示。后续 setToolTip 直接按需安装，避免给布局容器挂事件过滤器。
+        QTimer.singleShot(100, lambda: batch_install_hover_tooltips(host, only_with_text=True))

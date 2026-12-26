@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+import msgspec
 from loguru import logger
 
 # ============================================================
@@ -99,8 +100,6 @@ def _load_cache(cache_path: Optional[Path] = None) -> Optional[Dict[str, Any]]:
     if not path.exists():
         return None
     try:
-        import msgspec
-
         raw = path.read_bytes()
         try:
             cache = msgspec.json.decode(raw)
@@ -163,10 +162,8 @@ def _is_content_version_stale(cache: Optional[Dict[str, Any]]) -> bool:
 _Catalog = Tuple[Dict[str, List[str]], Dict[str, Dict[str, Any]], Dict[str, Dict[str, Dict[str, Any]]]]
 
 
-def _decode_provider_catalog(raw: bytes, provider_ids: set[str]) -> dict[str, Any]:
-    """只展开已启用服务商的值。未启用条目以原始响应中的字节区间表示。"""
-    import msgspec
-
+def _decode_provider_catalog(raw: bytes, provider_ids: set[str], *, defer: bool = False) -> dict[str, Any]:
+    """仅保留启用的服务商。批量转换时先保留字节区间，遍历到该服务商再展开。"""
     if json.detect_encoding(raw) == "utf-8":
         # Raw 跳过的字符串不会验证 UTF-8。仍须拒绝坏响应，避免用残缺目录覆盖缓存。
         if not raw.isascii():
@@ -177,6 +174,8 @@ def _decode_provider_catalog(raw: bytes, provider_ids: set[str]) -> dict[str, An
             validate.decode(b"", final=True)
         try:
             parts = msgspec.json.decode(raw, type=dict[str, msgspec.Raw])
+            if defer:
+                return {key: value for key, value in parts.items() if key in provider_ids}
             return {key: msgspec.json.decode(value) for key, value in parts.items() if key in provider_ids}
         except msgspec.DecodeError:
             # 兼容标准库支持的旧值，例如单独的代理码点、NaN 或溢出的浮点数。
@@ -379,6 +378,24 @@ def _get_models_dev_map() -> Dict[str, str]:
         return {}
 
 
+class _ProviderSlice(msgspec.Struct):
+    # 单个服务商也可能包含上千条记录。先保留原文区间，避免同时创建所有临时容器。
+    models: dict[str, msgspec.Raw] = msgspec.field(default_factory=dict)
+
+
+def _provider_models(value: Any) -> dict[str, Any] | None:
+    if isinstance(value, msgspec.Raw):
+        try:
+            return msgspec.json.decode(value, type=_ProviderSlice).models
+        except msgspec.DecodeError:
+            # 兼容旧源的 null、非对象等值，沿用字典入口的校验。
+            value = json.loads(bytes(value))
+    if not isinstance(value, dict):
+        return None
+    models = value.get("models") or {}
+    return models if isinstance(models, dict) else None
+
+
 def _parse_models_dev_data(
     data: bytes | Dict[str, Any],
 ) -> _Catalog:
@@ -393,21 +410,23 @@ def _parse_models_dev_data(
     """
     provider_map = _get_models_dev_map()
     if isinstance(data, bytes):
-        data = _decode_provider_catalog(data, set(provider_map.values()))
+        data = _decode_provider_catalog(data, set(provider_map.values()), defer=True)
     provider_models: Dict[str, List[str]] = {name: [] for name in provider_map}
     model_capabilities: Dict[str, Dict[str, Any]] = {}
     model_capabilities_partitioned: Dict[str, Dict[str, Dict[str, Any]]] = {}
 
     for dfox_name, provider_id in provider_map.items():
-        provider_info = data.get(provider_id)
-        if not isinstance(provider_info, dict):
+        models = _provider_models(data.get(provider_id))
+        if models is None:
             continue
-        models = provider_info.get("models") or {}
-        if not isinstance(models, dict):
-            continue
-
         partition = model_capabilities_partitioned.setdefault(provider_id, {})
         for model_id, model_info in models.items():
+            if isinstance(model_info, msgspec.Raw):
+                try:
+                    model_info = msgspec.json.decode(model_info)
+                except msgspec.DecodeError:
+                    # 直到展开单个模型时才能发现孤立代理码点、溢出的浮点数等旧格式。
+                    model_info = json.loads(bytes(model_info))
             transformed = _transform_model(provider_id, model_id, model_info)
             if transformed is None:
                 continue
@@ -421,6 +440,8 @@ def _parse_models_dev_data(
                 # 同名模型跨 provider 出现多次（如 kimi-k2.5 在 moonshotai / opencode-go）：
                 # 取"更支持"的合并结果，防止某 provider 数据不全把能力降级。
                 model_capabilities[model_id] = _merge_model_caps(existing, transformed)
+        # 先释放这一家的临时字典，再展开下一家，降低流式输出期间的 GC 压力。
+        del models
 
     return provider_models, model_capabilities, model_capabilities_partitioned
 

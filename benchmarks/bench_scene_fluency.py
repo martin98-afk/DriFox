@@ -919,14 +919,38 @@ def scene_layout(ctx: dict) -> dict:
         "full_rows": full_rows,
     }
 
+def _wait_history_landed(mw, session_id: str) -> float:
+    """冷切换异步建立卡片。等待当前会话的正文，不能对旧卡或空骨架立即结束计时。"""
+    start = time.perf_counter()
+    while time.perf_counter() - start < 10:
+        _pump(mw, 16)
+        if mw._current_session_id != session_id or mw._loading_session or mw._history_first_paint_gate().is_waiting:
+            continue
+        card = next(
+            (c for batch in reversed(mw._batch_cards) for c in reversed(batch or []) if c.role == "assistant"),
+            None,
+        )
+        viewer = getattr(card, "viewer", None)
+        if viewer is None:
+            continue
+        if hasattr(viewer, "_is_js_ready") and (
+            not viewer._is_js_ready
+            or viewer.__dict__.get("_history_text_job")
+            or viewer.__dict__.get("_document_height", 0) <= 0
+        ):
+            continue
+        if _wait_landed(card) < 0:
+            return -1.0
+        return (time.perf_counter() - start) * 1000
+    return -1.0
+
+
 def scene_history(ctx: dict) -> dict:
     """历史会话加载：在短会话与「巨型单卡」会话间切换，测到内容落定。
 
     这条路径与流式不同：整段内容一次性 set_content → 全量 reconcile + 建块，
     是「打开含超长单卡的旧会话」的真实成本（vs 流式逐批增量）。
     """
-    from app.widgets.message_card import MessageCard
-
     mw = ctx["mw"]
     heavy = ctx.get("heavy_session_id")
     if not heavy:
@@ -941,21 +965,62 @@ def scene_history(ctx: dict) -> dict:
         t0 = time.perf_counter()
         mw._switch_to_session_by_id(heavy)
         switch_ms.append(round((time.perf_counter() - t0) * 1000, 1))
-        cards = [
-            c for c in mw.chat_container.findChildren(MessageCard) if getattr(c, "role", "") == "assistant"
-        ]
-        land = _wait_landed(cards[-1]) if cards else -1.0
+        land = _wait_history_landed(mw, heavy)
         lands.append(round(land, 1))
         per.append(round((time.perf_counter() - t0) * 1000, 1))
     return {
         "action_ms": round(statistics.median(per), 1),
         "action_max_ms": max(per),
         "switch_median_ms": round(statistics.median(switch_ms), 1),
-        "land_median_ms": round(statistics.median(lands), 1),
+        "land_median_ms": round(statistics.median(lands), 1) if min(lands) >= 0 else -1.0,
+        "unmeasured_rounds": sum(t < 0 for t in lands),
         "rounds": len(per),
     }
 
+
+def scene_startup_input(ctx: dict) -> dict:
+    """离屏输入覆盖启动后第八秒，分别记录键入间隔和一次性回收的成本。须独立进程运行。"""
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtTest import QTest
+    from PyQt5.QtWidgets import QApplication
+
+    from app.core.infra.memory_governor import freeze_startup_objects
+    from app.core.infra.startup_idle import StartupFreezeTimer
+
+    if QApplication.platformName() != "offscreen":
+        raise RuntimeError("启动输入探针仅在离屏平台运行")
+    mw = ctx["mw"]
+    _ensure_visible(mw, ctx["tm"])
+    editor = mw.input_area
+    editor.setFocus()
+    marks = []
+    results = {}
+    start = time.perf_counter()
+
+    def collect():
+        t0 = time.perf_counter()
+        results["freeze_at_ms"] = round((t0 - start) * 1000, 1)
+        results["objects"] = freeze_startup_objects()
+        results["freeze_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+
+    StartupFreezeTimer(ctx["tm"], collect)
+    _pump(mw, 7150)
+    for _ in range(65):
+        marks.append(time.perf_counter())
+        QTest.keyClick(editor, Qt.Key_A)
+        _pump(mw, 32)
+    assert editor.toPlainText().endswith("a" * 65)
+    results["typing_end_ms"] = round((time.perf_counter() - start) * 1000, 1)
+    results["max_key_gap_ms"] = round(max(b - a for a, b in zip(marks, marks[1:])) * 1000, 1)
+    while "freeze_ms" not in results and time.perf_counter() - start < 13:
+        _pump(mw, 100)
+    assert "freeze_ms" in results and results["freeze_at_ms"] >= results["typing_end_ms"], results
+    print("[startup_input]", results, flush=True)
+    return results
+
+
 SCENES = {
+    "startup_input": scene_startup_input,
     "first_paint": scene_first_paint,
     "switch": scene_switch,
     "scroll": scene_scroll,

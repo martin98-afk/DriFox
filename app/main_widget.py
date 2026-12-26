@@ -36,7 +36,6 @@ from PyQt5.QtCore import (
     QThreadPool,
     QTimer,
     QUrl,
-    QEasingCurve,
     QVariantAnimation,
     pyqtSignal,
     pyqtSlot,
@@ -135,7 +134,7 @@ from app.utils.design_tokens import (
 )
 from app.utils.theme_manager import theme_manager
 from app.utils.provider_icons import get_provider_icon
-from app.utils.scroll_tuning import install_fast_wheel, set_wheel_input_hook
+from app.utils.scroll_tuning import set_wheel_input_hook
 from app.utils.app_paths import get_default_workspaces_dir
 from app.utils.utils import get_app_data_dir, get_font_family_css, get_icon
 
@@ -148,6 +147,7 @@ from app.widgets.bottom_input_area import (
     InputGlowUnderlay,
 )
 from app.widgets.composer_buttons import ComposerButton, model_button_text
+from app.widgets.composer_surface import ComposerSurface
 from app.widgets.conversation.helpers import image_path_to_data_uri as _image_path_to_data_uri
 
 # TabManagerWindow 延迟导入：133 处 InfoBar parent 统一表达式（get_instance() or self.window()）
@@ -255,6 +255,8 @@ _SYNC_WIDTH_BATCH = 8
 
 # 每次完成至少一批离屏卸载，给 Qt 留出绘制与处理下一次输入的时间。
 _QUOTA_UNLOAD_BUDGET_S = 0.006
+_IDLE_RECYCLE_CARD_LIMIT = 6
+_IDLE_RENDER_BUDGET_S = 0.007
 _SCROLL_RENDER_BUDGET_S = 0.004
 
 # 自适应高度的历史卡没有固定正文上限，限制冷加载时按字符数推算的占位。
@@ -290,6 +292,20 @@ _TITLE_FALLBACK_MAX_CHARS = 30
 _TEAM_MAIL_INJECT_MAX = 4000
 _TEAM_MAIL_HEAD_KEEP = 3200
 _TEAM_MAIL_TAIL_KEEP = 800
+
+
+def _chat_layout_geometry(layout):
+    """原生聊天布局复用成员快照，插件自定义布局仍按原有 Qt 接口遍历。"""
+    if callable(getattr(type(layout), "message_widgets", None)):
+        for widget in layout.message_widgets():
+            yield widget, widget.y(), widget.height()
+        return
+    for i in range(layout.count()):
+        item = layout.itemAt(i)
+        widget = item.widget() if item else None
+        if widget is not None:
+            rect = widget.geometry()
+            yield widget, rect.top(), rect.height()
 
 
 def _clip_team_mail_desc(task_desc: str, mail: dict) -> str:
@@ -2660,6 +2676,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             QTimer.singleShot(0, lambda: self._safe_timer_call(self._build_settings_popup))
 
     def hideEvent(self, event):
+        self._input_preview_target = None
         super().hideEvent(event)
         if getattr(self, "_session_initialized", False) and not getattr(self, "_is_destroyed", False):
             # 快速切换保留原卡片，持续隐藏才释放页面。切回会取消本次回收及其重试。
@@ -3616,7 +3633,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 在 _ensure_xxx_card() 中按需添加至容器，此处跳过避免访问 None。
 
         # ── 对话区装配（Phase F：已迁移到 ChatAreaModule，由 compose 驱动）──
-        from app.widgets.modules.chat_area_module import ChatAreaModule, ChatMessageLayout, overlay_session_bar
+        from app.widgets.modules.chat_area_module import (
+            ChatAreaModule,
+            ChatMessageLayout,
+            install_chat_scrolling,
+            overlay_session_bar,
+        )
         from app.widgets.ui_composition import compose
 
         chat_area_module = UIPluginRegistry.get_instance().get_ui_module("chat_area")
@@ -3663,7 +3685,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 self.chat_layout.setAlignment(Qt.AlignBottom)
                 self.chat_scroll_area.setWidget(self.chat_container)
                 # 与 chat_area_module 同一口径：关平滑、保留加速（见 scroll_tuning）
-                install_fast_wheel(self.chat_scroll_area, native_scrollbar=True, smooth_ms=0)
+                install_chat_scrolling(self.chat_scroll_area)
                 # [PERF #I2] 与 chat_area_module 同口径：纯色主题刷等价实底启用 blit
                 from app.widgets.modules.chat_area_module import apply_chat_surface_opaque
 
@@ -3860,6 +3882,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         wrapper_top = wrapper_top_left.y()
         toolbar_geo = toolbar.geometry()
         toolbar_bottom = toolbar_geo.bottom() + 1  # geometry().bottom() 是含端点的最后像素
+        if isinstance(toolbar, ComposerSurface):
+            toolbar.set_upper_height(toolbar_geo.top() - wrapper_top)
 
         pill_left = wrapper_top_left.x()
         pill_top = wrapper_top
@@ -3902,13 +3926,17 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         input_border = opaque_surface_color(Colors.INPUT_FOCUS_BORDER, 160, border).name() if focused else border
         radius = InputGlowUnderlay.DEFAULT_RADIUS
 
-        # 同状态重复调用跳过 QSS 重解析：setStyleSheet 会触发控件树样式重建，
-        # 输入舱两张卡单次合计 ~20ms（本机，低配机更高），焦点切换路径会重复
-        # 触发。短路只覆盖 QSS 本身——光晕段不在范围内：主题可能只改
-        # glow preset（INPUT_GLOW_*）而不改底色/边框，短路会把光晕刷新一并吞掉。
-        qss_key = (input_bg, input_border, collapsed, focused)
-        if qss_key != self.__dict__.get("_bottom_input_stack_qss_key"):
-            self._bottom_input_stack_qss_key = qss_key
+        # 只对聚焦和失焦过渡。切主题、折叠和首次显示直接采用最终颜色。
+        key = (input_bg, input_border, collapsed, focused)
+        previous = self.__dict__.get("_bottom_input_stack_qss_key")
+        self._bottom_input_stack_qss_key = key
+        if isinstance(self._input_card, ComposerSurface) and isinstance(self._bottom_toolbar_strip, ComposerSurface):
+            if key != previous:
+                animate = previous is not None and previous[2] == collapsed and previous[3] != focused
+                for part in (self._input_card, self._bottom_toolbar_strip):
+                    part.set_surface(input_bg, input_border, radius, animate=animate)
+        elif key != previous:
+            # 兼容通过 UI 模块替换输入卡或工具栏的插件。
 
             self._input_card.setStyleSheet(f"""
                 QWidget#_input_card {{
@@ -3935,7 +3963,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             """)
 
         if hasattr(self, "_input_glow_underlay"):
-            self._input_glow_underlay.set_color(qcolor_from_token(Colors.INPUT_FOCUS_BORDER), dark=not light)
+            self._input_glow_underlay.set_color(
+                qcolor_from_token(Colors.INPUT_FOCUS_BORDER), dark=not light, surface=input_bg
+            )
             # 保留主题预设之间的强弱差异，彩色焦点环最多向外扩展 4px。
             alpha = Colors.INPUT_GLOW_AMBIENT_ALPHA if focused else Colors.INPUT_GLOW_UNFOCUSED_AMBIENT_ALPHA
             blur = Colors.INPUT_GLOW_AMBIENT_BLUR if focused else Colors.INPUT_GLOW_UNFOCUSED_AMBIENT_BLUR
@@ -3944,7 +3974,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 primary_blur=0,
                 ambient_alpha=min(42, round(alpha * 0.65)),
                 ambient_blur=min(4, round(blur / 6)),
-                duration=Animations.NORMAL_MS,
+                duration=Animations.HOVER_MS,
             )
             self._position_input_glow_underlay()
 
@@ -7949,13 +7979,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         """输入框 / 触发 - 更新命令卡片并显示"""
         if not hasattr(self, "_command_card"):
             return
-        # 先让 CardManager 处理互斥和容器展开（仅首次生效，后续因卡片已可见而跳过）
-        self._card_manager.show_card("command", self._window_id)
-        # 再以正确 query 加载数据（CardManager 内部 show_card 会重置 query 为空）
-        self._command_card.show_card(query)
-        if self._command_card.filtered_count > 0:
-            # 把焦点还给输入框（卡片不抢焦点）
+        # 先按实际搜索结果定高，避免首帧先展开整张列表再收缩。
+        card = self._command_card
+        card.show_card(query)
+        if card.filtered_count:
+            self._card_manager.show_card("command", self._window_id)
             self.input_area.setFocus(Qt.OtherFocusReason)
+        elif self._card_manager.is_card_visible("command", self._window_id):
+            self._card_manager.hide_card("command", self._window_id)
 
     def _on_slash_dismissed(self):
         """输入框 / 触发结束 - 隐藏命令卡片"""
@@ -7969,7 +8000,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         """输入框 完整命令 + 空格 - 显示参数提示
 
         将命令卡片切换到 detail 模式，显示该命令的参数提示信息。
-        如果卡片尚未显示，先让 CardManager 展开容器。
+        按参数提示的实际高度展开容器。
 
         Args:
             cmd_name: 命令名（不含 /）
@@ -7979,15 +8010,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if not hasattr(self, "_command_card"):
             return
         card = self._command_card
-        # 如果卡片还没显示（首次进入 detail 模式），展开容器
-        if not card.is_card_visible:
-            self._card_manager.show_card("command", self._window_id)
-        # 构建数据源（供 detail 模式参数列表使用）
+        # 只有进入对应参数时才需要枚举。普通命令无需读取所有模型能力和团队模板。
         data_provider = {
-            "model_options": self._get_all_model_options_flat(),
-            "agent_options": self._get_selectable_agent_names(),
-            "template_options": self._get_team_template_names(),
-            "plugin_options": self._get_plugin_names(),
+            "model_options": self._get_all_model_options_flat,
+            "agent_options": self._get_selectable_agent_names,
+            "template_options": self._get_team_template_names,
+            "plugin_options": self._get_plugin_names,
         }
         # 提取当前输入文本和光标位置，让 show_command_detail 重建 widgets
         # 后能立即应用 active 状态（修复失焦→重新聚焦时 active 状态丢失）
@@ -8003,6 +8031,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             full_text=full_text,
             cursor_pos=cursor_pos,
         )
+        if card.is_card_visible:
+            self._card_manager.show_card("command", self._window_id)
         # 把焦点还给输入框
         self.input_area.setFocus(Qt.OtherFocusReason)
 
@@ -9541,6 +9571,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if any_window_dragging:
             return
         if hasattr(self, "input_area"):
+            # 同时打开第二张卡时保持当前进度，不把半途高度记成原始高度。
+            if self.__dict__.get("_input_area_collapsed"):
+                return
             # 标记系统卡片处于打开状态
             self._system_cards_open = True
             if footer := self.__dict__.get("_welcome_footer"):
@@ -9561,56 +9594,54 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._apply_bottom_input_stack_style(False)
             card = self._input_card
             start_h = card.height()
-            self._input_card_uncollapsed_h = max(start_h, 1)
+            anim = self.__dict__.get("_collapse_anim")
+            if anim is None or anim.state() != QVariantAnimation.Running:
+                self._input_card_uncollapsed_h = max(start_h, 1)
             card.setMinimumHeight(0)
-            if not Animations.motion_enabled() or start_h <= 0:
-                # reduced-motion / 已收起：保持原同步行为
-                card.setMaximumHeight(0)
-                self.input_area.setVisible(False)
-                card.update()
-                return
-            # 高度动画收起：input_area 保持可见跟随裁切，动画收尾再隐藏
-            # （原版 setUpdatesEnabled(False) 同步隐藏是为避免中间帧抖动；
-            #   动画版有意展示过渡帧，收尾时一次性隐藏 + 锁死高度）
-            card.setMaximumHeight(start_h)
+            self._input_card_wrapper.setMaximumHeight(start_h)
             self._start_input_collapse_anim(float(start_h), 0.0)
 
     def _start_input_collapse_anim(self, start_h: float, end_h: float):
-        """输入卡高度收起/展开动画（复用同一动画对象，方向由 end_h 决定）"""
-        anim = getattr(self, "_collapse_anim", None)
-        if anim is None:
-            anim = QVariantAnimation(self)
-            anim.setEasingCurve(QEasingCurve(Animations.EASE_OUT))
-            anim.valueChanged.connect(self._on_input_collapse_value)
-            anim.finished.connect(self._on_input_collapse_finished)
-            self._collapse_anim = anim
-        anim.stop()
-        anim.setDuration(Animations.NORMAL_MS)
-        anim.setStartValue(float(start_h))
-        anim.setEndValue(float(end_h))
-        anim.start()
+        """从当前实测高度续接。反向时撤销前一次的隐藏或解除限高回调。"""
+        from app.utils.motion import retarget
 
-    def _on_input_collapse_value(self, v):
-        if hasattr(self, "_input_card"):
-            self._input_card.setMaximumHeight(max(0, int(round(float(v)))))
+        anim = self.__dict__.get("_collapse_anim")
+        if anim is None:
+            anim = self._collapse_anim = QVariantAnimation(self)
+            anim.valueChanged.connect(self._on_input_collapse_value)
+        opening = end_h > 0
+        if not retarget(
+            anim,
+            start_h,
+            end_h,
+            duration=Animations.ENTER_MS if opening else Animations.EXIT_MS,
+            curve=Animations.EASE_ENTER if opening else Animations.EASE_EXIT,
+            on_finished=self._on_input_collapse_finished,
+        ):
+            self._on_input_collapse_finished()
+        elif isinstance(self.__dict__.get("_input_glow_underlay"), InputGlowUnderlay):
+            full_height = round(end_h) if opening else self._input_card_uncollapsed_h
+            self._input_glow_underlay.set_draft_fade(full_height, self._bottom_toolbar_strip.height())
+
+    def _on_input_collapse_value(self, value):
+        height = max(0, round(value))
+        # 约束外层，让布局在同一帧分配输入卡和工具栏。只缩内层会被旧的
+        # wrapper 居中一帧，上下各留一条空带。
+        wrapper = self._input_card_wrapper
+        if wrapper.maximumHeight() != height:
+            wrapper.setMaximumHeight(height)
+            # 高度限制会立即裁短控件，原点却要等下次布局。只同步输入区内的布局。
+            self._bottom_input_layout.activate()
 
     def _on_input_collapse_finished(self):
-        """收起/展开动画收尾：按方向分别锁死高度或交还内容自适应"""
-        anim = getattr(self, "_collapse_anim", None)
-        if anim is None or not hasattr(self, "_input_card"):
-            return
-        end_h = int(round(float(anim.endValue() or 0)))
-        if end_h <= 0:
-            # 收起完成：隐藏输入区并锁死高度
-            if getattr(self, "_system_cards_open", False):
-                self.input_area.setVisible(False)
-                self._input_card.setMaximumHeight(0)
-                self._input_card.update()
+        if isinstance(self.__dict__.get("_input_glow_underlay"), InputGlowUnderlay):
+            self._input_glow_underlay.set_draft_fade()
+        if self._system_cards_open:
+            self.input_area.hide()
+            self._input_card_wrapper.setMaximumHeight(0)
         else:
-            # 展开完成：放开高度约束，交还内容自适应
-            self._input_card.setMaximumHeight(16777215)
+            self._input_card_wrapper.setMaximumHeight(16777215)
             self._on_input_area_height_changed()
-            self._input_card.update()
 
     def _do_hide_input_area(self):
         """保留向后兼容 — 已在 _on_system_card_opened 同步执行 setVisible(False)
@@ -9624,10 +9655,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     def _on_system_card_closed(self, card_id: str):
         """系统卡片关闭时检查是否还有其他同类卡片开着，没有则恢复文本输入框
 
-        关键顺序：必须先 setFixedHeight(91) 恢复 _input_card 高度，
-        再 setVisible(True) input_area。理由与 _on_system_card_opened 对称：
-        避免 setVisible(True) 时 _input_card 仍 39px，input_area 加入
-        layout 后 toolbar 几何被推到 53-87（容器外）造成视觉跳变。
+        先在原限高内恢复编辑器，读取多行草稿和附件的实际目标高度，再解除约束。
 
         Args:
             card_id: 卡片 ID。特殊值 "hot_reload_restore" 表示强制恢复，
@@ -9665,15 +9693,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 tray.setVisible(bool(getattr(self, "_welcome_layout_active", False)))
             card = self._input_card
             card.setMinimumHeight(0)
-            target_h = int(getattr(self, "_input_card_uncollapsed_h", 91))
+            start_h = max(card.height(), 0)
             self.input_area.setVisible(True)
-            if not Animations.motion_enabled():
-                card.setMaximumHeight(16777215)
-                self._on_input_area_height_changed()
-                card.update()
-                return
-            # 高度从当前值动画回塌缩前高度，动画结束后放开约束
-            self._start_input_collapse_anim(float(max(card.height(), 0)), float(target_h))
+            target_h = card.sizeHint().height()
+            if target_h <= 0:
+                target_h = getattr(self, "_input_card_uncollapsed_h", 91)
+            self._start_input_collapse_anim(float(start_h), float(target_h))
 
     def _system_cards(self) -> list:
         """返回所有系统卡片的列表，用于检查是否有系统卡片可见
@@ -11057,30 +11082,36 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         at_bottom = scroll_area.verticalScrollBar().maximum() > 0 and viewport_top == scroll_area.verticalScrollBar().maximum()
         degenerate = True
         try:
-            for i in range(self.chat_layout.count()):
-                item = self.chat_layout.itemAt(i)
-                widget = item.widget() if item else None
-                if widget is None:
+            for widget, top, height in _chat_layout_geometry(self.chat_layout):
+                if not degenerate and top > viewport_bottom + 200:
                     continue
-                rect = widget.geometry()
+                bottom = top + height - 1
+                if not degenerate and bottom < viewport_top - 200:
+                    continue
                 # 批口径（严格相交，无缓冲）：占位映射优先、_message_index 兜底
                 idx = ph_by_widget.get(id(widget))
                 if idx is None:
                     idx = getattr(widget, "_message_index", None)
-                if (question_anchor is None or at_bottom) and rect.height() > 0 and rect.bottom() >= viewport_top and rect.top() < viewport_bottom and not widget.isHidden():
+                if (
+                    (question_anchor is None or at_bottom)
+                    and height > 0
+                    and bottom >= viewport_top
+                    and top < viewport_bottom
+                    and not widget.isHidden()
+                ):
                     live_round = getattr(widget, "_question_live_round", None)
                     if live_round is not None and (idx is None or not 0 <= idx < len(self._message_batch) or not self._message_batch[idx]):
                         question_anchor = ("round", live_round)
                     elif idx is not None and idx >= 0:
                         question_anchor = ("batch", idx)
                 if idx is not None:
-                    if rect.height() > 0:
+                    if height > 0:
                         degenerate = False
-                    if rect.bottom() >= viewport_top and rect.top() <= viewport_bottom:
+                    if bottom >= viewport_top and top <= viewport_bottom:
                         visible_batches.append(int(idx))
                 # 卡口径（±200px 缓冲）：只有 MessageCard 参与
                 if isinstance(widget, MessageCard):
-                    if rect.bottom() < viewport_top - 200 or rect.top() > viewport_bottom + 200:
+                    if bottom < viewport_top - 200 or top > viewport_bottom + 200:
                         continue
                     visible_ids.add(id(widget))
                     near_cards.append(widget)
@@ -11132,7 +11163,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         """
         if self.__dict__.get("_chat_page_hidden"):
             return
-        body = self.chat_container
+        body = self.__dict__.get("chat_container")
+        if body is None:
+            body = self.chat_scroll_area.widget()
+            if body is None:
+                return
         if body.__dict__.get("_scene_pending") and not body._scene_idle.isActive():
             body._scene_idle.start(0)
         self._expand_history_at_viewport()
@@ -13135,8 +13170,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 普通会话：清团队投影并恢复用户权限/默认智能体（引擎已绑定）
         self._restore_normal_session_context()
         self._store_window_model_for_session(session)
-        if (host := TabManagerWindow.get_instance()) and host.get_current_window() is self:
-            host._sync_team_tray()
         # 新会话无工作树关联：显式回主仓库。否则会继承上一会话的 cwd
         # （session scope 只改窗口缓存 + executor），新会话直接落在别人的
         # 独立工作树里。不在工作树中时本调用零开销直接返回。
@@ -13183,6 +13216,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 入库，历史面板 UI 需同步最新数据（旧会话缺失修复）+ 欢迎卡片失效
         # （_schedule_initial_welcome 已调度重建，notify 只补历史卡片与跨窗口广播）
         self._notify_history_data_changed(broadcast=had_messages)
+        if (host := TabManagerWindow.get_instance()) and host.get_current_window() is self:
+            host._activate_new_session(self)
 
     def _release_inactive_session_messages(self):
         """释放非活跃会话在 HistoryManager 中的消息数据。
@@ -14108,13 +14143,15 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         try:
             if head_count > 0:
                 head = visible_batches[:head_count]
-                for i, batch in enumerate(head):
-                    idx = self._visible_batch_start + i
-                    placed = self._install_batch_placeholder(
-                        idx, self._estimate_batch_height(batch), self.chat_layout.count()
-                    )
-                    if not placed:
-                        self._render_message_to_card([batch], batch_offset=idx)
+                # 多个占位逐个 show 会让滚动区反复改高。尾部真实卡片仍在布局恢复后创建。
+                with _defer_placeholder_layout(self):
+                    for i, batch in enumerate(head):
+                        idx = self._visible_batch_start + i
+                        placed = self._install_batch_placeholder(
+                            idx, self._estimate_batch_height(batch), self.chat_layout.count()
+                        )
+                        if not placed:
+                            self._render_message_to_card([batch], batch_offset=idx)
                 self._render_message_to_card(
                     visible_batches[head_count:],
                     batch_offset=self._visible_batch_start + head_count,
@@ -14172,6 +14209,19 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
             # 只计可见正文（助手/用户 content）；tool 消息与思考在历史卡折叠区。
             line_height = int(px * 1.65)
+            # 单行短消息实际约 84–90 px。套用复杂卡片的 150 px 固定开销会在
+            # 会话切回时临时撑出滚动条，随后挤窄视口并再次触发全部卡片的换行。
+            # 仅收紧确定能放入半行的普通文本，带工具、图片或块级标记时仍保守估算。
+            short_text = first.get("content")
+            if (
+                first.get("role") in ("user", "assistant")
+                and len(batch) == 1
+                and isinstance(short_text, str)
+                and 0 < len(short_text) <= cols // 2
+                and not any(first.get(key) for key in ("_image_attachments", "tool_calls", "reasoning_content"))
+                and re.fullmatch(r"[\w ，。！？、：；,.!?]+", short_text)
+            ):
+                overhead = max(64, 4 * px)
             body = 0
             has_folded = False
             for msg in batch or []:
@@ -14677,16 +14727,21 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
     def _schedule_restore_continuation(self) -> None:
         # 新滚动会重启 500ms 防抖。只在视口仍静止时续跑，不捕获旧会话或旧布局下标。
+        # 补建和回收可能同时超出预算，一帧只安排一次后续检查。
+        if self.__dict__.get("_idle_restore_scheduled") or "_virtual_scroll_timer" not in self.__dict__:
+            return
+        self._idle_restore_scheduled = True
         QTimer.singleShot(16, self._continue_idle_restore)
 
     def _continue_idle_restore(self) -> None:
+        self._idle_restore_scheduled = False
         if not self._is_destroyed and not self._virtual_scroll_timer.isActive():
             self._recycle_out_of_view_batches()
 
     def _restore_pending_placeholder_batches(self, pending_restore: list[tuple[int, int]]) -> int:
         """静止后也分拍补建，下一拍重新读取当前视口，不保留已过期的布局位置。"""
         restored = 0
-        deadline = time.perf_counter() + 0.007
+        deadline = time.perf_counter() + _IDLE_RENDER_BUDGET_S
         for batch_idx, anchor in pending_restore:
             if batch_idx >= len(self._message_batch) or not self._message_batch[batch_idx]:
                 continue
@@ -14783,7 +14838,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             # 第一步：确保当前激活范围内所有卡片都已经懒渲染完成
             lazy_render_count = 0
             rendered_delta = 0
-            for batch_idx in range(active_start, active_end):
+            deadline = time.perf_counter() + _IDLE_RENDER_BUDGET_S
+            # 首屏优先。超过一拍时重新取视口，避免用户反向滚动后仍在渲染旧邻域。
+            active = range(active_start, min(active_end, len(self._batch_cards)))
+            for batch_idx in sorted(active, key=lambda idx: max(0, vp_start - idx, idx - vp_end)):
                 if batch_idx >= len(self._batch_cards):
                     continue
                 cards = self._batch_cards[batch_idx]
@@ -14792,6 +14850,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 for card in cards:
                     if isinstance(card, MessageCard) and not getattr(card, "_lazy_rendered", True):
                         card.ensure_rendered()
+                        if not card._lazy_rendered:
+                            continue  # 隐藏页等待 showEvent，不为没有进展的卡片续拍。
                         lazy_render_count += 1
                         # 🐛 配额计数归属：这里补渲染出的 viewer 必须计入
                         # _rendered_card_count，否则配额被永久低估 →
@@ -14800,8 +14860,15 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                         # （_render_deferred）会让 ensure_rendered 空转，
                         # 故按渲染后实际持有的网页数记账。
                         rendered_delta += _rendered_web_pages(card)
+                        if time.perf_counter() >= deadline:
+                            break
+                if lazy_render_count and time.perf_counter() >= deadline:
+                    break
             if rendered_delta > 0:
                 self._sync_global_rendered_pages(self._rendered_card_count + rendered_delta)
+            if lazy_render_count and time.perf_counter() >= deadline:
+                self._schedule_restore_continuation()
+                return
 
             # ── 第 1.5 步：重建视口附近的已回收批次（占位死区修复）──
             # 上翻穿过「已回收批次」的等高空白占位区时没有任何重建触发点：
@@ -14858,6 +14925,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 # 卡片真实高度与占位的差值由 `_on_message_card_height_changed`
                 # 的单卡增量补偿处理（那条路径读的是稳定几何，语义也不同）。
                 _restore_t0 = time.perf_counter()
+                # 首拍优先填满可见区，随后再补上下缓冲区。相同距离保留文档顺序。
+                pending_restore.sort(key=lambda slot: max(0, vp_start - slot[0], slot[0] - vp_end))
                 restored = self._restore_pending_placeholder_batches(pending_restore)
                 logger.debug(
                     f"[virtual-scroll] 原位重建 {restored} 个视口附近占位批次 "
@@ -14881,6 +14950,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         with _defer_placeholder_layout(self):
             recycled_count = 0
             recycled_card_ids = set()
+            # 真正的 cleanup/deleteLater 在收集后才执行，同时限制数量，单批内保持高度守恒。
+            deadline = time.perf_counter() + _QUOTA_UNLOAD_BUDGET_S
+            more = False
 
             # ── 收集上方（历史方向）需要回收的卡片 ──
             above_widgets = []
@@ -14903,6 +14975,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     # 不占内存，回收零收益
                     if cards and not self._batch_fully_rendered(cards):
                         continue
+                    if cards and recycled_count and (
+                        len(recycled_card_ids) >= _IDLE_RECYCLE_CARD_LIMIT or time.perf_counter() >= deadline
+                    ):
+                        more = True
+                        break
                     if cards:
                         batch_cards = []
                         batch_height = 0
@@ -14961,6 +15038,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             # 由远到近：池容量有限时最后入池的才是「最可能回滚」的最近批次，
             # 由近到远会让最远的批次占满池、最近的反被 pop(0) 淘汰（命中率≈0）。
             for batch_idx in range(len(self._batch_cards) - 1, active_end - 1, -1):
+                if more:
+                    break
                 # 🛡️ 同上：range 上界在创建时求值，防执行中列表被收缩后越界
                 if batch_idx >= len(self._batch_cards):
                     break
@@ -14971,6 +15050,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     # 同上方批次：未渲染批次整批保留（占位高度失真风险）
                     if cards and not self._batch_fully_rendered(cards):
                         continue
+                    if cards and recycled_count and (
+                        len(recycled_card_ids) >= _IDLE_RECYCLE_CARD_LIMIT or time.perf_counter() >= deadline
+                    ):
+                        more = True
+                        break
                     if cards:
                         batch_cards = []
                         batch_height = 0
@@ -15038,6 +15122,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     c for c in self._pending_lazy_cards if id(c) not in recycled_card_ids and self._is_widget_alive(c)
                 ]
                 self._last_visible_card_ids -= recycled_card_ids
+            if more:
+                self._schedule_restore_continuation()
             return recycled_count
 
     # ── B4 温和层：WebEngine 并发页上限（T12 蓝图） ──
@@ -15310,20 +15396,19 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         visible: List[int] = []
         degenerate = True
         try:
-            for i in range(self.chat_layout.count()):
-                item = self.chat_layout.itemAt(i)
-                widget = item.widget() if item else None
-                if widget is None:
+            for widget, top, height in _chat_layout_geometry(self.chat_layout):
+                if not degenerate and top > viewport_bottom:
+                    continue
+                if not degenerate and top + height <= viewport_top:
                     continue
                 idx = ph_by_widget.get(id(widget))
                 if idx is None:
                     idx = getattr(widget, "_message_index", None)
                 if idx is None:
                     continue
-                rect = widget.geometry()
-                if rect.height() > 0:
+                if height > 0:
                     degenerate = False
-                if rect.bottom() < viewport_top or rect.top() > viewport_bottom:
+                if top + height <= viewport_top or top > viewport_bottom:
                     continue
                 visible.append(int(idx))
         except Exception:
@@ -18359,17 +18444,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         有合成限制。全程吞 RuntimeError：卡片在动画启动前被回收不致命。
         """
         try:
-            from PyQt5.QtCore import QPropertyAnimation
-            from PyQt5.QtWidgets import QGraphicsOpacityEffect
+            from app.utils.design_tokens import fade_in_widget
 
-            from app.utils.motion import fade_widget
-
-            effect = QGraphicsOpacityEffect(card)
-            effect.setOpacity(0.0)
-            card.setGraphicsEffect(effect)
-            card._fade_effect = effect
-            card._fade_anim = QPropertyAnimation(effect, b"opacity", card)
-            fade_widget(card, 1.0, on_finished=lambda: card.setGraphicsEffect(None))
+            # 原生消息创建时已经开始淡入。仅给没有效果的卡片补入场，
+            # 不覆盖插件效果，也不让 finished 闭包把已回收的卡片留到下一轮。
+            if card.graphicsEffect() is None:
+                fade_in_widget(card, Animations.ENTER_MS)
         except RuntimeError:
             pass  # 卡片在动画启动前被回收/销毁
 
@@ -22168,12 +22248,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     def _split_history_span(self, first, widget, start, stop):
         count, step = widget._history_span
         layout_index = self.chat_layout.indexOf(widget)
-        self._batch_placeholders.pop(first)
-        self._remove_placeholder_widget(widget)
-        self._insert_history_span(stop, first + count, step, layout_index)
-        for idx in range(stop - 1, start - 1, -1):
-            self._insert_history_span(idx, idx + 1, step, layout_index)
-        self._insert_history_span(first, start, step, layout_index)
+        # 整段等高替换。滚动条和阅读锚点只能看到完整的新布局。
+        with _defer_placeholder_layout(self):
+            self._batch_placeholders.pop(first)
+            self._remove_placeholder_widget(widget)
+            self._insert_history_span(stop, first + count, step, layout_index)
+            for idx in range(stop - 1, start - 1, -1):
+                self._insert_history_span(idx, idx + 1, step, layout_index)
+            self._insert_history_span(first, start, step, layout_index)
 
     def _expand_history_at(self, idx):
         if self.__dict__.get("_history_drag_full"):
@@ -23077,9 +23159,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
     _MAX_VISIBLE_CHIPS = 12
 
     def _preview_input_image(self, path: str):
-        from PyQt5.QtGui import QImageReader, QPixmap
-
-        from app.widgets.card_viewers import _show_image_preview
+        from app.widgets.image_gallery import PreviewRead
 
         if path not in self._attachments:
             return
@@ -23088,11 +23168,29 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return
         if path not in self._attachments:
             return
-        reader = QImageReader(path)
-        reader.setAutoTransform(True)
-        image = reader.read()
+        self._input_preview_target = (path, self._input_draft_key())
+        if self.__dict__.get("_input_preview_job") is None:
+            self._input_preview_job = PreviewRead(path)
+            self._input_preview_job.start(self._input_preview_loaded)
+
+    def _input_preview_loaded(self, image):
+        from PyQt5.QtGui import QPixmap
+
+        from app.widgets.card_viewers import _show_image_preview
+
+        job, self._input_preview_job = self._input_preview_job, None
+        target, self._input_preview_target = self._input_preview_target, None
+        if not target or not self.isVisible() or self.__dict__.get("_is_destroyed", False):
+            return
+        path, draft = target
+        if path not in self._attachments or draft != self._input_draft_key():
+            return
+        if job.path != path:
+            # 快速点击不同附件时只打开最后一张。
+            self._preview_input_image(path)
+            return
         if image.isNull():
-            InfoBar.warning(title="无法预览图片", content=reader.errorString(), parent=self)
+            InfoBar.warning(title="无法预览图片", content=job.error or "图片解码失败", parent=self)
             return
         edited = _show_image_preview(
             QPixmap.fromImage(image),
@@ -23100,7 +23198,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             annotation_dir=(get_app_data_dir() / "screenshots" / "annotated").resolve(),
             inject=False,
         )
-        if edited and path in self._attachments:
+        if edited and path in self._attachments and draft == self._input_draft_key():
             self.input_area.replace_image_reference(path, os.path.normpath(edited), self._attachments)
             self.input_area.setFocus()
 

@@ -43,6 +43,18 @@ from app.widgets.conversation.constants import (
 )
 
 
+def _schedule_bottom_recheck(host, delay_ms, retries=None):
+    """只允许最近一次置底的补偿回调生效，旧会话的延迟检查不得重启跟随。"""
+    token = host._bottom_recheck = object()
+
+    def check():
+        if host.__dict__.get("_bottom_recheck") is token:
+            host._bottom_recheck = None
+            host._ensure_at_bottom(retries=retries)
+
+    QTimer.singleShot(delay_ms, check)
+
+
 class ScrollFollowMixin:
 
     def _on_chat_scrolled(self, value):
@@ -113,6 +125,7 @@ class ScrollFollowMixin:
             #   且贴底」时复位，后台标签页里这两种事件都可能不再发生 → 标志
             #   永久卡死，切回后校准被 `_should_follow_bottom()` 静默拦下。
             self._user_intentionally_away_from_bottom = True
+            self._bottom_recheck = None
             # [T29 B1] 用户已明确滚离 → 取消挂起的程序置底请求。否则「点击发送 /
             # 切会话」排入的 _scroll_bottom_timer（50ms）仍会在用户上滚后触发
             # _do_scroll_to_bottom，把视口从阅读位置强行拽回底部（T26 已论证
@@ -453,6 +466,7 @@ class ScrollFollowMixin:
         """
         self._unlock_scroll_after_jump()
         self._jump_token = object()
+        self._bottom_recheck = None
         self._jump_scroll_lock_until = time.monotonic() + JUMP_SCROLL_LOCK_TAIL_MS / 1000.0
         # 撤销进行中的置底请求与 sticky 锚定：它们会在窗口内反复把视口往下拉
         self._pending_scroll_to_bottom = False
@@ -492,6 +506,7 @@ class ScrollFollowMixin:
         同时解除跳转置底压制：这些都是「主动要求看最新」的语义，与跳转后
         停留阅读位置的意图相反。跳转锁只该拦「跳转后自发触发的自动置底」。
         """
+        self._bottom_recheck = None
         self._user_scroll_input_until = 0.0
         self._history_wheel_up = False
         self._user_intentionally_away_from_bottom = False
@@ -538,6 +553,7 @@ class ScrollFollowMixin:
             )
         # 合并到已经排队的这一拍。连续高度回报不能反复重置 50ms 倒计时。
         if not self._pending_scroll_to_bottom:
+            self._bottom_recheck = None
             self._pending_scroll_to_bottom = True
             self._scroll_bottom_timer.start()
 
@@ -598,6 +614,11 @@ class ScrollFollowMixin:
             scroll_bar.setValue(self._landed_bottom_value())
             # 再次设置确保卡片高度变化后仍在底部
             scroll_bar.setValue(self._landed_bottom_value())
+        # 立即让 rangeChanged / 容器 Resize 接管已落地的高度。等到 150ms
+        # 兜底回调再开启，会在锚定结束与回调之间漏掉一帧屏外消息的增高。
+        if STREAM_BOTTOM_EVENT_DRIVEN:
+            self._ensure_ab_active = True
+            self._ensure_ab_active_until = time.monotonic() + 2.4
         self._scroll_diag("do-scroll-to-bottom")
         self._pending_scroll_to_bottom = False
         # 🐛 原此处无条件 `self._user_intentionally_away_from_bottom = False`：
@@ -612,7 +633,7 @@ class ScrollFollowMixin:
         else:
             # 即使anchor到期，也再延迟多次检查，防止多批懒渲染卡片撑开高度导致没到底
             # [P1 步骤6] 盲重试 8 改 2，剩余高度变化由 rangeChanged 事件即时贴底
-            QTimer.singleShot(150, lambda: self._ensure_at_bottom(retries=2))
+            _schedule_bottom_recheck(self, 150, retries=2)
 
     def _ensure_at_bottom(self, retries: int = None):
         """确保滚动条在底部，用于懒渲染卡片高度变化后的二次修正
@@ -649,9 +670,9 @@ class ScrollFollowMixin:
             # 懒渲染可能需要更长时间，延迟再次检查
             # 如果还有重试次数，即使 bottom anchor 过期也继续重试
             if retries > 0:
-                QTimer.singleShot(300, lambda: self._ensure_at_bottom(retries - 1))
+                _schedule_bottom_recheck(self, 300, retries - 1)
             elif self._bottom_anchor_deadline > time.monotonic():
-                QTimer.singleShot(300, self._ensure_at_bottom)
+                _schedule_bottom_recheck(self, 300)
 
     def _wire_scroll_range_changed(self):
         """[P0 修复] rangeChanged 事件驱动贴底接线：必须在 chat_scroll_area 创建后调用。
@@ -921,7 +942,7 @@ class ScrollFollowMixin:
             # 追平 → 「加载历史会话偶尔停在消息列表中间」。到期接力与非
             # sticky 路径（_do_scroll_to_bottom else 分支）同款的
             # _ensure_at_bottom 兜底窗口；away 守卫保证不打扰用户主动阅读。
-            QTimer.singleShot(150, lambda: self._ensure_at_bottom(retries=8))
+            _schedule_bottom_recheck(self, 150, retries=8)
             self._scroll_diag("anchor-expired", throttle=1.0)
             return
         scroll_bar = self.chat_scroll_area.verticalScrollBar()

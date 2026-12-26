@@ -57,6 +57,59 @@ def add_chat(tm_window, monkeypatch):
     return add
 
 
+@pytest.mark.parametrize("mode", ["manual", "auto", "hidden"])
+def test_promote_draft_keeps_live_workbench_and_card_ownership(tm_window, qtbot, mode):
+    """首发只登记草稿。窄窗不重新分配左右栏，手动关闭和自动收起仍按原意执行。"""
+    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+    chat = QWidget()
+    chat._window_id = "draft-window"
+    session = SimpleNamespace(session_id="")
+    chat.session_manager = SimpleNamespace(get_current_session=lambda: session)
+    tm_window.adopt_draft_window(chat)
+    tm_window.resize(960, 800)
+    qtbot.wait(150)
+    previous_sizes = tm_window._splitter.sizes()
+    reg = UIPluginRegistry.get_instance()
+    panel = tm_window.workbench_panel
+    card = "draft-card"
+    reg.register_floating_card("test-draft-card", card, QWidget, "right", title="草稿卡片")
+    try:
+        tm_window.set_workbench_visible(True, animate=False, auto=mode == "auto")
+        reg.toggle_floating_card(card)
+        assert panel.current_tab_id() == card
+        if mode == "hidden":
+            tm_window.set_workbench_visible(False, animate=False)
+        # 补执行一次启动期的延迟恢复，不能覆盖工作台已取得的空间。
+        tm_window._apply_restored_panel_width()
+        width = tm_window._splitter.sizes()[2]
+        collapsed = tm_window._tab_panel._collapsed
+        assert collapsed == (mode != "hidden")
+        assert tm_window.is_workbench_visible() == (mode != "hidden")
+        session.session_id = "first-message"
+        assert tm_window.promote_draft(chat) == 0
+        # 首发前排队的窗口缩放回调即使迟到，也不能拿旧宽度盖掉手动展开。
+        tm_window._deferred_resize_complete(previous_sizes)
+        qtbot.wait(100)
+
+        assert tm_window.is_workbench_visible() == (mode != "hidden")
+        assert tm_window._tab_panel._collapsed == collapsed
+        assert abs(tm_window._splitter.sizes()[2] - width) <= 1
+        assert panel.current_tab_id() == card
+        assert reg._workbench_card_scopes[session.session_id] == {card}
+        assert chat._window_id not in reg._workbench_card_scopes
+        assert chat._window_id not in panel._scope_tabs
+        assert chat._window_id not in tm_window._wb_visible_by_scope
+        assert chat._window_id not in tm_window._wb_auto_expanded_by_scope
+        assert chat._window_id not in tm_window._wb_tab_by_scope
+        if mode == "hidden":
+            tm_window.set_workbench_visible(True, animate=False, auto=False)
+            assert panel.current_tab_id() == card
+        assert tm_window.collapse_workbench_if_auto() == (mode == "auto")
+    finally:
+        reg.unload_plugin("test-draft-card")
+
+
 def test_workbench_open_auto_collapses_sidebar_when_main_would_shrink(tm_window, add_chat, qtbot):
     add_chat("A")
     tm_window.resize(1100, 800)
@@ -194,6 +247,7 @@ def test_drop_session_workspace_state_clears_scope_memory(tm_window, add_chat, q
     tm_window._drop_session_workspace_state("A")
     assert "A" not in tm_window._wb_visible_by_scope
     assert "A" not in tm_window._wb_tab_by_scope
+    assert "A" not in tm_window._wb_auto_expanded_by_scope
     assert "A" not in tm_window.workbench_panel._scope_tabs
 
 

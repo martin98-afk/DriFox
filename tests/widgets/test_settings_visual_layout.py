@@ -40,25 +40,17 @@ def settings_dom(qtbot):
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="只在 macOS 开启设置页映射短暂保留")
-def test_quick_resume_reuses_only_own_mapping_then_releases(settings_dom, qtbot):
+def test_hidden_page_releases_mapping_and_restores_selection(settings_dom, qtbot):
     view, js = settings_dom
-    view.enable_quick_resume()
+    js("document.querySelector('.switch').click()")
     qtbot.waitUntil(lambda: view._frame_capacity > 0 and not view._image.isNull())
     mapping = view._frame_mapping
     generation = view._frame_generation
     view.hide()
-    assert view._frames_paused and view._frame_expiry.isActive()
-    view.show()
-    assert view._frame_mapping is mapping and view._frame_generation > generation
-    assert not view._frame_expiry.isActive()
-    js("document.querySelector('.switch').click()")
-    qtbot.waitUntil(lambda: view._image_generation == view._frame_generation)
-    assert js("state.values.flag")
-    view.hide()
-    qtbot.waitUntil(lambda: view._frame_capacity == 0, timeout=2500)
+    assert view._frames_paused and view._frame_capacity == 0
     assert mapping.closed and view._frame_file is None
     view.show()
-    qtbot.waitUntil(lambda: view._image_generation == view._frame_generation)
+    qtbot.waitUntil(lambda: view._image_generation == view._frame_generation > generation)
     assert view._frame_mapping is not mapping
     assert js("state.values.flag")
 

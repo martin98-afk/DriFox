@@ -24,7 +24,8 @@ class _WorkspaceRow(QStyledItemDelegate):
         rect = option.rect.adjusted(0, 1, 0, -1)
         if option.state & (QStyle.StateFlag.State_MouseOver | QStyle.StateFlag.State_Selected):
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(qcolor_from_token(Colors.HOVER_BG))
+            selected = option.state & QStyle.StateFlag.State_Selected
+            painter.setBrush(qcolor_from_token(Colors.SELECTED_BG if selected else Colors.HOVER_BG))
             painter.drawRoundedRect(rect, 7, 7)
         mid = rect.center().y()
         get_icon("folder").paint(painter, QRect(10, mid - 8, 16, 16))

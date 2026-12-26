@@ -166,6 +166,7 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
 .model-row[data-selected="true"] { background: var(--selected); }
 .model-row[data-enabled="false"] .model-name { color: var(--text-muted); }
 .model-check {
+    position: relative;
     flex: 0 0 auto;
     width: 14px;
     height: 14px;
@@ -176,6 +177,19 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
 .model-row[data-selected="true"] .model-check {
     background: var(--accent);
     border-color: var(--accent);
+}
+.model-row:hover .model-check { border-color: var(--accent); }
+.model-head-check[data-checked="true"]::after,
+.model-row[data-selected="true"] .model-check::after {
+    content: "";
+    position: absolute;
+    top: 1px;
+    left: 3px;
+    width: 4px;
+    height: 7px;
+    border: solid var(--switch-knob);
+    border-width: 0 2px 2px 0;
+    transform: rotate(45deg);
 }
 .model-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .model-line { display: flex; align-items: center; gap: 8px; min-width: 0; }
@@ -285,7 +299,8 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
 }
 .models-cand-chip:hover { border-color: var(--accent); color: var(--accent); }
 mark.hl {
-    padding: 0 1px;
+    /* 匹配标记不挤占已量好的文字宽度。 */
+    padding: 0;
     border-radius: 2px;
     background: var(--selected);
     color: var(--text);
@@ -463,6 +478,9 @@ function makeModels(row) {
     box.dataset.key = row.key;
 
     let items = (row.items || []).slice();
+    // 以本次下发的条目为键。重新拉取模型时，同名的新条目也会重建价格、能力与开关。
+    const rowCache = new WeakMap();
+    let visibleCount = 0;
     let keyword = '';
     let onlyEnabled = false;
     let sortKey = '';
@@ -489,9 +507,11 @@ function makeModels(row) {
     const only = el('button', 'action small models-toggle', '仅启用');
     only.type = 'button';
     only.dataset.active = 'false';
+    only.setAttribute('aria-pressed', 'false');
     only.addEventListener('click', () => {
         onlyEnabled = !onlyEnabled;
         only.dataset.active = onlyEnabled ? 'true' : 'false';
+        only.setAttribute('aria-pressed', only.dataset.active);
         render();
     });
     toolbar.appendChild(only);
@@ -657,8 +677,21 @@ function makeModels(row) {
         updateBatchBar();
     };
 
-    const render = () => {
+    const updateSummary = () => {
+        const off = items.filter(it => !it.enabled).length;
+        summary.textContent =
+            (row.total_text_prefix || '共 ') +
+            items.length +
+            ' 个 · 停用 ' +
+            off +
+            ' 个' +
+            (keyword.trim() || onlyEnabled ? ' · 显示 ' + visibleCount + ' 个' : '');
+    };
+
+    const render = (keepSelection = false) => {
         const rows = visible();
+        visibleCount = rows.length;
+        if (!keepSelection) anchorModel = null;
         list.textContent = '';
         if (rows.length) {
             const head = el('div', 'model-head');
@@ -703,6 +736,13 @@ function makeModels(row) {
             list.appendChild(head);
         }
         for (const item of rows) {
+            const cached = rowCache.get(item);
+            if (cached) {
+                if (!keepSelection && cached.line.dataset.selected === 'true') cached.line.dataset.selected = 'false';
+                if (cached.name.getAttribute('data-query') !== keyword) cached.name.setAttribute('data-query', keyword);
+                list.appendChild(cached.line);
+                continue;
+            }
             const line = el('div', 'model-row');
             line.dataset.model = item.name;
             line.dataset.enabled = item.enabled ? 'true' : 'false';
@@ -775,9 +815,17 @@ function makeModels(row) {
 
             if (item.dup) line.appendChild(el('span', 'list-badge list-badge-warn', '重复'));
 
-            line.appendChild(
-                makeSwitch({ key: 'pe:model_on:' + item.name }, item.enabled, '')
-            );
+            const control = makeSwitch({ key: 'pe:model_on:' + item.name }, item.enabled, '');
+            control.setAttribute('aria-label', '启用 ' + item.name);
+            // makeSwitch 已更新配置。同步筛选所读的数据，避免一排序就把开关恢复成旧值。
+            control.addEventListener('click', () => {
+                item.enabled = control.getAttribute('aria-checked') === 'true';
+                line.dataset.enabled = String(item.enabled);
+                if (onlyEnabled || sortKey === 'enabled') render(true);
+                else updateSummary();
+            });
+            line.appendChild(control);
+            rowCache.set(item, {line, name});
             list.appendChild(line);
         }
         empty.hidden = rows.length !== 0;
@@ -786,18 +834,10 @@ function makeModels(row) {
                 ? '未找到匹配「' + keyword.trim() + '」的模型'
                 : row.empty || '暂无模型';
         }
-        const off = items.filter(it => !it.enabled).length;
-        summary.textContent =
-            (row.total_text_prefix || '共 ') +
-            items.length +
-            ' 个 · 停用 ' +
-            off +
-            ' 个' +
-            (keyword.trim() || onlyEnabled ? ' · 显示 ' + rows.length + ' 个' : '');
+        updateSummary();
         fitAll(list);
-        // 行重建后选中数已清零：表头三态与批量栏必须同步重算，否则删完还显示旧状态
+        // 仅按当前可见的行更新表头三态、批量栏和页面高度。
         updateBatchBar();
-        reportHeight();
     };
 
     box.__setItems = (next) => {
@@ -809,12 +849,16 @@ function makeModels(row) {
         clear.hidden = !input.value;
         if (timer) clearTimeout(timer);
         timer = setTimeout(() => {
+            timer = null;
             keyword = input.value;
             render();
-        }, 150);
+        }, 75);
     });
     const reset = () => {
+        if (timer) clearTimeout(timer);
+        timer = null;
         input.value = '';
+        if (input.__syncHint) input.__syncHint();
         clear.hidden = true;
         keyword = '';
         render();

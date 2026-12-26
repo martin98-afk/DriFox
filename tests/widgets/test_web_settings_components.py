@@ -810,18 +810,33 @@ class TestProviderListIncrementalRefresh:
         from app.widgets.cards.settings.llm_settings_card import _ProviderListBridge
 
         card = SimpleNamespace(providerWebSection=page)
-        card._provider_schema = lambda: self._schema(1)
+        card._provider_schema = MagicMock(return_value=self._schema(1))
         bridge = _ProviderListBridge.__new__(_ProviderListBridge)
-        bridge.__dict__.update(_is_deleting=False, _card=card)
+        timer = MagicMock()
+        timer.isActive.return_value = False
+        bridge.__dict__.update(_is_deleting=False, _card=card, _icon_timer=timer)
         return bridge
 
     def test_ready_page_pushes_list_without_reload(self):
         page, pushed = self._page(ready=True)
-        self._bridge(page)._refresh_items()
+        bridge = self._bridge(page)
+        bridge._refresh_items()
+        bridge._card._provider_schema.assert_called_once_with(include_wall=False)
+        bridge._icon_timer.start.assert_called_once()
         assert page._schema["sections"][0]["rows"][0]["total_text"] == "共 1 个"
         assert pushed and pushed[0][0] == "__setProviderList"
         assert pushed[0][1][0] == "provider_list"
         assert pushed[0][1][1]["total_text"] == "共 1 个"
+        page.set_schema.assert_not_called()
+
+    def test_wall_view_refreshes_without_deferred_icons(self):
+        page, pushed = self._page(ready=True)
+        bridge = self._bridge(page)
+        bridge._card._provider_view_request = "wall"
+        bridge._refresh_items()
+        bridge._card._provider_schema.assert_called_once_with(include_wall=True)
+        bridge._icon_timer.start.assert_not_called()
+        assert pushed and pushed[0][0] == "__setProviderList"
         page.set_schema.assert_not_called()
 
     def test_unready_page_falls_back_to_set_schema(self):

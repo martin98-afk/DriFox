@@ -6,7 +6,7 @@
 - 工具结果视图里的图片（read 图片结果等）
 - 成果栏图片（artifacts）
 已渲染卡片优先读卡片实时数据（流式 / 运行态），未渲染批次回落到消息数据。
-远程 http(s) 图片不参与收集（切换需同步解码），当前正在看的远程图仍以已解码
+远程 http(s) 图片不参与收集，当前正在看的远程图仍以已解码
 的 pixmap 形式留在队列里。
 """
 
@@ -19,8 +19,8 @@ import os
 import re
 import types
 
-from PyQt5.QtCore import QByteArray, QUrl
-from PyQt5.QtGui import QImageReader, QPixmap
+from PyQt5.QtCore import QObject, QThreadPool, Qt, QUrl, pyqtSignal
+from PyQt5.QtGui import QImage, QImageReader, QPixmap
 
 from app.constants import IMAGE_EXTENSIONS
 
@@ -64,26 +64,58 @@ class PreviewImage:
     def load_pixmap(self) -> QPixmap | None:
         if self.pixmap is not None and not self.pixmap.isNull():
             return QPixmap(self.pixmap)
-        if self.path:
-            try:
-                reader = QImageReader(self.path)
-                reader.setAutoTransform(True)
-                image = reader.read()
-                if not image.isNull():
-                    return QPixmap.fromImage(image)
-            except Exception:
-                pass
-        if self.data_uri:
-            try:
-                payload = self.data_uri.split(",", 1)[1] if "," in self.data_uri else ""
-                if payload:
-                    raw = base64.b64decode(payload.encode("ascii", "ignore"))
-                    pix = QPixmap()
-                    if pix.loadFromData(QByteArray(raw)):
-                        return pix
-            except Exception:
-                pass
-        return None
+        try:
+            image = read_preview_image(self.path, self.data_uri)
+        except OSError:
+            return None
+        return None if image.isNull() else QPixmap.fromImage(image)
+
+
+def read_preview_image(path: str | None, data_uri: str | None) -> QImage:
+    """只访问本地文件或内嵌数据。工作线程不持有预览控件或 QPixmap。"""
+    if path:
+        reader = QImageReader(path)
+        reader.setAutoTransform(True)
+        image = reader.read()
+        if not image.isNull():
+            return image
+        if not data_uri:
+            raise OSError(reader.errorString())
+    if data_uri:
+        payload = data_uri.partition(",")[2]
+        try:
+            return QImage.fromData(base64.b64decode(payload.encode("ascii", "ignore")))
+        except ValueError:
+            pass
+    return QImage()
+
+
+class PreviewRead(QObject):
+    """后台解码原图。只把 QImage 交回主线程，不持有窗口或缓存整本画廊。"""
+
+    finished = pyqtSignal(QImage)
+
+    def __init__(self, path, data_uri=None, *, index=0):
+        super().__init__()
+        self.index = index
+        self.path = path
+        self.data_uri = data_uri
+        self.error = ""
+
+    def start(self, receive):
+        self.finished.connect(receive, Qt.QueuedConnection)
+        QThreadPool.globalInstance().start(self._run)
+
+    def _run(self):
+        try:
+            image = read_preview_image(self.path, self.data_uri)
+            if not image.isNull():
+                fmt = QImage.Format_ARGB32_Premultiplied if image.hasAlphaChannel() else QImage.Format_RGB32
+                image = image.convertToFormat(fmt)
+        except Exception as exc:
+            self.error = str(exc)
+            image = QImage()
+        self.finished.emit(image)
 
 
 def _resolve_local_path(raw: str, workdir: str | None = None) -> str | None:

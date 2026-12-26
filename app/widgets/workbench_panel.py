@@ -42,12 +42,12 @@ from PyQt5.QtCore import (
     QVariantAnimation,
     pyqtSignal,
 )
-from PyQt5.QtGui import QCursor, QIcon
+from PyQt5.QtGui import QCursor, QFontMetrics, QIcon
 from PyQt5.QtWidgets import (
     QApplication,
     QFrame,
     QHBoxLayout,
-    QLabel,
+    QListWidgetItem,
     QMenu,
     QScrollArea,
     QSizePolicy,
@@ -63,6 +63,7 @@ from app.utils.design_tokens import Animations, Colors, font_size_css, qcolor_fr
 from app.utils.motion import retarget
 from app.utils.utils import get_font_family_css
 from loguru import logger
+from app.widgets.choice_list import ChoiceList
 from app.widgets.custom_title_bar import CustomTabButton, TabIndicatorController
 from app.widgets.slide_tab_animator import SlideTabAnimator
 from app.widgets.workbench_start_page import (
@@ -186,20 +187,18 @@ class _WorkbenchTabMenu(QMenu):
         self.setWindowFlags(self.windowFlags() | Qt.FramelessWindowHint)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
 
-        self._scroll = QScrollArea(self)
-        self._scroll.setObjectName("workbenchMoreTabsScroll")
-        self._scroll.setFrameShape(QScrollArea.NoFrame)
-        self._scroll.setWidgetResizable(True)
-        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self._scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        self._list = QWidget()
-        self._list.setObjectName("workbenchMoreTabsContent")
-        self._list_layout = QVBoxLayout(self._list)
-        self._list_layout.setContentsMargins(0, 0, 0, 0)
-        self._list_layout.setSpacing(2)
-        self._scroll.setWidget(self._list)
+        self._list = ChoiceList(self, checked_role=Qt.UserRole + 1)
+        self._list.setObjectName("workbenchMoreTabsScroll")
+        self._list.setAccessibleName("工作台页签")
+        self._list.setFrameShape(QFrame.NoFrame)
+        self._list.setTextElideMode(Qt.ElideRight)
+        self._list.setIconSize(QSize(14, 14))
+        self._list.itemClicked.connect(self._choose)
+        self._list.itemActivated.connect(self._choose)
+        self._list.installEventFilter(self)
+        self._on_selected = None
         action = QWidgetAction(self)
-        action.setDefaultWidget(self._scroll)
+        action.setDefaultWidget(self._list)
         self.addAction(action)
 
     def _window_bounds(self) -> QRect:
@@ -209,85 +208,66 @@ class _WorkbenchTabMenu(QMenu):
         bounds.adjust(8, 8, -8, -8)
         return bounds
 
-    def set_tabs(self, tabs: list[tuple[str, str]], current_index: int, on_selected: Callable[[int], None]) -> None:
-        """更新页签项，并按主窗口可用高度限制内部滚动区。"""
-        while self._list_layout.count():
-            item = self._list_layout.takeAt(0)
-            widget = item.widget()
-            if widget is not None:
-                widget.setParent(None)
-                widget.deleteLater()
-
-        rows = []  # (label, check_label, text_label)
-        for index, (tab_id, label) in enumerate(tabs):
-            selected = index == current_index
-            button = QToolButton(self._list)
-            button.setObjectName("workbenchMoreTabsItem")
-            button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
-            button.setProperty("selected", selected)
-            button.setAccessibleName(label)
-            button.setCursor(Qt.PointingHandCursor)
-            button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-            button.setFixedHeight(self._ITEM_HEIGHT)
-
-            # 自排「勾选列 + 文本列」：QToolButton 文本恒居中且 QSS text-align 不生效，
-            # 原先用空格占位的对齐依赖字体等宽，字号放大/正比字体下会错位
-            row = QHBoxLayout(button)
-            row.setContentsMargins(self._ITEM_PADDING_X, 0, self._ITEM_PADDING_X, 0)
-            row.setSpacing(self._CHECK_SPACING)
-            check = QLabel("✓", button)
-            check.setObjectName("workbenchMoreTabsItemCheck")
-            check.setAlignment(Qt.AlignCenter)
-            check.setAttribute(Qt.WA_TransparentForMouseEvents, True)
-            row.addWidget(check)
-            text = QLabel(label, button)
-            text.setObjectName("workbenchMoreTabsItemText")
-            text.setAttribute(Qt.WA_TransparentForMouseEvents, True)
-            text.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-            row.addWidget(text, 1)
-
-            button.clicked.connect(lambda _checked=False, idx=index: self._choose(idx, on_selected))
-            self._list_layout.addWidget(button)
-            rows.append((label, check, text))
-
-        self._list_layout.activate()
-
-        # 按内容量宽并受窗口边界夹取：短标签不再顶满固定 230 留出一片空白
-        check_width = 0
-        text_width = 0
-        for label, check, text in rows:
-            check.ensurePolished()
-            text.ensurePolished()
-            check_width = max(check_width, check.fontMetrics().horizontalAdvance("✓"))
-            text_width = max(text_width, text.fontMetrics().horizontalAdvance(label))
-        for _, check, _ in rows:
-            check.setFixedWidth(check_width)
-
-        content_height = self._list_layout.sizeHint().height()
+    def set_tabs(self, tabs: list[tuple[str, str]], current_index: int, on_selected: Callable[[str], None]) -> None:
+        """只存储标题和稳定 ID，滚动时由 Qt 绘制可见行。"""
+        self._on_selected = on_selected
+        rows = self._list
+        rows.clear()
+        rows.ensurePolished()
+        font = rows.font()
+        font.setBold(True)
+        bold = QFontMetrics(font)
+        normal = rows.fontMetrics()
+        height = max(self._ITEM_HEIGHT, bold.height() + 10)
+        width = 0
         bounds = self._window_bounds()
         max_width = max(1, min(self._MAX_WIDTH, bounds.width() - 20))
-        scroll_height = max(1, min(content_height, bounds.height() - 20))
-        scrollbar_width = 0
-        if content_height > bounds.height() - 20:
-            bar = self._scroll.verticalScrollBar()
-            bar.ensurePolished()
-            scrollbar_width = max(bar.sizeHint().width(), 8)
-        natural_width = (
-            check_width + self._CHECK_SPACING + text_width + 2 * self._ITEM_PADDING_X + scrollbar_width
-        )
-        menu_width = max(min(natural_width, max_width), min(self._MIN_WIDTH, max_width))
-        text_area = menu_width - scrollbar_width - check_width - self._CHECK_SPACING - 2 * self._ITEM_PADDING_X
-        for label, _, text in rows:
-            fm = text.fontMetrics()
-            if fm.horizontalAdvance(label) > text_area:
-                text.setText(fm.elidedText(label, Qt.ElideRight, max(0, text_area)))
-        self._scroll.setFixedSize(menu_width, scroll_height)
-        self._list.setMinimumWidth(0)
+        for index, (tab_id, label) in enumerate(tabs):
+            item = QListWidgetItem(label)
+            item.setData(Qt.UserRole, tab_id)
+            item.setToolTip(label)
+            item.setSizeHint(QSize(0, height))
+            if index == current_index:
+                item.setData(rows.checked_role, True)
+                item.setFont(font)
+            rows.addItem(item)
+            if width < max_width:
+                metrics = bold if index == current_index else normal
+                width = max(width, metrics.horizontalAdvance(label))
+        full_height = max(1, height * len(tabs))
+        available = max(1, bounds.height() - 20)
+        gutter = 8 if full_height > available else 0
+        width += rows.iconSize().width() + self._CHECK_SPACING + 2 * self._ITEM_PADDING_X + gutter
+        rows.setFixedSize(min(max_width, max(width, self._MIN_WIDTH)), min(available, full_height))
+        rows.setCurrentRow(current_index)
         self.setMaximumSize(bounds.size())
 
-    def _choose(self, index: int, on_selected: Callable[[int], None]) -> None:
+    def _choose(self, item: QListWidgetItem) -> None:
+        if not self.isVisible() or item is None:
+            return
+        # 菜单展开期间，插件也可能关闭或重排页签。
+        tab_id = item.data(Qt.UserRole)
+        callback = self._on_selected
         self.hide()
-        on_selected(index)
+        if callback is not None:
+            callback(tab_id)
+
+    def eventFilter(self, obj, event):
+        if obj is getattr(self, "_list", None) and event.type() == QEvent.KeyPress:
+            if event.key() in (Qt.Key_Escape, Qt.Key_Enter, Qt.Key_Return, Qt.Key_Space):
+                self.keyPressEvent(event)
+                return True
+        return super().eventFilter(obj, event)
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key_Enter, Qt.Key_Return, Qt.Key_Space):
+            self._choose(self._list.currentItem())
+        elif event.key() in (Qt.Key_Up, Qt.Key_Down, Qt.Key_PageUp, Qt.Key_PageDown, Qt.Key_Home, Qt.Key_End):
+            # 首尾行没有下一项时，忽略的按键不能再次冒泡回菜单。
+            self._list.keyPressEvent(event)
+            event.accept()
+        else:
+            super().keyPressEvent(event)
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
@@ -299,6 +279,8 @@ class _WorkbenchTabMenu(QMenu):
         x = min(max(self.x(), bounds.left()), bounds.right() - width + 1)
         y = min(max(self.y(), bounds.top()), bounds.bottom() - height + 1)
         self.setGeometry(x, y, width, height)
+        if self._list.currentItem() is not None:
+            self._list.scrollToItem(self._list.currentItem(), self._list.PositionAtCenter)
 
 
 class WorkbenchPanel(QWidget):
@@ -685,6 +667,16 @@ class WorkbenchPanel(QWidget):
             state = {"plugins": [], "has_start": True}
             self._scope_tabs[scope] = state
         self._apply_scope_state(state)
+
+    def adopt_draft_scope(self, session_id: str) -> Optional[str]:
+        """把当前草稿的全部在用页签留给新会话，返回需要同步迁移的旧键。"""
+        previous = self._scope
+        if not previous or previous == session_id or session_id in self._scope_tabs:
+            return None
+        self._scope_tabs.pop(previous, None)
+        self._scope = session_id
+        self._scope_tabs[session_id] = self._snapshot_scope()
+        return previous
 
     def drop_scope(self, scope: Optional[str]) -> None:
         """对话标签页关闭：丢弃它的页签集合记忆，避免残留"""
@@ -1728,7 +1720,9 @@ class WorkbenchPanel(QWidget):
             (tab_id, self._tab_labels[index] if index < len(self._tab_labels) else tab_id)
             for index, tab_id in enumerate(self._tab_ids)
         ]
-        self._more_tabs_menu.set_tabs(tabs, self.current_tab(), lambda index: self.set_current_tab(index, user=True))
+        self._more_tabs_menu.set_tabs(
+            tabs, self.current_tab(), lambda tab_id: self.set_current_tab_by_id(tab_id, user=True)
+        )
 
     def set_header_right_inset(self, px: int) -> None:
         """tab 栏右侧留白：与右上窗口按钮同排时避开悬浮在其上方的按钮组。"""
@@ -2200,16 +2194,13 @@ class WorkbenchPanel(QWidget):
             " QToolButton#moreTabsButton::menu-indicator { image: none; width: 0; }"
         )
         self._more_tabs_menu.setStyleSheet(
-            f"QMenu#workbenchMoreTabsMenu {{ background: {Colors.CONTENT_BG}; border: 1px solid {Colors.BORDER};"
+            f"QMenu#workbenchMoreTabsMenu {{ background: {Colors.CARD_BG.format(alpha=255)}; border: 1px solid {Colors.BORDER};"
             " border-radius: 10px; padding: 6px; }"
-            " QScrollArea#workbenchMoreTabsScroll, QWidget#workbenchMoreTabsContent { background: transparent; border: none; }"
-            " QToolButton#workbenchMoreTabsItem { background: transparent; border: none; border-radius: 5px; padding: 0; }"
-            f" QToolButton#workbenchMoreTabsItem:hover {{ background: {Colors.HOVER_BG}; }}"
-            f" QToolButton#workbenchMoreTabsItem QLabel {{ color: {Colors.TEXT_PRIMARY}; background: transparent; border: none;"
-            f" {get_font_family_css()} {font_size_css(12)} }}"
-            " QToolButton#workbenchMoreTabsItem QLabel#workbenchMoreTabsItemCheck { color: rgba(0, 0, 0, 0); }"
-            f" QToolButton#workbenchMoreTabsItem[selected=\"true\"] QLabel {{ font-weight: 600; }}"
-            f" QToolButton#workbenchMoreTabsItem[selected=\"true\"] QLabel#workbenchMoreTabsItemCheck {{ color: {Colors.TEXT_PRIMARY}; }}"
+            f" QListWidget#workbenchMoreTabsScroll {{ background: transparent; border: none; outline: none;"
+            f" color: {Colors.TEXT_PRIMARY}; {get_font_family_css()} {font_size_css(12)} }}"
+            " QListWidget::item { border-radius: 8px; padding: 0 30px 0 10px; }"
+            f" QListWidget::item:hover {{ background: {Colors.HOVER_BG}; }}"
+            f" QListWidget::item:selected {{ background: {Colors.SELECTED_BG}; color: {Colors.TEXT_PRIMARY}; }}"
             f" QScrollBar:vertical {{ width: 6px; background: transparent; margin: 3px 1px; }}"
             f" QScrollBar::handle:vertical {{ background: {Colors.BORDER}; border-radius: 3px; min-height: 22px; }}"
             " QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }"

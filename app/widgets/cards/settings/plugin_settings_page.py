@@ -18,7 +18,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, List, Optional
 
-from PyQt5.QtCore import QEvent, QSize, Qt, QTimer, QUrl, pyqtSignal
+from PyQt5.QtCore import QEvent, QSignalBlocker, QSize, Qt, QTimer, QUrl, pyqtSignal
 from PyQt5.QtGui import QDesktopServices, QIcon, QPixmap
 from PyQt5.QtWidgets import (
     QBoxLayout,
@@ -110,11 +110,11 @@ class _PluginListRow(QWidget):
     """
 
     clicked = pyqtSignal(str)  # plugin_name
+    navigate = pyqtSignal(str, int)
 
     def __init__(self, entry: PluginEntry, parent=None):
         super().__init__(parent)
         self._entry = entry
-        self._selected = False
         self.setObjectName("pluginListRow")
         # QWidget 子类默认不绘制样式表背景：不设 WA_StyledBackground 时
         # #pluginListRow 的 background/border-left 全部不生效（选中态看不见）
@@ -130,7 +130,6 @@ class _PluginListRow(QWidget):
 
         self._dot = QLabel(self)
         self._dot.setFixedSize(8, 8)
-        self._dot.setStyleSheet(f"background: {_state_color(entry)}; border-radius: 4px;")
         layout.addWidget(self._dot, 0, Qt.AlignVCenter)
 
         self._icon = QLabel(self)
@@ -148,16 +147,10 @@ class _PluginListRow(QWidget):
         self.update_entry(entry.state, entry.missing)
         self._apply_style()
 
-    def set_selected(self, selected: bool) -> None:
-        if self._selected == selected:
-            return
-        self._selected = selected
-        self._apply_style()
-
     def _apply_style(self) -> None:
-        bg = Colors.HOVER_BG_STRONG if self._selected else "transparent"
+        # 选中底色由列表共用的主题指示器绘制，切换时不再刷新子控件样式。
         self.setStyleSheet(
-            f"#pluginListRow {{ background: {bg}; border: 1px solid transparent;"
+            "#pluginListRow { background: transparent; border: 1px solid transparent;"
             " border-radius: 10px; }"
             f"#pluginListRow:hover {{ background: {Colors.HOVER_BG}; }}"
             f"#pluginListRow:focus {{ border-color: {Colors.TEXT_ACCENT}; }}"
@@ -185,6 +178,10 @@ class _PluginListRow(QWidget):
         self.setToolTip(f"{self._name.text()} · {status}")
 
     def keyPressEvent(self, event) -> None:
+        if event.modifiers() == Qt.NoModifier and event.key() in (Qt.Key_Up, Qt.Key_Down, Qt.Key_Home, Qt.Key_End):
+            self.navigate.emit(self._entry.info.name, event.key())
+            event.accept()
+            return
         if event.key() in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space):
             self.clicked.emit(self._entry.info.name)
             event.accept()
@@ -502,16 +499,17 @@ class _PluginDetailView(QWidget):
         - 关于始终存在
         一个插件既没配置也没权限时只显示「关于」，不留空页签。
         """
-        self._seg.clear()
         routes = []
         if has_config:
             routes.append("config")
         if has_perms:
             routes.append("perms")
         routes.append("about")
-        for key, text in (("config", "配置"), ("perms", "权限"), ("about", "关于")):
-            if key in routes:
-                self._seg.addItem(key, text)
+        if list(self._seg.items) != routes:
+            self._seg.clear()
+            for key, text in (("config", "配置"), ("perms", "权限"), ("about", "关于")):
+                if key in routes:
+                    self._seg.addItem(key, text)
         first = routes[0]
         self._seg.setCurrentItem(first)
         self._stack.setCurrentWidget(self._pages[first])
@@ -825,7 +823,14 @@ class PluginSettingsPage(QWidget):
         self._sidebar.setFixedWidth(_LIST_WIDTH)
         self._list_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self._list_area.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        from app.utils.design_tokens import ControlMetrics
+        from app.widgets.custom_title_bar import TabIndicatorController
+
         list_body = QWidget()
+        self._selection = TabIndicatorController(list_body, self, self._active_geometry)
+        self._selection.indicator.set_accent_tint(True)
+        self._selection.indicator.set_radius(ControlMetrics.RADIUS)
+        self._selection.reset()
         self._list_layout = QVBoxLayout(list_body)
         self._list_layout.setContentsMargins(0, 0, 4, 0)
         self._list_layout.setSpacing(2)
@@ -1056,22 +1061,23 @@ class PluginSettingsPage(QWidget):
             row.deleteLater()
         self._rows = []
         # 使用页面持有的定时器；热重载或页面销毁时不会再追加旧列表行。
-        self._pending_rows = iter(self._entries.copy())
+        self._selection.reset()
+        self._pending_rows = enumerate(self._entries.copy())
         self._row_timer.start(0)
 
     def _append_rows(self) -> None:
         for _ in range(4):
-            entry = next(self._pending_rows, None)
-            if entry is None:
+            pending = next(self._pending_rows, None)
+            if pending is None:
                 self._row_timer.stop()
                 return
+            index, entry = pending
             row = _PluginListRow(entry, self._list_area.widget())
             row.clicked.connect(self._select)
+            row.navigate.connect(self._navigate)
             row.setVisible(entry.info.name in self._visible_names)
-            row.set_selected(entry.info.name == self._current)
-            insert_at = self._list_layout.count() - 1
-            self._list_layout.insertWidget(insert_at, row)
-            self._rows.append(row)
+            self._list_layout.insertWidget(index, row)
+            self._rows.insert(index, row)
             _apply_font(row)
             _paint_theme_colors(row)
 
@@ -1105,12 +1111,16 @@ class PluginSettingsPage(QWidget):
 
     def _reset_filters(self) -> None:
         self._search.clear()
-        self._type_combo.setCurrentIndex(0)
-        self._status_combo.setCurrentIndex(self._status_combo.findData("all"))
+        with QSignalBlocker(self._type_combo), QSignalBlocker(self._status_combo):
+            self._type_combo.setCurrentIndex(0)
+            self._status_combo.setCurrentIndex(self._status_combo.findData("all"))
+        self._filter = "all"
+        self._type_filter = None
         self._apply_filter()
         self._search.setFocus()
 
     def _apply_filter(self, *, refresh_detail: bool = False) -> None:
+        self._search_timer.stop()  # 回车、清空和切换筛选已包含最新输入
         self._keyword = self._search.text().strip().casefold()
         matches = [e.info.name for e in self._entries if self._match_filter(e) and e.matches(self._keyword)]
         self._visible_names = set(matches)
@@ -1122,8 +1132,7 @@ class PluginSettingsPage(QWidget):
             self._select(self._current if self._current in self._visible_names else matches[0], force=refresh_detail)
         else:
             self._current = None
-            for row in self._rows:
-                row.set_selected(False)
+            self._selection.reset()
             self._detail.hide()
             self._empty_text.setText("没有匹配的插件" if self._entries else "尚未加载插件")
             self._reset.setVisible(bool(self._entries))
@@ -1160,10 +1169,30 @@ class PluginSettingsPage(QWidget):
             "all": total,
         }
         for index, (key, title) in enumerate(_STATUS_FILTERS.items()):
-            self._status_combo.setItemText(index, f"{title} {counts[key]}")
+            text = f"{title} {counts[key]}"
+            if self._status_combo.itemText(index) != text:
+                self._status_combo.setItemText(index, text)
         self._size_sidebar()
 
     # ── 选中与详情 ────────────────────────────────────────
+
+    def _navigate(self, name: str, key: int) -> None:
+        rows = [row for row in self._rows if not row.isHidden() and row.isEnabled()]
+        current = next((i for i, row in enumerate(rows) if row._entry.info.name == name), None)
+        if current is None:
+            return
+        index = {Qt.Key_Home: 0, Qt.Key_End: len(rows) - 1, Qt.Key_Up: current - 1, Qt.Key_Down: current + 1}[key]
+        if 0 <= index < len(rows):
+            target = rows[index]
+            target.setFocus(Qt.TabFocusReason)
+            self._list_area.ensureWidgetVisible(target, 0, 4)
+            self._select(target._entry.info.name)
+
+    def _active_geometry(self):
+        for row in self._rows:
+            if row._entry.info.name == self._current and not row.isHidden():
+                return row.geometry()
+        return None
 
     def _select(self, name: str, force: bool = False) -> None:
         if not force and name == self._current:
@@ -1173,9 +1202,15 @@ class PluginSettingsPage(QWidget):
         entry = next((e for e in self._entries if e.info.name == name), None)
         if entry is None:
             return
+        animate = self._current in self._visible_names and not force
         self._current = name
-        for row in self._rows:
-            row.set_selected(row._entry.info.name == name)
+        target = self._active_geometry()
+        if target is None:
+            self._selection.reset()
+        else:
+            # 跳至首尾、筛选重排时，选中背景不横穿整列。
+            distance = abs(self._selection.indicator.y() - target.y())
+            self._selection.move_to(target, animate=animate and distance <= 3 * target.height())
         self._empty.hide()
         self._detail.show()
         self._detail.show_entry(entry)
@@ -1207,13 +1242,25 @@ class PluginSettingsPage(QWidget):
 
     def refresh_entry_state(self, entry: PluginEntry) -> None:
         """字段保存后同步列表行、排序签名与筛选计数（详情页信号回调）"""
-        for row in self._rows:
-            if row._entry.info.name == entry.info.name:
-                row.update_entry(entry.state, entry.missing)
-                break
-        old_order = [e.info.name for e in self._entries]
+        # 热重载前的表单可能在失焦时发出最后一次保存，不能覆盖同名新条目。
+        old_index = next((i for i, current in enumerate(self._entries) if current is entry), None)
+        if old_index is None:
+            return
+        row = next((r for r in self._rows if r._entry is entry), None)
+        if row is not None:
+            row.update_entry(entry.state, entry.missing)
         self._entries.sort(key=lambda e: (_STATE_RANK.get(e.state, 3), not e.info.is_system, e.info.name.lower()))
-        if old_order != [e.info.name for e in self._entries]:
-            self._rebuild_rows()
+        new_index = next(i for i, current in enumerate(self._entries) if current is entry)
+        if old_index != new_index:
+            # 一次保存只会移动当前行。未挂载的行按新序号补齐，不拆掉已有输入和焦点。
+            mounted = {r._entry.info.name for r in self._rows}
+            if row is not None:
+                self._list_layout.takeAt(self._rows.index(row))
+                self._rows.remove(row)
+                index = sum(e.info.name in mounted for e in self._entries[:new_index])
+                self._rows.insert(index, row)
+                self._list_layout.insertWidget(index, row)
+            if self._row_timer.isActive():
+                self._pending_rows = ((i, e) for i, e in enumerate(self._entries) if e.info.name not in mounted)
         self._sig = self._signature(self._entries)
         self._apply_filter()

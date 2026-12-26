@@ -3,36 +3,22 @@
 from PyQt5 import sip
 from PyQt5.QtCore import QEvent, QPoint, QRect, QSize, Qt, pyqtSignal
 from PyQt5.QtWidgets import (
-    QAbstractItemView,
     QApplication,
     QFrame,
     QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
-    QListWidget,
     QListWidgetItem,
     QPushButton,
     QSizePolicy,
-    QStyle,
-    QStyledItemDelegate,
-    QStyleOptionViewItem,
     QVBoxLayout,
     QWidget,
 )
 
 from app.utils.design_tokens import Colors, font_size_css, get_unified_scrollbar_style
 from app.utils.utils import get_font_family_css, get_icon
-
-
-class _ProjectRow(QStyledItemDelegate):
-    def paint(self, painter, option, index):
-        opt = QStyleOptionViewItem(option)
-        opt.state &= ~QStyle.State_HasFocus
-        super().paint(painter, opt, index)
-        if index.data(Qt.UserRole):
-            rect = opt.rect
-            get_icon("check").paint(painter, QRect(rect.right() - 24, rect.center().y() - 7, 14, 14))
+from app.widgets.choice_list import ChoiceList
 
 
 def add_tray_actions(layout, buttons):
@@ -142,14 +128,10 @@ class TrayMenu(QWidget):
         search_row.addWidget(self.search)
         layout.addLayout(search_row)
         layout.addWidget(self._divider(panel))
-        self.projects = QListWidget(panel)
+        self.projects = ChoiceList(panel)
         self.projects.setAccessibleName(noun)
         self.projects.setFrameShape(QFrame.NoFrame)
-        self.projects.setItemDelegate(_ProjectRow(self.projects))
-        self.projects.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.projects.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
         self.projects.setTextElideMode(Qt.ElideMiddle)
-        self.projects.setMouseTracking(True)
         self.projects.setIconSize(QSize(15, 15))
         layout.addWidget(self.projects)
         self.empty = QLabel(f"没有匹配的{noun}", panel)
@@ -171,7 +153,8 @@ class TrayMenu(QWidget):
             QListWidget {{ outline: none; }}
             QLabel {{ color: {Colors.TEXT_SECONDARY}; {get_font_family_css()} {font_size_css(12)} }}
             QListWidget::item {{ padding: 5px 30px 5px 8px; border-radius: 7px; }}
-            QListWidget::item:selected, QListWidget::item:hover, QPushButton:hover, QPushButton:focus {{
+            QListWidget::item:selected {{ background: {Colors.SELECTED_BG}; color: {Colors.TEXT_PRIMARY}; }}
+            QListWidget::item:hover, QPushButton:hover, QPushButton:focus {{
                 background: {Colors.HOVER_BG}; color: {Colors.TEXT_PRIMARY}; }}
             QPushButton {{ text-align: left; border-radius: 7px; padding: 5px 8px; }}
         """)
@@ -199,18 +182,7 @@ class TrayMenu(QWidget):
         return line
 
     def _filter(self, query):
-        needle = query.strip().casefold()
-        current = None
-        count = 0
-        for i in range(self.projects.count()):
-            item = self.projects.item(i)
-            match = needle in item.text().casefold()
-            item.setHidden(not match)
-            if match:
-                count += 1
-                if current is None or item.data(Qt.UserRole):
-                    current = item
-        self.projects.setCurrentItem(current)
+        count = self.projects.filter_rows(query)
         self.projects.setVisible(count > 0)
         self.empty.setVisible(count == 0)
         self.projects.setFixedHeight(self._row_height * max(1, min(count, 7)))
@@ -268,8 +240,9 @@ class TrayMenu(QWidget):
 class _ProjectMenu(TrayMenu):
     def _populate(self, panel, layout):
         tray = self.tray
+        folder = get_icon("folder")
         for name in dict.fromkeys([tray.project, *tray.list_projects()]):
-            item = QListWidgetItem(get_icon("folder"), name, self.projects)
+            item = QListWidgetItem(folder, name, self.projects)
             item.setData(Qt.UserRole, not tray.temporary and name == tray.project)
         layout.addWidget(self._divider(panel))
         buttons = []
@@ -330,7 +303,8 @@ class ComposerTray(QFrame):
         input_layout.removeWidget(input_wrapper)
         input_layout.insertLayout(0, self._stack)
         self._stack.addWidget(self, 0, 1, 2, 1)
-        self._stack.addWidget(input_wrapper, 1, 0, 2, 3)
+        # 收起时外层可能晚一帧才缩小。空余高度留在输入框上面，保持下沿紧贴工具栏。
+        self._stack.addWidget(input_wrapper, 1, 0, 2, 3, Qt.AlignBottom)
         self.stackUnder(input_wrapper)
         for section in sections:
             section.installEventFilter(self)

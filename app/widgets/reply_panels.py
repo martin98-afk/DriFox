@@ -429,21 +429,23 @@ class ReplyPanels(QFrame):
         tabs = [self.tabs[k] for k in self._data]
         if not tabs:
             return
-        # 操作区和状态点始终可见。随可用宽度依次让出统计、图标和数量。
+        # 先为文字、当前面板的统计和操作留位。窄窗不再把已经隐藏的图标计入统计所需宽度。
         text = sum(t.title.sizeHint().width() + 12 for t in tabs)
         counts = sum(t.count.sizeHint().width() + 5 for t in tabs)
-        icons = 20 * len(tabs)
         markers = sum(10 for t in tabs if not t.marker.isHidden())
         base = 16 + 52 + text + markers + 4 * (len(tabs) + 1)
-        full = base + counts + icons
-        compact = self.width() < full + 12 * (len(tabs) + 1)
+        available = self.width() - base
+        summary = self.summary.sizeHint().width() + 4 if self.summary.text() else 0
+        show_summary = 0 < summary <= available
+        room = available - (summary if show_summary else 0) - counts
+        icons = 20 * len(tabs)
+        compact = room < icons + 12 * (len(tabs) + 1)
         row.setSpacing(4 if compact else 14)
         row.setContentsMargins(6, 0, 10, 0)
-        room = self.width() - full - (row.spacing() - 4) * (len(tabs) + 1)
-        self.summary.setVisible(bool(self.summary.text()) and room >= self.summary.sizeHint().width() + row.spacing())
+        self.summary.setVisible(show_summary)
         for tab in tabs:
-            tab.icon_label.setVisible(self.width() >= full)
-            tab.count.setVisible(self.width() >= base + counts)
+            tab.icon_label.setVisible(room >= icons)
+            tab.count.setVisible(room >= 0)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)

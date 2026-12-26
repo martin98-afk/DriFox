@@ -88,7 +88,7 @@ window.connectDriFox = function ({app, shadow, icon, openRowMenu, sidebarSection
   function focusChat() {
     requestAnimationFrame(() => byId("content").focus({preventScroll:true}));
   }
-  let selected, revision = 0;
+  let selected, pendingSelection, revision = 0;
   const tools = document.createElement("button");
   tools.type = "button";
   tools.id = "dri-tools";
@@ -107,7 +107,13 @@ window.connectDriFox = function ({app, shadow, icon, openRowMenu, sidebarSection
   on("sync", async s => {
     window.driVisible = true;
     const seq = ++revision;
-    await refresh();
+    const loading = refresh();
+    pendingSelection = !side && s.id !== getSelection()?.id ? loading : null;
+    try {
+      await loading;
+    } finally {
+      if (seq === revision) pendingSelection = null;
+    }
     if (seq !== revision || !ready() || s.id === getSelection()?.id) return;
     selected = s.id;
     if (!side) dismissPanels();
@@ -276,6 +282,12 @@ window.connectDriFox = function ({app, shadow, icon, openRowMenu, sidebarSection
   on("action", async p => {
     if (!ready()) return;
     try {
+      // 切换会话要先刷新数据，再关闭旧面板。紧跟着的新建操作必须排在这一步之后。
+      if (pendingSelection) {
+        const seq = revision;
+        await pendingSelection;
+        if (!ready() || seq !== revision) return;
+      }
       dismissPanels();
       if (p.button==="resume") {
         transcriptNavigation.latest();

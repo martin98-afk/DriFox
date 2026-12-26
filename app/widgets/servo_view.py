@@ -1,7 +1,7 @@
 """Servo 内嵌网页视图。通过 QProcess 交换命令，按能力使用共享纹理或像素帧。"""
 
 import atexit
-from collections.abc import Callable
+from collections.abc import Buffer, Callable
 from functools import cache, partial
 import math
 import mmap
@@ -15,12 +15,30 @@ import sys
 import tempfile
 from threading import Thread
 import time
+from typing import cast
 from weakref import ref
 
 from PyQt5 import sip
 from PyQt5.QtCore import (
-    QCoreApplication, QDir, QEvent, QLibraryInfo, QObject, QPoint, QPointF, QRectF, QProcess, QProcessEnvironment, Qt, QTemporaryDir, QTemporaryFile, QTimer, QUrl,
-    pyqtSignal, pyqtSlot,
+    QCoreApplication,
+    QDir,
+    QEvent,
+    QFile,
+    QIODevice,
+    QLibraryInfo,
+    QObject,
+    QPoint,
+    QPointF,
+    QProcess,
+    QProcessEnvironment,
+    QRectF,
+    QTemporaryDir,
+    QTemporaryFile,
+    QTimer,
+    QUrl,
+    Qt,
+    pyqtSignal,
+    pyqtSlot,
 )
 from PyQt5.QtGui import QCursor, QGuiApplication, QKeySequence, QImage, QPainter, QPalette, QRegion, QTouchDevice, QTouchEvent
 from PyQt5.QtWidgets import QWidget
@@ -150,6 +168,65 @@ def _allow_shared_surfaces() -> bool:
 def _frame_buffer_capacity(size: int, maximum: int) -> int:
     """按所需像素字节分配共享映射，避免每页额外向上占满一个 MiB。"""
     return min(max(0, size), maximum)
+
+
+class _QtFrameMapping:
+    """macOS 共享帧。QFile 借用临时文件描述符，像素只能在归还宿主前读取。"""
+
+    def __init__(self, fd: int, size: int):
+        self._file = QFile()
+        if not self._file.open(fd, QIODevice.OpenModeFlag.ReadOnly):
+            raise OSError(self._file.errorString())
+        address = self._file.map(0, size)
+        if not address:
+            raise OSError(self._file.errorString())
+        address.setsize(size)
+        address.setwriteable(False)
+        self._address = address
+        self._readers = 0
+        self.closed = False
+
+    def __buffer__(self, flags: int) -> memoryview:
+        if self.closed:
+            raise ValueError("共享帧已释放")
+        view = memoryview(cast(Buffer, self._address))  # sip.voidptr 在 C 层导出缓冲区。
+        self._readers += 1
+        return view
+
+    def __release_buffer__(self, view: memoryview) -> None:
+        self._readers -= 1
+        if self.closed and not self._readers:
+            self._unmap()
+
+    def __len__(self):
+        return len(self._address)
+
+    def __getitem__(self, key):
+        # 角点标记必须和 mmap 切片一样是独立的 bytes，不能跨 presented 借用地址。
+        with memoryview(self) as pixels:
+            return bytes(pixels[key]) if isinstance(key, slice) else pixels[key]
+
+    def _unmap(self) -> None:
+        self._file.unmap(self._address)
+        self._file.close()
+
+    def close(self) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        # 尺寸变化可能发生在 framePresented 回调中，等最后一个 Qt 读取者退出。
+        if not self._readers:
+            self._unmap()
+
+
+def _map_frame_file(fd: int, capacity: int):
+    # 本机 macOS 上 Python 文件映射每次约 3–4 ms，一张消息从占位到落高可能换代三次。
+    if sys.platform == "darwin":
+        try:
+            return _QtFrameMapping(fd, capacity)
+        except OSError:
+            pass
+    return mmap.mmap(fd, capacity, access=mmap.ACCESS_READ)
 
 
 def _profile_root() -> Path:
@@ -944,7 +1021,6 @@ class ServoView(QWidget):
         self._frame_name = ""
         self._frame_capacity = 0
         self._frame_file = None
-        self._frame_expiry = None
         self._image_generation = None
         self._early_ready = False
         self._frame_generation = 0
@@ -1937,17 +2013,7 @@ class ServoView(QWidget):
         if self._remote and self.hasFocus():
             self._send("focus", focused=True)
 
-    def enable_quick_resume(self):
-        """频繁切换的 macOS 设置页短暂保留本页只读映射，避免在 GUI 线程重复 mmap。"""
-        if sys.platform == "darwin" and self._frame_expiry is None:
-            self._frame_expiry = QTimer(self)
-            self._frame_expiry.setSingleShot(True)
-            self._frame_expiry.setInterval(450)
-            self._frame_expiry.timeout.connect(self._release_frame_mapping)
-
     def _release_frame_mapping(self):
-        if self._frame_expiry is not None:
-            self._frame_expiry.stop()
         if self._frame_mapping is not None:
             self._frame_mapping.close()
             self._frame_mapping = None
@@ -1964,23 +2030,6 @@ class ServoView(QWidget):
             size = 0
         needed = _frame_buffer_capacity(size, self._max_bytes)
         current = self._frame_capacity
-        expiry = self._frame_expiry
-        if expiry is not None and self._frame_file is not None and current <= 16 * 1024 * 1024:
-            # 宿主仍立即解绑，恢复时换代，确保暂停前的在途帧不会覆盖恢复后的内容。
-            if self._frames_paused:
-                if not expiry.isActive():
-                    expiry.start()
-                    self._frame_generation += 1
-                    self._send("frame_buffer", name="", capacity=0, generation=self._frame_generation)
-                return
-            if expiry.isActive():
-                expiry.stop()
-                if current // 2 < needed <= current:
-                    self._frame_generation += 1
-                    self._send("frame_buffer", name=self._frame_name, capacity=current, generation=self._frame_generation)
-                    return
-                self._release_frame_mapping()
-                current = 0
         if needed == current:
             return
         # 混排交接时只借用原页自己的映射，不复用别页字节。停滚归还多余容量。
@@ -2012,7 +2061,7 @@ class ServoView(QWidget):
                 try:
                     self._frame_file = tempfile.NamedTemporaryFile(prefix="DriFox-Servo-")
                     self._frame_file.truncate(capacity)
-                    self._frame_mapping = mmap.mmap(self._frame_file.fileno(), capacity, access=mmap.ACCESS_READ)
+                    self._frame_mapping = _map_frame_file(self._frame_file.fileno(), capacity)
                     name = self._frame_file.name
                 except OSError:
                     self._release_frame_mapping()
@@ -2030,7 +2079,7 @@ class ServoView(QWidget):
             self._resize_coalesce_timer.stop()
         # 暂停期（离屏/隐藏）不下发尺寸：宿主的 hide() 会跳过绘制，而 resize 会
         # 重新唤醒 viewport 更新，等于把刚停下的页面又拉起来。帧映射仍要在这里
-        # 与宿主解绑。普通页面直接释放，快速切页可以短暂保留本页映射。
+        # 释放（capacity=0），否则共享内存会一直挂在暂停的页面上。
         if self._frames_paused:
             self._resize_frame_mapping(0)
             return

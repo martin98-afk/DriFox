@@ -27,6 +27,7 @@ from PyQt5.QtWidgets import (
     QListWidgetItem,
     QMenu,
     QSizePolicy,
+    QStyledItemDelegate,
     QVBoxLayout,
     QWidget,
 )
@@ -35,13 +36,15 @@ from app.utils.app_icon import AppIcon
 
 from app.utils.design_tokens import (
     Colors,
+    ControlMetrics,
     font_size_css,
     get_unified_scrollbar_style,
     qcolor_from_token,
     scale_font_size,
+    set_style_sheet_if_changed,
 )
 from app.utils.utils import get_font_family_css
-from app.widgets.capability_badges import ModelCapabilityBadges
+from app.widgets.capability_badges import ModelCapabilityBadges, cap_badge_colors
 from app.widgets.flow_layout import FlowLayout  # noqa: F401  （候选区/外部沿用导入路径）
 
 _DUP_COLOR = "#e05656"  # 重复项前景色
@@ -293,18 +296,20 @@ class _ModelRowWidget(QWidget):
 
     def _apply_text_style(self):
         Colors.refresh()
-        self.name_label.setStyleSheet(
+        set_style_sheet_if_changed(
+            self.name_label,
             f"font-weight: 600; {get_font_family_css()} {font_size_css(14)}; background: transparent; border: none;"
         )
-        self.sub_label.setStyleSheet(
+        set_style_sheet_if_changed(
+            self.sub_label,
             f"color: {Colors.TEXT_MUTED}; {get_font_family_css()} {font_size_css(11)}; "
             f"background: transparent; border: none;"
         )
         # 价格列：启用态正文色、关闭/重复态灰化（opencode 关闭模型整行变灰的等价表达）
         price_style = f"{get_font_family_css()} {font_size_css(12)}; background: transparent; border: none;"
         for lbl in self.price_labels:
-            lbl.setStyleSheet(price_style)
-        self._line.setStyleSheet(f"background-color: {Colors.BORDER}; border: none;")
+            set_style_sheet_if_changed(lbl, price_style)
+        set_style_sheet_if_changed(self._line, f"background-color: {Colors.BORDER}; border: none;")
         # 字体/字号变化会改 fontMetrics → 省略结果需重算
         self.name_label._apply_elide()
         self._apply_state_colors()
@@ -334,6 +339,33 @@ class _ModelRowWidget(QWidget):
 
     def refresh_style(self):
         self._apply_text_style()
+        self.badges.refresh_style()
+
+
+class _ModelRowDelegate(QStyledItemDelegate):
+    """快速滚动时先绘制模型名，下一拍补齐价格、能力与开关。"""
+
+    needsRows = pyqtSignal()
+
+    def paint(self, painter, option, index):
+        view = self.parent()
+        super().paint(painter, option, index)
+        if view.itemWidget(view.item(index.row())) is not None:
+            return
+        # 首帧就按控件的双行布局对齐，挂载开关和元信息时名称不再从行中央跳到上方。
+        painter.save()
+        font = view.font()
+        font.setPixelSize(scale_font_size(14))
+        font.setBold(True)
+        painter.setFont(font)
+        painter.setPen(qcolor_from_token(Colors.TEXT_PRIMARY))
+        prices_and_switch = 4 * _COL_PRICE_W + _COL_SWITCH_W
+        bounds = option.rect.adjusted(12, 4, -8 - prices_and_switch, 0)
+        bounds.setHeight((_ROW_H - 10) // 2)
+        text = painter.fontMetrics().elidedText(str(index.data(Qt.UserRole) or ""), Qt.ElideRight, max(0, bounds.width()))
+        painter.drawText(bounds, Qt.AlignLeft | Qt.AlignVCenter | Qt.TextSingleLine, text)
+        painter.restore()
+        self.needsRows.emit()
 
 
 class _SortableItem(QListWidgetItem):
@@ -510,6 +542,7 @@ class ModelListEditorWidget(QWidget):
                     key = price
             item._sort_key = key
         self.listWidget.sortItems(Qt.DescendingOrder if desc else Qt.AscendingOrder)
+        self._prioritize_pending_rows()
         self._refresh_header_arrows()
 
     def _refresh_header_arrows(self):
@@ -520,13 +553,13 @@ class ModelListEditorWidget(QWidget):
                 arrow = " ↓" if self._sort_desc else " ↑"
                 try:
                     lbl.setText(title + arrow)
-                    lbl.setStyleSheet(f"color: {Colors.SYSTEM_ACCENT};")
+                    set_style_sheet_if_changed(lbl, f"color: {Colors.SYSTEM_ACCENT};")
                 except RuntimeError:
                     pass
             else:
                 try:
                     lbl.setText(title)
-                    lbl.setStyleSheet("")
+                    set_style_sheet_if_changed(lbl, "")
                 except RuntimeError:
                     pass
 
@@ -557,7 +590,7 @@ class ModelListEditorWidget(QWidget):
                 background-color: {Colors.CONTENT_BG};
                 color: {Colors.TEXT_PRIMARY};
                 border: 1px solid {Colors.BORDER};
-                border-radius: 6px;
+                border-radius: {ControlMetrics.RADIUS}px;
                 {get_font_family_css()}
                 font-size: {scale_font_size(13)}px;
                 outline: none;
@@ -581,7 +614,7 @@ class ModelListEditorWidget(QWidget):
                 background-color: {Colors.CONTENT_BG};
                 color: {Colors.TEXT_PRIMARY};
                 border: 1px solid {Colors.BORDER};
-                border-radius: 4px;
+                border-radius: {ControlMetrics.RADIUS}px;
                 padding: 4px 8px;
                 {get_font_family_css()}
                 font-size: {scale_font_size(12)}px;
@@ -619,13 +652,19 @@ class ModelListEditorWidget(QWidget):
         此时部分子控件尚未创建 → 直接 `self.xxx` 会 AttributeError 崩在构造路径上
         （用户实测：卡片墙选预置服务商进表单即崩）。用 getattr 逐个守卫，缺谁跳谁。
         """
-        self.setStyleSheet(self._build_qss())
+        sheet = self._build_qss()
+        # 重开卡片时宿主会再发外观刷新。相同样式不让 Qt 重新 polish 数千个子控件。
+        # 行内价格调色板和能力徽章有独立配色，不能只比较容器样式。
+        signature = (sheet, Colors.TEXT_SECONDARY, Colors.SYSTEM_ACCENT, cap_badge_colors())
+        if self.__dict__.get("_list_style") == signature and self.styleSheet() == sheet:
+            return
+        set_style_sheet_if_changed(self, sheet)
         search = getattr(self, "searchEdit", None)
         if search is not None:
             search.setPlaceholderText("搜索过滤；输入后回车或点「添加」新增（支持多行/逗号分隔）")
         title = getattr(self, "candidate_title", None)
         if title is not None:
-            title.setStyleSheet("")  # 样式走 QSS objectName 选择器
+            set_style_sheet_if_changed(title, "")  # 样式走 QSS objectName 选择器
         lw = getattr(self, "listWidget", None)
         if lw is not None:
             for i in range(lw.count()):
@@ -637,6 +676,8 @@ class ModelListEditorWidget(QWidget):
                         pass
         # 主题切换后 accent 色变 → 排序列箭头色需重建
         self._refresh_header_arrows()
+        if lw is not None and search is not None and title is not None:
+            self._list_style = signature
 
     def set_provider_name(self, name: str):
         """切换所属服务商（新建卡切下拉时调用）：能力查询跟随，缓存作废。
@@ -750,7 +791,8 @@ class ModelListEditorWidget(QWidget):
             enabled=name not in self._disabled,
             on_toggle=self._on_row_toggle,
             on_edit_caps=self._on_row_edit_caps,
-            parent=self.listWidget,
+            # 直接使用最终父控件，避免 setItemWidget 再迁移整棵子树并重刷样式。
+            parent=self.listWidget.viewport(),
         )
         row.setToolTip(self._tooltip_for(name))
         # 行容器横向 Expanding：跟随 viewport 拉满（防窄窗口下挤压叠印）
@@ -765,27 +807,52 @@ class ModelListEditorWidget(QWidget):
         if self._row_build_timer is None:
             self._row_build_timer = QTimer(self)
             self._row_build_timer.setInterval(0)
-            self._row_build_timer.timeout.connect(self._build_rows_batch)
-        self._row_build_timer.start()
+            self._row_build_timer.timeout.connect(self._build_visible_rows)
+        if not self._row_build_timer.isActive():
+            self._row_build_timer.start()
 
-    def _build_rows_batch(self):
-        """每拍建一批行控件；队列清空后收尾（停 timer + 重算过滤/重复标红）"""
+    def _build_visible_rows(self):
+        # 主列表高度是全部结果的高度，真正的裁剪来自外层设置卡片。
+        # 每拍重取可见区域，快滚、排序或筛选后不再为上一屏消耗预算。
+        view = self.listWidget
+        rect = view.viewport().visibleRegion().boundingRect()
+        candidates = []
+        if not rect.isEmpty():
+            # 贴底时末行直接可操作，避免拖到底等前面两批都构建好。
+            at_end = rect.bottom() == view.viewport().rect().bottom()
+            y = rect.bottom() if at_end else rect.top()
+            while rect.top() <= y <= rect.bottom() and len(candidates) < _ROW_BUILD_BATCH:
+                item = view.itemAt(rect.center().x(), y)
+                if item is None:
+                    # 列表下缘有少量留白。
+                    if at_end and y == rect.bottom():
+                        y -= 8
+                        continue
+                    break
+                if view.itemWidget(item) is None:
+                    candidates.append(item)
+                bounds = view.visualItemRect(item)
+                y = min(y - 1, bounds.top() - 1) if at_end else max(y + 1, bounds.bottom() + 1)
+        if candidates:
+            self._build_rows_batch(candidates)
+        else:
+            self._row_build_timer.stop()
+
+    def _build_rows_batch(self, candidates=None):
+        """按当前视口或指定的队列顺序挂载行控件，数据始终完整。"""
         deadline = perf_counter() + _ROW_BUILD_SECONDS
-        processed = 0
-        for item in self._pending_rows[:_ROW_BUILD_BATCH]:
-            processed += 1
+        built = set()
+        for item in candidates if candidates is not None else self._pending_rows[:_ROW_BUILD_BATCH]:
+            built.add(id(item))
             if self.listWidget.row(item) >= 0:
                 self._build_row_for(item)
             if perf_counter() >= deadline:
                 break
-        del self._pending_rows[:processed]
-        # 挂载控件不会改变模型名称，等最后一批再统一校准重复标记。
-        if self._pending_rows:
-            return
-        if self._row_build_timer is not None:
-            self._row_build_timer.stop()
-        self._check_duplicates()
-        self._apply_filter()
+        self._pending_rows = [item for item in self._pending_rows if id(item) not in built]
+        if not self._pending_rows:
+            if self._row_build_timer is not None:
+                self._row_build_timer.stop()
+            self._check_duplicates()
 
     def _row_of(self, name: str):
         """按模型名即时反查行控件（不建 name→widget 索引：重复名场景会互相覆盖）"""
@@ -855,6 +922,10 @@ class ModelListEditorWidget(QWidget):
 
         # 主列表（行内开关启停；无拖拽、无双击编辑；高度全展开不内滚，滚动交给外层卡片）
         self.listWidget = QListWidget()
+        delegate = _ModelRowDelegate(self.listWidget)
+        delegate.needsRows.connect(self._schedule_row_build)
+        self.listWidget.setItemDelegate(delegate)
+        self.listWidget.setUniformItemSizes(True)
         self.listWidget.setSelectionBehavior(QListWidget.SelectRows)
         # 多选：Ctrl 点选 / Shift 范围选 / Ctrl+A 全选；批量启停走右键菜单
         self.listWidget.setSelectionMode(QListWidget.ExtendedSelection)
@@ -1043,6 +1114,15 @@ class ModelListEditorWidget(QWidget):
             if item.isHidden() != hidden:
                 item.setHidden(hidden)
         self._update_list_height(visible)
+        self._prioritize_pending_rows()
+
+    def _prioritize_pending_rows(self):
+        """按当前显示顺序建行，避免末尾的搜索结果等整张表加载完才显示。"""
+        if not self._pending_rows:
+            return
+        self._pending_rows = [item for item in self._pending_rows if item.listWidget() is self.listWidget]
+        self._pending_rows.sort(key=lambda item: (item.isHidden(), self.listWidget.row(item)))
+        self._schedule_row_build()
 
     def _on_only_enabled_toggled(self, checked: bool):
         """「只看启用」勾选变化 → 重新过滤"""

@@ -13,6 +13,11 @@ from PyQt5.QtWidgets import QLayout, QStackedWidget
 from app.utils.design_tokens import Animations
 
 
+def tab_slide_distance(width: int) -> int:
+    """同层页签只让出 5% 的内容宽度，不把整页移出视口。"""
+    return min(24, round(width * 0.05))
+
+
 class SlideTabAnimator(QObject):
     """QStackedWidget 的方向性两段式滑动切页控制器（每栈一个实例）。"""
 
@@ -130,7 +135,7 @@ class SlideTabAnimator(QObject):
         anim.start()
 
     def _travel(self) -> int:
-        return min(24, round(self._geo.width() * 0.05))
+        return tab_slide_distance(self._geo.width())
 
     def _on_tick(self, t: float) -> None:
         w = self._travel()

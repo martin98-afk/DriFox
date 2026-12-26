@@ -181,19 +181,23 @@ STYLE = """/* 供应商统一页：列表 / 供应商墙 / 表单共用同一搜
     background: var(--sunken);
     color: var(--text);
     text-align: left;
+    font: inherit;
     cursor: pointer;
-    transition: border-color .15s, background .15s;
+    transition: border-color .16s ease-out, background-color .16s ease-out, transform .12s ease-out;
 }
 @media (max-width: 600px) { .pr-wall-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (max-width: 420px) { .pr-wall-grid { grid-template-columns: minmax(0, 1fr); } }
-.pr-wall-tile:hover { border-color: var(--accent); background: var(--hover); }
+.pr-wall-tile:hover, .pr-wall-tile:focus-visible { border-color: var(--accent); background: var(--hover); }
+@media (prefers-reduced-motion: no-preference) {
+    .pr-wall-tile:active { transform: scale(.985); }
+}
 .pr-wall-tile:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .pr-wall-tile.is-custom { border-style: dashed; background: transparent; }
 .pr-wall-tile .pr-avatar,
 .pr-wall-tile .pr-avatar-img { width: 28px; height: 28px; border-radius: var(--r-sm); }
 .pr-wall-copy { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
-.pr-wall-name { font-size: .88em; font-weight: 600; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.pr-wall-cap { font-size: .74em; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pr-wall-name { font-size: .94em; font-weight: 600; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pr-wall-cap { font-size: .81em; color: var(--text-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* 表单视图：头 + 分区，全部随外层页面滚动 */
 .pr-form { display: flex; flex-direction: column; gap: 12px; }
@@ -529,6 +533,15 @@ function makeProviders(row) {
     function renderWall() {
         const q = keyword.trim().toLowerCase();
         wallRoot.textContent = '';
+        // 已加载的模板至少有自定义入口。扫描仍在后台运行时保留搜索与返回操作。
+        if (!wallGroups.length) {
+            summary.textContent = '';
+            const pending = el('div', 'pr-empty', '正在加载供应商模板…');
+            pending.setAttribute('role', 'status');
+            wallRoot.appendChild(pending);
+            reportHeight();
+            return;
+        }
         let matched = 0;
         const total = wallGroups.reduce((n, g) => n + ((g.items || []).length), 0);
         for (const group of wallGroups) {
@@ -552,10 +565,16 @@ function makeProviders(row) {
                 const tile = el('button', 'pr-wall-tile' + (item.custom ? ' is-custom' : ''));
                 tile.type = 'button';
                 tile.dataset.name = item.name || '';
+                tile.title = [item.name, item.caption].filter(Boolean).join(' · ');
                 tile.appendChild(prAvatar(item));
                 const copy = el('span', 'pr-wall-copy');
-                copy.appendChild(el('span', 'pr-wall-name', item.name || ''));
-                if (item.caption) copy.appendChild(el('span', 'pr-wall-cap', item.caption));
+                for (const [cls, value] of [['pr-wall-name', item.name], ['pr-wall-cap', item.caption]]) {
+                    if (!value) continue;
+                    const line = el('span', cls, value);
+                    line.setAttribute('data-fit', '');
+                    if (q) line.setAttribute('data-query', keyword.trim());
+                    copy.appendChild(line);
+                }
                 tile.appendChild(copy);
                 tile.addEventListener('click', () => {
                     if (!bridge) return;

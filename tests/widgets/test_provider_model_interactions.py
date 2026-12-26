@@ -1,0 +1,93 @@
+"""供应商模型编辑的真实 Servo 交互，使用合成配置。"""
+
+import json
+
+import pytest
+
+from app.widgets.cards.settings.web_settings_page import _document
+from app.widgets.servo_view import ServoView, servo_host_path
+
+
+@pytest.fixture
+def model_list(qtbot):
+    if servo_host_path() is None:
+        pytest.skip("需要 drifox-servo-host")
+    items = [{"name": name, "enabled": True} for name in ("beta", "alpha", "gamma")]
+    row = {"type": "models", "items": items, "key": "pe_models"}
+    state = {"sections": [{"rows": [row]}], "values": {}}
+    view = ServoView()
+    qtbot.addWidget(view)
+    view.resize(860, 520)
+    view.show()
+    script = "Object.assign(state, " + json.dumps(state) + "); render();"
+    with qtbot.waitSignal(view.loadFinished, timeout=15000):
+        view.setHtml(_document(state, extra_script=script, auto_connect=False))
+
+    def js(code):
+        response = []
+        view.runJavaScript(code, response.append)
+        qtbot.waitUntil(lambda: bool(response), timeout=5000)
+        return response[0]
+
+    qtbot.waitUntil(lambda: js("document.querySelectorAll('.model-row').length") == 3)
+    js("""
+        window.rows = () => [...document.querySelectorAll('.model-row')];
+        window.names = () => rows().map(r => r.dataset.model).join(',');
+        window.beta = rows()[0];
+        window.toggle = document.querySelector('.models-toggle');
+        window.search = document.querySelector('.models input');
+    """)
+    yield js
+    view.close()
+
+
+def test_switch_keeps_counts_sort_and_filter_in_sync(model_list):
+    js = model_list
+    js("beta.querySelector('.switch').click()")
+    assert js("state.values['pe:model_on:beta']") is False
+    assert js("beta.dataset.enabled") == "false"
+    assert js("document.querySelector('.plugins-summary').textContent") == "共 3 个 · 停用 1 个"
+    assert js("toggle.click(); names()") == "alpha,gamma"
+    assert js("rows()[0].querySelector('.switch').click(); names()") == "gamma"
+    assert js("toggle.click(); document.querySelector('.model-head-tail').click(); names()") == "beta,alpha,gamma"
+    assert js("beta.querySelector('.switch').click(); names()") == "alpha,beta,gamma"
+    assert js("document.querySelectorAll('.model-row[data-selected=true]').length") == 0
+
+
+def test_reuse_rows_on_sort_and_search_but_replace_provider_data(model_list, qtbot):
+    js = model_list
+    js("beta.click(); document.querySelector('.model-head-name').click()")
+    assert js("names()") == "alpha,beta,gamma"
+    assert js("rows()[1] === beta && beta.dataset.selected === 'false'")
+    js("search.value='eta'; search.dispatchEvent(new Event('input'))")
+    qtbot.waitUntil(lambda: js("names()") == "beta")
+    assert js("rows()[0] === beta && beta.querySelector('.model-name').getAttribute('data-query') === 'eta'")
+    js("document.querySelector('.plugins-clear').click()")
+    assert js("rows()[1] === beta && beta.querySelector('.model-name').textContent === 'beta'")
+    js("window.__setModels([{name:'beta',enabled:false,meta:'256K'}])")
+    assert js("rows().length === 1 && rows()[0] !== beta")
+    assert js("rows()[0].querySelector('.model-meta').textContent") == "256K"
+    assert js("rows()[0].querySelector('.switch').getAttribute('aria-checked')") == "false"
+
+
+def test_match_highlight_preserves_fit_and_refreshes_when_hidden_theme_changes(model_list, qtbot):
+    js = model_list
+    js("""
+        window.__setModels([{name:'alpha-'+'very-long-name-'.repeat(12),enabled:true},{name:'beta',enabled:true}]);
+        window.label = rows()[0].querySelector('.model-name');
+        window.shortName = label.textContent;
+        window.setQuery = text => { search.value=text; search.dispatchEvent(new Event('input')) };
+        setQuery('alp');
+    """)
+    qtbot.waitUntil(lambda: js("!!label.querySelector('mark')"))
+    assert js("label.textContent === shortName && label.querySelector('mark').textContent === 'alp'")
+    js("setQuery('beta')")
+    qtbot.waitUntil(lambda: js("names()") == "beta")
+    js("""
+        window.__applyTheme(document.getElementById('theme').textContent + '#root .model-name{font-size:28px}', 'light');
+        document.querySelector('.plugins-clear').click();
+    """)
+    assert js("label.isConnected && !label.querySelector('mark')")
+    assert js("label.textContent.length") < js("shortName.length")
+    assert js("label.scrollWidth <= label.clientWidth + 1")
+    assert js("document.querySelector('.models .field-hint').style.display") == ""

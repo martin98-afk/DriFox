@@ -1113,8 +1113,8 @@ class TabItem(_SidebarRow):
         if _IS_MAC:
             self._refresh_row_height()
         self._sync_member_tail()
-        # 紧凑态团队模式：字号缩放后幂等重刷首字符图标（补充点 3）
-        if self._compact and self._team_mode:
+        # 主题或字号变化后，紧凑态也要恢复项目缺失时的占位头像。
+        if self._compact:
             self._apply_compact_icon()
         self.update()
 
@@ -1238,6 +1238,8 @@ class TabItem(_SidebarRow):
     def set_title(self, title: str):
         self._title = title
         self._title_label.setText(title)
+        if self._compact and not self._project_initials and not self._team_mode:
+            self._apply_compact_icon()
         self._sync_icon_tooltip()
 
     def _sync_icon_tooltip(self) -> None:
@@ -1510,7 +1512,7 @@ class TabItem(_SidebarRow):
             self._sync_pin()
         else:
             row_pad = 2 if _IS_MAC else 4
-            self.layout().setContentsMargins(8, row_pad, 4, row_pad)
+            self.layout().setContentsMargins(2, row_pad, 4, row_pad)
             self._sub_row.setVisible(False)
             pin_btn = self.__dict__.get("_pin_btn")
             if pin_btn is not None:
@@ -1518,6 +1520,8 @@ class TabItem(_SidebarRow):
             if self._team_mode:
                 # 团队行：角色单字母头像（与折叠态同一套）
                 self._apply_member_icon()
+            elif self._compact:
+                self._apply_compact_icon()
             else:
                 self._icon_widget.setVisible(bool(self._project_initials and self._project_color))
             # 标题/角色文字/时间按团队模式重新裁决
@@ -1812,16 +1816,20 @@ class TabItem(_SidebarRow):
     def _apply_compact_icon(self):
         """紧凑态图标：团队成员 = 角色单字母头像；非团队 = 项目 icon
 
-        项目数据缺失的非团队行隐藏色块（与普通 Tab 无项目惯例一致）。
+        紧凑态隐藏标题，缺项目数据时用标题首字保留会话入口和状态环。
         """
         if self._team_mode:
             self._apply_member_icon()
             return
-        if self._project_initials and self._project_color and not self._tree_row:
+        if self._tree_row:
+            self._icon_widget.hide()
+            return
+        if self._project_initials and self._project_color:
             self._apply_project_to_icon()
-            self._icon_widget.setVisible(True)
-        else:
-            self._icon_widget.setVisible(False)
+        elif self._icon_widget._fallback_pixmap is None:
+            initial = (self._title.strip() or "聊")[0].upper()
+            self._icon_widget.set_project(initial, Colors.INFO)
+        self._icon_widget.show()
         self._sync_compact_ring()
 
     def _sync_compact_ring(self) -> None:
@@ -1867,7 +1875,6 @@ class TabItem(_SidebarRow):
             self._cancel_close_confirm()
             # 保存恢复现场（用 isHidden 逆：显式隐藏状态，与父链显示无关）
             self._compact_saved = {
-                "icon_visible": not self._icon_widget.isHidden(),
                 "title_visible": not self._title_label.isHidden(),
                 "capsule_visible": self.__dict__.get("_capsule_label") is not None
                 and not self.__dict__["_capsule_label"].isHidden(),
@@ -1924,7 +1931,10 @@ class TabItem(_SidebarRow):
                 # 团队行：角色单字母头像（与折叠态同一套）
                 self._apply_member_icon()
             else:
-                self._icon_widget.setVisible(bool(saved.get("icon_visible", True)))
+                # 收起期间可能新关联或清除项目，不能恢复旧可见性或泄漏占位头像。
+                self._icon_widget.setVisible(
+                    bool(self._project_initials and self._project_color) or self._icon_widget._fallback_pixmap is not None
+                )
             # 展开态按当前语义恢复（非折叠前现场）：折叠期间可能加入团队/设置胶囊，
             # 旧现场会漏显示——标题/时间/图标可见性按团队模式重新裁决，
             # 胶囊按团队模式+文本，close 恒隐（hover 再显）
@@ -3953,15 +3963,16 @@ class TabPanel(QWidget):
         if label is None:
             return
         # 空名兜底（与 _get_or_create_team_group 中占位文本一致）
-        label.setText(name.strip() if name and name.strip() else "团队")
+        title = (name or "").strip() or "团队"
+        label.setText(title)
         # 折叠态：header 是本团队的唯一可见入口（tooltip / 无项目时的首字占位）
         if getattr(grp, "_team_compact", False):
             header = getattr(grp, "_team_header", None)
             if header is not None:
-                header.setToolTip(label.text())
+                header.setToolTip(title)
             icon = getattr(grp, "_team_icon", None)
             if icon is not None and not getattr(grp, "_team_icon_key", None):
-                ch = (label.text() or "?")[0]
+                ch = title[0]
                 icon.set_project(ch, Colors.INFO)
 
     def set_team_unified_title(self, team_id: str, title: str):
@@ -4437,7 +4448,7 @@ class TabPanel(QWidget):
         team_icon = getattr(grp, "_team_icon", None)
         grp._compact = compact
         badge = getattr(grp, "_team_badge", None)
-        team_title = (name_label.text() if name_label else "").strip() or "团队"
+        team_title = (name_label._full_text if name_label else "").strip() or "团队"
 
         if compact:
             # 记录恢复现场（icon 可见性 + 数据；用 isHidden 逆，与父链显示无关）
@@ -5148,20 +5159,19 @@ class TabPanel(QWidget):
                 continue  # 已作为 Tab 行出现，历史列表里不再重复
             plain_by_project.setdefault(proj, []).append(rec)
 
+        # 只探测本次实际展示的工作树。大量历史会话共享目录，逐条查 .git
+        # 会阻塞侧栏，跨轮缓存又会漏掉刚被删除的工作树。
+        resolved_paths = {"": ""}
+
+        def resolve_path(wt: str) -> str:
+            if wt not in resolved_paths:
+                resolved_paths[wt] = self._resolve_worktree(wt, ())
+            return resolved_paths[wt]
+
         for project in projects:
             plain = plain_by_project.get(project, [])
-            # ── 已登记的真实 git worktree ──
-            # v2 不再建工作树节点，只用于把会话的 worktree_path 归一成
-            # 「主仓库 / 真工作树」两类，副行显示非主仓库的工作树名。
-            # 关键文档表下线后不再有「登记」来源：改用 .git 文件特征 +
-            # worktree list 的强判据，逐个候选路径校验（见 _resolve_worktree）。
-            registered: List[str] = []
-            registered_norm = self._norm_registered(registered)
-            plain_pairs = [
-                (r, self._resolve_worktree((r.get("worktree_path") or "").strip(), registered_norm)) for r in plain
-            ]
             opened_pairs = [
-                (i, self._resolve_worktree(wt, registered_norm), tid)
+                (i, resolve_path(wt), tid)
                 for i, (p, wt, tid) in enumerate(owners)
                 if p == project and (not tid or i == team_rows[tid][0])
             ]
@@ -5179,18 +5189,17 @@ class TabPanel(QWidget):
                     color=p_color,
                     # 计数 tag 已去掉（用户要求）；总数转为副行文本 + tooltip
                     is_project=True,
-                    subtitle=f"{len(plain_pairs) + len(opened_pairs)} 个会话",
+                    subtitle=f"{len(plain) + len(opened_pairs)} 个会话",
                     active_count=len(opened_pairs),
                     project=project,
                     worktree="",
-                    tooltip=f"项目：{project}\n历史会话 {len(plain_pairs)} · 已激活 {len(opened_pairs)}",
+                    tooltip=f"项目：{project}\n历史会话 {len(plain)} · 已激活 {len(opened_pairs)}",
                     bold=True,
                     expanded_by_default=(project == cur_project or has_open),
                 )
             )
 
             # ── 置顶组（跨分组）：已打开 + 历史混排，按 last_time 降序 ──
-            wt_by_sid = {str(r.get("session_id") or ""): w for r, w in plain_pairs}
             pinned_opened: List[tuple] = []
             rest_opened: List[tuple] = []
             for i, wt, tid in opened_pairs:
@@ -5205,7 +5214,8 @@ class TabPanel(QWidget):
             pinned_opened.sort(key=lambda _t: _t[3].get("last_time") or "", reverse=True)
 
             for rec in pinned_plain:
-                specs.append(self._session_spec(project, wt_by_sid.get(str(rec.get("session_id") or ""), ""), rec))
+                wt = resolve_path((rec.get("worktree_path") or "").strip())
+                specs.append(self._session_spec(project, wt, rec))
             for i, wt, _tid, rec in pinned_opened:
                 specs.append(self._opened_tab_spec(i, project, wt, rec))
 
@@ -5215,7 +5225,8 @@ class TabPanel(QWidget):
 
             # ── 历史组（非置顶，分页上限；置顶不受限）──
             for rec in rest_plain[:_TREE_MAX_SESSIONS]:
-                specs.append(self._session_spec(project, wt_by_sid.get(str(rec.get("session_id") or ""), ""), rec))
+                wt = resolve_path((rec.get("worktree_path") or "").strip())
+                specs.append(self._session_spec(project, wt, rec))
         return specs
 
     def _opened_session_id(self, index: int) -> str:
@@ -5338,7 +5349,11 @@ class TabPanel(QWidget):
         specs = self._collect_tree_specs()
         # 签名快照：节点关键展示字段（含副行左右段/置顶），未变则跳过重建
         snapshot = tuple(
-            (s.key, s.title, s.subtitle, s.subtitle_time, s.active_count, id(s.widget)) for s in specs
+            (
+                s.key, s.title, s.subtitle, s.subtitle_time, s.active_count, s.tooltip, s.avatar_sig,
+                s.worktree, bool((s.record or {}).get("pinned")), id(s.widget),
+            )
+            for s in specs
         )
         if getattr(self, "_tree_snapshot", None) == snapshot:
             return

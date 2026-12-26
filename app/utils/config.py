@@ -1167,6 +1167,10 @@ class Settings(QConfig):
 
     # 主对话工具定义的加载偏好，不改变插件开关和执行审批。
     tool_loading = OptionsConfigItem("Tools", "Loading", "auto", OptionsValidator(["auto", "full"]))
+    tool_selection = OptionsConfigItem(
+        "Tools", "Selection", "auto", OptionsValidator(["fast", "auto", "precise", "deep"])
+    )
+    tool_selection_model = ConfigItem("Tools", "SelectionModel", "")
     pinned_tools = ConfigItem("Tools", "Pinned", [])
     ai_capability_management = ConfigItem("Tools", "AIManagement", False, BoolValidator())
     ai_capability_state = ConfigItem("Tools", "AIState", {})

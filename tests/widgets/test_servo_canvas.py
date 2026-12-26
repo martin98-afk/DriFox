@@ -215,6 +215,38 @@ def test_reverse_scroll_preserves_large_verified_page(page, monkeypatch, reason)
     assert (view._image == original) == (reason == "verified")
 
 
+@pytest.mark.parametrize("outcome", ["frame", "timeout", "visible", "resize"])
+def test_settled_canvas_waits_for_matching_generation(page, qtbot, outcome):
+    view, control, bar = page
+    view.settled = view._settled_canvas = view._compact_canvas = True
+    view._last_resize = (view._image.width(), view._image.height(), view.devicePixelRatioF())
+    view._image_generation = -1
+    control._settled()
+    control._settled()
+    assert not view._frames_paused
+    if outcome == "visible":
+        bar.setValue(1150)
+        control._settled()
+        assert not view._frames_paused
+        return
+    if outcome == "timeout":
+        qtbot.waitUntil(lambda: view._frames_paused, timeout=1000)
+        assert not control.has_snapshot()
+        return
+    if outcome == "resize":
+        control._scroll.inflight.add(control)
+        view._incremental_canvas = True
+        view._image_generation = view._frame_generation
+        control.frame_arrived(view)
+        view._frame_generation += 1
+        control._finish_allocation()
+        assert not view._frames_paused and control in control._scroll.inflight
+    view._image_generation = view._frame_generation
+    control.frame_arrived(view)
+    qtbot.waitUntil(lambda: view._frames_paused, timeout=1000)
+    assert control.has_snapshot()
+
+
 def test_incremental_growth_releases_before_next_wave(page, qtbot):
     view, control, _ = page
     watch = control._scroll

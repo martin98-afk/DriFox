@@ -395,7 +395,6 @@ class SettingsWebPage(QWidget):
             self.setMinimumHeight(320)
         self._waiting_for_content = True
         self._view = ServoView(self, transparent=True, chat_owner=chat_servo_owner(self))
-        self._view.enable_quick_resume()
         self._view.framePresented.connect(self._on_initial_frame)
         self._layout.addWidget(self._view, 1)
         self._wheel_forwarder = _WheelForwarder(self._view, self)

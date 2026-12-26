@@ -21,8 +21,8 @@ PR3 扩展（多区域主题插件基础设施）：
 
 import os
 
-from PyQt5.QtCore import QEvent
-from PyQt5.QtWidgets import QApplication, QVBoxLayout
+from PyQt5.QtCore import QEvent, Qt
+from PyQt5.QtWidgets import QApplication, QScrollBar, QVBoxLayout
 
 from app.plugins.contracts.ui_module import UIModule
 from app.utils.scroll_tuning import install_fast_wheel
@@ -132,13 +132,44 @@ def overlay_session_bar(host) -> None:
         session_bar.mount_on(host.chat_scroll_area, host.chat_layout)
 
 
+class _ChatScrollBar(QScrollBar):
+    """单屏时留下透明的滚动条位置，避免首个溢出帧压窄正文和重画图表。"""
+
+    def paintEvent(self, event):
+        if self.maximum() > self.minimum():
+            super().paintEvent(event)
+
+
+def install_chat_scrolling(area):
+    # 必须在连接滚动信号前完成。原生条保留握点拖动、按页滚动与主题适配。
+    area.setVerticalScrollBar(_ChatScrollBar(Qt.Vertical, area))
+    area.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOn)
+    install_fast_wheel(area, native_scrollbar=True, smooth_ms=0)
+
+
 class ChatMessageLayout(QVBoxLayout):
     """消息增长时先同步滚动区高度，避免在旧容器尺寸里把屏内卡片临时压矮。"""
 
     def __init__(self, container, area):
         self._area = area
         self._resizing_area = False
+        self._members = None
+        # 聊天正文始终位于独立标题行下方。挂入滚动区之前就标出边界。
+        container._exclude_title_drag = True
         super().__init__(container)
+
+    def invalidate(self):
+        # remove/insert 等量替换、销毁子控件也会触发失效，不能只比较 count。
+        self._members = None
+        super().invalidate()
+
+    def message_widgets(self):
+        """仅复用布局成员，滚动每一拍仍读控件的最新几何。"""
+        if self._members is None:
+            self._members = tuple(
+                widget for i in range(self.count()) if (widget := self.itemAt(i).widget()) is not None
+            )
+        return self._members
 
     def setGeometry(self, rect):
         if not self._resizing_area and rect.height() < self.minimumSize().height():
@@ -208,7 +239,7 @@ class ChatAreaModule(UIModule):
         host.chat_scroll_area.setWidget(host.chat_container)
         # 聊天区同样关掉平滑动画：流式期每帧逐帧滚动会把整视口重绘叠加到
         # 渲染负载上；接管器保留连续滚轮加速，一次 setValue 到位。
-        install_fast_wheel(host.chat_scroll_area, native_scrollbar=True, smooth_ms=0)
+        install_chat_scrolling(host.chat_scroll_area)
         # [PERF #I2] 纯色主题刷等价实底启用滚动 blit（壁纸主题保持透明，见函数 docstring）
         apply_chat_surface_opaque(host)
 

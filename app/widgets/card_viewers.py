@@ -96,6 +96,7 @@ from app.utils._startup_probe import trace_enabled as _diag_trace_enabled
 from app.widgets.chart_svg import CHART_SVG_SCRIPT, svg_motion_script
 from app.widgets.render import (
     HOME_CONTENT,
+    KIND_REASONING,
     KIND_TEXT,
     BlockCache,
     RenderCtx,
@@ -184,6 +185,8 @@ from app.widgets.card_render_core import (
     _sanitize_incomplete_markdown,
     _skeleton_cache,
     ChartPrefix,
+    LiveFenceScan,
+    _PARTIAL_SVG_FENCE_RE,
     _svg_stream_prefix,
     _protect_inline_svg_blocks,
     _tail_before_unclosed_block,
@@ -1630,6 +1633,7 @@ class CodeWebViewer(ServoView):
             self._retained_frontier = bool(event.get("retained_frontier") and self._retained_handoff)
             self._sparse_canvas = bool(event.get("sparse_canvas") and self._retained_frontier)
             self._incremental_canvas = bool(event.get("incremental_canvas") and self._sparse_canvas)
+            self._settled_canvas = bool(event.get("settled_canvas") and self._incremental_canvas)
             if self._frame_budget:
                 cover = self.page().__dict__.get("_history_cover")
                 if cover is not None and cover.__dict__.get("_reserve_rows"):
@@ -2001,7 +2005,45 @@ class CodeWebViewer(ServoView):
             control.thaw(self)
         if (self.__dict__.get("_full_card_height") or self._paint_y) and not self._covers_static_view():
             self._sync_visible_band()
+        # 冷启动超过首屏保护时间时，原有的 40px 正文区域仍可显示短回复。
+        # 不写入网页帧、不改变高度，滚动与回收仍以真正的正文回报为准。
+        if not self._is_js_ready and self._is_history and (excerpt := self._cold_history_excerpt()):
+            painter = QPainter(self)
+            font = self.font()
+            font.setFamily(chat_font_family())
+            font.setPixelSize(scale_font_size(14))
+            painter.setFont(font)
+            painter.setPen(QColor(Colors.TEXT_PRIMARY))
+            rect = self.rect().adjusted(4, 0, -4, 0)
+            line = painter.fontMetrics().elidedText(excerpt, Qt.ElideRight, max(0, rect.width()))
+            painter.drawText(rect, Qt.AlignLeading | Qt.AlignVCenter | Qt.TextSingleLine, line)
+            painter.end()
+            return
         super().paintEvent(event)
+
+    def _cold_history_excerpt(self):
+        page = self.__dict__.get("_page")
+        if self._streaming or self._error or self.__dict__.get("_exporting_image"):
+            return ""
+        if page is None or page.__dict__.get("_history_cover") or page._dom_text_len > 0:
+            return ""
+        # 池化、切换会话和工具折叠时，绝不从旧网页或未展示的消息块取正文。
+        card = self.parentWidget()
+        while card is not None and card.__dict__.get("viewer") is not self:
+            card = card.parentWidget()
+        if card is None:
+            return ""
+        from app.widgets.history_scene import can_reserve
+
+        message = card.__dict__.get("_source_message") or {}
+        blocks = card.__dict__.get("_content_data")
+        if not isinstance(message, dict) or not can_reserve(message) or message["content"] != self._markdown_text:
+            return ""
+        if not isinstance(blocks, list) or len(blocks) != 1 or not isinstance(blocks[0], dict):
+            return ""
+        if blocks[0].get("type") != "text" or blocks[0].get("text") != self._markdown_text:
+            return ""
+        return " ".join(self._markdown_text.split())
 
     def _covers_static_view(self):
         # 尺寸与倍率匹配的短页完全位于当前绘制带中。曝光事件无需重查屏幕、映射与滚速。
@@ -2213,6 +2255,7 @@ class CodeWebViewer(ServoView):
             self._end_fold_probe()
         self._band_has_svg = False
         self.__dict__.pop("_chart_prefix", None)
+        self.__dict__.pop("_chart_free_text", None)
         self._svg_pending = 0
         self._paint_y = self._image_y = 0
         # 先作废旧卡，避免清空 DOM 和复位控件高度的回报落到下一张卡。
@@ -4183,10 +4226,10 @@ class CodeWebViewer(ServoView):
                     height: 0;
                     opacity: 0;
                     overflow: hidden;
-                    /* height 不可合成，will-change: height 只会提示起层、每帧重绘整层；
-                       动画期间 height 由 JS 逐帧写，只有 opacity 真正走合成。 */
+                    /* 高度由 stepFolds 与 Qt 页脚同步。撤掉 data-fold-motion 后，
+                       CSS 再从末个中间值补间一次会把正文尾行推离已落位的页脚。 */
                     will-change: opacity;
-                    transition: height 250ms cubic-bezier(0.4, 0, 0.2, 1), opacity 200ms ease;
+                    transition: opacity 200ms ease;
                 }}
                 .cm-collapsible[data-expanded="true"] .cm-collapsible__body {{
                     opacity: 1;
@@ -8579,7 +8622,8 @@ class CodeWebViewer(ServoView):
                     if (img) {{
                         e.stopPropagation();
                         e.preventDefault();
-                        console.log('pywebview_action:preview_image:' + img.src);
+                        const source = thumb ? img.src.replace(/[?]dfx_rev=-?[0-9]+$/, '') : img.src;
+                        console.log('pywebview_action:preview_image:' + source);
                         return;
                     }}
                     const link = e.target.closest('a');
@@ -10670,6 +10714,12 @@ class CodeWebViewer(ServoView):
     # 前缀只在段落及围栏均闭合后单独排版，尾部继续流式揭示。
     _LIVE_SLICE_MIN_CHARS = 64  # 单次切片短于此不单独正式化（省一次渲染）
 
+    def _live_fences(self) -> LiveFenceScan:
+        fences = self.__dict__.get("_v2_fences")
+        if fences is None:
+            self._v2_fences = fences = LiveFenceScan()
+        return fences
+
     def _v2_live_slice(self, text: str, state=None) -> int:
         """活动文本块「可安全正式化的前缀」长度（绝对偏移）。
 
@@ -10727,7 +10777,7 @@ class CodeWebViewer(ServoView):
             return base
         if _has_unclosed_think_or_tool(head):
             return base
-        if _has_unclosed_chart_fence(head):
+        if _has_unclosed_chart_fence(head, fences=self._live_fences()):
             return base
         return cut
 
@@ -10778,7 +10828,7 @@ class CodeWebViewer(ServoView):
                 logger.exception("[render-v2] 前缀切片渲染失败，本批保持纯文本")
                 return False
         self._v2_live_key = live_key_now
-        visible_live_text = _tail_before_unclosed_block(live_text, self._stream_scan_applicable(live_text))
+        visible_live_text = self._visible_live_text(live_text)
         self._v2_live_sent = visible_live_text
         self._v2_live_formalized_len = slice_to
         self._last_rendered_markdown = self._markdown_text
@@ -10838,6 +10888,7 @@ class CodeWebViewer(ServoView):
         self._v2_first_reveal_until = 0.0
         self._v2_live_key = ""
         self._v2_live_sent = ""
+        self.__dict__.pop("_v2_fences", None)
         self._v2_live_formalized_len = 0
         self._v2_live_tail_done_len = 0
         self._v2_live_tail_done_ts = 0.0
@@ -10902,6 +10953,7 @@ class CodeWebViewer(ServoView):
     def _v2_chart_blocks(self, blocks, active):
         """按完整图表切分渲染快照，流式和结束态使用相同的已完成块。"""
         live = active is not None and active >= 0 and blocks[active].get("type") == "text"
+        previous = self.__dict__.pop("_chart_free_text", "")
         if not live:
             self.__dict__.pop("_chart_prefix", None)
         if not live and self.__dict__.get("_svg_pending"):
@@ -10922,6 +10974,16 @@ class CodeWebViewer(ServoView):
                     if not pending:
                         return blocks, active
                 self.__dict__.pop("_chart_prefix", None)
+        # 普通 Markdown 长回复仅检查新增内容。保留两个字符识别分包的 s|vg / sv|g，
+        # 原文回退、改写、出现标签或半截围栏时仍由完整配对逻辑决定可以显示的长度。
+        if live:
+            offset = len(previous) if previous and source.startswith(previous) else 0
+            if source.find("<", offset) < 0 and "svg" not in source[max(0, offset - 2):].lower():
+                self._chart_free_text = source
+                if not _PARTIAL_SVG_FENCE_RE.match(source, source.rfind("\n") + 1):
+                    if self.__dict__.get("_svg_pending"):
+                        self._svg_progress(0)
+                    return blocks, active
         if not live and "svg" not in source.lower():
             return blocks, active
         ends = [] if index == len(blocks) - 1 and "svg" in source.lower() else None
@@ -10972,11 +11034,17 @@ class CodeWebViewer(ServoView):
         if btype == "reasoning":
             return active if str(blk.get("content") or "").strip() else None
         _text = str(blk.get("text") or "")
-        # 图表由尾部渲染器装配，图后的短正文也沿用同一条逐帧队列。
-        chart_fence = any(mark in _text for mark in ("```echarts", "```mermaid", "~~~echarts", "~~~mermaid"))
-        structured = self._has_structured_content(_text) and not chart_fence
-        if structured and blk.get("_output_phase") and self.__dict__.get("_output_mode", ORIGINAL).layout_for(True).plan:
+        # 长正文且无分组阶段时结构判断不会改变路由，不必全篇反复查找各类图表标记。
+        if not _text:
             return None
+        if len(_text) < self._LIVE_MIN_CHARS or blk.get("_output_phase"):
+            structured = self._has_structured_content(_text) and not any(
+                mark in _text for mark in ("```echarts", "```mermaid", "~~~echarts", "~~~mermaid")
+            )
+            if structured and (
+                len(_text) < self._LIVE_MIN_CHARS or self.__dict__.get("_output_mode", ORIGINAL).layout_for(True).plan
+            ):
+                return None
         # 人格卡与思考等协议块须经过渲染器，长文本也不能降级成普通正文。
         if "<" in _text and _text_has_protocol_tag(_text):
             return None
@@ -10987,12 +11055,13 @@ class CodeWebViewer(ServoView):
             # _render_text_block 出正式高亮块，未闭合尾部由行内渲染显示源码，
             # 后续批次只推进尾块，上方已闭合段不再整块重建。
             return None
-        if not _text or (structured and len(_text) < self._LIVE_MIN_CHARS):
-            return None
         return active
 
+    def _visible_live_text(self, text: str) -> str:
+        return _tail_before_unclosed_block(text, self._stream_scan_applicable(text), fences=self._live_fences())
+
     @staticmethod
-    def _v2_live_html(text: str, reasoning: bool = False) -> str:
+    def _v2_live_html(text: str, reasoning: bool = False, *, fences: LiveFenceScan | None = None) -> str:
         """live 节点 HTML：纯文本（CSS 保留换行缩进），不含统计节点。
 
         reasoning 活动块也走尾态（思考流每批内容增长，整块重渲重传占流式开销大头）：
@@ -11002,7 +11071,7 @@ class CodeWebViewer(ServoView):
         内嵌时它随活动块整体替换/正式化一起消失重建，独立块 key 恒定、位置稳定。
         """
         cls = "v2-live-text think-compact" if reasoning else "v2-live-text"
-        visible_text = text if reasoning else _tail_before_unclosed_block(text)
+        visible_text = text if reasoning else _tail_before_unclosed_block(text, fences=fences)
         return f'<div class="{cls}">{escape(visible_text)}</div>'
 
     def _v2_live_tail_html(self, text: str, reasoning: bool) -> str:
@@ -11157,20 +11226,19 @@ class CodeWebViewer(ServoView):
             pending[1].cancel()
         if self.__dict__.get("_history_text_failed") == stamp:
             return False
-        # 首屏建卡和后台 Markdown 同时争用 GIL 会连成一次长停顿。
-        # 先让 Qt 完成本轮布局与绘制，再从最新的块源派发，切走后由可见性门控接管。
-        if self._is_history:
-            timer = self.__dict__.get("_history_text_timer")
-            if timer is None:
-                timer = self._history_text_timer = QTimer(self)
-                timer.setSingleShot(True)
-                timer.timeout.connect(self._perform_update)
-            if self.__dict__.get("_history_text_scheduled") != stamp:
-                self._history_text_scheduled = stamp
-                timer.start(12)
-                return True
-            if timer.isActive():
-                return True
+        # 首屏建卡或流式收尾与 Markdown 工作线程争用 GIL 时，页脚与按钮会一起卡住。
+        # 让本轮布局和清理先结束，再按最新消息派发。收尾使用独立序号，复用时取消。
+        timer = self.__dict__.get("_history_text_timer")
+        if timer is None:
+            timer = self._history_text_timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(self._perform_update)
+        if self.__dict__.get("_history_text_scheduled") != stamp:
+            self._history_text_scheduled = stamp
+            timer.start(12)
+            return True
+        if timer.isActive():
+            return True
         try:
             future = _RENDER_POOL.submit(render_block, {"type": "text", "text": block["text"]}, ctx, True)
         except RuntimeError:
@@ -11365,7 +11433,7 @@ class CodeWebViewer(ServoView):
             # 新消息或分组末尾首次追加正文才拆首批；已有节点重建时恢复全文。
             # 未闭合的 widget / 图表 fence 内是实现源码。只把 fence 起点之前的
             # 前缀交给 live DOM，闭合后再由切片或尾部 Markdown 一次性渲染成组件。
-            visible_live_text = live_text if live_reasoning else _tail_before_unclosed_block(live_text, self._stream_scan_applicable(live_text))
+            visible_live_text = live_text if live_reasoning or plain_prose else self._visible_live_text(live_text)
             new_live_block = (first_render and len(blocks) == 1) or (
                 not force_full and self._v2_last is not None and live_index >= self._v2_last.total_blocks
             )
@@ -11375,16 +11443,33 @@ class CodeWebViewer(ServoView):
                 initial_len = min(8, max(1, len(visible_live_text) // 4))
                 visible_initial_text = visible_live_text[:initial_len]
             _t_blocks = time.perf_counter()
-            mr = render_message(
-                blocks,
-                ctx,
-                active_index=-1,
-                char_count=True,
-                cache=self._block_cache,
-                live_index=live_index,
-                live_html=self._v2_live_html(visible_initial_text, reasoning=live_reasoning),
-                previous=None if force_full else self._v2_last,
-            )
+            # 单块纯追加时 DOM 只消费 live_delta。复用首帧的块身份，避免每批
+            # 重新转义整个累计正文。强制重绘、切换块类型及多块补丁仍走完整构建。
+            previous = None if force_full else self._v2_last
+            prior = (previous.content or previous.tool) if previous is not None else ()
+            if (
+                len(blocks) == 1
+                and self._v2_live_key == live_key_now
+                and previous is not None
+                and prior
+                and prior[0].key == live_key_now
+                and prior[0].kind == (KIND_REASONING if live_reasoning else KIND_TEXT)
+                and previous.total_blocks == 1
+            ):
+                mr = previous
+            else:
+                mr = render_message(
+                    blocks,
+                    ctx,
+                    active_index=-1,
+                    char_count=True,
+                    cache=self._block_cache,
+                    live_index=live_index,
+                    live_html=self._v2_live_html(
+                        visible_initial_text, reasoning=live_reasoning, fences=self.__dict__.get("_v2_fences")
+                    ),
+                    previous=previous,
+                )
             _t_diff = time.perf_counter()
             content_ops, tool_ops = diff_message(None if force_full else self._v2_last, mr)
             self._perf_bump("perf.render_diff_ms", (time.perf_counter() - _t_diff) * 1000.0)
@@ -12463,6 +12548,7 @@ class CodeWebViewer(ServoView):
         if self.__dict__.pop("_stream_rows", None):
             self._resize_page()
         self.__dict__.pop("_chart_prefix", None)
+        self.__dict__.pop("_chart_free_text", None)
         self._svg_progress(0)
         # [T-014] 埋点落日志：源码运行（_diag_trace_enabled）时输出本卡扫描放大比，
         # 供 text5mb 档从 bench 日志直接读取，不依赖外部探针。

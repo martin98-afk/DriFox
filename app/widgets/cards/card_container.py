@@ -27,11 +27,7 @@ class CardContainer(QWidget):
     # 停靠区展开后的轴向最小尺寸：
     # 展开动画结束后释放轴向 max 并锁定此最小尺寸，
     # 使外层 QSplitter 可自由拖拽调整占比，且不会被拖成 1px 细条。
-    # 横向停靠区（LEFT/RIGHT）用 300 而非依赖 minimumSizeHint：
-    # Qt 对复杂卡片的 minimumSizeHint 常返回远小于内容实际需求的宽度
-    # （实测 file-tree=206、context=260），且 file-tree 在 dock 内 sizeHint=300、
-    # context-usage-stats 硬编码 setMinimumWidth(300)，固定下限 300 对齐
-    # 这些真实卡片的内容下限，避免窗口缩小时卡片被压扁/裁切。
+    # 保留拖窄后的尺寸，卡片硬下限由 _visible_cards_min_axis 另行计算。
     _DOCK_MIN_H = 40  # 横向停靠区（LEFT/RIGHT）最小宽（每张卡片自身 minimumWidth 仍受尊重）
     _DOCK_MIN_V = 80  # 纵向停靠区（TOP/BOTTOM in splitter）最小高
     # 横向停靠区（LEFT/RIGHT）无记忆首开的默认宽下限：首开时卡片内容常未
@@ -250,6 +246,9 @@ class CardContainer(QWidget):
         4. 重新展开 → show() 后动画展开，完成时按当前可见卡片的记忆恢复占比。
         """
         self._dock_splitter = splitter
+        self._fit_timer = QTimer(self)
+        self._fit_timer.setSingleShot(True)
+        self._fit_timer.timeout.connect(self._ensure_splitter_fits)
         # 用户拖拽把手时实时记忆到可见卡片（记忆时机不依赖折叠——折叠时
         # 卡片已 hidden 拿不到归属；拖拽即记忆，重开按卡片恢复）
         splitter.splitterMoved.connect(self._on_dock_splitter_moved)
@@ -585,7 +584,7 @@ class CardContainer(QWidget):
         super().resizeEvent(event)
         if self._dock_splitter is not None and not self._overlay_mode:
             # 延迟到 resize 传播链结束（self 尺寸已更新）再检查，避免重入
-            QTimer.singleShot(0, self._ensure_splitter_fits)
+            self._fit_timer.start(0)
 
     def _ensure_splitter_fits(self):
         """splitter 总尺寸溢出可视区时，把 dock 分项压回各自最小尺寸
@@ -595,7 +594,11 @@ class CardContainer(QWidget):
         QSplitter.sizes() 不包含 handle 宽度，可视区 = width - handle 总宽。
         """
         sp = self._dock_splitter
-        if sp is None or sp.width() <= 0:
+        if sp is None:
+            return
+        horizontal = sp.orientation() == Qt.Horizontal
+        extent = sp.width() if horizontal else sp.height()
+        if extent <= 0:
             return
         sizes = sp.sizes()
         # QSplitter 对 hidden 子项（如默认收起的 _DockSideWrapper）不显示
@@ -605,7 +608,7 @@ class CardContainer(QWidget):
         # 最小宽度的根因）。
         visible_count = sum(1 for i in range(sp.count()) if sp.widget(i) is not None and not sp.widget(i).isHidden())
         handle_total = sp.handleWidth() * max(0, visible_count - 1)
-        avail = sp.width() - handle_total
+        avail = extent - handle_total
         total = sum(sizes)
         if total <= avail:
             # 无溢出：空间富余（窗口变大 / 对话区让位吸收）。把展开中的 dock
@@ -615,7 +618,6 @@ class CardContainer(QWidget):
             return
         overflow = total - avail
 
-        horizontal = sp.orientation() == Qt.Horizontal
         new_sizes = list(sizes)
 
         # 1) 先压非 dock 窗格（对话区）到其最小轴
@@ -704,7 +706,7 @@ class CardContainer(QWidget):
         # not isHidden()：容器自身隐藏期间被 setVisible(True) 的卡片
         # isVisible()/WA_WState_Visible 均为 False，但 isHidden() 能正确反映意图
         if any(not w.isHidden() for w in self._cards.values()):
-            QTimer.singleShot(0, self._schedule_expand)
+            self._schedule_expand(source="resize")
 
     def _is_expanded(self) -> bool:
         """容器是否已展开"""
@@ -770,7 +772,7 @@ class CardContainer(QWidget):
             self._expand_timer = QTimer(self)
             self._expand_timer.setSingleShot(True)
             self._expand_timer.setInterval(0)
-            self._expand_timer.timeout.connect(self._do_expand)
+            self._expand_timer.timeout.connect(self._flush_expand)
 
         if has_visible:
             if source == "resize":
@@ -792,6 +794,16 @@ class CardContainer(QWidget):
         else:
             # 无可见卡片：通过 timer 折叠（延迟一点没关系）
             self._expand_timer.start()
+
+    def _flush_expand(self):
+        # setSizes 会同步触发 Resize，排队时动画可能尚未 start。
+        # 到期时复查方向，否则每次都在第 0 帧重启动画，拖窄后重开会一直停在宽度 0。
+        anim = self._expand_animation
+        if anim is not None and anim.state() == QPropertyAnimation.Running:
+            visible = any(not w.isHidden() for w in self._cards.values())
+            if visible == (anim.endValue() > 0):
+                return
+        self._do_expand()
 
     def _do_expand(self):
         """执行展开/折叠动画（200ms 缓动，OutCubic）
@@ -1104,8 +1116,10 @@ class CardContainer(QWidget):
             anim.finished.connect(_on_done)
         anim.start()
 
-    def add_card(self, card_id: str, card_widget: QWidget):
+    def add_card(self, card_id: str, card_widget: QWidget, *, host_layout=None):
         """添加卡片到容器，并注册专属回调
+
+        整窗卡可直接挂到专用布局，仍由本容器统一处理注册、互斥和可见性。
 
         停靠区（LEFT/RIGHT）分流：堆叠声明卡（widget 属性 stackInDock 或注册
         元数据）转交同侧 CardStackContainer 托管，本容器只承载非堆叠互斥卡。
@@ -1115,7 +1129,8 @@ class CardContainer(QWidget):
             self._horizontal
             and self._stack_sibling is not None
             and self._card_manager is not None
-            and self._card_manager.is_card_stackable(card_id, self._window_id or "")
+            # 插件先 add_card 后 register_card，此时管理器还查不到控件。
+            and card_widget.property("stackInDock") is True
         ):
             self._stack_sibling.attach_card(card_id, card_widget)
             return
@@ -1123,7 +1138,8 @@ class CardContainer(QWidget):
         # 快速关页时，CardManager 可能先释放补全卡，再销毁容器。
         # 已排队的高度刷新不能继续遍历已失效的 C++ 对象。
         card_widget.destroyed.connect(self._forget_deleted_cards)
-        self._layout.addWidget(card_widget)
+        layout = self._layout if host_layout is None else host_layout
+        layout.addWidget(card_widget)
         # 纵向停靠区（TOP/BOTTOM）：让卡片纵向填满槽位，使"可见卡片高度 = 槽位高度"。
         # 否则 Fixed/Preferred 的卡片在放大后的槽位里只占天然高度，视觉上仍是"细条"。
         # 横向停靠区保持卡片自带策略。
@@ -1152,6 +1168,8 @@ class CardContainer(QWidget):
     def remove_card(self, card_id: str):
         """从容器移除卡片"""
         if card_id not in self._cards:
+            if self._stack_sibling is not None:
+                self._stack_sibling.detach_card(card_id)
             return
 
         widget = self._cards[card_id]
@@ -1172,7 +1190,7 @@ class CardContainer(QWidget):
             # 宿主 splitter 几何变化（窗口缩放 / 对话区变化）。容器自身尺寸可能未
             # 变（空间被对话区吸收）故其 resizeEvent 不触发；此处对齐驱动
             # _ensure_splitter_fits：溢出压缩 + 空间富余时恢复 dock 记忆尺寸。
-            QTimer.singleShot(0, self._ensure_splitter_fits)
+            self._fit_timer.start(0)
             return False
         if obj in getattr(self, "_cards", {}).values():
             if event.type() == QEvent.Hide:

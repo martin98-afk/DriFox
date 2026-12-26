@@ -42,7 +42,11 @@ def test_settings_card_fullwindow_layout_and_back_button(qtbot, qapp):
 
 
 @pytest.fixture()
-def tm_with_settings(qtbot, qapp):
+def tm_with_settings(qtbot, qapp, monkeypatch):
+    from app.utils import window_drag_state
+
+    # 临时主窗销毁时可能仍有未到期的 moveEvent 防抖，不能污染后一条用例。
+    monkeypatch.setattr(window_drag_state, "any_window_dragging", False)
     TabManagerWindow._instance = None
     CardManager.reset_instance()
     tm = TabManagerWindow.create_instance()
@@ -255,3 +259,193 @@ def test_provider_inline_survives_workbench_fullscreen_roundtrip(tm_with_setting
     qapp.processEvents()
     assert mgr.is_card_visible("settings", GLOBAL_WINDOW_ID) is True
     assert card.is_provider_inline_active() is False, "真正关闭设置卡后重新打开应回到供应商列表"
+
+
+def test_settings_reopen_keeps_host_and_shows_once(tm_with_settings, qapp):
+    from PyQt5.QtCore import QEvent, QObject
+
+    tm, mgr, card, _ = tm_with_settings
+    mgr.show_card("settings", GLOBAL_WINDOW_ID)
+    qapp.processEvents()
+    events = []
+
+    class Watch(QObject):
+        def eventFilter(self, obj, event):
+            events.append(event.type())
+            return False
+
+    watch = Watch(card)
+    card.installEventFilter(watch)
+    for _ in range(3):
+        mgr.hide_card("settings", GLOBAL_WINDOW_ID)
+        qapp.processEvents()
+        assert card.isHidden() and tm._settings_fullwindow_host.isHidden()
+        mgr.show_card("settings", GLOBAL_WINDOW_ID)
+        qapp.processEvents()
+        assert card.isVisible() and tm._settings_fullwindow_active
+    assert events.count(QEvent.ParentChange) == 0
+    assert events.count(QEvent.Show) == events.count(QEvent.Hide) == 3
+
+
+def test_inactive_provider_refresh_is_coalesced(qtbot, qapp, monkeypatch):
+    revisions = []
+
+    def schema(card, *, include_wall):
+        revisions.append(len(revisions) + 1)
+        return {"sections": [{"rows": [{"key": "providers", "revision": revisions[-1]}]}]}
+
+    monkeypatch.setattr(LLMSettingsCard, "_provider_schema", schema)
+    card = LLMSettingsCard()
+    qtbot.addWidget(card)
+    card.show()
+    qapp.processEvents()
+    assert not revisions
+    for _ in range(3):
+        card.llmProviderCard._refresh_items()
+    card._set_active_page("provider")
+    assert revisions == [1]
+    card._set_active_page("personal")
+    for _ in range(3):
+        card.llmProviderCard._refresh_items()
+    assert revisions == [1]
+    card._set_active_page("provider")
+    assert revisions == [1, 2]
+    assert card.providerWebSection._schema["sections"][0]["rows"][0]["revision"] == 2
+
+
+def test_provider_wall_ready_before_first_display(qtbot, monkeypatch):
+    visits = []
+
+    def wall(self):
+        visits.append("wall")
+        return [{"key": "custom", "items": []}]
+
+    monkeypatch.setattr(LLMSettingsCard, "_provider_wall_groups", wall)
+    card = LLMSettingsCard()
+    qtbot.addWidget(card)
+    card.show()
+    card._set_active_page("provider")
+    assert not visits
+    page = card.providerWebSection
+
+    def show(view):
+        if view == "wall":
+            assert page._schema["sections"][0]["rows"][0]["wall_groups"][0]["key"] == "custom"
+            visits.append("visible")
+
+    monkeypatch.setattr(card, "_call_provider_view", show)
+    card.show_provider_wall()
+    card.show_provider_list()
+    card.show_provider_wall()
+    assert visits == ["wall", "visible", "visible"]
+
+
+@pytest.mark.parametrize("leave", ["stay", "list", "hide"])
+def test_open_wall_while_registry_is_loading(leave, qtbot, monkeypatch):
+    from threading import Event, get_ident
+
+    from app.plugins.registries.provider_registry import ProviderRegistry
+
+    card = LLMSettingsCard()
+    qtbot.addWidget(card)
+    card.show()
+    card._set_active_page("provider")
+    bridge = card.llmProviderCard
+    entered, finish = Event(), Event()
+    main_thread = get_ident()
+    worker_threads = []
+    calls = []
+
+    class ColdRegistry:
+        def is_ready(self):
+            return finish.is_set()
+
+        def ensure_loaded(self):
+            worker_threads.append(get_ident())
+            entered.set()
+            finish.wait(3)
+
+        def all(self):
+            return []
+
+    registry = ColdRegistry()
+    monkeypatch.setattr(ProviderRegistry, "get_instance", lambda: registry)
+
+    def wall():
+        calls.append(get_ident())
+        return [{"key": "custom", "items": []}]
+
+    monkeypatch.setattr(card, "_provider_wall_groups", wall)
+    try:
+        bridge._warm_icons()
+        qtbot.waitUntil(entered.is_set)
+        assert worker_threads != [main_thread]
+        card.show_provider_wall()
+        assert card.is_provider_inline_active() and not calls
+        if leave == "list":
+            card.show_provider_list()
+        elif leave == "hide":
+            card.hide()
+    finally:
+        finish.set()
+    qtbot.waitUntil(lambda: not bridge._warming_registry)
+    assert len(worker_threads) == 1
+    if leave != "stay":
+        assert not calls
+        if leave == "hide":
+            card.show()
+        assert not card.is_provider_inline_active()
+        card.show_provider_wall()
+    assert calls == [main_thread]
+
+
+def test_settings_cold_open_mounts_once_and_can_be_rebuilt(tm_with_settings, qapp, qtbot):
+    from app.utils import window_drag_state
+    from app.widgets.cards.global_card_controller import GlobalCardController
+
+    tm, manager, old, _ = tm_with_settings
+    container = tm._global_top_container
+    manager.unregister_card("settings", GLOBAL_WINDOW_ID)
+    container.remove_card("settings")
+    old.deleteLater()
+    controller = GlobalCardController(tm, container)
+    host = tm._settings_fullwindow_host
+    qtbot.waitUntil(lambda: not window_drag_state.any_window_dragging)
+    for _ in range(2):
+        controller.ensure_settings_popup()
+        card = controller._settings_popup
+        assert card.parentWidget() is host
+        assert host.layout().count() == 1
+        assert container._cards["settings"] is card
+        assert card.isHidden()
+        manager.show_card("settings", GLOBAL_WINDOW_ID)
+        qapp.processEvents()
+        assert card.isVisible() and tm._settings_fullwindow_active
+        manager.hide_card("settings", GLOBAL_WINDOW_ID)
+        qapp.processEvents()
+        controller.invalidate_settings_popup()
+        assert host.layout().count() == 0
+        assert "settings" not in container._cards
+
+
+def test_settings_request_during_drag_opens_last_requested_page(tm_with_settings, qtbot, monkeypatch):
+    from app.utils import window_drag_state
+    from app.widgets.cards.global_card_controller import GlobalCardController
+
+    tm, manager, old, _ = tm_with_settings
+    container = tm._global_top_container
+    manager.unregister_card("settings", GLOBAL_WINDOW_ID)
+    container.remove_card("settings")
+    old.deleteLater()
+    controller = GlobalCardController(tm, container)
+    tm._window_dragging_timer.stop()
+    monkeypatch.setattr(window_drag_state, "any_window_dragging", True)
+    controller.open_settings("personal")
+    controller.open_settings("appearance")
+    qtbot.wait(65)
+    assert controller._settings_popup is None
+    window_drag_state.any_window_dragging = False
+    qtbot.waitUntil(lambda: controller._settings_popup is not None and controller._settings_popup.isVisible())
+    assert controller._settings_popup._current_tab == "appearance"
+    assert not controller._settings_request_timer.isActive()
+    assert tm._settings_fullwindow_host.layout().count() == 1

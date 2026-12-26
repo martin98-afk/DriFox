@@ -15,26 +15,22 @@ from __future__ import annotations
 import os
 
 from loguru import logger
-from PyQt5.QtCore import QEvent, QRect, QSize, Qt
+from PyQt5.QtCore import QEvent, QSize, Qt
 from PyQt5.QtWidgets import (
-    QAbstractItemView,
     QApplication,
     QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
-    QListWidget,
     QListWidgetItem,
     QPushButton,
     QSizePolicy,
-    QStyle,
-    QStyledItemDelegate,
-    QStyleOptionViewItem,
     QVBoxLayout,
     QWidget,
 )
 
 from app.plugins.sdk import (
+    ChoiceList,
     Colors,
     GitWorktreeDetector,
     WorkspaceSelector,
@@ -253,18 +249,6 @@ def _prompt_new_worktree(host, repo_root: str, main_branch: str = "", *, additio
     section._WORKTREE_POOL.start(worker)
 
 
-class _WorktreeRowDelegate(QStyledItemDelegate):
-    """当前所在工作树在行右侧画勾（与项目菜单的已选勾一致）。"""
-
-    def paint(self, painter, option, index):
-        opt = QStyleOptionViewItem(option)
-        opt.state &= ~QStyle.State_HasFocus
-        super().paint(painter, opt, index)
-        if index.data(_CHECK_ROLE):
-            rect = opt.rect
-            get_icon("check").paint(painter, QRect(rect.right() - 26, rect.center().y() - 7, 14, 14))
-
-
 class WorktreeMenu(QWidget):
     """工作树切换浮层（锚定在分支标签上，优先向上弹出）。"""
 
@@ -316,14 +300,10 @@ class WorktreeMenu(QWidget):
         self._group.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         layout.addWidget(self._group)
 
-        self.list = QListWidget(panel)
+        self.list = ChoiceList(panel, checked_role=_CHECK_ROLE)
         self.list.setAccessibleName("工作树和本地分支")
         self.list.setFrameShape(QFrame.NoFrame)
-        self.list.setItemDelegate(_WorktreeRowDelegate(self.list))
-        self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.list.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
         self.list.setTextElideMode(Qt.ElideMiddle)
-        self.list.setMouseTracking(True)
         self.list.setIconSize(QSize(15, 15))
         self.list.setFocusPolicy(Qt.NoFocus)
         layout.addWidget(self.list)
@@ -354,7 +334,8 @@ class WorktreeMenu(QWidget):
             QLabel#branchMenuGroup, QLabel#branchMenuEmpty {{
                 color: {Colors.TEXT_SECONDARY}; {get_font_family_css()} {font_size_css(12)} }}
             QListWidget::item {{ padding: 5px 30px 5px 8px; border-radius: 7px; }}
-            QListWidget::item:selected, QListWidget::item:hover, QPushButton:hover, QPushButton:focus {{
+            QListWidget::item:selected {{ background: {Colors.SELECTED_BG}; color: {Colors.TEXT_PRIMARY}; }}
+            QListWidget::item:hover, QPushButton:hover, QPushButton:focus {{
                 background: {Colors.HOVER_BG}; color: {Colors.TEXT_PRIMARY}; }}
             QPushButton {{ text-align: left; border-radius: 7px; padding: 5px 8px; }}
             QToolTip {{ color: {Colors.TEXT_PRIMARY}; background-color: {Colors.CARD_BG.format(alpha=255)};
@@ -408,18 +389,20 @@ class WorktreeMenu(QWidget):
             return
         self._branch_loader = None
         checked_out = {entry["branch"] for entry in self._entries}
-        icon = get_icon("分支")
+        # 入列前填齐角色，避免每个分支触发多次模型变更和布局失效。
+        template = QListWidgetItem(get_icon("分支"), "")
+        template.setSizeHint(QSize(0, self._row_height))
+        if not self._can_switch_branch:
+            template.setFlags(Qt.ItemFlag.NoItemFlags)
         for branch in branches:
             if branch in checked_out:
                 continue
-            item = QListWidgetItem(icon, branch, self.list)
+            item = QListWidgetItem(template)
+            item.setText(branch)
             item.setData(_LOCAL_BRANCH_ROLE, branch)
-            item.setSizeHint(QSize(0, self._row_height))
             if not self._can_switch_branch:
-                item.setFlags(Qt.ItemFlag.NoItemFlags)
                 item.setToolTip(f"请先回到主仓库，再切换到 {branch}")
-            elif self.list.fontMetrics().horizontalAdvance(branch) > self.list.width() - 60:
-                item.setToolTip(branch)
+            self.list.addItem(item)
         if self.list.count() > len(self._entries) and not self._can_switch_branch:
             self._group.show()
         self._filter(self.search.text())
@@ -446,27 +429,7 @@ class WorktreeMenu(QWidget):
     # ── 过滤与选择 ──
 
     def _filter(self, query: str) -> None:
-        q = (query or "").strip().casefold()
-        current_item = self.list.currentItem()
-        current_ok = False
-        first = None
-        preferred = None
-        matches = 0
-        for i in range(self.list.count()):
-            item = self.list.item(i)
-            ok = not q or q in item.text().casefold()
-            item.setHidden(not ok)
-            if ok:
-                matches += 1
-                if first is None:
-                    first = item
-                if item.data(_CHECK_ROLE):
-                    preferred = item
-                if item is current_item:
-                    current_ok = True
-        if not current_ok:
-            # 初始/过滤后优先选中当前工作树（带勾项），否则列表选中的蓝底停在首项、与勾不一致。
-            self.list.setCurrentItem(preferred or first)
+        matches = self.list.filter_rows(query or "", keep_current=True)
         if self._branch_loader is not None:
             self._empty.setText("正在加载本地分支…")
         elif self.list.count() == 0:

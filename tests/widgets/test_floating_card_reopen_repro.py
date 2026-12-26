@@ -5,10 +5,12 @@
 本文件已转为正式回归：记账状态、真卡开关循环、dock 展开链与 gauge 动画回收。
 """
 
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from PyQt5.QtCore import pyqtSignal
+from PyQt5.QtTest import QSignalSpy
 from PyQt5.QtWidgets import QApplication, QWidget
 
 from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
@@ -31,35 +33,48 @@ def _load_real_cleaner_card():
     pkg_name = "ui_plugin_system_cleaner"
     if pkg_name not in sys.modules:
         pkg = types.ModuleType(pkg_name)
-        pkg.__path__ = [r"D:\work\DriFox\plugins\system-cleaner\ui"]
+        pkg.__path__ = [str(Path(__file__).resolve().parents[2] / "plugins" / "system-cleaner" / "ui")]
         sys.modules[pkg_name] = pkg
     cards = importlib.import_module(f"{pkg_name}.cards")
     return cards.SystemCleanerCard
 
 
-@pytest.fixture(autouse=True)
-def reset_state():
+@pytest.fixture(scope="module", autouse=True)
+def shell(qapp):
     from app.tray_manager import TrayManager
 
-    TabManagerWindow._instance = None
-    TrayManager.get_instance()._tab_manager_window = None
-    UIPluginRegistry.get_instance().reset()
+    # 使用同一个完整外壳，避免每个用例都拆建一棵仍有动画在跑的控件树。
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(TabManagerWindow, "_instance", None)
+        patch.setattr(CardManager, "_instance", None)
+        patch.setattr(UIPluginRegistry, "_instance", None)
+        patch.setattr(TrayManager.get_instance(), "_tab_manager_window", None)
+        tm = TabManagerWindow.create_instance()
+        tm.complete_construction()
+        tm.show()
+        _pump()
+        yield tm
+        tm._windows = []
+        tm.hide()
+        UIPluginRegistry.get_instance().reset()
+        CardManager.get_instance().unregister_window(GLOBAL_WINDOW_ID)
+        tm.deleteLater()
+
+
+@pytest.fixture(autouse=True)
+def reset_state(shell):
     yield
-    TabManagerWindow._instance = None
-    TrayManager.get_instance()._tab_manager_window = None
-    UIPluginRegistry.get_instance().reset()
-
-
-def _make_env(qtbot, container: str, card_id: str):
-    tm = TabManagerWindow.create_instance()
-    qtbot.addWidget(tm)
-    tm.show()
+    UIPluginRegistry.get_instance().unload_plugin("test-plugin")
     _pump()
+
+
+def _make_env(container: str, card_id: str, card_type=_ClosedStub):
+    tm = TabManagerWindow.get_instance()
     tm._windows = [SimpleNamespace(_window_id="winA")]
     tm._tab_panel._active_index = 0
     reg = UIPluginRegistry.get_instance()
     reg._active_tab_scope = "winA"
-    reg.register_floating_card("test-plugin", card_id, _ClosedStub, container, title="Repro")
+    reg.register_floating_card("test-plugin", card_id, card_type, container, title="Repro")
     return tm, reg
 
 
@@ -78,7 +93,7 @@ def _close_like_user_x(widget):
 def test_close_then_reopen_floating_card(qtbot, container):
     """开 → 关（等 120ms 去抖过期）→ 再开：复刻真机点击节奏"""
     card_id = f"reopen-{container}"
-    tm, reg = _make_env(qtbot, container, card_id)
+    tm, reg = _make_env(container, card_id)
     cm = CardManager.get_instance()
 
     # 第一次打开
@@ -102,20 +117,22 @@ def test_close_then_reopen_floating_card(qtbot, container):
 
 
 @pytest.mark.parametrize("container", ["full", "left"])
-def test_real_cleaner_card_close_reopen(qtbot, container):
+def test_real_cleaner_card_close_reopen(qtbot, container, monkeypatch):
     """真 SystemCleanerCard：开 → 点 X 关 → 再开"""
     SystemCleanerCard = _load_real_cleaner_card()
+    monkeypatch.setattr(SystemCleanerCard, "_async_scan", lambda self: None)
     card_id = f"real-cleaner-{container}"
-    tm, reg = _make_env(qtbot, container, card_id)
+    tm, reg = _make_env(container, card_id, SystemCleanerCard)
     cm = CardManager.get_instance()
 
     reg.toggle_floating_card(card_id)
     _pump()
     widget = reg.get_floating_card_widget(card_id)
     assert widget is not None
+    assert isinstance(widget, SystemCleanerCard)
     assert widget.isVisible(), f"[{container}] 真卡第一次打开不可见"
 
-    _close_like_user_x(widget)
+    widget._on_close()
     _pump()
     assert not cm.is_card_visible(card_id, GLOBAL_WINDOW_ID)
 
@@ -128,16 +145,17 @@ def test_real_cleaner_card_close_reopen(qtbot, container):
 def test_move_then_close_then_reopen(qtbot, container):
     """右键改位置（move）→ 开 → 关 → 再开：move 销毁重建后的生命周期"""
     card_id = f"move-reopen-{container}"
-    tm, reg = _make_env(qtbot, container, card_id)
+    tm, reg = _make_env("top", card_id)
     cm = CardManager.get_instance()
 
     # 先开一次（top 初始方位），再 move 到目标方位（触发销毁重建）
     reg.toggle_floating_card(card_id)
     _pump()
+    before = reg.get_floating_card_widget(card_id)
     assert reg.move_floating_card(card_id, container) is True
     _pump()
     widget = reg.get_floating_card_widget(card_id)
-    assert widget is not None, f"[{container}] move 后实例未重建"
+    assert widget is not None and widget is not before, f"[{container}] move 后实例未重建"
     assert widget.isVisible(), f"[{container}] move 后卡片不可见"
 
     # 点 X 关闭
@@ -157,7 +175,7 @@ def test_move_then_close_then_reopen(qtbot, container):
 def test_plugin_reload_then_reopen(qtbot, container):
     """插件热重载（unload+register）→ 再开：旧实例销毁后记账是否残留"""
     card_id = f"reload-reopen-{container}"
-    tm, reg = _make_env(qtbot, container, card_id)
+    tm, reg = _make_env(container, card_id)
     cm = CardManager.get_instance()
 
     reg.toggle_floating_card(card_id)
@@ -183,7 +201,7 @@ def test_reopen_with_sibling_card_mutex(qtbot, container):
     """同容器有其他卡共存（互斥）：开 A → 开 B（A 被互斥藏）→ 关 B → 再开 A"""
     card_a = f"mutex-a-{container}"
     card_b = f"mutex-b-{container}"
-    tm, reg = _make_env(qtbot, container, card_a)
+    tm, reg = _make_env(container, card_a)
     cm = CardManager.get_instance()
     reg.register_floating_card("test-plugin", card_b, _ClosedStub, container, title="ReproB")
 
@@ -211,7 +229,7 @@ def test_reopen_with_sibling_card_mutex(qtbot, container):
 def test_full_card_tab_switch_then_reopen(qtbot):
     """full 卡：开 → 切标签页 B 再切回 → 关 → 再开"""
     card_id = "tabswitch-full"
-    tm, reg = _make_env(qtbot, "full", card_id)
+    tm, reg = _make_env("full", card_id)
     cm = CardManager.get_instance()
 
     reg.toggle_floating_card(card_id)
@@ -239,16 +257,10 @@ def test_full_card_tab_switch_then_reopen(qtbot):
 
 
 def test_dock_card_opens_while_overlay_page_active(qtbot):
-    """回归（2026-11-02 排查）：full 卡（覆盖层页）前台时打开 left 卡
-
-    故障链：full 卡打开 → setCurrentIndex(1) 把对话页整页 hide → left 容器
-    住对话页 → show_card 正常但隐藏页布局算不出宽度 → 容器宽 0 → 用户视角
-    「点了打不开」，且无任何机制自动切回对话页。
-    修复：显示 dock 类卡时把内容栈切回对话页并踢容器重新展开。
-    """
+    """左侧卡已移入侧栏，在整页卡前台打开它，正文和当前整页卡均应保持原位。"""
     card_full = "overlay-page-full"
     card_left = "overlay-page-left"
-    tm, reg = _make_env(qtbot, "full", card_full)
+    tm, reg = _make_env("full", card_full)
     cm = CardManager.get_instance()
     reg.register_floating_card("test-plugin", card_left, _ClosedStub, "left", title="Left")
 
@@ -258,10 +270,11 @@ def test_dock_card_opens_while_overlay_page_active(qtbot):
     stack = tm._content_stack
     assert stack.currentIndex() == 1, "full 卡打开后覆盖层页应在前台"
 
-    # 2. 开 left 卡（故障点）：应自动切回对话页且容器真实展开
+    # 2. 侧栏独立展开，避免整页卡被短暂切回对话再切回来。
+    switches = QSignalSpy(stack.currentChanged)
     reg.toggle_floating_card(card_left)
     qtbot.wait(300)  # 等容器展开动画/重试链
-    assert stack.currentIndex() == 0, "开 dock 卡后应切回对话页"
+    assert len(switches) == 0 and stack.currentIndex() == 1, "打开左侧卡不应中断正在查看的整页卡"
     widget = reg.get_floating_card_widget(card_left)
     assert widget is not None
     assert widget.isVisible(), "left 卡应真实可见（父链完整）"
@@ -269,11 +282,11 @@ def test_dock_card_opens_while_overlay_page_active(qtbot):
     assert cont.width() > 0, f"left 容器应有展开宽度，实际 {cont.width()}"
 
 
-def test_gauge_sweep_survives_deleted_anim(qtbot):
-    """回归（2026-11-02 排查）：旧扫掠动画 deleteLater 回收后再次 sweep 不炸
+def test_gauge_ratio_survives_deleted_anim(qtbot):
+    """回归（2026-11-02 排查）：旧扫掠动画 deleteLater 回收后再次 set_ratio 不炸
 
-    故障链：sweep 的旧动画 finished→deleteLater 后 C++ 对象已销毁但
-    self._anim 引用残留 → 下次 show_card 调 sweep 时 stop() 抛
+    故障链：set_ratio 的旧动画 finished→deleteLater 后 C++ 对象已销毁但
+    self._anim 引用残留 → 下次 show_card 调 set_ratio 时 stop() 抛
     RuntimeError → show_card 中断 → 卡片永远打不开。
     """
     from PyQt5 import sip
@@ -282,14 +295,13 @@ def test_gauge_sweep_survives_deleted_anim(qtbot):
     card = SystemCleanerCard()
     qtbot.addWidget(card)
 
-    card._gauge.sweep()
+    card._gauge.set_ratio(0.65)
     old_anim = card._gauge._anim
     assert old_anim is not None
 
     sip.delete(old_anim)  # 模拟 finished→deleteLater 已回收 C++ 对象
 
     # 修复前：此处抛 RuntimeError（wrapped C/C++ object ... deleted）
-    card._gauge.sweep()
+    card._gauge.set_ratio(0.65)
     assert card._gauge._anim is not old_anim
     assert card._gauge._anim is not None
-

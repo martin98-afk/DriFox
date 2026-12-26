@@ -60,6 +60,9 @@ class _ScrollWatch(QObject):
     def _advance(self):
         # 每批下发一屏左右的离屏成品帧。已曝光、变宽或转入流式的卡随时可以抢先。
         # 上一批正常由成品帧推进。超时只解除等待，迟到的帧仍需校验。
+        for member in list(self.inflight):
+            if not sip.isdeleted(member):
+                member.schedule()
         self.inflight.clear()
         pixels = 0
         for member in list(self.pending):
@@ -138,6 +141,7 @@ class CanvasVisibility(QObject):
         self._viewport = None
         self._parked = False
         self._frozen = self._decoded = None
+        self._awaiting_generation = None
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
         self._timer.timeout.connect(self._sync)
@@ -151,6 +155,7 @@ class CanvasVisibility(QObject):
     def detach(self):
         self._timer.stop()
         self._idle.stop()
+        self._awaiting_generation = None
         self._frozen = self._decoded = None
         if _SNAPSHOTS.pop(self, 0) and (view := self._view()) is not None and not sip.isdeleted(view):
             view._image = QImage()
@@ -220,11 +225,16 @@ class CanvasVisibility(QObject):
 
     def frame_arrived(self, view):
         watch = self._scroll
-        if (
-            watch is not None and not sip.isdeleted(watch) and self in watch.inflight
-            and view._image_generation == view._frame_generation and view._last_resize
-            and view._last_resize[:2] == (view._image.width(), view._image.height())
-        ):
+        if watch is None or sip.isdeleted(watch):
+            return
+        queued = self in watch.inflight
+        if (not queued and self._awaiting_generation is None) or not self._matches_generation(view):
+            return
+        if self._awaiting_generation is not None:
+            self._awaiting_generation = None
+            if not queued:
+                self.schedule()
+        if queued:
             if view.__dict__.get("_incremental_canvas"):
                 # 先排入归还，再通知下一批。接收帧的回调中不改变当前映射。
                 QTimer.singleShot(0, self._finish_allocation)
@@ -232,9 +242,19 @@ class CanvasVisibility(QObject):
                 self.schedule()
                 watch.complete(self)
 
+    @staticmethod
+    def _matches_generation(view):
+        return (
+            view._image_generation == view._frame_generation and view._last_resize
+            and view._last_resize[:2] == (view._image.width(), view._image.height())
+        )
+
     def _finish_allocation(self):
         watch = self._scroll
         if watch is None or sip.isdeleted(watch) or self not in watch.inflight:
+            return
+        view = self._view()
+        if view is None or sip.isdeleted(view) or not self._matches_generation(view):
             return
         self._sync(settled=True)
         watch.complete(self)
@@ -509,6 +529,23 @@ class CanvasVisibility(QObject):
             ):
                 self._idle.start(120)
                 return
+            # 高度落定早于新映射首帧。此时停放会丢失唯一可复用的成品，快滚时被迫重建整张画布。
+            if (
+                view.__dict__.get("_settled_canvas") and view.__dict__.get("_compact_canvas")
+                and not view.__dict__.get("_reserve_rows") and not view.__dict__.get("_has_charts")
+                and self._scroll is not None and view._last_resize
+                and not self._matches_generation(view)
+                and view._last_resize[:2] == (
+                    round(view.width() * view.devicePixelRatioF()), round(view.height() * view.devicePixelRatioF())
+                )
+            ):
+                if self._awaiting_generation != view._frame_generation:
+                    self._awaiting_generation = view._frame_generation
+                    self._idle.start(120)
+                    return
+                if self._idle.isActive():
+                    return
+            self._awaiting_generation = None
             preserve = view._preserve_hidden_frame
             keep = preserve or self._cache_frame(view)
             if (

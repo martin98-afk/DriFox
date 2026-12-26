@@ -132,8 +132,12 @@ class MacTextKeysGuard(QObject):
     def eventFilter(self, obj, event):
         if event.type() != QEvent.KeyPress:
             return False
-        mods = event.modifiers() & _MODIFIER_MASK
         key = event.key()
+        if key not in (Qt.Key_Backspace, Qt.Key_Delete, Qt.Key_K):
+            return False
+        mods = event.modifiers() & _MODIFIER_MASK
+        if not mods:
+            return False
         if (
             isinstance(obj, QAbstractItemView)
             and mods == _command_modifier()

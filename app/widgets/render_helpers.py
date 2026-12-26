@@ -1016,7 +1016,9 @@ def _result_items_html(view):
                 f'<button type="button" class="tool-image-preview" aria-label="预览原图" title="预览原图" '
                 f'style="max-width:min({item.width + 2}px,100%);padding:0;border:1px solid var(--border);'
                 'border-radius:8px;background:transparent;cursor:zoom-in;">'
-                f'<img src="{url}" alt="图片不可用" decoding="async" loading="lazy" '
+                # 外层 Qt 在长回复内滚动，网页自己的视口可能始终看不到此节点。
+                # 同一路径可能被工具覆盖。缩略图按文件版本取图，点击仍交付原始地址。
+                f'<img src="{url}?dfx_rev={item.revision}" alt="图片不可用" decoding="async" loading="eager" '
                 f'style="display:block;max-width:100%;max-height:{item.height}px;width:auto;height:auto;'
                 'cursor:zoom-in;border-radius:7px;"></button>'
             )

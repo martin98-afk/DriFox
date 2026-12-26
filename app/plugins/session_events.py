@@ -58,6 +58,7 @@ class TurnEvents:
         self.state = {}
         self.had_tools = False
         self.review = None
+        self.selection = None
         self.sequence = 0
         self.closed = False
         self.steering = []
@@ -90,6 +91,7 @@ class TurnEvents:
         if event in ("finish", "abort"):
             self.closed = True
             self.review = None
+            self.selection = None
             self._direct_task = self._direct_run = self._capability_discovery = None
             self._quality_latest = self._quality_pending = self._task_path = None
         if not self.state:
@@ -117,6 +119,13 @@ class TurnEvents:
             return reason
         prior = ""
         if getattr(worker, "tools", None):
+            try:
+                from app.core.services.tool_selection import bind
+
+                bind(self, worker)
+            except Exception as exc:
+                self.selection = None
+                log.debug("跳过当轮工具选择子代理 %s", type(exc).__name__)
             try:
                 from app.core.services.capability_delivery import bind_review
                 from app.core.services.capability_learning import bind_task

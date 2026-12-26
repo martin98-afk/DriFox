@@ -4,6 +4,8 @@ from PyQt5.QtCore import QEvent, QObject
 from PyQt5.QtGui import QInputEvent
 from PyQt5.QtWidgets import QApplication
 
+from app.utils.ui_event_guard import install_event_guard
+
 
 class _ResizeTypeGuard(QObject):
     """应用级守卫：吞掉「type=Resize 但包装是输入事件」的错位事件。
@@ -25,5 +27,5 @@ def install_guard() -> None:
     app = QApplication.instance()
     if app is not None and getattr(app, "_drifox_resize_guard", None) is None:
         guard = _ResizeTypeGuard(app)
-        app.installEventFilter(guard)
+        install_event_guard(app, QEvent.Resize, guard)
         app._drifox_resize_guard = guard  # 挂引用，防 GC 后过滤器失效

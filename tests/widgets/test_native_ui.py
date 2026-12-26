@@ -43,7 +43,9 @@ def test_mask_shadow_drag_and_close(qtbot):
     dlg.widget.setFixedSize(300, 180)
     dlg.setDraggable(True)
     dlg.show()
-    qtbot.waitUntil(lambda: dlg.graphicsEffect() is None)
+    # 卡片淡入期间遮罩本身没有图形效果，等过渡结束后检查最终投影。
+    qtbot.waitUntil(lambda: not dlg._fade.state())
+    assert dlg.graphicsEffect() is None
     shadow = dlg.widget.graphicsEffect()
     assert isinstance(shadow, QGraphicsDropShadowEffect) and shadow.isEnabled()
     assert dlg.grab().toImage().pixelColor(1, 1).alpha() == 76

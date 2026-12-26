@@ -1,8 +1,8 @@
-"""助手回复页脚。操作与生成提示共用固定位置，动效只重绘该区域。"""
+"""消息页脚。操作与生成提示共用固定位置，动效只重绘该区域。"""
 
 from math import cos, tau
 
-from PyQt5.QtCore import QEasingCurve, QRectF, QSize, Qt, QVariantAnimation
+from PyQt5.QtCore import QAbstractAnimation, QEasingCurve, QRectF, QSize, Qt, QVariantAnimation
 from PyQt5.QtGui import QColor, QGradient, QIcon, QLinearGradient, QPainter
 from PyQt5.QtWidgets import QHBoxLayout, QSizePolicy, QToolButton, QWidget
 
@@ -13,6 +13,7 @@ from app.utils.design_tokens import (
     scale_font_size,
     scale_icon_size,
 )
+from app.utils.motion import retarget
 from app.widgets.simple_hover_tooltip import install_hover_tooltip
 
 
@@ -50,19 +51,18 @@ class _FooterButton(QToolButton):
         self.update()
 
     def _hover_to(self, target):
-        if self._fade is not None:
-            self._fade.stop()
-        if not self.isVisible() or not Animations.motion_enabled():
-            self._set_hover(target)
+        if not self.isVisible() or not self.isEnabled() or not Animations.motion_enabled():
+            if self._fade is not None:
+                self._fade.stop()
+            self._set_hover(target if self.isVisible() and self.isEnabled() else 0.0)
             return
         if self._fade is None:
             self._fade = QVariantAnimation(self)
-            self._fade.setDuration(Animations.HOVER_MS)
-            self._fade.setEasingCurve(QEasingCurve.OutCubic)
             self._fade.valueChanged.connect(self._set_hover)
-        self._fade.setStartValue(self._hover)
-        self._fade.setEndValue(target)
-        self._fade.start()
+        if not retarget(
+            self._fade, self._hover, target, duration=Animations.HOVER_MS, curve=Animations.EASE_HOVER, epsilon=1 / 255
+        ):
+            self._set_hover(target)
 
     def enterEvent(self, event):
         super().enterEvent(event)
@@ -81,16 +81,73 @@ class _FooterButton(QToolButton):
         painter.setRenderHint(QPainter.Antialiasing)
         opacity = self.parentWidget().action_opacity
         painter.setOpacity(opacity)
-        color = qcolor_from_token(Colors.TEXT_PRIMARY)
-        color.setAlpha(32 if self.isDown() else round(19 * self._hover))
-        painter.setBrush(color)
-        painter.setPen(qcolor_from_token(Colors.TEXT_ACCENT) if self.hasFocus() else Qt.NoPen)
-        painter.drawRoundedRect(self.rect().adjusted(1, 1, -1, -1), 6, 6)
+        # 与输入工具按钮共用主题强调色，按下只收紧图标，不改变点击区域或布局。
+        if self._hover or self.isDown() or self.hasFocus():
+            accent = qcolor_from_token(Colors.TEXT_ACCENT)
+            painter.setPen(accent if self.hasFocus() else Qt.NoPen)
+            accent.setAlpha(38 if self.isDown() else round(23 * self._hover))
+            painter.setBrush(accent)
+            painter.drawRoundedRect(QRectF(self.rect()).adjusted(1.5, 1.5, -1.5, -1.5), 7, 7)
         painter.setOpacity(opacity * (0.72 + 0.28 * self._hover))
         rect = self.rect()
         rect.setSize(self.iconSize())
         rect.moveCenter(self.rect().center())
+        if self.isDown() and Animations.motion_enabled():
+            rect.adjust(1, 1, -1, -1)
         self.icon().paint(painter, rect, Qt.AlignCenter, QIcon.Normal if self.isEnabled() else QIcon.Disabled)
+
+
+class UserFooterActions(QWidget):
+    """用户操作栏只改变绘制透明度，保留整行几何，避免嵌套卡片入场效果。"""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setAccessibleName("提问操作")
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(2)
+        policy = self.sizePolicy()
+        policy.setRetainSizeWhenHidden(True)
+        self.setSizePolicy(policy)
+        self.action_opacity = 0.0
+        self._reveal = QVariantAnimation(self)
+        self._reveal.valueChanged.connect(self._set_opacity)
+
+    def add_button(self, icon, tooltip):
+        button = _FooterButton(icon, tooltip, self)
+        button.setIconSize(QSize(16, 16))
+        button.setFixedSize(26, 26)
+        self.layout().addWidget(button)
+        return button
+
+    def _set_opacity(self, value):
+        self.action_opacity = value
+        self.update()
+
+    def set_revealed(self, visible):
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, not visible)
+        if visible:
+            self.show()
+        target = float(visible)
+        duration = round(Animations.HOVER_MS * abs(target - self.action_opacity)) if self.isVisible() else 0
+        if not retarget(
+            self._reveal,
+            self.action_opacity,
+            target,
+            duration=duration,
+            curve=Animations.EASE_HOVER,
+            epsilon=1 / 255,
+            on_finished=None if visible else self.hide,
+        ):
+            self._set_opacity(target)
+            if not visible:
+                self.hide()
+
+    def hideEvent(self, event):
+        self._reveal.stop()
+        self.action_opacity = 0.0
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        super().hideEvent(event)
 
 
 class FooterActions(QWidget):
@@ -106,6 +163,7 @@ class FooterActions(QWidget):
         self.streaming = False
         self.action_opacity = 1.0
         self._phase = 0.0
+        self._wave_clipped = False
         self._animation = None
         self.refresh_style()
 
@@ -144,6 +202,7 @@ class FooterActions(QWidget):
         self._sync_motion(animate)
 
     def _sync_motion(self, animate):
+        self._wave_clipped = False
         if self._animation is not None:
             self._animation.stop()
         if self.streaming:
@@ -167,6 +226,12 @@ class FooterActions(QWidget):
 
     def _frame(self, value):
         if self.streaming:
+            # 滚出聊天区时 Qt 不会发送 hideEvent。离屏暂停，在下一次可见绘制时续播。
+            anim = self._animation
+            if anim is not None and anim.state() == QAbstractAnimation.Running and self.visibleRegion().isEmpty():
+                self._wave_clipped = True
+                anim.pause()
+                return
             self._phase = value % 1.0
         else:
             self.action_opacity = value
@@ -182,6 +247,12 @@ class FooterActions(QWidget):
         super().hideEvent(event)
 
     def paintEvent(self, event):
+        if self._wave_clipped and not self.visibleRegion().isEmpty():
+            self._wave_clipped = False
+            if Animations.motion_enabled():
+                self._animation.resume()
+            else:
+                self._animation.stop()
         if self.action_opacity >= 1.0:
             return
         painter = QPainter(self)

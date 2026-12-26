@@ -15,8 +15,51 @@ from PyQt5.QtGui import QColor
 from PyQt5.QtWidgets import QHBoxLayout, QPushButton, QVBoxLayout
 from app.ui import BodyLabel, LineEdit, MaskDialogBase, PrimaryPushButton, PushButton, themeColor
 
-from app.utils.design_tokens import Colors, font_size_css
+from app.utils.design_tokens import BorderRadius, Colors, ControlMetrics, font_size_css, readable_text_on
 from app.utils.utils import get_font_family_css
+
+
+def _setup_dialog(dialog: MaskDialogBase, name: str):
+    """通用弹窗共用浮层底色和遮罩，控件仍由各自的布局管理。"""
+    from app.ui import isDarkTheme
+
+    Colors.refresh()
+    dialog.setClosableOnMaskClicked(True)
+    dialog.setDraggable(True)
+    dialog.setMaskColor(QColor(0, 0, 0, 144) if isDarkTheme() else QColor(15, 23, 42, 84))
+    dialog.widget.setObjectName(name)
+    dialog.widget.setStyleSheet(f"""
+        #{name} {{
+            background-color: {Colors.CARD_BG.format(alpha=255)};
+            border: 1px solid {Colors.BORDER};
+            border-radius: {BorderRadius.LG};
+        }}
+    """)
+
+
+def _action_style(primary=False):
+    """主按钮三态随主题切换，键盘聚焦时保持边框尺寸不变。"""
+    base = Colors.TEXT_ACCENT if primary else Colors.CARD_BG.format(alpha=180)
+    hover = Colors.SEND_BTN_END if primary else Colors.HOVER_BG
+    pressed = Colors.SEND_BTN_HOVER_END if primary else Colors.SELECTED_BG
+
+    def foreground(color):
+        return readable_text_on(color, Colors.BUTTON_TEXT_ON_ACCENT) if primary else Colors.TEXT_PRIMARY
+
+    return f"""
+        QPushButton {{
+            background-color: {base};
+            color: {foreground(base)};
+            border: 1px solid {"transparent" if primary else Colors.BORDER};
+            border-radius: {ControlMetrics.RADIUS}px;
+            padding: 4px 22px;
+            {get_font_family_css()} {font_size_css(13)}
+            font-weight: {600 if primary else 400};
+        }}
+        QPushButton:hover {{ background-color: {hover}; color: {foreground(hover)}; }}
+        QPushButton:pressed {{ background-color: {pressed}; color: {foreground(pressed)}; }}
+        QPushButton:focus {{ border-color: {Colors.BORDER_ACCENT}; }}
+    """
 
 
 def _fit_dialog_widget(widget, min_w: int, min_h: int, max_w: int, max_h: int):
@@ -74,23 +117,10 @@ class ConfirmDialog(MaskDialogBase):
         self._init_ui(title, content, confirm_text, cancel_text)
 
     def _init_ui(self, title: str, content: str, confirm_text: str, cancel_text: str):
-        Colors.refresh()
-        self.setShadowEffect(60, (0, 10), QColor(0, 0, 0, 100))
-        self.setClosableOnMaskClicked(True)
-        self.setDraggable(True)
-        self.setMaskColor(QColor(0, 0, 0, 180))
-
-        self.widget.setObjectName("confirmDialogWidget")
-        self.widget.setStyleSheet(f"""
-            #confirmDialogWidget {{
-                background-color: {Colors.CONTENT_BG};
-                border: 1px solid {Colors.BORDER};
-                border-radius: 8px;
-            }}
-        """)
+        _setup_dialog(self, "confirmDialogWidget")
 
         layout = QVBoxLayout(self.widget)
-        layout.setContentsMargins(28, 28, 28, 20)
+        layout.setContentsMargins(24, 24, 24, 20)
         layout.setSpacing(0)
 
         # 标题
@@ -104,7 +134,7 @@ class ConfirmDialog(MaskDialogBase):
         title_label.setWordWrap(True)
         layout.addWidget(title_label)
 
-        layout.addSpacing(12)
+        layout.addSpacing(10)
 
         # 内容
         content_label = BodyLabel(self.widget)
@@ -116,56 +146,22 @@ class ConfirmDialog(MaskDialogBase):
             f"{get_font_family_css()} {font_size_css(13)}; line-height: 1.6;"
         )
         layout.addWidget(content_label)
-
-        # 注：不在内容/按钮间加 addStretch()，否则短内容时按钮贴底中间留白。
-        # 高度完全由标题+内容+按钮+边距决定（minSize 保底，maxSize 防撑爆）。
+        layout.addSpacing(20)
 
         # 按钮行
         btn_layout = QHBoxLayout()
         btn_layout.setSpacing(10)
 
         cancel_btn = QPushButton(cancel_text, self.widget)
-        cancel_btn.setCursor(Qt.PointingHandCursor)
+        cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         cancel_btn.setFixedHeight(36)
-        cancel_btn.setStyleSheet(f"""
-            QPushButton {{
-                background-color: {Colors.CARD_BG.format(alpha=180)};
-                color: {Colors.TEXT_PRIMARY};
-                border: 1px solid {Colors.BORDER};
-                border-radius: 8px;
-                padding: 4px 28px;
-                {get_font_family_css()} {font_size_css(13)}
-            }}
-            QPushButton:hover {{
-                background-color: {Colors.HOVER_BG};
-                border-color: {Colors.BORDER_ACCENT};
-            }}
-            QPushButton:pressed {{
-                background-color: {Colors.SELECTED_BG};
-            }}
-        """)
+        cancel_btn.setStyleSheet(_action_style())
         cancel_btn.clicked.connect(self._on_cancel)
 
         confirm_btn = QPushButton(confirm_text, self.widget)
-        confirm_btn.setCursor(Qt.PointingHandCursor)
+        confirm_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         confirm_btn.setFixedHeight(36)
-        confirm_btn.setStyleSheet(f"""
-            QPushButton {{
-                background-color: {Colors.INFO};
-                color: white;
-                border: none;
-                border-radius: 8px;
-                padding: 4px 28px;
-                {get_font_family_css()} {font_size_css(13)};
-                font-weight: bold;
-            }}
-            QPushButton:hover {{
-                background-color: {Colors.SEND_BTN_END};
-            }}
-            QPushButton:pressed {{
-                background-color: {Colors.SEND_BTN_HOVER_END};
-            }}
-        """)
+        confirm_btn.setStyleSheet(_action_style(primary=True))
         confirm_btn.clicked.connect(self._on_confirm)
 
         btn_layout.addStretch()
@@ -178,10 +174,14 @@ class ConfirmDialog(MaskDialogBase):
         self._fit_widget_to_content()
 
     def _on_confirm(self):
+        if self._closing_result is not None:
+            return
         self.close()
         self.confirmed.emit()
 
     def _on_cancel(self):
+        if self._closing_result is not None:
+            return
         self.close()
         self.cancelled.emit()
 
@@ -205,8 +205,9 @@ class ConfirmDialog(MaskDialogBase):
         """
         self.layout().removeWidget(self.widget)  # 关键：从 QHBoxLayout 取出
         self.widget.setParent(self)  # 确保 parent 是 dialog（addWidget 时已是）
-        _fit_dialog_widget(self.widget, self.DEFAULT_WIDTH, self.DEFAULT_HEIGHT,
-                           self.DEFAULT_MAX_WIDTH, self.DEFAULT_MAX_HEIGHT)
+        _fit_dialog_widget(
+            self.widget, self.DEFAULT_WIDTH, self.DEFAULT_HEIGHT, self.DEFAULT_MAX_WIDTH, self.DEFAULT_MAX_HEIGHT
+        )
         self._center_widget()
 
     def _center_widget(self):
@@ -263,23 +264,7 @@ class SingleInputDialog(MaskDialogBase):
         self._init_ui(title, hint, placeholder, default_text, confirm_text, cancel_text)
 
     def _init_ui(self, title, hint, placeholder, default_text, confirm_text, cancel_text):
-        Colors.refresh()
-        self.setShadowEffect(60, (0, 10), QColor(0, 0, 0, 100))
-        self.setClosableOnMaskClicked(True)
-        self.setDraggable(True)
-        self.setMaskColor(QColor(0, 0, 0, 76))
-
-        # 对话框内容区背景
-        # MaskDialogBase.widget 是 QFrame，用 objectName 选择器精确命中自身，
-        # 避免 .QFrame 选择器误染所有子 QFrame（如 LineEdit 内部 QFrame 背景）。
-        self.widget.setObjectName("singleInputDialogWidget")
-        self.widget.setStyleSheet(f"""
-            #singleInputDialogWidget {{
-                background-color: {Colors.CONTENT_BG};
-                border: 1px solid {Colors.BORDER};
-                border-radius: 8px;
-            }}
-        """)
+        _setup_dialog(self, "singleInputDialogWidget")
 
         # 主布局
         self.vBoxLayout = QVBoxLayout(self.widget)
@@ -291,6 +276,7 @@ class SingleInputDialog(MaskDialogBase):
         title_label.setStyleSheet(
             f"color: {Colors.TEXT_PRIMARY}; background: transparent; {get_font_family_css()} {font_size_css(16)}"
         )
+        title_label.setWordWrap(True)
         self.vBoxLayout.addWidget(title_label)
 
         # 提示文字（可选）
@@ -300,6 +286,7 @@ class SingleInputDialog(MaskDialogBase):
             self.hint_label.setStyleSheet(
                 f"color: {Colors.TEXT_MUTED}; background: transparent; {get_font_family_css()} {font_size_css(11)}"
             )
+            self.hint_label.setWordWrap(True)
             self.vBoxLayout.addWidget(self.hint_label)
 
         # 输入框
@@ -317,7 +304,7 @@ class SingleInputDialog(MaskDialogBase):
                 border: 1px solid {Colors.INPUT_BORDER};
                 color: {Colors.INPUT_TEXT};
                 padding: 4px 12px;
-                border-radius: 6px;
+                border-radius: {ControlMetrics.RADIUS}px;
                 {get_font_family_css()} {font_size_css(13)}
             }}
             LineEdit:focus {{
@@ -337,39 +324,14 @@ class SingleInputDialog(MaskDialogBase):
 
         # 取消按钮
         cancel_btn = PushButton(cancel_text, self.widget)
-        cancel_btn.setMinimumHeight(30)
-        cancel_btn.setStyleSheet(f"""
-            PushButton {{
-                background-color: {Colors.CARD_BG.format(alpha=180)};
-                color: {Colors.TEXT_PRIMARY};
-                border: 1px solid {Colors.BORDER};
-                border-radius: 6px;
-                padding: 4px 20px;
-                {font_size_css(12)}
-            }}
-            PushButton:hover {{
-                background-color: {Colors.HOVER_BG};
-                border-color: {Colors.BORDER_ACCENT};
-            }}
-        """)
+        cancel_btn.setMinimumHeight(ControlMetrics.HEIGHT)
+        cancel_btn.setStyleSheet(_action_style())
         cancel_btn.clicked.connect(self.close)
 
         # 确认按钮
         confirm_btn = PrimaryPushButton(confirm_text, self.widget)
-        confirm_btn.setMinimumHeight(30)
-        confirm_btn.setStyleSheet(f"""
-            PrimaryPushButton {{
-                background-color: {Colors.INFO};
-                color: white;
-                border: none;
-                border-radius: 6px;
-                padding: 4px 20px;
-                {font_size_css(12)}
-            }}
-            PrimaryPushButton:hover {{
-                background-color: {Colors.SEND_BTN_END};
-            }}
-        """)
+        confirm_btn.setMinimumHeight(ControlMetrics.HEIGHT)
+        confirm_btn.setStyleSheet(_action_style(primary=True))
         confirm_btn.clicked.connect(self._on_accept)
 
         btn_layout.addWidget(cancel_btn)
@@ -383,8 +345,9 @@ class SingleInputDialog(MaskDialogBase):
         # 阻止 MaskDialogBase 的 QHBoxLayout 把 widget 拉伸到全屏：
         # minSize 保底，maxSize 防撑爆，高度按内容自适应（原 setFixedSize 会让
         # hint/输入说明等长文本溢出被按钮遮挡）。
-        _fit_dialog_widget(self.widget, self.DEFAULT_WIDTH, self.DEFAULT_HEIGHT,
-                           self.DEFAULT_WIDTH + 200, self.DEFAULT_HEIGHT + 320)
+        _fit_dialog_widget(
+            self.widget, self.DEFAULT_WIDTH, self.DEFAULT_HEIGHT, self.DEFAULT_WIDTH + 200, self.DEFAULT_HEIGHT + 320
+        )
         # 初始居中显示；后续 dialog resize 时通过 _center_widget 保持居中
         self._center_widget()
 
@@ -401,6 +364,8 @@ class SingleInputDialog(MaskDialogBase):
         self._center_widget()
 
     def _on_accept(self):
+        if self._closing_result is not None:
+            return
         text = self.input.text().strip()
         if not text:
             return
@@ -442,23 +407,10 @@ class InfoDialog(MaskDialogBase):
         self._init_ui(title, content, confirm_text, dismiss_text)
 
     def _init_ui(self, title: str, content: str, confirm_text: str, dismiss_text: str = ""):
-        Colors.refresh()
-        self.setShadowEffect(60, (0, 10), QColor(0, 0, 0, 100))
-        self.setClosableOnMaskClicked(True)
-        self.setDraggable(True)
-        self.setMaskColor(QColor(0, 0, 0, 140))
-
-        self.widget.setObjectName("infoDialogWidget")
-        self.widget.setStyleSheet(f"""
-            #infoDialogWidget {{
-                background-color: {Colors.CONTENT_BG};
-                border: 1px solid {Colors.BORDER};
-                border-radius: 8px;
-            }}
-        """)
+        _setup_dialog(self, "infoDialogWidget")
 
         layout = QVBoxLayout(self.widget)
-        layout.setContentsMargins(28, 28, 28, 20)
+        layout.setContentsMargins(24, 24, 24, 20)
         layout.setSpacing(0)
 
         # 标题
@@ -472,7 +424,7 @@ class InfoDialog(MaskDialogBase):
         title_label.setWordWrap(True)
         layout.addWidget(title_label)
 
-        layout.addSpacing(12)
+        layout.addSpacing(10)
 
         # 内容
         content_label = BodyLabel(self.widget)
@@ -484,8 +436,7 @@ class InfoDialog(MaskDialogBase):
             f"{get_font_family_css()} {font_size_css(13)}; line-height: 1.6;"
         )
         layout.addWidget(content_label)
-
-        # 注：不在内容/按钮间加 addStretch()，短内容时按钮紧贴内容更紧凑。
+        layout.addSpacing(20)
 
         # 按钮行（可选：次级「不再提醒」按钮 + 主确认按钮）
         btn_layout = QHBoxLayout()
@@ -493,49 +444,17 @@ class InfoDialog(MaskDialogBase):
 
         if dismiss_text:
             dismiss_btn = QPushButton(dismiss_text, self.widget)
-            dismiss_btn.setCursor(Qt.PointingHandCursor)
+            dismiss_btn.setCursor(Qt.CursorShape.PointingHandCursor)
             dismiss_btn.setFixedHeight(36)
-            dismiss_btn.setStyleSheet(f"""
-                QPushButton {{
-                    background-color: {Colors.CARD_BG.format(alpha=180)};
-                    color: {Colors.TEXT_PRIMARY};
-                    border: 1px solid {Colors.BORDER};
-                    border-radius: 8px;
-                    padding: 4px 28px;
-                    {get_font_family_css()} {font_size_css(13)}
-                }}
-                QPushButton:hover {{
-                    background-color: {Colors.HOVER_BG};
-                    border-color: {Colors.BORDER_ACCENT};
-                }}
-                QPushButton:pressed {{
-                    background-color: {Colors.SELECTED_BG};
-                }}
-            """)
+            dismiss_btn.setStyleSheet(_action_style())
             dismiss_btn.clicked.connect(self._on_dismiss)
             btn_layout.addStretch()
             btn_layout.addWidget(dismiss_btn)
 
         confirm_btn = QPushButton(confirm_text, self.widget)
-        confirm_btn.setCursor(Qt.PointingHandCursor)
+        confirm_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         confirm_btn.setFixedHeight(36)
-        confirm_btn.setStyleSheet(f"""
-            QPushButton {{
-                background-color: {Colors.INFO};
-                color: white;
-                border: none;
-                border-radius: 8px;
-                padding: 4px 28px;
-                {get_font_family_css()} {font_size_css(13)};
-                font-weight: bold;
-            }}
-            QPushButton:hover {{
-                background-color: {Colors.SEND_BTN_END};
-            }}
-            QPushButton:pressed {{
-                background-color: {Colors.SEND_BTN_HOVER_END};
-            }}
-        """)
+        confirm_btn.setStyleSheet(_action_style(primary=True))
         confirm_btn.clicked.connect(self._on_confirm)
 
         btn_layout.addStretch()
@@ -547,16 +466,21 @@ class InfoDialog(MaskDialogBase):
         # 否则 QHBoxLayout 默认让 widget 高度 = layout 高度（dialog 全屏）
         self.layout().removeWidget(self.widget)
         self.widget.setParent(self)
-        _fit_dialog_widget(self.widget, self.DEFAULT_WIDTH, self.DEFAULT_HEIGHT,
-                           self.DEFAULT_MAX_WIDTH, self.DEFAULT_MAX_HEIGHT)
+        _fit_dialog_widget(
+            self.widget, self.DEFAULT_WIDTH, self.DEFAULT_HEIGHT, self.DEFAULT_MAX_WIDTH, self.DEFAULT_MAX_HEIGHT
+        )
         self._center_widget()
 
     def _on_confirm(self):
+        if self._closing_result is not None:
+            return
         self.close()
         self.confirmed.emit()
 
     def _on_dismiss(self):
         """点击「不再提醒」：关闭并 emit dismissed（调用方持久化设置）"""
+        if self._closing_result is not None:
+            return
         self.close()
         self.dismissed.emit()
 
@@ -598,23 +522,10 @@ class ChoiceDialog(MaskDialogBase):
         self._init_ui(title, content, options, cancel_text)
 
     def _init_ui(self, title: str, content: str, options: list, cancel_text: str):
-        Colors.refresh()
-        self.setShadowEffect(60, (0, 10), QColor(0, 0, 0, 100))
-        self.setClosableOnMaskClicked(True)
-        self.setDraggable(True)
-        self.setMaskColor(QColor(0, 0, 0, 180))
-
-        self.widget.setObjectName("choiceDialogWidget")
-        self.widget.setStyleSheet(f"""
-            #choiceDialogWidget {{
-                background-color: {Colors.CONTENT_BG};
-                border: 1px solid {Colors.BORDER};
-                border-radius: 8px;
-            }}
-        """)
+        _setup_dialog(self, "choiceDialogWidget")
 
         layout = QVBoxLayout(self.widget)
-        layout.setContentsMargins(28, 28, 28, 20)
+        layout.setContentsMargins(24, 24, 24, 20)
         layout.setSpacing(0)
 
         title_label = BodyLabel(self.widget)
@@ -626,7 +537,7 @@ class ChoiceDialog(MaskDialogBase):
         title_label.setWordWrap(True)
         layout.addWidget(title_label)
 
-        layout.addSpacing(12)
+        layout.addSpacing(10)
 
         content_label = BodyLabel(self.widget)
         content_label.setText(content)
@@ -636,55 +547,24 @@ class ChoiceDialog(MaskDialogBase):
             f"{get_font_family_css()} {font_size_css(13)}; line-height: 1.6;"
         )
         layout.addWidget(content_label)
+        layout.addSpacing(20)
 
         btn_layout = QHBoxLayout()
         btn_layout.setSpacing(10)
 
-        normal_qss = f"""
-            QPushButton {{
-                background-color: {Colors.CARD_BG.format(alpha=180)};
-                color: {Colors.TEXT_PRIMARY};
-                border: 1px solid {Colors.BORDER};
-                border-radius: 8px;
-                padding: 4px 28px;
-                {get_font_family_css()} {font_size_css(13)}
-            }}
-            QPushButton:hover {{
-                background-color: {Colors.HOVER_BG};
-                border-color: {Colors.BORDER_ACCENT};
-            }}
-            QPushButton:pressed {{
-                background-color: {Colors.SELECTED_BG};
-            }}
-        """
-        primary_qss = f"""
-            QPushButton {{
-                background-color: {Colors.INFO};
-                color: white;
-                border: none;
-                border-radius: 8px;
-                padding: 4px 28px;
-                {get_font_family_css()} {font_size_css(13)};
-                font-weight: bold;
-            }}
-            QPushButton:hover {{
-                background-color: {Colors.SEND_BTN_END};
-            }}
-            QPushButton:pressed {{
-                background-color: {Colors.SEND_BTN_HOVER_END};
-            }}
-        """
+        normal_qss = _action_style()
+        primary_qss = _action_style(primary=True)
 
         def _add_option(key: str, label: str, primary: bool):
             btn = QPushButton(label, self.widget)
-            btn.setCursor(Qt.PointingHandCursor)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.setFixedHeight(36)
             btn.setStyleSheet(primary_qss if primary else normal_qss)
             btn.clicked.connect(lambda _=False, k=key: self._on_choose(k))
             return btn
 
         cancel_btn = QPushButton(cancel_text, self.widget)
-        cancel_btn.setCursor(Qt.PointingHandCursor)
+        cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         cancel_btn.setFixedHeight(36)
         cancel_btn.setStyleSheet(normal_qss)
         cancel_btn.clicked.connect(self._on_cancel)
@@ -699,15 +579,20 @@ class ChoiceDialog(MaskDialogBase):
         # 内容自适应：minSize 保底 + maxSize 防撑爆
         self.layout().removeWidget(self.widget)
         self.widget.setParent(self)
-        _fit_dialog_widget(self.widget, self.DEFAULT_WIDTH, self.DEFAULT_HEIGHT,
-                           self.DEFAULT_MAX_WIDTH, self.DEFAULT_MAX_HEIGHT)
+        _fit_dialog_widget(
+            self.widget, self.DEFAULT_WIDTH, self.DEFAULT_HEIGHT, self.DEFAULT_MAX_WIDTH, self.DEFAULT_MAX_HEIGHT
+        )
         self._center_widget()
 
     def _on_choose(self, key: str):
+        if self._closing_result is not None:
+            return
         self.close()
         self.chosen.emit(key)
 
     def _on_cancel(self):
+        if self._closing_result is not None:
+            return
         self.close()
         self.cancelled.emit()
 
