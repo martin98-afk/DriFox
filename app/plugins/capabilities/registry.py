@@ -102,6 +102,7 @@ class CapabilityRegistry:
         self._tool_trials: set[PluginScope] = set()
         # 各运行时入口的使用期由加载器管理，注册表只负责同步撤权和整插件释放。
         self._runtime_scopes: WeakSet[PluginScope] = WeakSet()
+        self._branches: WeakSet[PluginScope] = WeakSet()
         self._scopes: dict[tuple[str, str], PluginScope] = {}
         self._entries: Dict[Tuple[str, str], _Entry] = {}
         # 旧键具名变体：(legacy_key, surface) -> 有该旧键专属实现的 provider。
@@ -374,6 +375,15 @@ class CapabilityRegistry:
             self._audited.clear()
             self._pool_specs.clear()
 
+    def runtime_snapshot(self, plugin: str = "") -> dict:
+        """仅供宿主诊断，返回作用域、任务压力与耗时，不构造实现。"""
+        from app.plugins.capabilities import execution, metrics
+
+        with self._lock:
+            scopes = (*self._scopes.values(), *self._tool_trials, *self._runtime_scopes, *self._branches)
+            live = [s.snapshot() for s in scopes if not s.closed and (not plugin or s.plugin == plugin)]
+        return {"scopes": live, "tasks": execution.snapshot(plugin), "metrics": metrics.snapshot(plugin)}
+
     def dependency_snapshot(self, plugin: str = "") -> dict[str, list]:
         """按需取宿主诊断快照，不执行提供者，不泄露窗口、实现、参数和异常内容。"""
         from app.plugins.capabilities.injection import _Injection
@@ -385,7 +395,7 @@ class CapabilityRegistry:
                 if cid.startswith("service.") and (not plugin or plugin == entry.owner)
             ]
             bindings = []
-            for scope in (*self._scopes.values(), *self._runtime_scopes):
+            for scope in (*self._scopes.values(), *self._runtime_scopes, *self._branches):
                 if scope.closed or scope.pending_setups is not None or (plugin and scope.plugin != plugin):
                     continue
                 bindings.extend(effect.snapshot() for effect in scope.effects if isinstance(effect, _Injection))
@@ -583,7 +593,7 @@ class CapabilityRegistry:
         注册表版本戳（「重载插件」全量语义 / bootstrap 复位配套）。
         """
         with self._lock:
-            scopes = [*self._scopes.values(), *self._tool_trials, *self._runtime_scopes]
+            scopes = [*self._scopes.values(), *self._tool_trials, *self._runtime_scopes, *self._branches]
             policies = {}
             effects = []
             for scope in scopes:

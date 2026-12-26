@@ -35,6 +35,7 @@
         "input.write",
         "session.invalidate",
         "storage.data_dir",
+        "task.background",
         "sync.register",
         "tool.inject",
         "tool.read",

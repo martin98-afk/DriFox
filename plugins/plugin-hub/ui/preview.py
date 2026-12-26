@@ -542,7 +542,19 @@ class TrialPanel(QWidget):
         try:
             if announced and track.error:
                 raise ValueError(track.error)
-            widget = track.session.load(self.content, entry=track.entry, reuse_previous=reuse, live=track.live)
+            attempt = self._attempt
+
+            def paint_error(exc):
+                if attempt != self._attempt:
+                    return
+                self.install.setDisabled(True)
+                self.like.setDisabled(True)
+                reason = self._diagnostic(exc)
+                QTimer.singleShot(0, lambda: self.fail(reason) if attempt == self._attempt else None)
+
+            widget = track.session.load(
+                self.content, entry=track.entry, reuse_previous=reuse, live=track.live, on_paint_error=paint_error
+            )
             self.widget = widget
             slot.addWidget(widget)
             if hasattr(widget, "closed"):
@@ -555,12 +567,11 @@ class TrialPanel(QWidget):
                 self._ready()
         except (Exception, SystemExit) as exc:
             if getattr(exc, "studio_pending", False):
-                self._wait_for_choice(str(exc))
+                self._wait_for_choice(track, str(exc))
             else:
                 self.fail(self._diagnostic(exc))
 
-    def _wait_for_choice(self, reason):
-        track = self.track
+    def _wait_for_choice(self, track, reason):
         track.failed = False
         track.waiting = True
         track.report(reason)
@@ -591,7 +602,8 @@ class TrialPanel(QWidget):
                 relative = "/".join(file.parts[file.parts.index("ui") :])
                 frames.append(f"{relative} · 第 {frame.lineno} 行 · {frame.name}\n{frame.line or ''}")
         detail = "".join(traceback.format_exception_only(exc)).strip()
-        return "\n\n".join([detail, *reversed(frames)])[:4500]
+        # 长篇重载签名常会把文件和行号挤出可见区域，先告诉用户出错的位置。
+        return "\n\n".join([*reversed(frames), detail])[:4500]
 
     def _watch_web(self, widget):
         self.title.setText("正在加载…")
@@ -712,8 +724,8 @@ class TrialPanel(QWidget):
         texts = [
             self._state_notice,
             f"制作中  {self.track.progress}" if self.track.progress else "",
-            f"这次改了什么  {self.track.changes}" if self.track.changes else "",
-            f"试试看  {self.track.hint}" if self.track.hint else "",
+            f"这次改了什么  {self.track.changes}" if self.track.changes and not self.track.live else "",
+            f"试试看  {self.track.hint}" if self.track.hint and not self.track.live else "",
         ]
         self.notice.setText("\n".join(filter(None, texts)))
         self.notice.setVisible(any(texts))

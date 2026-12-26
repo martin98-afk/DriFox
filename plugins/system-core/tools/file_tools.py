@@ -598,11 +598,17 @@ def _write_impl(tool_ctx, **kwargs):
             old_content = _edit_engine.decode(raw_before) if raw_before else ""
             _edit_engine._validate(full_path, old_content, content)
             payload = _edit_engine._decode_write(content, raw_before)
-            _edit_engine._write(full_path, raw_before, payload)
-            _edit_engine.verify_payload(tool_ctx, full_path, payload)
+            if raw_before == payload:
+                # 重连、跨轮重发或并发同内容写入。沿用锁内实际读到的全文，保留文件身份与修改时间。
+                tool_ctx["write_verified"] = True
+            else:
+                _edit_engine._write(full_path, raw_before, payload)
+                _edit_engine.verify_payload(tool_ctx, full_path, payload)
         _record_mtime(tool_ctx, full_path)
         diff_str = "\n".join(_unified_diff_fast(old_content.splitlines(), content.splitlines(), path, path))
         display = _display_path(workdir, full_path, path)
+        if raw_before == payload:
+            return _write_result(tool_ctx, f"{display} 内容已经一致，未重复写入", diff_str)
         return _write_result(tool_ctx, f"已写入 {display} ({len(content)} 字符)", diff_str)
     except Exception as e:
         return ToolResult(False, error=f"Write error: {str(e)}")

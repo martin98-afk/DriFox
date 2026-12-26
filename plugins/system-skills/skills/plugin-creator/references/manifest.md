@@ -52,6 +52,7 @@ description: plugin.json 字段定义、校验规则、E1 配置契约（config_
 | `config_schema` | object | 无 | E1 配置契约，见下节 |
 | `api_version` | int | `1` | 插件 API 契约版本。`>= 2` 时 `capabilities` 缺失按空清单处理（从严） |
 | `capabilities` | string[] | 无 | 能力池声明，见下节 |
+| `task_limits` | object | 宿主上限 | 各通道按插件收紧并发 `max_concurrency`、未交付总数 `max_outstanding`、时限 `timeout_ms`（最多一天）和计算输入输出 `max_compute_bytes`，均为正整数 |
 | `ptc_parallel` | bool | 未声明 | 宿主识别此清单字段，但当前加载器未自动继承。仅对可并行的安全工具显式传 `metadata={"ptc_parallel": True}`，以实际注册结果为准。 |
 | `module_prefixes` | string[] | 无（默认用目录名） | 热重载/卸载时要摘除的模块前缀。插件自己往 `sys.modules` 塞过与目录名不同名的一级包时才需声明 |
 | `reload_paths` | object | 无 | 把插件根下共享 Python 源码的相对路径映射到需重载的组件列表，例如 `{"shared": ["ui", "tools"]}`。按最长路径匹配，不能包含通配符、上级目录或覆盖标准组件路由 |
@@ -291,6 +292,7 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | `process.start` | 启动后台进程（argv 数组、无 shell，独立于宿主生命周期） | ui, tool |
 | `process.policy` | 按宿主策略准备命令、沙箱和进程配额。`value_style=value` | ui, tool |
 | `app.restart` | 重启宿主程序（拉起新进程并退出当前实例；**销毁性，会丢弃未保存的界面状态**） | ui |
+| `task.compute` | 共享进程独立解释器（打包版用工作线程），纯 Python 无闭包同步函数，入参和返回均为最多 4 MiB 的 bytes，不传窗口和宿主对象 | ui, tool |
 | `task.background` | 宿主线程池跑插件后台任务，返回句柄（`cancelled()` / `progress()` / `cancel()`）；`on_done` / `on_error` 由宿主派回主线程 | ui, tool |
 | `storage.data_dir` / `storage.db` | 插件数据根目录 / 通用数据库执行（受限代理：表名须 `plugin_<name>_` 前缀，禁 ATTACH/PRAGMA） | ui, tool |
 | `secret.read` / `secret.write` | 本插件凭据读写（系统密钥库；account 自动带 `plugin:<name>:` 前缀，跨插件不可读；write 传空串 = 删除，密钥库不可用时返回空/False，不落明文盘） | ui, tool |

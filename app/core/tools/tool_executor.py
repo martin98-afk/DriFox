@@ -1461,9 +1461,14 @@ class ToolExecutor:
 
                             if is_test_command(str(args.get("command") or "")):
                                 ctx["verify_tests"] = True
-                    result = impl(tool_ctx=ctx, **args)
+                if "delivery_guard" in (getattr(reg, "metadata", None) or {}):
+                    from app.core.services.delivery_guard import dispatch
+
+                    result = dispatch(
+                        reg, args, ctx, lambda: impl(tool_ctx=ctx, **args) if has_ctx else impl(**args)
+                    )
                 else:
-                    result = impl(**args)
+                    result = impl(tool_ctx=ctx, **args) if has_ctx else impl(**args)
             finally:
                 if threading.current_thread() is threading.main_thread():
                     _ms = (time.monotonic() - _t0) * 1000

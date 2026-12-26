@@ -19,6 +19,7 @@
   "capabilities": [
     "ui.icons",
     "session.history",
+    "task.background",
     "session.history.write",
     "session.manage",
     "project.read",

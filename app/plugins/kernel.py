@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import threading
 from dataclasses import dataclass
+from time import perf_counter_ns
 from typing import Any, Callable, Dict, Optional, Set
 
 from loguru import logger
@@ -135,11 +136,21 @@ class ComponentReloaderRegistry:
             reloader = self._reloaders.get(ctx.component)
         if reloader is None:
             return False
+        from app.plugins.capabilities.metrics import record
+
+        start = perf_counter_ns()
+        state = "ok"
         try:
-            return reloader(ctx)
-        except Exception as e:
+            result = reloader(ctx)
+            if result is False:
+                state = "error"
+            return result
+        except (Exception, SystemExit) as e:
+            state = "error"
             logger.error(f"[kernel] reloader '{ctx.component}' 执行失败 ({ctx.plugin_name}): {e}")
             return False
+        finally:
+            record(ctx.plugin_name, f"reload.{ctx.component}", perf_counter_ns() - start, state)
 
     def known_components(self) -> Set[str]:
         with self._lock:

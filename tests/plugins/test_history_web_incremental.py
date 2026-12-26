@@ -130,6 +130,14 @@ def test_history_content_search_scopes_to_visible_session_and_team_member_ids(mo
 
     monkeypatch.setattr(web, "_api", api_for)
     page = _make_page(web)
+    from app.plugins.capabilities.providers.ui_core import _task_background
+    from app.plugins.capabilities.registry import CapabilityRegistry
+
+    reg = CapabilityRegistry()
+    reg.register("task.background", _task_background, surface="ui")
+    page._content_search_pool = reg.build_pool(
+        plugin="history-manager", host=None, surface="ui", declared={"task.background"}
+    ).branch("task.background")
     page._preferences = {"hidden": ["项目 Q"]}
     # 显式筛选单个项目时，以用户本次选择为准。
     page._filter = project or web._FILTER_ALL
@@ -150,6 +158,7 @@ def test_history_content_search_scopes_to_visible_session_and_team_member_ids(mo
         "limit": 100,
     }
     assert callable(captured["is_cancelled"])
+    reg.clear()
 
 
 def test_state_refresh_emits_incremental_state_only(monkeypatch):

@@ -67,7 +67,10 @@ def _fake_window(workdir="", session_id=""):
 def fake_tm(monkeypatch):
     """让 window.current provider 的 TabManagerWindow 单例解析返回假窗口。"""
     from app.plugins.capabilities.providers import ui_core
+    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
 
+    # set_main_widget 还会登记窗口 ID。还原主窗口后，测试替身不能继续充当其它插件的备用窗口。
+    monkeypatch.setattr(UIPluginRegistry.get_instance(), "_window_main_widgets", {})
     holder = {}
 
     def _install(win):
@@ -196,8 +199,12 @@ def test_ungated_capability_always_available(reg, monkeypatch):
     from app.plugins.capabilities import resolve
 
     _fake_pm(monkeypatch, [])
+    # KV 总是授权，但存储属于当前窗口，不能依赖上一条用例遗留的宿主。
+    resolve.note_host("demo", _fake_window())
     kv = resolve.caps_for("state.kv", plugin="demo")
     assert kv is not None and "get" in kv
+    kv["set"]("theme", "light")
+    assert kv["get"]("theme") == "light"
 
 
 def test_surface_inferred_from_tools_dir(reg, monkeypatch, tmp_path):

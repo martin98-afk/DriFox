@@ -479,8 +479,23 @@ def post_build_cleanup(dist_path):
             items = to_remove_common + to_remove_windows
         _remove_items(t, items)
 
-        # 清理缓存
-        for root, dirs, files in os.walk(t):
+        if is_resources and platform.system() == "Darwin":
+            # PyInstaller 在两处顶层交叉链接同一批依赖。删库后残留的悬空链接会使严格签名校验失败。
+            contents = Path(t).parent
+            for directory in (contents / "Frameworks", contents / "Resources"):
+                if not directory.is_dir() or directory.is_symlink():
+                    continue
+                for item in directory.iterdir():
+                    if item.is_symlink() and not item.exists() and item.resolve().is_relative_to(contents.resolve()):
+                        item.unlink()
+
+        # macOS 的 Frameworks/plugins 只是一条链接，os.walk 默认不会进入实际资源目录。
+        cache_roots = [Path(t)]
+        if is_resources and platform.system() == "Darwin":
+            plugins = Path(t).parent / "Resources" / "plugins"
+            if plugins.is_dir() and not plugins.is_symlink():
+                cache_roots.append(plugins)
+        for root, dirs, files in (row for base in cache_roots for row in os.walk(base)):
             for d in dirs:
                 if d in (".mypy_cache", "__pycache__"):
                     try:

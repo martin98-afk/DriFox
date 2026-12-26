@@ -61,6 +61,25 @@ def test_lazy_server_hint_is_names_only_and_respects_global_switch(monkeypatch):
     pm.get_mcp_servers.assert_called_once()
 
 
+def test_cache_follows_registry_replacement_at_equal_version(monkeypatch):
+    import app.tools as tools
+
+    monkeypatch.setattr(tools, "_ensure_plugin_tools_loaded", lambda: None)
+    for key in ("_CACHE_RESULT", "_CACHE_TIMESTAMP", "_CACHE_VERSION", "_CACHE_AGENT_REF", "_CACHE_REGISTRY_REF"):
+        monkeypatch.setattr(tools, key, None)
+    previous = tools.ToolRegistry()
+    current = tools.ToolRegistry()
+    for reg, name in ((previous, "previous"), (current, "current")):
+        schema = _schemas(name)[0]
+        schema["function"]["parameters"] = {"type": "object", "properties": {}}
+        reg.register(name, schema, source="plugin:test", danger="safe")
+    assert previous.version() == current.version()
+    monkeypatch.setattr(tools.ToolRegistry, "_instance", previous)
+    assert tools.get_builtin_tools_schema() == previous.schemas()
+    monkeypatch.setattr(tools.ToolRegistry, "_instance", current)
+    assert tools.get_builtin_tools_schema() == current.schemas()
+
+
 def test_cached_registry_does_not_freeze_mcp_across_sessions(monkeypatch):
     import app.tools as tools
 
@@ -70,7 +89,7 @@ def test_cached_registry_does_not_freeze_mcp_across_sessions(monkeypatch):
     reg.apply_schema_filters.side_effect = lambda schemas, _: schemas
     monkeypatch.setattr(tools.ToolRegistry, "get_instance", lambda: reg)
     monkeypatch.setattr(tools, "_ensure_plugin_tools_loaded", lambda: None)
-    for key in ("_CACHE_RESULT", "_CACHE_TIMESTAMP", "_CACHE_VERSION", "_CACHE_AGENT_REF"):
+    for key in ("_CACHE_RESULT", "_CACHE_TIMESTAMP", "_CACHE_VERSION", "_CACHE_AGENT_REF", "_CACHE_REGISTRY_REF"):
         monkeypatch.setattr(tools, key, None)
     bt = Mock()
     bt.mcp_manager.get_tool_schemas.side_effect = [_schemas("mcp__clock__time"), []]

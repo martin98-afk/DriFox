@@ -25,7 +25,7 @@ allowed-tools: Read, Write, Edit, question
 
 1. 仅新建时写 `{"id":1,"action":"create","name":"my-widget","title":"作品名","position":"right","ui":"native"}`。name 用未占用的小写英文短名，可带数字、短横线。position 可选 left、right、bottom、full、completion、window。原生用 native，复杂图形或交互可用 web。修改、续作和修复直接使用 work 下已有的插件副本，跳过 create。
 2. 动手时写 `{"id":2,"action":"progress","message":"正在实现的具体效果","decision":"用户刚选的方向"}`，没做选择就省略 decision。旧版仍能操作。
-3. 在 work/插件名 下替换示例功能。保留生成的 ui/__init__.py 入口。原生写 ui/page.py，基于 PyQt5 和公开 app.plugins.sdk。Web 保留自带 webui 桥，改 ui/view.js、ui/view.css 和 ui/page.py。适配深浅色、窄宽布局、键盘和重复显示。自绘内容要在明暗背景下都看得清，发光效果需要有足够对比度的底色。禁止 QFW 及其依赖和回退。只交付 UI，清单最小授权。试用期不接入真实账户，按 preview 标记使用明确标注的示例数据。
+3. 在 work/插件名 下替换示例功能。保留生成的 ui/__init__.py 入口。原生写 ui/page.py，基于 PyQt5 和公开 app.plugins.sdk。Web 保留自带 webui 桥，改 ui/view.js、ui/view.css 和 ui/page.py。适配深浅色、窄宽布局、键盘和重复显示。自绘内容要在明暗背景下都看得清，发光效果需要有足够对比度的底色。原生绘制用 try/finally 结束 QPainter，QPainterPath.addRoundedRect 的矩形用 QRectF。禁止 QFW 及其依赖和回退。只交付 UI，清单最小授权。试用期不接入真实账户，按 preview 标记使用明确标注的示例数据。
 4. 确认可交互后写 `{"id":3,"action":"stage","hint":"点哪个按钮会看到什么","changes":"本版改动"}`。首次可省略 changes，多入口加 entry。不要提交未改的示例。宿主检查并在灵感位加载，禁止直接写 ready.json、覆盖正式插件或代替用户确认安装。
 
 ## 验证闭环

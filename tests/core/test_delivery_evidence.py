@@ -384,3 +384,20 @@ def test_any_useful_batch_resets_repeat_limit(host):
         assert not state.repair
         record(state, "check", job("complete", "other"))
     assert state.open and not state.repair
+
+
+@pytest.mark.parametrize("reply,checks", [("r12", 1), ("R12", 2), ("r12!", 2), ("z9", 2)])
+def test_short_failure_reply_needs_independent_agreement(host, monkeypatch, reply, checks):
+    worker, events, state = host
+    state.task = "请运行全部测试。通过只答 q34，未通过只答 r12。"
+
+    def query(*args, **kwargs):
+        if state.audits == 1:
+            return json.dumps(dict(verdict="execution", claim="q34", target="", failure="r12"))
+        return '{"verdict":"ok"}'
+
+    monkeypatch.setattr(tool_selection, "_bounded_call", query)
+    assert state.check(events, worker, "q34") is None
+    assert "r12" not in str(events.steering)
+    assert state.check(events, worker, reply) == reply
+    assert state.audits == checks

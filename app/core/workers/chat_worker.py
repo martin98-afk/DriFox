@@ -5280,6 +5280,9 @@ class OpenAIChatWorker(QThread):
                 # - TimeoutException: 所有超时（Read/Write/Connect）
                 # - ProtocolError: 协议层错误（RemoteProtocolError, LocalProtocolError）
                 is_retryable_network = isinstance(e, (httpx.NetworkError, httpcore.NetworkError, httpx.ProxyError))
+                # 第三方传输可能直接冒泡套接字异常。只在响应开始前重试，仍受请求预算约束。
+                if isinstance(e, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)):
+                    is_retryable_network = not control.response_started
                 is_retryable_timeout = isinstance(
                     e, (httpx.TimeoutException, httpcore.TimeoutException, _OE["timeout"], UploadTimeout)
                 )
@@ -5347,6 +5350,10 @@ class OpenAIChatWorker(QThread):
                         }
                         self._clear_pending_response_state()
 
+                    elif self._current_tool_calls:
+                        # 工具参数可能先于正文抵达。丢弃断线请求的半包，不能拼进下一次派发。
+                        self._clear_pending_response_state()
+
                     from app.core.workers.error_handler.retry_helper import get_retry_delay
 
                     wait_time = get_retry_delay(e, attempt, retry_delay)
@@ -5403,8 +5410,8 @@ class OpenAIChatWorker(QThread):
                         mark_thread_active(self)
                     continue
 
-                if not isinstance(e, TransportHTTPError) and getattr(e, "response", None) is not None:
-                    resp_body = getattr(e.response, "text", "") or ""
+                if not isinstance(e, TransportHTTPError) and (response := getattr(e, "response", None)) is not None:
+                    resp_body = getattr(response, "text", "") or ""
                     logger.error(f"[API] Error response body: {resp_body[:500]}")
                 _final_cause = repr(getattr(e, "__cause__", None))
                 _final_base_url = str((self.llm_config or {}).get("API_URL") or "") or "<empty>"

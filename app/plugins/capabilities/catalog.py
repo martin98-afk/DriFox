@@ -384,6 +384,7 @@ CATALOG: Dict[str, CapabilitySpec] = {
         _spec("state.kv", _N, "窗口级 KV 存储（无系统权限）", _BOTH, ["window_state"]),
         # ── 进程级 ──
         _spec("cache.purge", _L, "清理主程序进程内 LRU 缓存（内存释放）", _UI),
+        _spec("task.compute", _M, "受信任的纯 Python 计算，收发字节串，源码版使用独立解释器，打包版使用线程", _BOTH),
         _spec(
             "task.background",
             _M,

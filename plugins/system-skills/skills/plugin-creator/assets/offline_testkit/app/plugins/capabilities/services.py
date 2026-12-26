@@ -34,6 +34,10 @@ class _Publication:
         self.plugin = pool._plugin
         self.surface = pool._surface
         self.scope = pool._scope
+        # 子作用域可单独撤销，但同一次试载的所有分支必须在同一张表上预留名字。
+        self.root = self.scope
+        while (parent := getattr(self.root, "parent", None)) is not None:
+            self.root = parent
         assert pool._grant is not None
         self.grant = pool._grant
         self.actions = actions
@@ -69,13 +73,13 @@ class _Publication:
 
     def start(self):
         with self.registry._lock:
-            if self.scope.service_keys is None:
-                self.scope.service_keys = set()
+            if self.root.service_keys is None:
+                self.root.service_keys = set()
             for key in self.batch.entries:
-                if key in self.scope.service_keys:
+                if key in self.root.service_keys:
                     raise RuntimeError(f"服务 {key[0]} 已注册，须先撤销旧实现")
             self.dispose = self.scope.on_dispose(self._close)
-            self.scope.service_keys.update(self.batch.entries)
+            self.root.service_keys.update(self.batch.entries)
             self.scope.effects[self] = None
             if defer_activation(self):
                 return self.dispose
@@ -106,7 +110,7 @@ class _Publication:
         reg = self.registry
         with reg._lock:
             self.scope.effects.pop(self, None)
-            self.scope.service_keys.difference_update(self.batch.entries)
+            self.root.service_keys.difference_update(self.batch.entries)
             if self.scope.pending_setups is not None:
                 self.scope.pending_setups.pop(self._activate, None)
             self.actions = {}

@@ -5,6 +5,7 @@ from __future__ import annotations
 import inspect
 import threading
 from collections.abc import Callable
+from itertools import count
 from typing import Any
 from weakref import WeakSet
 
@@ -28,8 +29,12 @@ class Grant:
     ceiling: frozenset[str] | None = None
 
 
+_generations = count(1)
+
+
 class PluginScope:
     def __init__(self, plugin: str, surface: str = "") -> None:
+        self.generation = next(_generations)
         self.plugin = plugin
         self.surface = surface
         self._lock = threading.Lock()
@@ -41,9 +46,17 @@ class PluginScope:
         # 按加载实例预留服务名，试载中即可拒绝重复发布，不与常驻版本争用。
         self.service_keys: set[tuple[str, str]] | None = None
         # 试载工具时先登记启动动作，待注册表提交并释放扫描锁后统一激活。
-        self.pending_setups: dict[Callable[[], None], None] | None = None
+        self._pending_setups: dict[Callable[[], None], None] | None = None
         self.grant = Grant()
         self._previous: WeakSet[Grant] | None = None
+
+    @property
+    def pending_setups(self) -> dict[Callable[[], None], None] | None:
+        return self._pending_setups
+
+    @pending_setups.setter
+    def pending_setups(self, value: dict[Callable[[], None], None] | None) -> None:
+        self._pending_setups = value
 
     def restrict(self, declared: frozenset[str] | None) -> None:
         """注册表锁内调用。仅持有旧许可的弱引用，不保留池、宿主或历史清单链。"""
@@ -83,3 +96,41 @@ class PluginScope:
                 _run_cleanup(action)
             except Exception:
                 logger.exception(f"[Capability] 插件 {self.plugin} 释放资源失败，继续清理")
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            return {
+                "plugin": self.plugin,
+                "surface": self.surface,
+                "generation": self.generation,
+                "parent": getattr(getattr(self, "parent", None), "generation", None),
+                "resources": len(self._callbacks),
+                "trial": self.pending_setups is not None,
+                "closed": self.closed,
+            }
+
+
+class BranchScope(PluginScope):
+    """子作用域可提前关闭，父作用域退役即失效，试载时共用根的待发布队列。"""
+
+    def __init__(self, parent: PluginScope):
+        self.parent = parent
+        super().__init__(parent.plugin, parent.surface)
+        self.dispose = parent.on_dispose(self.close)
+
+    @property
+    def closed(self):
+        return self._closed or self.parent.closed
+
+    @closed.setter
+    def closed(self, value):
+        self._closed = value
+
+    @property
+    def pending_setups(self):
+        return self.parent.pending_setups
+
+    @pending_setups.setter
+    def pending_setups(self, value):
+        if value is not None:
+            raise RuntimeError("子作用域只能随父级一起提交")

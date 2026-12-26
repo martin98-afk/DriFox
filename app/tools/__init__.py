@@ -11,7 +11,9 @@ import copy
 import platform
 import time
 from pathlib import Path
+from threading import RLock
 from typing import Any, Dict, List, Optional
+from weakref import ref
 
 from loguru import logger
 from PyQt5.QtCore import QObject
@@ -20,6 +22,7 @@ from PyQt5.QtCore import QObject
 # mcp(247ms)/lsprotocol(255ms)/plugin_tool_loader(262ms) 三条重链：
 # - get_lsp_manager / LspToolsIntegration → BuiltinTools._register_tools() 内导入
 # - MCPClientManager → BuiltinTools.__init__() 内导入
+from app.tools.registry import ToolRegistry
 from app.tools.result import ToolResult
 
 
@@ -32,7 +35,7 @@ class BuiltinTools(QObject):
     for every tool method.
     """
 
-    def __init__(self, homepage=None, workdir: str = None):
+    def __init__(self, homepage=None, workdir: str | None = None):
         super().__init__(homepage)
         self.homepage = homepage
 
@@ -220,6 +223,8 @@ class BuiltinTools(QObject):
 # schema / impl / icon / cn_name / danger / group / description / aliases。
 # 模块导入时加载一次（幂等），热重载由 PluginToolWatcher 后台轮询驱动。
 
+_CACHE_LOCK = RLock()
+_CACHE_REGISTRY_REF = None
 _CACHE_RESULT: Optional[List[Dict]] = None
 _CACHE_TIMESTAMP: float = 0.0
 _CACHE_VERSION: int = -1  # 缓存对应的 registry 版本（版本变化即失效）
@@ -268,13 +273,12 @@ def plugin_tools_ready() -> bool:
 def _invalidate_schema_cache(version: int) -> None:
     """ToolRegistry 变更监听：registry 版本变化时失效 get_builtin_tools_schema 缓存"""
     global _CACHE_RESULT
-    _CACHE_RESULT = None
+    with _CACHE_LOCK:
+        _CACHE_RESULT = None
 
 
 # 注册缓存失效钩子（模块加载时；立即回调一次用于初始化）
 try:
-    from app.tools.registry import ToolRegistry
-
     ToolRegistry.get_instance().on_change(_invalidate_schema_cache)
 except Exception:
     pass
@@ -304,24 +308,33 @@ def get_builtin_tools_schema(
         session_id: 当前会话 id（供过滤器按会话归属解析，空走全局默认）
         projection: 主对话传入的空字典，收集常驻范围。调用方须在权限过滤后执行最终投影。
     """
-    global _CACHE_RESULT, _CACHE_TIMESTAMP, _CACHE_VERSION, _CACHE_AGENT_REF
+    global _CACHE_RESULT, _CACHE_TIMESTAMP, _CACHE_VERSION, _CACHE_AGENT_REF, _CACHE_REGISTRY_REF
 
     _ensure_plugin_tools_loaded()
 
-    # 版本号驱动缓存失效（双保险：监听器 + 版本比对）
+    # 不同注册表可能有相同版本号。锁内只读写缓存，避免持锁调用插件或会话过滤器。
+    _tool_registry = None
     try:
-        current_version = ToolRegistry.get_instance().version()
+        _tool_registry = ToolRegistry.get_instance()
+        current_version = _tool_registry.version()
     except Exception:
         current_version = -1
 
     now = time.monotonic()
-    if (
-        _CACHE_RESULT is not None
-        and now - _CACHE_TIMESTAMP < _CACHE_TTL
-        and _CACHE_VERSION == current_version
-        and _CACHE_AGENT_REF is agent_manager  # 引用比对：agent 实例更换即失效（多窗口隔离）
-    ):
-        return _session_schemas(_shallow_clone_schemas(_CACHE_RESULT), builtin_tools, session_id, projection)
+    with _CACHE_LOCK:
+        cached = _CACHE_RESULT
+        if not (
+            cached is not None
+            and now - _CACHE_TIMESTAMP < _CACHE_TTL
+            and _CACHE_VERSION == current_version
+            and _tool_registry is not None
+            and _CACHE_REGISTRY_REF is not None
+            and _CACHE_REGISTRY_REF() is _tool_registry
+            and _CACHE_AGENT_REF is agent_manager
+        ):
+            cached = None
+    if cached is not None:
+        return _session_schemas(_shallow_clone_schemas(cached), builtin_tools, session_id, projection)
 
     # 动态获取子智能体名称列表
     subagent_names = []
@@ -333,8 +346,7 @@ def get_builtin_tools_schema(
 
     # 从 registry 读取全部 schema（深拷贝，避免 description 改写污染注册数据）
     try:
-        _tool_registry = ToolRegistry.get_instance()
-        schemas = _tool_registry.schemas()
+        schemas = _tool_registry.schemas() if _tool_registry is not None else []
     except Exception as e:
         logger.warning(f"[BuiltinTools] 读取 registry schema 失败: {e}")
         schemas = []
@@ -365,11 +377,13 @@ def get_builtin_tools_schema(
             if callable(builder):
                 schema["function"]["description"] = builder(subagent_names)
 
-    # 写入缓存
-    _CACHE_RESULT = schemas
-    _CACHE_TIMESTAMP = now
-    _CACHE_VERSION = current_version
-    _CACHE_AGENT_REF = agent_manager
+    if _tool_registry is not None and current_version != -1:
+        with _CACHE_LOCK:
+            _CACHE_REGISTRY_REF = ref(_tool_registry)
+            _CACHE_RESULT = schemas
+            _CACHE_TIMESTAMP = now
+            _CACHE_VERSION = current_version
+            _CACHE_AGENT_REF = agent_manager
 
     return _session_schemas(copy.deepcopy(schemas), builtin_tools, session_id, projection)
 

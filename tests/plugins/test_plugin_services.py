@@ -390,7 +390,12 @@ def test_duplicate_in_trial_is_rejected_before_commit_and_withdraw_frees_the_nam
         remove = pool.provide(READ, lambda: "candidate")
         with pytest.raises(RuntimeError, match="已注册"):
             pool.provide(READ, lambda: "duplicate")
+        child = pool.branch(READ)
+        with pytest.raises(RuntimeError, match="已注册"):
+            child.provide(READ, lambda: "duplicate in branch")
         remove()
+        child.provide(READ, lambda: "branch")
+        child.close()
         pool.provide(READ, lambda: "valid")
     assert data[READ]() == "old"
 

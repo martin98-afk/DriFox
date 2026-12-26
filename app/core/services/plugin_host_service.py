@@ -290,6 +290,9 @@ class PluginHostService(QObject):
             # 535ms，看门狗日志 4 次），而线程是 daemon、进程马上就要退出，
             # 在主线程干等只换来关软件那半秒卡顿。
             self._stop_plugin_watcher(wait=False)
+            from app.plugins.capabilities.execution import shutdown_tasks
+
+            shutdown_tasks()
         except Exception as e:
             logger.warning(f"[PluginHost] stop failed: {e}")
 

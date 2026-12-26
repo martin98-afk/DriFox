@@ -77,7 +77,7 @@ def make_request(
         "先实现 ui/page.py 和 apply_studio_choice(self, value)，再写 ui/studio-choice.json 让我在同一页试选。无需试选时别创建该文件。"
         "有计数、草稿等进度时从第一版就用 export_studio_state 和 restore_studio_state 保留试用进度。"
         "每版运行后邀请我试一个动作，再用 question 让我选下一处变化或就用这版。"
-        "回答后再读 result.json 看我当前的选择，再改一处、提交、验证。选就用这版时停止改动，由我确认安装。"
+        "先看回答。选就用这版时停止改动，由我确认安装。需要修改时，先读 result.json 看当前选择，再读要改的文件获取最新内容，然后修改、提交、验证。"
         if together
         else "直接制作，按我的要求自主选合理的默认值，除非确实受阻，无需逐步提问。"
     )

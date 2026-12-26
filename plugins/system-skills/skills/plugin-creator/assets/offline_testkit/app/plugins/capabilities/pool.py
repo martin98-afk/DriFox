@@ -102,6 +102,7 @@ _EVENT_CAPABILITIES = frozenset(
         "conversation.activity",
         "question.control",
         "task.background",
+        "task.compute",
     }
 )
 # 写操作、密钥访问与计费调用即使被旧回调保存也要核对授权。保留现有只读 provider 的对象身份。
@@ -310,6 +311,31 @@ class CapabilityPool(Mapping):
 
     def restrict(self, *cap_ids: str) -> CapabilityPool:
         """向子功能传递只含指定 ID 的惰性池。继承当前加载实例和授权上限，不向宿主申请新权限。"""
+        return self._derive(cap_ids, branch=False)
+
+    def branch(self, *cap_ids: str, owner: Any = None) -> CapabilityPool:
+        """为面板或功能创建独立的最小权限作用域。提前 close 或随 owner 销毁。"""
+        child = self._derive(cap_ids, branch=True)
+        if owner is not None:
+            from app.plugins.capabilities.resources import bind_owner
+
+            try:
+                bind_owner(child._scope, owner)
+            except BaseException:
+                child.close()
+                raise
+        return child
+
+    def close(self) -> None:
+        """只能关闭本次 branch 创建的作用域，普通 restrict 不能释放父池。"""
+        dispose = getattr(self, "_dispose_branch", None)
+        if dispose is None:
+            raise RuntimeError("只能主动关闭 branch 创建的子作用域")
+        dispose()
+        self._values.clear()
+        self._host = None
+
+    def _derive(self, cap_ids, *, branch: bool):
         reg = self._registry
         if reg is None or self._scope is None:
             raise RuntimeError("只有绑定插件的能力池能派生子视图")
@@ -324,10 +350,55 @@ class CapabilityPool(Mapping):
                     raise self._denied(cid)
             # 不走无宿主缓存。即使插件名、入口和 ID 相同，试载、跨入口及运行时作用域也可能不同。
             limit = frozenset(cap_ids)
-            child = reg._build_pool_locked(self._surface, self._host, self._plugin, limit, False, self._scope)
+            scope = self._scope
+            if branch:
+                from app.plugins.capabilities.scope import BranchScope
+
+                scope = BranchScope(scope)
+                reg._branches.add(scope)
+            child = reg._build_pool_locked(self._surface, self._host, self._plugin, limit, False, scope)
+            if branch:
+                child._dispose_branch = scope.dispose
             child._limit = limit
             child._allowed_set &= limit
             return child
+
+    def session_reader(self, session_id: str, *fields: str) -> Callable[[], dict]:
+        """只传递一次绑定的会话读取操作。拒绝后端切换到其它会话和暴露 extras 加载器。"""
+        if not isinstance(session_id, str) or not session_id.strip():
+            raise ValueError("需要有效的会话 ID")
+        if not fields or set(fields) - {"session_id", "name", "messages", "system_prompt"}:
+            raise ValueError("需要指定允许读取的会话字段")
+        read = self.restrict("session.read")["session.read"]
+        sid = session_id.strip()
+
+        def snapshot():
+            from copy import deepcopy
+
+            data = read(session_id=sid)
+            if data.get("session_id") != sid:
+                raise LookupError("目标会话已失效")
+            return {key: deepcopy(data[key]) for key in fields if key in data}
+
+        return snapshot
+
+    def activate(self, setup):
+        """在试载提交后运行 setup，返回的清理函数随当前作用域结束。"""
+        from app.plugins.capabilities.resources import Activation
+
+        return Activation(self, setup).stop
+
+    def connect(self, signal, callback, *, latest=False):
+        """托管 Qt 信号，latest=True 时每个事件循环只交付最后一次。"""
+        from app.plugins.capabilities.resources import connect
+
+        return connect(self, signal, callback, latest)
+
+    def timer(self, interval_ms: int, callback):
+        """主线程创建周期定时器并在作用域结束时停止。"""
+        from app.plugins.capabilities.resources import timer
+
+        return timer(self, interval_ms, callback)
 
     def on_dispose(self, callback: Callable[[], object]) -> Callable[[], None]:
         """将同步清理动作绑定到当前插件，返回可提前调用的幂等释放函数。"""

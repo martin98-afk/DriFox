@@ -306,6 +306,7 @@ def test_studio_recovers_through_extension_reload(ui_app, qtbot, tmp_path, monke
         qtbot.waitUntil(lambda: trial.widget is not first and trial.widget is not None, timeout=5000)
         assert not trial.reviewing and trial.widget.score == 23 and trial.widget.chosen == "灵感!"
         assert len(track.session.revisions) == 1 and trial.title.text() == "实时预览"
+        assert "试试看" not in trial.notice.text() and "继续改进" in trial.notice.text()
         second = trial.widget
         write(source, edited)
         qtbot.wait(500)
@@ -321,6 +322,7 @@ def test_studio_recovers_through_extension_reload(ui_app, qtbot, tmp_path, monke
         send(5, "stage", hint="试试更新")
         qtbot.waitUntil(lambda: track.loaded_signal == "5")
         assert trial.widget is third and len(track.session.revisions) == 2
+        assert "试试更新" in trial.notice.text()
         assert len(list((folder / "versions").iterdir())) == 2
         assert not track.live
         assert json.loads((folder / "result.json").read_bytes())["revision"] == "5"

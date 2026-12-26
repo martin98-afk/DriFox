@@ -81,6 +81,21 @@ def hub(qtbot, monkeypatch, fresh_registry):
         reg.destroy_all_windows()
 
 
+def test_installed_entries_and_theme_refresh_via_ui_event_bus(hub, monkeypatch):
+    from app.core.infra.ui_event_bus import EV_PLUGIN_ENTRIES_CHANGED, EV_THEME_CHANGED, UIEventBus
+
+    bus = UIEventBus()
+    entries, theme = Mock(), Mock()
+    monkeypatch.setattr(hub.page, "refresh", entries)
+    monkeypatch.setattr(hub.page, "refresh_style", theme)
+    bus.subscribe(EV_PLUGIN_ENTRIES_CHANGED, hub.page._on_entries_changed)
+    bus.subscribe(EV_THEME_CHANGED, hub.page._on_theme_changed)
+    bus.publish(EV_PLUGIN_ENTRIES_CHANGED, plugin="firefly-jar")
+    bus.publish(EV_THEME_CHANGED, theme="dark")
+    entries.assert_called_once_with()
+    theme.assert_called_once_with()
+
+
 def test_context_menu_and_search_blur_outside_without_swallowing_click(hub, qtbot):
     js = hub.js
     hub.point(".hub-open .hub-title", Qt.MouseButton.RightButton)
@@ -381,6 +396,95 @@ def test_studio_edit_menu_and_revalidation(studio, qtbot):
     assert "/ui-plugin-studio 修改 test-card 的试制副本" in request.args[0]
     assert "保留当前入口" in request.kwargs["context_text"]
     assert "question" in request.kwargs["context_text"]
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_unfinished_choice_waits_for_page_and_recovers_on_save(studio, qtbot, legacy):
+    from pathlib import Path
+    import runpy
+    from tools.eol_guard import write_text_keep_eol as write
+
+    page = studio.page
+    assert page.rpc_create("我想养一只猫", "window")["ok"]
+    track = page._track
+    root = track.session.work / "pudding-cat"
+    script = (
+        Path(__file__).resolve().parents[2] / "plugins/system-skills/skills/ui-plugin-creator/scripts/scaffold_ui.py"
+    )
+    runpy.run_path(str(script))["scaffold"](root, "布丁陪你", "window", "native")
+    if legacy:
+        entry = root / "ui/__init__.py"
+        write(entry, entry.read_text().replace(' and callable(getattr(Page, "apply_studio_choice", None))', ""))
+    write(root / "ui/studio-choice.json", '{"question":"换个毛色","options":["小橘","奶牛"],"selected":"小橘"}')
+    assert page.rpc_trial(track.folder.name)["ok"]
+    trial = page.trial
+    assert "apply_studio_choice" in trial.error and "AttributeError" not in trial.error
+    assert not track.failed and track.waiting and not track.session.ready
+    assert trial.install.isHidden() and trial.edit.text() == "让 AI 继续"
+    trial.refresh_style()
+    assert "正在制作" in trial.title.text()
+    write(
+        root / "ui/page.py",
+        """from PyQt5.QtWidgets import QLabel
+
+class PluginPage(QLabel):
+    def apply_studio_choice(self, value):
+        self.setText(value)
+""",
+    )
+    qtbot.waitUntil(lambda: trial.widget is not None, timeout=5000)
+    assert trial.widget.text() == "小橘" and trial.install.isEnabled()
+    trial.options[1].click()
+    assert trial.widget.text() == "奶牛"
+
+
+def test_invalid_qpainter_call_reports_line_and_recovers(studio, qtbot):
+    from tools.eol_guard import write_text_keep_eol as write
+
+    page = studio.page
+    assert page.rpc_create("萤火虫瓶", "right")["ok"]
+    track = page._track
+    root = track.session.work / "firefly"
+    (root / "ui").mkdir(parents=True)
+    (root / ".drifox-plugin").mkdir()
+    manifest = {"name": root.name, "version": "0.1.0", "components": {"ui": True}, "api_version": 2, "capabilities": []}
+    write(root / ".drifox-plugin/plugin.json", json.dumps(manifest))
+    path = root / "ui/__init__.py"
+    source = """from PyQt5.QtCore import QRectF
+from PyQt5.QtGui import QPainter, QPainterPath
+from PyQt5.QtWidgets import QWidget
+
+class Jar(QWidget):
+    broken = True
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        path = QPainterPath()
+        area = self.rect() if self.broken else QRectF(self.rect())
+        path.addRoundedRect(area, 16, 16)
+        painter.drawPath(path)
+        painter.end()
+
+class Page(QWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.jar = Jar(self)
+
+def register_ui(registry):
+    registry.register_floating_card("firefly", "jar", Page, "right")
+"""
+    write(path, source)
+    assert page.rpc_trial(track.folder.name)["ok"]
+    trial = page.trial
+    assert trial.error.startswith("ui/__init__.py · 第 12 行 · paintEvent") and "QRect" in trial.error
+    assert track.failed and not track.session.revisions and not track.session.ready
+    write(path, source.replace("broken = True", "broken = False"))
+    qtbot.waitUntil(lambda: trial.widget is not None, timeout=5000)
+    assert trial.install.isEnabled()
+    trial.widget.jar.broken = True
+    trial.widget.jar.update()
+    qtbot.waitUntil(lambda: track.failed, timeout=5000)
+    assert "paintEvent" in trial.error and not track.session.ready and trial.install.isHidden()
 
 
 def test_inline_trial_failure_retry_and_edit_in_place(studio, qtbot):
@@ -722,6 +826,7 @@ class Editor(QLineEdit):
     js("document.querySelector('.studio-footer button').click()")
     qtbot.waitUntil(lambda: "常用操作" in studio.writer.call_args.args[0])
     assert "灵感" in studio.writer.call_args.kwargs["context_text"]
+    assert str(root) in studio.writer.call_args.kwargs["context_text"]
     qtbot.waitUntil(page.trial.isVisible)
     assert page.trial.widget is card
     card.count = 42

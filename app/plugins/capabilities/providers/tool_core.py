@@ -517,6 +517,11 @@ def register(registry) -> None:
 
         return _impl(host, ctx)
 
+    def _task_compute(host: Any, ctx: Any):
+        from app.plugins.capabilities.providers.ui_core import _task_compute as _impl
+
+        return _impl(host, ctx)
+
     def _task_background(host: Any, ctx: Any):
         from app.plugins.capabilities.providers.ui_core import _task_background as _impl
 
@@ -808,6 +813,7 @@ def register(registry) -> None:
     registry.register("secret.write", _secret_write, surface="tool", owner="core:tool")
     registry.register("net.http", _net_http, surface="tool", owner="core:tool")
     registry.register("task.background", _task_background, surface="tool", owner="core:tool")
+    registry.register("task.compute", _task_compute, surface="tool", owner="core:tool")
     registry.register("storage.db", _storage_db, surface="tool", owner="core:tool")
     registry.register("tool.execute", _tool_execute, surface="tool", owner="core:tool")
     registry.register("provider.list", model_meta.provider_list, surface="tool", owner="core:tool")

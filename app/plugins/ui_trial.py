@@ -16,8 +16,10 @@ import re
 import runpy
 import shutil
 import sys
+import traceback
 from uuid import uuid4
 
+from PyQt5.QtGui import QPainter
 from PyQt5.QtWidgets import QWidget
 
 from app.plugins.capabilities import catalog
@@ -121,6 +123,51 @@ class _Entries:
 
 
 _CHOICE = Path("ui/studio-choice.json")
+
+
+def _check_paint(widget: QWidget, module: str, on_error) -> None:
+    """只包裹本次试用自己定义的绘制方法。Qt 不会把虚函数异常传回 load。"""
+    failed = False
+    checking = True
+    first_error = None
+
+    def protect(paint):
+        def draw(view, event):
+            nonlocal failed, first_error
+            if failed:
+                return
+            try:
+                paint(view, event)
+            except (Exception, SystemExit) as exc:
+                # 在 Qt 收回绘图设备之前结束画笔。异常栈持有的 QPainter 延迟析构可能令宿主崩溃。
+                for frame, _ in traceback.walk_tb(exc.__traceback__):
+                    for value in tuple(frame.f_locals.values()):
+                        if isinstance(value, QPainter):
+                            with suppress(RuntimeError):
+                                if value.isActive() and value.device() is view:
+                                    value.end()
+                traceback.clear_frames(exc.__traceback__)
+                failed = True
+                if checking:
+                    first_error = exc
+                elif on_error:
+                    on_error(exc)
+
+        return draw
+
+    classes = {cls for view in [widget, *widget.findChildren(QWidget)] for cls in type(view).__mro__}
+    guarded = False
+    for cls in classes:
+        if cls.__module__.partition(".")[0] == module and "paintEvent" in vars(cls):
+            cls.paintEvent = protect(cls.paintEvent)
+            guarded = True
+    if guarded:
+        # 真实首帧通过后再记版。后续动画失败由面板在绘制事件返回后处理。
+        widget.grab()
+        checking = False
+        if first_error is not None:
+            error, first_error = first_error, None
+            raise error
 
 
 class StudioChoicePending(ValueError):
@@ -534,7 +581,9 @@ class UITrial:
         choice = StudioChoice.parse(files[_CHOICE]) if _CHOICE in files else None
         return Revision(root, files, entry, capabilities, choice=choice)
 
-    def load(self, parent: QWidget, entry: str = "", *, reuse_previous: bool = False, live: bool = False) -> QWidget:
+    def load(
+        self, parent: QWidget, entry: str = "", *, reuse_previous: bool = False, live: bool = False, on_paint_error=None
+    ) -> QWidget:
         self.close()
         revision = self._snapshot(entry, reuse_previous)
         path = revision.root / "ui/__init__.py"
@@ -594,6 +643,7 @@ class UITrial:
                 widget.show_card()
             self._pending = revision
             if not (hasattr(widget, "_ready") and hasattr(widget, "view")):
+                _check_paint(widget, name, on_paint_error)
                 self.mark_ready(live=live)
             return widget
         except Exception, SystemExit:

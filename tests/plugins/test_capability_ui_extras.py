@@ -280,7 +280,16 @@ def test_command_reload(monkeypatch):
 def test_plugin_control_watcher_and_reload(monkeypatch):
     pool = _pool({"plugin.control"}, monkeypatch)
     api = pool["plugin.control"]()
-    assert set(api) == {"suppress_watcher", "resume_watcher", "reload", "unload_ui", "stop_gateways", "dependencies"}
+    assert set(api) == {
+        "suppress_watcher",
+        "resume_watcher",
+        "reload",
+        "unload_ui",
+        "stop_gateways",
+        "dependencies",
+        "runtime",
+    }
+    assert api["runtime"]("missing-plugin")["scopes"] == []
     assert api["dependencies"]() == {"services": [], "bindings": []}
     api["suppress_watcher"]()
     api["resume_watcher"]()

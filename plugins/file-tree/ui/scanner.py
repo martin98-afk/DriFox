@@ -145,7 +145,7 @@ def _collect_ancestors(path: str, root_norm: str, dirs: set) -> None:
         cur = parent
 
 
-def build_name_index(root: str, *, max_entries: int = 200000) -> dict:
+def build_name_index(root: str, *, max_entries: int = 200000, is_cancelled=None) -> dict:
     """一次整树扫描建立文件名索引（后台线程调用；跨输入复用）
 
     os.walk 不跟随目录符号链接、用 _should_show 剪枝隐藏目录；只存
@@ -159,6 +159,8 @@ def build_name_index(root: str, *, max_entries: int = 200000) -> dict:
         return {"items": items, "root": root_norm, "truncated": False}
     try:
         for dirpath, dirnames, filenames in os.walk(root_norm, onerror=lambda _e: None):
+            if is_cancelled and is_cancelled():
+                return {}
             dirnames[:] = [d for d in dirnames if _should_show(d, True)]
             for d in dirnames:
                 if len(items) >= max_entries:

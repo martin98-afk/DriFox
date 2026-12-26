@@ -218,7 +218,7 @@ def register_ui(registry):
     caps.inject("service.data-store:read", start)
 ```
 
-- ID 格式为 `service.<清单名>:<操作名>`。操作名以小写字母开头，后接小写字母、数字或下划线，总长不超过 64 个字符。带点的插件名以冒号为界。相同入口中同一个 ID 只能有一个生效的实现。先撤销旧实现才能再次登记。
+- ID 格式为 `service.<清单名>:<操作名>`。操作名以小写字母开头，后接小写字母、数字或下划线，总长不超过 64 个字符。带点的插件名以冒号为界。相同入口中同一个 ID 只能有一个生效的实现。子作用域与父级共用本次试载的名称登记，提前关闭子作用域后即可再次发布同名服务。
 - 只有清单名匹配的插件可以发布。双方都要写精确 ID。`*`、`service.*`、旧版省略清单均不授予插件服务。安装审查把服务列为高风险，审查时应核对发布者、接收者和具体数据。
 - UI 和工具入口分开解析。服务按当前进程和入口共享，不按会话自动分区。调用不会自动传递消费方的窗口、授权或执行器，也不会切换调用线程。访问 Qt 对象时须在其所属线程执行。
 - 同一进程内只加载可信插件。优先返回必要的数据，避免返回宿主对象、原始配置或可继续执行的嵌套函数。已经返回的数据和已经开始的操作无法统一撤回。
@@ -541,6 +541,7 @@ handle["close"]()
 | `mcp.register` | medium | 注册进程内 MCP server 工具处理器（见下） |
 | `lsp.query` | medium | LSP 查询 |
 | `net.http` | **high** | 通用 HTTP(S) 请求（数据外发）。宿主统一超时 / 重定向 / 系统证书链，仅 `http(s)`，响应体上限 10MB |
+| `task.compute` | medium | 受信任的纯 Python 计算，收发字节串。源码版使用同进程独立解释器，打包版使用工作线程 |
 | `task.background` | medium | 在宿主线程池运行任务，返回提供 `cancelled()` 和 `progress()` 的句柄。完成和异常回调派回主线程 |
 
 `task.background` 的任务属于创建它的 UI 或工具作用域。作用域关闭、能力撤销或提供者换代时，宿主尝试取消排队任务，向运行中任务发出协作取消请求，并在主线程执行前丢弃失效回调。同名插件重装后请重新获取能力。计算循环、分段读写等长任务应定期检查 `handle.cancelled()`，及时结束并释放自己的资源。已经执行的外部操作不会自动回滚。
@@ -554,6 +555,68 @@ register_mcp("browser", mcp_handle, tools=MCP_TOOLS)
 ```
 
 配套 `.mcp.json` 用 `type: http` + `url: ${LOCAL_MCP}/browser`，宿主连接前把占位符替换成 gateway 的运行时地址（端口 `:0` 由 OS 分配），走现成的 `streamablehttp_client`。这样 MCP server 不需要外部 python 子进程，打包版也不依赖系统解释器装了 `mcp`/`httpx`。handler 只需返回 `{"text": str}`，gateway 负责包成 `CallToolResult`。插件卸载时宿主按 plugin 自动注销 handler。
+
+### 按面板管理任务和资源
+
+插件继续通过 `app.plugins.sdk.pool_for()` 取池。下面的例子假定清单声明了 `task.compute` 和 `session.read`，并在 Qt 主线程创建面板。
+
+```python
+from app.plugins.sdk import pool_for
+
+
+def count_lines(data):
+    return str(len(data.splitlines())).encode()
+
+
+def bind_panel(panel, session_id):
+    pool = pool_for()
+    if pool is None:
+        return
+    scope = pool.branch("task.compute", "session.read", owner=panel)
+    read_title = scope.session_reader(session_id, "name")
+    panel.setWindowTitle(read_title()["name"])
+
+    def update(text):
+        scope["task.compute"](
+            count_lines, text.encode(), "line-count", key="lines", timeout=5,
+            on_done=lambda data: panel.count.setText(data.decode()),
+            on_error=lambda exc: panel.count.setText("计算失败"),
+        )
+
+    scope.connect(panel.input.textChanged, update, latest=True)
+    return scope.close
+```
+
+- `restrict(*ids)` 只裁剪权限，`branch(*ids, owner=...)` 还创建独立的资源作用域。省略 ID 得到空能力集。二者都不能扩大上级授权。主动调用 `close()`、销毁 owner 或卸载插件时，子作用域按登记逆序释放。隐藏控件不会销毁它，想在隐藏时停掉任务可调用返回的关闭函数。
+- `activate(setup)` 在注册提交后调用同步的 `setup()`，允许返回同步清理函数。`timer(ms, callback)` 和 `connect(signal, callback, latest=False)` 用于 Qt 主线程，都会返回提前停止函数。需要每条消息时保留默认设置。只关心最后一次更新时使用 `latest=True`。单个定时器或信号回调连续失败 3 次就被断开，其它连接继续工作。
+- `session_reader(sid, *fields)` 生成一个无参数读取函数。仅可选 `session_id`、`name`、`messages`、`system_prompt`，返回所选字段的深拷贝。调用时复核授权和实际会话 ID，不传递 `extras` 加载器。长对话按需取消息，避免反复复制。
+- 两条任务通道保留 `name`、`on_done`、`on_error`、`cancel()` 和 `snapshot()`。同一作用域、同一通道的非空 `key` 表示新请求取代旧请求。超额提交抛出 `RuntimeError`，界面应允许稍后重试。超时和取消都会丢弃结果，不调用完成或错误回调。需要恢复按钮时可结合界面的关闭动作和任务状态。
+- `timeout` 单位为秒，涵盖试载、排队、运行和交付等待。普通任务默认不设时限，计算默认 30 秒。超期时在任务检查、执行和交付边界生效，无法强杀线程。在长循环中定期判断普通任务的 `handle.cancelled()`。计算函数没有句柄，宜拆成短小、无副作用的单元。
+- 计算函数只接收一个 `bytes`，返回 `bytes`。输入、输出和编译后的函数代码各限 4 MiB。使用无闭包、无默认参数的同步 Python 函数。只依赖内置函数或函数内部导入的纯 Python 模块。禁止依赖宿主全局变量、Qt、原生扩展或插件对象。解释器仅在同一作用域内复用，空闲约 1.5 秒后关闭。打包环境在执行前选择线程路径，不重试已执行的代码。
+
+#### 任务配额和诊断
+
+| 通道 | 全局工作线程 | 每插件并发 | 每插件未释放 | 全局未释放 |
+|---|---:|---:|---:|---:|
+| `task.background` | 4 | 3 | 64 | 256 |
+| `task.compute` | 2 | 1 | 8 | 24 |
+
+UI 和工具入口共享同一插件的额度，多个插件按轮次调度。试载、排队、执行、等待主线程交付均计入未释放数量。相邻完成回调共用约 4 ms，达到预算时让 Qt 先处理其它事件。单个回调仍需控制耗时。清单可通过可选的 `task_limits` 收紧各通道的上限。各字段为正整数，`timeout_ms` 最大为一天，`max_compute_bytes` 只限制计算输入输出。示例配置如下。
+
+```json
+{
+  "task_limits": {
+    "max_concurrency": 1,
+    "max_outstanding": 4,
+    "timeout_ms": 15000,
+    "max_compute_bytes": 1048576
+  }
+}
+```
+
+插件市场诊断报告列出活动作用域、任务压力、慢操作和断开次数。已有 `plugin.control` 授权的管理界面可调用 `pool["plugin.control"]["runtime"]("插件名")`，省略插件名查全部。聚合计数最多保留 512 个插件与操作组合，不保存任务内容和异常栈。详见[实测方法和限制](../perf/perf-ledger.md#shared-plugin-runtime-20261226)。
+
+共享进程适用于可信插件。能力授权和数据边界约束经宿主发放的操作，无法防御任意 Python 代码直接访问系统、无限循环、耗尽内存或通过原生代码导致进程崩溃。插件自行启动的线程和外部操作需自行登记清理，涉及不受信任的实现仍需进程及系统权限隔离。
 
 ### 界面
 

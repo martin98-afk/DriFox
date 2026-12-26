@@ -20,7 +20,6 @@ import re
 import shutil
 import subprocess
 import sys
-import threading
 import time
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
@@ -66,7 +65,7 @@ from app.plugins.sdk import (
     isDarkTheme,
 )
 from app.plugins.sdk import AppIcon, ThemeIcon
-from app.plugins.sdk import WorkspaceSelector, caps_for
+from app.plugins.sdk import WorkspaceSelector, caps_for, pool_for
 
 from .global_preview import GlobalPreviewDialog
 from .openwith import (
@@ -804,11 +803,8 @@ class FileTreeCard(QWidget):
         self._name_index: Optional[dict] = None
         self._name_index_root = ""
         self._name_index_at = 0.0
-        self._name_index_thread: Optional[threading.Thread] = None
-        self._name_index_box: Optional[dict] = None
-        self._name_index_poll = QTimer(self)
-        self._name_index_poll.setInterval(40)
-        self._name_index_poll.timeout.connect(self._poll_name_index)
+        self._index_tasks = None
+        self._index_job = None
         self._search_timer = QTimer(self)
         self._search_timer.setSingleShot(True)
         self._search_timer.setInterval(180)
@@ -922,6 +918,9 @@ class FileTreeCard(QWidget):
 
     def _invalidate_name_index(self) -> None:
         """磁盘变更后作废缓存索引（下次搜索重建）"""
+        if self._index_job is not None:
+            self._index_job.cancel()
+            self._index_job = None
         self._name_index = None
         self._name_index_root = ""
         self._name_index_at = 0.0
@@ -943,33 +942,30 @@ class FileTreeCard(QWidget):
 
     def _start_name_index_build(self) -> None:
         """后台建整树文件名索引（同一时刻只跑一个；结果按当前项目校验）"""
-        thread = self._name_index_thread
-        if thread is not None and thread.is_alive():
+        if self._index_job is not None and not self._index_job.cancelled():
             return
         root = self._project_root
-        box: dict = {}
+        try:
+            if self._index_tasks is None:
+                pool = pool_for("file-tree", surface="ui", host=self.window())
+                if pool is None:
+                    return
+                self._index_tasks = pool.branch("task.background", owner=self)
+            self._index_job = self._index_tasks["task.background"](
+                lambda handle: build_name_index(root, is_cancelled=handle.cancelled),
+                name="file-tree-index",
+                on_done=self._accept_name_index,
+                on_error=self._index_failed,
+            )
+        except (KeyError, PermissionError, RuntimeError) as exc:
+            self._index_failed(exc)
 
-        def _work():
-            try:
-                box["index"] = build_name_index(root)
-            except Exception as exc:  # noqa: BLE001
-                logger.debug(f"[FileTree] 建文件名索引失败（忽略）: {exc}")
+    def _index_failed(self, exc):
+        self._index_job = None
+        logger.debug(f"[FileTree] 建文件名索引失败（忽略）: {exc}")
 
-        thread = threading.Thread(target=_work, daemon=True)
-        thread.start()
-        self._name_index_thread = thread
-        self._name_index_box = box
-        self._name_index_poll.start()
-
-    def _poll_name_index(self) -> None:
-        thread = self._name_index_thread
-        if thread is not None and thread.is_alive():
-            return
-        self._name_index_poll.stop()
-        box = self._name_index_box
-        self._name_index_thread = None
-        self._name_index_box = None
-        index = (box or {}).get("index")
+    def _accept_name_index(self, index):
+        self._index_job = None
         if not index:
             return
         root_key = os.path.normcase(os.path.normpath(self._project_root or ""))

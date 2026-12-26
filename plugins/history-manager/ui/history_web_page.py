@@ -17,7 +17,7 @@ from loguru import logger
 from PyQt5.QtCore import QPoint, QTimer, pyqtSignal
 from PyQt5.QtWidgets import QFileDialog, QMessageBox
 
-from app.plugins.sdk import caps_for, format_relative_time, get_message_preview
+from app.plugins.sdk import caps_for, format_relative_time, get_message_preview, pool_for
 
 from .run_state_overlay import RunStateOverlay, _motion_enabled
 from .webui import WebUIPage
@@ -1151,6 +1151,9 @@ class HistoryPage(WebUIPage):
                 job = jobs.get(request_id)
                 if job is None:
                     return {"done": True, "results": []}
+                if job["task"].cancelled():
+                    jobs.pop(request_id, None)
+                    return {"done": True, "results": []}
                 if not job["done"]:
                     return {"done": False, "request_id": request_id}
                 jobs.pop(request_id, None)
@@ -1161,7 +1164,7 @@ class HistoryPage(WebUIPage):
         with lock:
             for job in jobs.values():
                 if not job["done"]:
-                    job["cancel"].set()
+                    job["task"].cancel()
             jobs.clear()
         term = str(query or "").strip()
         if len(term) < 3 or self._tab != "history":
@@ -1187,15 +1190,12 @@ class HistoryPage(WebUIPage):
                 for member in row.get("members") or []
                 if member.get("session_id")
             )
-        with lock:
-            token = uuid.uuid4().hex
-            cancel = threading.Event()
-            jobs[token] = {"done": False, "results": [], "cancel": cancel}
+        token = uuid.uuid4().hex
 
-        def run_search() -> None:
+        def run_search(handle) -> None:
             failed = False
             try:
-                results = search(term, session_ids=session_ids, limit=100, is_cancelled=cancel.is_set) or []
+                results = search(term, session_ids=session_ids, limit=100, is_cancelled=handle.cancelled) or []
             except Exception as exc:  # noqa: BLE001 - content search must not break the history pane
                 logger.warning(f"[history-manager] 正文搜索失败: {exc}")
                 failed = True
@@ -1207,7 +1207,19 @@ class HistoryPage(WebUIPage):
                     current["results"] = results
                     current["done"] = True
 
-        threading.Thread(target=run_search, name="DriFoxHistorySearch", daemon=True).start()
+        try:
+            tasks = self.__dict__.get("_content_search_pool")
+            if tasks is None:
+                pool = pool_for(_PLUGIN_NAME, surface="ui")
+                if pool is None:
+                    raise RuntimeError("能力池未就绪")
+                tasks = self._content_search_pool = pool.branch("task.background", owner=self)
+            with lock:
+                task = tasks["task.background"](run_search, name="DriFoxHistorySearch", key="content")
+                jobs[token] = {"done": False, "results": [], "task": task}
+        except (KeyError, PermissionError, RuntimeError) as exc:
+            logger.warning(f"[history-manager] 无法启动正文搜索: {exc}")
+            return {"done": True, "results": [], "failed": True}
         return {"done": False, "request_id": token}
 
     def rpc_mark_read(self, session_ids: list, read: bool = True) -> dict:

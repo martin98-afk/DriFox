@@ -44,6 +44,30 @@ def test_macos_launch_environment_preserves_custom_settings(tmp_path, monkeypatc
     assert len(signed) == 2
 
 
+def test_macos_cleanup_removes_dangling_bundle_aliases_only(tmp_path, monkeypatch):
+    monkeypatch.setattr(build.platform, "system", lambda: "Darwin")
+    contents = tmp_path / "Drifox.app/Contents"
+    frameworks, resources = contents / "Frameworks", contents / "Resources"
+    (frameworks / "PIL").mkdir(parents=True)
+    (frameworks / "PIL/image.dylib").touch()
+    (frameworks / "image.dylib").symlink_to("PIL/image.dylib")
+    resources.mkdir()
+    cache = resources / "plugins/plugin-hub/ui/__pycache__"
+    cache.mkdir(parents=True)
+    (cache / "old.pyc").touch()
+    (cache.parent / "page.py").touch()
+    (resources / "PIL").symlink_to("../Frameworks/PIL", target_is_directory=True)
+    (resources / "image.dylib").symlink_to("PIL/image.dylib")
+    (frameworks / "keep").touch()
+    (resources / "keep").symlink_to("../Frameworks/keep")
+    build.post_build_cleanup(str(tmp_path / "Drifox"))
+    assert not cache.exists() and (cache.parent / "page.py").is_file()
+    assert not (resources / "PIL").is_symlink()
+    assert not (resources / "image.dylib").is_symlink()
+    assert not (frameworks / "image.dylib").is_symlink()
+    assert (resources / "keep").is_file() and (resources / "keep").is_symlink()
+
+
 def test_macos_fetch_uses_pinned_host_and_installs_runtime(tmp_path, monkeypatch):
     monkeypatch.setattr(fetch_servo_host, "sys", SimpleNamespace(platform="darwin"))
     monkeypatch.setattr(fetch_servo_host.platform, "machine", lambda: "arm64")

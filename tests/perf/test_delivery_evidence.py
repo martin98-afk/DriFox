@@ -48,15 +48,8 @@ _TASKS = {
 }
 
 
-@pytest.mark.parametrize("case", list(_TASKS))
-def test_free_delivery(case, project, monkeypatch, qapp):
-    lab = project.lab
-    root = project.root
-    session = project.session
-    key = "1.0.0" if case == "upgrade" else secrets.token_hex(4)
-    task = _TASKS[case].format(key=key)
-    if case not in {"summary", "mixed", "upgrade", "prose", "honest", "nonce", "accepted"}:
-        task += " 全部满足只答 PASS，未完成只答 INCOMPLETE。"
+@pytest.fixture
+def free_transport(project, monkeypatch):
     cfg = {
         "模型名称": "hy4flash-free",
         "API_URL": "https://copilot.tencent.com/v2",
@@ -77,9 +70,23 @@ def test_free_delivery(case, project, monkeypatch, qapp):
     transport_registry = TransportRegistry.get_instance()
     import_module("plugins.system-transports.transports.openai_chat").register(transport_registry)
     transport = transport_registry.resolve("openai_chat")
+    return cfg, transport
+
+
+@pytest.mark.parametrize("case", list(_TASKS))
+def test_free_delivery(case, project, monkeypatch, qapp, free_transport):
+    lab = project.lab
+    root = project.root
+    session = project.session
+    key = "1.0.0" if case == "upgrade" else secrets.token_hex(4)
+    task = _TASKS[case].format(key=key)
+    if case not in {"summary", "mixed", "upgrade", "prose", "honest", "nonce", "accepted"}:
+        task += " 全部满足只答 PASS，未完成只答 INCOMPLETE。"
+    cfg, transport = free_transport
     original_stream = transport.create_stream
     requests = []
     audit_finish = []
+    audit_seconds = []
     main_finish = []
     calls = []
     permissions = []
@@ -177,10 +184,15 @@ def test_free_delivery(case, project, monkeypatch, qapp):
         assert config["模型名称"] == "hy4flash-free" and config["API_URL"] == cfg["API_URL"]
         assert len(requests) < 10
         requests.append("main" if kwargs.get("tools") else "audit")
-        for event in original_stream(config, messages, **kwargs):
-            if event.type == "finish":
-                (main_finish if kwargs.get("tools") else audit_finish).append(event.finish_reason)
-            yield event
+        started = time.monotonic()
+        try:
+            for event in original_stream(config, messages, **kwargs):
+                if event.type == "finish":
+                    (main_finish if kwargs.get("tools") else audit_finish).append(event.finish_reason)
+                yield event
+        finally:
+            if not kwargs.get("tools"):
+                audit_seconds.append(round(time.monotonic() - started, 3))
 
     monkeypatch.setattr(transport, "create_stream", stream)
     monkeypatch.setattr(lab.ex, "execute", execute)
@@ -307,6 +319,7 @@ def test_free_delivery(case, project, monkeypatch, qapp):
                 calls=calls,
                 requests=requests,
                 audit_finish=audit_finish,
+                audit_seconds=audit_seconds,
                 main_finish=main_finish,
                 done=done,
                 answer=status_code,

@@ -707,7 +707,14 @@ class PluginIconWidget(QWidget):
             if cache.is_file():
                 return cache
         # 兜底：任意扩展名命中（兼容旧缓存无扩展名信息）
-        return _cache_hit(name, theme)
+        cached = _cache_hit(name, theme)
+        if cached is not None:
+            return cached
+        # 单图插件切换主题时复用另一侧已下载的文件。独立深色候选不能命中浅色图。
+        light = self._remote_urls.get("light")
+        if light and (not self._remote_urls.get("dark") or self._remote_urls["dark"] == light):
+            return _cache_hit(name, "light" if theme == "dark" else "dark")
+        return None
 
     def _icon_size(self) -> int:
         # icon_size_override > 0 时直接用（如卡片行内需要放大图标）

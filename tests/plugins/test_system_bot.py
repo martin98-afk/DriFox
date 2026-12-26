@@ -1554,7 +1554,13 @@ def test_bot_theme_migration(bot):
 
 @pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
 def test_web_host_palette_live(bot, qtbot, monkeypatch):
-    manager = bot.webview.theme_manager
+    from app.utils.theme_manager import ThemeManager
+
+    # 重载测试会切换插件根目录。用独立的管理器读取真实系统主题，避免复用临时目录的主题索引。
+    monkeypatch.setattr(ThemeManager, "_instance", None)
+    manager = ThemeManager()
+    monkeypatch.setattr(manager, "_theme_source_dirs", lambda: [ROOT.parent / "system-themes" / "themes"])
+    monkeypatch.setattr(bot.webview, "theme_manager", manager)
     current = "lumia"
     monkeypatch.setattr(manager, "get_current_theme_id", lambda: current)
     c = bot.controller()

@@ -285,6 +285,30 @@ def collect_diagnostics() -> str:
     else:
         lines.append("无：日志尾部未发现插件相关的 ERROR/WARNING")
 
+    try:
+        from .installer import plugin_control
+
+        runtime = plugin_control()["runtime"]()
+        lines.append("\n### 共享进程运行状态")
+        scopes = runtime["scopes"]
+        lines.append(f"- 活动作用域 {len(scopes)} 个，登记清理动作 {sum(s['resources'] for s in scopes)} 项")
+        for task in runtime["tasks"]:
+            lines.append(
+                f"- {task['kind']} ({task['backend']}) 运行 {task['active']}，排队 {task['queued']}，"
+                f"未释放 {task['outstanding']} / {task['capacity']}"
+            )
+        items = sorted(runtime["metrics"], key=lambda m: (m.get("tripped", 0), m["max_ns"]), reverse=True)
+        for item in items[:12]:
+            failures = item.get("error", 0) + item.get("tripped", 0)
+            lines.append(
+                f"- {item['plugin']} / {item['operation']} 共 {item['calls']} 次，"
+                f"最慢 {item['max_ns'] / 1e6:.2f} ms，错误 {failures} 次，"
+                f"超时 {item.get('timeout', 0)} 次，拒绝 {item.get('rejected', 0)} 次，"
+                f"自动断开 {item.get('tripped', 0)} 次"
+            )
+    except Exception as exc:
+        logger.debug("[diagnostics] 运行状态不可用: {}", exc)
+
     # ── 五、修复要求 ──
     lines.append("\n## 五、修复要求")
     lines.append(

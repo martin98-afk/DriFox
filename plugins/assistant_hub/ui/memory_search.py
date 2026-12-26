@@ -1,14 +1,11 @@
 """助手中心的跨层检索，按一次查询固定助手和项目，后台读取历史日志。"""
 
 import re
-import threading
 
-from typing import cast
-
-from PyQt5.QtCore import Qt, pyqtBoundSignal, pyqtSignal
+from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QHBoxLayout, QLineEdit, QListWidget, QPlainTextEdit
 
-from app.plugins.sdk import Colors, install_fast_wheel
+from app.plugins.sdk import Colors, install_fast_wheel, pool_for
 
 from .memory_graph import MemoryGraphDialog, RowPainter, _add_item, _button, _label
 from .overlays import OverlayBase
@@ -19,8 +16,6 @@ _LABELS = {"global": "全局记忆", "project": "项目记忆", "daily": "执行
 
 
 class MemorySearchDialog(OverlayBase):
-    _finished = pyqtSignal(str, object)
-
     def __init__(self, mgr, aid, workdir, parent=None):
         Colors.refresh()
         super().__init__("搜索记忆", parent, width=660, height=510)
@@ -74,7 +69,8 @@ class MemorySearchDialog(OverlayBase):
         close.clicked.connect(self.accept)
         bottom.addWidget(close)
         self._v.addLayout(bottom)
-        cast(pyqtBoundSignal, self._finished).connect(self._show_results)
+        self._tasks = None
+        self.finished.connect(self._stop_search)
         self._reset()
         self._query.setFocus()
 
@@ -98,17 +94,28 @@ class MemorySearchDialog(OverlayBase):
         self._submit.setText("搜索中")
         self._hint.setText("正在查找相关记录…")
 
-        def run():
-            try:
-                rows = self._manager.search_memory_records(self._aid, self._wd, query)
-            except Exception:
-                rows = None
-            try:
-                cast(pyqtBoundSignal, self._finished).emit(query, rows)
-            except RuntimeError:
-                pass  # 窗口已关闭
+        manager, aid, wd = self._manager, self._aid, self._wd
+        try:
+            if self._tasks is None:
+                pool = pool_for("assistant_hub", surface="ui", host=self.window())
+                if pool is None:
+                    raise RuntimeError("能力池未就绪")
+                self._tasks = pool.branch("task.background", owner=self)
+            self._tasks["task.background"](
+                lambda _: manager.search_memory_records(aid, wd, query),
+                name="assistant-memory-search",
+                on_done=lambda rows: self._show_results(query, rows),
+                on_error=lambda _: self._show_results(query, None),
+            )
+        except (KeyError, PermissionError, RuntimeError):
+            self._show_results(query, None)
 
-        threading.Thread(target=run, daemon=True, name="assistant-memory-search").start()
+    def _stop_search(self):
+        if self._tasks is not None:
+            self._tasks.close()
+            self._tasks = None
+        self._submit.setEnabled(True)
+        self._submit.setText("搜索")
 
     def _show_results(self, query, rows):
         self._submit.setEnabled(True)

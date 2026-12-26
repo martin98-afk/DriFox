@@ -2102,6 +2102,7 @@ def _plugin_control(host: Any, ctx: Any = None):
             "unload_ui": unload_ui,
             "stop_gateways": stop_gateways,
             "dependencies": lambda plugin="": ctx.registry.dependency_snapshot(plugin),
+            "runtime": lambda plugin="": ctx.registry.runtime_snapshot(plugin),
         }
 
     return api
@@ -2941,151 +2942,18 @@ def _net_http(host: Any, ctx: Any):
 
     return request
 
-_BG_POOL: Any = None
-_BG_TASKS: Dict[str, Any] = {}
-_BG_LOCK = threading.Lock()
-_BG_MAX_KEPT = 32
-
-class _PluginBackgroundTask:
-    """插件后台任务句柄：工作线程读状态，主线程建/取消。"""
-
-    __slots__ = ("task_id", "name", "plugin", "_cancel", "_state", "_future")
-
-    def __init__(self, task_id: str, name: str, plugin: str):
-        self.task_id = task_id
-        self.name = name
-        self.plugin = plugin
-        self._cancel = threading.Event()
-        self._state: Dict[str, Any] = {"status": "running", "progress": "", "error": ""}
-        self._future: Any = None
-
-    def cancelled(self) -> bool:
-        """工作线程内检查是否已请求取消（协作式，宿主不杀线程）。"""
-        return self._cancel.is_set()
-
-    def progress(self, value: Any) -> None:
-        """记录进度文本（工作线程安全，不碰 UI）。"""
-        self._state["progress"] = str(value)
-
-    def cancel(self) -> bool:
-        self._cancel.set()
-        future = self._future
-        # 任务还在队列里没开跑时能直接取消掉，此时不会进 _work，状态得在这里落
-        if future is not None and future.cancel():
-            self._state["status"] = "cancelled"
-        return True
-
-    def snapshot(self) -> dict:
-        out = dict(self._state)
-        out.update({"task_id": self.task_id, "name": self.name, "plugin": self.plugin})
-        return out
-
-def _bg_pool() -> Any:
-    global _BG_POOL
-    if _BG_POOL is None:
-        from concurrent.futures import ThreadPoolExecutor
-
-        _BG_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="plugin-task")
-    return _BG_POOL
-
-def _bg_prune_locked() -> None:
-    """超出保留上限时先丢最老的已完成任务（防任务表无界增长）。"""
-    if len(_BG_TASKS) <= _BG_MAX_KEPT:
-        return
-    finished = [tid for tid, t in _BG_TASKS.items() if t._state["status"] != "running"]
-    for tid in finished[: max(0, len(_BG_TASKS) - _BG_MAX_KEPT)]:
-        _BG_TASKS.pop(tid, None)
-
 def _task_background(host: Any, ctx: Any):
-    """在宿主线程池跑插件后台任务。
+    """保留旧入口与回调签名。宿主统管排队、试载和卸载。"""
+    from app.plugins.capabilities.execution import runner
 
-    fn 接收任务句柄（可查 cancelled / 报 progress）；on_done / on_error
-    由宿主派回主线程执行，插件不必自己碰 Qt 线程。
-    """
-    plugin_name = _plugin_name_of(ctx)
-    registry = getattr(ctx, "registry", None)
-    scope = getattr(ctx, "scope", None)
-    if scope is None and registry is not None and plugin_name:
-        scope = registry.scope_for(plugin_name, ctx.surface)
+    return runner(ctx, lambda fn: post_to_main(fn))
 
-    def run(fn: Any, name: str = "", on_done: Any = None, on_error: Any = None) -> Any:
-        if not callable(fn):
-            return None
-        import uuid
 
-        task = _PluginBackgroundTask(uuid.uuid4().hex[:12], str(name or "")[:60], plugin_name)
+def _task_compute(host: Any, ctx: Any):
+    """在共享进程中使用独立解释器执行无闭包的计算函数。"""
+    from app.plugins.capabilities.execution import runner
 
-        def cancel_pending() -> None:
-            if task._state["status"] == "running" and not task.cancelled():
-                task.cancel()
-
-        check = getattr(ctx, "check_access", None)
-        if scope is not None and scope.closed:
-            raise RuntimeError(f"插件 {plugin_name} 已卸载，不能继续启动任务")
-        if check is not None:
-            from app.plugins.capabilities.injection import BoundResource
-
-            release = BoundResource(ctx, "task.background", cancel_pending).close
-        else:
-            release = scope.on_dispose(cancel_pending) if scope is not None else None
-        with _BG_LOCK:
-            _BG_TASKS[task.task_id] = task
-            _bg_prune_locked()
-
-        def stopped() -> bool:
-            if task.cancelled() or (scope is not None and scope.closed):
-                return True
-            if check is not None:
-                try:
-                    check()
-                except PermissionError:
-                    return True
-            return False
-
-        def post(callback, value) -> None:
-            # 任务完成与主线程真正执行之间可能发生重载。参数单独绑定，
-            # 不捕获 except 块退出后 Python 自动清空的异常变量。
-            def deliver() -> None:
-                if not stopped():
-                    callback(value)
-
-            if callable(callback):
-                post_to_main(deliver)
-
-        def _work() -> None:
-            if stopped():
-                task._state["status"] = "cancelled"
-                return
-            try:
-                result = fn(task)
-            except Exception as e:  # noqa: BLE001 - 任务异常不拖垮线程池
-                if stopped():
-                    task._state["status"] = "cancelled"
-                    return
-                task._state.update(status="error", error=str(e))
-                logger.warning(f"[Capability] 后台任务失败 {task.task_id}（{plugin_name}）: {e}")
-                post(on_error, e)
-                return
-            if stopped():
-                task._state["status"] = "cancelled"
-                return
-            task._state["status"] = "done"
-            post(on_done, result)
-
-        try:
-            task._future = _bg_pool().submit(_work)
-        except Exception:
-            if release is not None:
-                release()
-            with _BG_LOCK:
-                _BG_TASKS.pop(task.task_id, None)
-            raise
-        if release is not None:
-            # 已完成和排队阶段已取消的任务均须摘掉登记，避免作用域长期持有任务。
-            task._future.add_done_callback(lambda _: release())
-        return task
-
-    return run
+    return runner(ctx, lambda fn: post_to_main(fn), compute=True)
 
 
 def _ui_diff_review(host: Any, ctx: Any):
@@ -3181,6 +3049,7 @@ def register(registry) -> None:
     reg.register("secret.write", _secret_write, surface="ui", owner="core:ui")
     reg.register("net.http", _net_http, surface="ui", owner="core:ui")
     reg.register("task.background", _task_background, surface="ui", owner="core:ui")
+    reg.register("task.compute", _task_compute, surface="ui", owner="core:ui")
     reg.register("plugin.config.read", _plugin_config_read, surface="ui", owner="core:ui")
     reg.register("plugin.config.write", _plugin_config_write, surface="ui", owner="core:ui")
     reg.register("storage.db", _storage_db, surface="ui", owner="core:ui")

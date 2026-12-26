@@ -80,7 +80,7 @@ class TraceCollector(QObject):
     inputCaptured = pyqtSignal()
     previewChanged = pyqtSignal()
 
-    def __init__(self, parent: QObject = None) -> None:
+    def __init__(self, parent: Optional[QObject] = None) -> None:
         super().__init__(parent)
         self._records: List[TraceRecord] = []
         self._tail: List[TraceRecord] = []
@@ -155,7 +155,15 @@ class TraceCollector(QObject):
         if capabilities is not None:
             try:
                 inject = getattr(capabilities, "inject", None)
-                if inject is not None:
+                if callable(getattr(type(capabilities), "branch", None)):
+                    streams = capabilities.branch("stream.subscribe", owner=self)
+                    try:
+                        streams.inject(["stream.subscribe"], self._subscribe)
+                    except Exception:
+                        streams.close()
+                        raise
+                    self._stop_streams = streams.close
+                elif inject is not None:
                     self._stop_streams = inject(["stream.subscribe"], self._subscribe)
                 else:
                     self._stop_streams = self._subscribe(capabilities)
@@ -410,8 +418,9 @@ class TraceCollector(QObject):
                 load = snap.get("extras")
                 if not callable(load):
                     return ""
-                patch = load([msg_idx]) or {}
-                return str((patch.get(msg_idx) or {}).get("reasoning_content") or "")
+                patch = load([msg_idx])
+                row = patch.get(msg_idx) if isinstance(patch, dict) else None
+                return str(row.get("reasoning_content") or "") if isinstance(row, dict) else ""
             except Exception:
                 return ""
 
@@ -1163,7 +1172,7 @@ class TraceCollectorHub(QObject):
     收集**（不展示的标签页也在记 timing）→ 切换标签页时精确耗时数据不丢。
     """
 
-    def __init__(self, parent: QObject = None) -> None:
+    def __init__(self, parent: Optional[QObject] = None) -> None:
         super().__init__(parent)
         self._collectors: Dict[str, TraceCollector] = {}
 
@@ -1202,7 +1211,7 @@ class TraceCollectorHub(QObject):
             c = self._collectors[wid]
             mw = c.bound_main_widget
             gone = mw is None
-            if not gone:
+            if mw is not None:
                 try:
                     mw.windowHandle()  # C++ 已析构时抛 RuntimeError
                 except RuntimeError:

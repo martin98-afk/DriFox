@@ -32,15 +32,15 @@ from app.tools.registry import ToolRegistry
 
 
 @pytest.fixture(autouse=True)
-def fresh_state():
-    """重置 registry + 清空 schema 缓存（模块级，测试间防污染）"""
-    ToolRegistry.reset_instance()
-    tools_mod._CACHE_RESULT = None
-    tools_mod._CACHE_VERSION = -1
-    tools_mod._CACHE_TIMESTAMP = 0.0
-    yield
-    ToolRegistry.reset_instance()
-    tools_mod._CACHE_RESULT = None
+def fresh_state(monkeypatch):
+    """用例自己注册测试工具，退出后恢复原有工具表和对应的缓存。"""
+    monkeypatch.setattr(ToolRegistry, "_instance", ToolRegistry())
+    monkeypatch.setattr(tools_mod, "_plugin_tools_loaded", True)
+    monkeypatch.setattr(tools_mod, "_CACHE_RESULT", None)
+    monkeypatch.setattr(tools_mod, "_CACHE_VERSION", -1)
+    monkeypatch.setattr(tools_mod, "_CACHE_TIMESTAMP", 0.0)
+    monkeypatch.setattr(tools_mod, "_CACHE_AGENT_REF", None)
+    monkeypatch.setattr(tools_mod, "_CACHE_REGISTRY_REF", None)
 
 
 def _register(name, danger="safe", team_only=False, **meta):
@@ -182,7 +182,7 @@ class TestAgentDimensionIsolation:
 
     @pytest.fixture(autouse=True)
     def _load_system_plugins(self):
-        """subagent 是系统插件工具：reset 后需重新加载"""
+        """此组用例显式加载系统工具以取得真实的 subagent 描述"""
         from app.plugins.loaders.plugin_tool_loader import load_plugin_tools
 
         load_plugin_tools()

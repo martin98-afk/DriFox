@@ -354,10 +354,10 @@ class PluginHubPage(WebUIPage):
         except Exception:
             self._events = None
 
-    def _on_entries_changed(self, **_payload) -> None:
+    def _on_entries_changed(self, _payload) -> None:
         self.refresh()
 
-    def _on_theme_changed(self, **_payload) -> None:
+    def _on_theme_changed(self, _payload) -> None:
         self.refresh_style()
 
     def _find_entry(self, api: dict, key: str, kind: str) -> dict | None:
@@ -474,6 +474,8 @@ class PluginHubPage(WebUIPage):
                 if revising:
                     context += f"\n当前作品为 {track.title or track.brief}，上一轮需求为 {track.brief}。"
                     context += "只改用户点出的地方，并用一次实际操作判断修改是否生效。"
+                if session.plugin:
+                    context += f"\n当前插件根目录为 {session.work / session.plugin}，诊断中的 ui/ 路径相对此目录。"
                 if revising and track.selection:
                     context += (
                         f"\n我在灵感位选择了 {track.selection['question']} → {track.selection['selected']}，继续保留。"

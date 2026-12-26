@@ -179,6 +179,19 @@ def test_invalid_choice_rejected_before_install(project, raw):
     assert not trial.ready and not live.exists()
 
 
+def test_initial_receipt_is_not_a_submission_and_resume_preserves_response(project):
+    import json
+
+    trial, _, _, _ = project
+    reply = trial.folder / "reply.json"
+    assert json.loads(reply.read_bytes()) == {"id": 0, "ok": True, "status": "ready"}
+    assert not (trial.folder / "result.json").exists()
+    write(trial.work / "request.json", '{"id":1,"action":"progress","message":"画星星"}')
+    trial.accept_request()
+    trial.prepare()
+    assert json.loads(reply.read_bytes()) == {"id": 1, "ok": True}
+
+
 def test_legacy_recovery_is_read_only_until_trial_requested(project):
     from importlib import import_module
 
