@@ -1,8 +1,11 @@
 """按插件与 surface 隔离能力实现、别名和持有的资源。"""
 
+import threading
+
 import pytest
 
 from app.plugins.capabilities.pool import CapabilityDenied
+from app.plugins.capabilities.providers import ui_core
 from app.plugins.capabilities.registry import CapabilityRegistry
 
 
@@ -75,3 +78,86 @@ def test_scoped_cleanup_is_reverse_order_idempotent_and_isolated():
         pool.on_dispose(lambda: None)
     reg.clear()
     assert log == ["early", "last", "first", "other"]
+
+
+def test_require_preflights_every_permission_before_constructing_values():
+    reg = CapabilityRegistry()
+    calls = []
+    reg.register("session.read", lambda h: calls.append("read") or "value")
+    pool = reg.build_pool(surface="ui", host=None, plugin="a", declared={"session.read"})
+    with pytest.raises(CapabilityDenied):
+        pool.require("session.read", "session.write")
+    assert not calls
+    assert pool.require("session.read") == {"session.read": "value"}
+    assert calls == ["read"]
+
+
+def test_removed_plugin_cannot_reopen_as_legacy_and_reinstall_gets_a_new_scope(plugin_reload_host):
+    pm, _ = plugin_reload_host
+    from types import SimpleNamespace
+
+    reg = CapabilityRegistry()
+    reg.register("session.read", lambda h: "value")
+    info = SimpleNamespace(manifest={"api_version": 2, "capabilities": ["session.read"]})
+    pm._plugins["a"] = info
+    old = reg.build_pool(surface="ui", host=None, plugin="a")
+    assert old["session.read"] == "value"
+    del pm._plugins["a"]
+    reg.release_plugin("a")
+    assert not reg.build_pool(surface="ui", host=None, plugin="a").names()
+    pm._plugins["a"] = info
+    reg.invalidate_declared("a")
+    assert reg.build_pool(surface="ui", host=None, plugin="a")["session.read"] == "value"
+    with pytest.raises(CapabilityDenied):
+        old["session.read"]
+
+
+@pytest.mark.parametrize("surface", ["ui", "tool"])
+def test_background_tasks_cancel_on_dispose_and_drop_late_callbacks(monkeypatch, surface):
+    reg = CapabilityRegistry()
+    reg.register("task.background", ui_core._task_background, surface=surface)
+    kwargs = dict(surface=surface, host=None, plugin="a", declared={"task.background"})
+    run = reg.build_pool(**kwargs)["task.background"]
+    posted, delivered = [], []
+    monkeypatch.setattr(ui_core, "post_to_main", posted.append)
+    started, finish = threading.Event(), threading.Event()
+
+    def work(handle):
+        started.set()
+        finish.wait(timeout=3)
+        return "late"
+
+    done = run(lambda handle: "early", on_done=delivered.append)
+    done._future.result(timeout=3)
+    assert len(posted) == 1
+    task = run(work, on_done=delivered.append)
+    try:
+        assert started.wait(timeout=3)
+        reg.release_plugin("a", surface=surface)
+        assert task.cancelled()
+    finally:
+        finish.set()
+        task._future.result(timeout=3)
+    assert task.snapshot()["status"] == "cancelled"
+    fresh = reg.build_pool(**kwargs)["task.background"]
+    fresh(lambda handle: "new", on_done=delivered.append)._future.result(timeout=3)
+    for callback in posted:
+        callback()
+    assert delivered == ["new"]
+    with pytest.raises(RuntimeError):
+        run(lambda handle: "stale")
+
+
+def test_background_error_survives_queued_delivery_and_disappears_on_unload(monkeypatch):
+    reg = CapabilityRegistry()
+    reg.register("task.background", ui_core._task_background)
+    run = reg.build_pool(surface="ui", host=None, plugin="a", declared={"task.background"})["task.background"]
+    posted, errors = [], []
+    monkeypatch.setattr(ui_core, "post_to_main", posted.append)
+    for _ in range(2):
+        run(lambda task: 1 / 0, on_error=errors.append)._future.result(timeout=3)
+    assert len(posted) == 2
+    posted[0]()
+    reg.release_plugin("a")
+    posted[1]()
+    assert len(errors) == 1 and isinstance(errors[0], ZeroDivisionError)

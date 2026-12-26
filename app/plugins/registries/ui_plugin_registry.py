@@ -4770,30 +4770,27 @@ class UIPluginRegistry:
             logger.error(f"[UIPluginRegistry] 插件 {plugin_name} 入口预检失败，保留原注册: {e}")
             return False
 
-        old_children = {
-            key: value for key, value in tuple(_sys_backup.modules.items()) if key.startswith(module_name + ".")
-        } if old_module is not None else {}
+        prefix = module_name + "."
+        old_children = {}
+        if old_module is not None:
+            # 只备份本插件的子模块，避免为全部宿主模块分配 (key, value) 元组。
+            old_children = {k: v for k, v in _sys_backup.modules.copy().items() if k.startswith(prefix)}
         # 丢弃本插件残留的过期恢复条目（上一轮 standalone unload / 回滚失败的残留），
         # 仅保留其他插件的条目——避免跨插件泄漏导致已删除卡片的错误恢复。
         self._pending_card_restore = [e for e in self._pending_card_restore if e[0] != plugin_name]
         if old_module is not None or self.is_loaded(plugin_name):
+            # unload_plugin 已经摘除根模块及其全部子模块，热重载无需第三次扫描。
             self.unload_plugin(plugin_name)
+        else:
+            # 根模块不在但子模块滞留的异常状态。
+            for key in tuple(_sys_backup.modules):
+                if key.startswith(prefix):
+                    _sys_backup.modules.pop(key, None)
 
         try:
-            import importlib.util
             import sys
 
-            ui_path = str(plugin_path / "ui")
-
-            # 通知 import 系统所有缓存已失效
             importlib.invalidate_caches()
-
-            # 清理所有子模块缓存（如 ui_plugin_xxx.cards），确保热重载时
-            # cards.py 等被修改的文件能被重新导入，而不是命中 sys.modules 旧缓存
-            prefix = f"{module_name}."
-            for mod_name in list(sys.modules.keys()):
-                if mod_name == module_name or mod_name.startswith(prefix):
-                    del sys.modules[mod_name]
             module = importlib.util.module_from_spec(spec)
             self._plugin_paths[plugin_name] = str(plugin_path)
             sys.modules[module_name] = module
@@ -5140,7 +5137,7 @@ class UIPluginRegistry:
         try:
             from app.plugins.capabilities.registry import CapabilityRegistry
 
-            CapabilityRegistry.get_instance().release_plugin(plugin_name)
+            CapabilityRegistry.get_instance().release_plugin(plugin_name, surface="ui")
         except Exception as e:
             logger.warning(f"[UIPluginRegistry] 释放能力订阅失败 ({plugin_name}): {e}")
         self._loaded_plugins.discard(plugin_name)
@@ -5157,8 +5154,10 @@ class UIPluginRegistry:
 
             _safe = plugin_name.replace("-", "_").replace(":", "_")
             _head = f"ui_plugin_{_safe}"
-            for _mod in [m for m in list(_sys_purge.modules.keys()) if m == _head or m.startswith(_head + ".")]:
-                _sys_purge.modules.pop(_mod, None)
+            _prefix = _head + "."
+            for _mod in tuple(_sys_purge.modules):
+                if _mod == _head or _mod.startswith(_prefix):
+                    _sys_purge.modules.pop(_mod, None)
         except Exception as e:
             logger.warning(f"[UIPluginRegistry] 清理插件模块缓存失败 ({plugin_name}): {e}")
         logger.debug(f"[UIPluginRegistry] Unloaded UI components for plugin: {plugin_name}")

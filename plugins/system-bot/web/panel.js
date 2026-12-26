@@ -1018,13 +1018,13 @@
   function workingJobs(state, selection) {
     return state.jobs.filter((job) => isWorkingStatus(job.status) && (selection?.kind === "room" ? job.roomId === selection.id : selection?.kind === "bot" && job.botId === selection.id && !job.roomId));
   }
-  var tools = { read: "正在读取文件", read_file: "正在读取文件", write: "正在写入文件", write_file: "正在写入文件", edit: "正在修改文件", apply_patch: "正在修改文件", bash: "正在执行命令", shell: "正在执行命令", exec_command: "正在执行命令", web_search: "正在搜索资料", message_bot: "正在联系队友" };
+  var tools = { read: "正在读取文件", read_file: "正在读取文件", write: "正在写入文件", write_file: "正在写入文件", edit: "正在修改文件", apply_patch: "正在修改文件", bash: "正在执行命令", shell: "正在执行命令", exec_command: "正在执行命令", web_search: "正在搜索资料", websearch: "正在搜索资料", webfetch: "正在读取网页", list: "正在列出文件", scan_repo: "正在扫描仓库", grep: "正在搜索内容", message_bot: "正在联系队友" };
   function workingLabel(job) {
     if (job.status === "waiting") return "等待你的批准";
     if (job.status === "waiting_teammates") return "等待队友交回结果";
     if (job.status === "queued") return "正在排队";
     if (job.status === "launching") return "正在准备";
-    const phases = { planning: "正在安排分工", thinking: "正在仔细思考", reasoning: "正在仔细思考", compacting: "正在整理上下文", recovering: "正在恢复会话", retrying: "正在等待重试", "waiting-subagents": "正在等待子任务" };
+    const phases = { summarizing: "正在汇总成员结果", planning: "正在安排分工", thinking: "正在仔细思考", reasoning: "正在仔细思考", compacting: "正在整理上下文", recovering: "正在恢复会话", retrying: "正在等待重试", "waiting-subagents": "正在等待子任务" };
     if (phases[job.activityPhase]) return phases[job.activityPhase];
     if (job.currentTool && ["running", "pending", "waiting"].includes(job.currentToolStatus)) return tools[job.currentTool.toLowerCase()] || "正在调用工具";
     if (job.progress) return "正在回复";
@@ -1040,7 +1040,19 @@
         node.remove();
         return;
       }
-      const jobs = workingJobs(state, selection);
+      const log = room?.log || state.bots.find(b => b.id === selection?.id)?.chat || [];
+      const jobs = workingJobs(state, selection).flatMap(job => {
+        if (!job.persisted || !job.userId) return [job];
+        const start = log.findLastIndex(row => row.id === job.userId);
+        if (start < 0) return [job];
+        const live = log.slice(start + 1).filter(row => row.progress && row.botId && !row.assignments);
+        return live.length ? live.map(row => {
+          const tool = row.toolEvents?.at(-1);
+          return {...job, botId:row.botId, progress:row.text || "…", currentTool:tool?.name,
+            currentToolStatus:tool?.status, activityPhase:row.kind === "plan" ? "planning" :
+              row.kind === "summary" ? "summarizing" : ""};
+        }) : [job];
+      });
       const rank2 = { waiting: 0, running: 1, launching: 2, queued: 3, waiting_teammates: 4 }, seen = /* @__PURE__ */ new Set();
       const rows = jobs.sort((a, b) => rank2[a.status] - rank2[b.status]).filter((j) => {
         if (seen.has(j.botId)) return false;
@@ -1065,7 +1077,7 @@
         node.replaceChildren();
         for (const row3 of rows) {
           const line = el("div", "", "pi-working-line"), label5 = workingLabel({ ...row3.job, progress: liveProgress(row3.job) || row3.job.progress });
-          line.append(avatar2(row3.bot, 28, false, false), el("span", (room ? row3.bot.name + " · " : "") + label5, "pi-working-label"));
+          line.append(avatar2(row3.bot, 28, false, false), el("span", (room || row3.bot.id !== selection?.id ? row3.bot.name + " · " : "") + label5, "pi-working-label"));
           line.title = label5 + (row3.job.currentTool ? " · " + row3.job.currentTool : "");
           node.append(line);
         }
@@ -4516,15 +4528,16 @@
         notice("MCP 配置与授权已保存。");
       })));
     }
-    async function recovery() {
+    async function recovery(jobId) {
       const token = show2("任务恢复中心");
-      const view = await call("team.recovery", { action: "list" });
+      const view = await call("team.recovery", { action: "list", jobId });
       if (!isCurrent(token)) return;
       info(view.note);
       if (!view.jobs.length) info("没有待核对或可恢复的任务。");
       for (const j of view.jobs) {
         const card2 = el("section", "", "feature-card"), status = el("p"), controls = el("div");
-        card2.append(el("strong", j.botName + " · " + j.status), el("p", j.task), el("small", j.error || ""), status, controls);
+        const outcome = {aborted:"已停止", interrupted:"已中断", error:"执行出错", failed:"失败"}[j.status] || j.status;
+        card2.append(el("strong", j.botName + " · " + outcome), el("p", j.task), el("small", j.error || ""), status, controls);
         body.append(card2);
         const refresh = safe(async () => {
           status.textContent = "正在核对…";
@@ -4532,7 +4545,8 @@
           if (!card2.isConnected) return;
           status.textContent = result.note;
           controls.replaceChildren();
-          if (result.result) controls.append(el("pre", result.result));
+          for (const t of result.tools) controls.append(el("p", t.name + " · " + t.calls + " 次请求 · 失败 " + t.failures + " 次 · 取消 " + t.cancelled + " 次"));
+          if (result.result) controls.append(el("pre", result.result, "dri-recovery-output"));
           if (result.inputFound && (result.resultFound && !result.nativeRunning || result.ownRunning)) controls.append(button2(result.nativeRunning ? "接回运行中的任务" : "接回已保存结果", safe(async () => {
             await call("team.recovery", { action: "adopt", jobId: j.id });
             await recovery();
@@ -4549,9 +4563,11 @@
                 return;
               }
               await call("team.recovery", { action, jobId: j.id, confirm: true });
-              await recovery();
+              if (jobId && isCurrent(token)) card2.closest("dialog")?.close();
+              else if (isCurrent(token)) await recovery();
               notice("恢复任务已提交。");
             }));
+            b.dataset.recovery = action;
             controls.append(b);
           }
         });
@@ -4563,6 +4579,7 @@
           for (const event of result.events) events.append(el("p", new Date(event.at).toLocaleString() + " · " + (event.label || { queued: "排队", launching: "准备执行", running: "执行中", waiting: "等待审批", waiting_teammates: "等待队友", completed: "原生回合结束", error: "执行失败", aborted: "已停止", interrupted: "已中断", needs_review: "需要核对", not_started: "尚未执行", accepted: "派发已接收", admitting: "派发待确认", failed: "派发失败", reply_delivered: "结果已交回" }[event.status] || event.status)));
           if (!result.events.length) events.append(el("p", "暂无保留记录，旧任务不会补造历史。"));
         })), events);
+        if (jobId) await refresh();
         if (j.sessionId) card2.append(button2("打开关联对话", safe(() => call("team.session.open", { sessionId: j.sessionId }))));
       }
     }
@@ -5255,6 +5272,7 @@
       }
       body.append(tabs, preview);
       showKit(Object.keys(kits)[0]);
+      choices[0]?.focus({preventScroll:true});
     }
     function groups2() {
       show2("群聊", { page: "groups" });
@@ -7769,7 +7787,7 @@
         for (const id of accepted) entries.delete(id);
       },
       lines(target) {
-        return [...entries.values()].filter((e) => e.target.kind === target?.kind && e.target.id === target?.id).map((e) => ({ id: e.id, clientMessageId: e.id, who: "User", text: e.content, attachments: e.attachments, at: e.at, delivery: e.delivery, error: e.error }));
+        return [...entries.values()].filter((e) => e.target.kind === target?.kind && e.target.id === target?.id).map((e) => ({ id: e.id, clientMessageId: e.id, who: "User", text: e.content, attachments: e.attachments, references:e.references, at: e.at, delivery: e.delivery, error: e.error }));
       }
     };
   }
@@ -11289,7 +11307,7 @@
     let transcriptSelection = "";
     let streamShape = "";
     const beginTranscript = window.driTranscript($("transcript"));
-    let state = { bots: [], rooms: [], jobs: [] }, selected2 = null, refreshing = false, closed = false, chatKey = "", animationSelection = "", seenLines = /* @__PURE__ */ new Set(), listKey = "", titleKey = "", chosenAvatar = "", booting = true;
+    let state = { bots: [], rooms: [], jobs: [] }, selected2 = null, refreshing = null, closed = false, chatKey = "", animationSelection = "", seenLines = /* @__PURE__ */ new Set(), listKey = "", titleKey = "", chosenAvatar = "", booting = true;
     try {
       selected2 = JSON.parse(localStorage.getItem("pi-bot.selection") || "null");
     } catch {
@@ -11577,7 +11595,7 @@
     const chatLines = (kind, item) => {
       if (kind === "room") {
         const lines = (item?.log || []).map((line) => {
-          const admin = line.who === "System" && !line.botId ? bot(item.adminId) : null;
+          const admin = line.who === "System" && !line.botId && !line.recoveryId ? bot(item.adminId) : null;
           const row4 = admin ? { ...line, who: admin.name, botId: admin.id, coordinator: true, kind: "notice" } : line;
           return row4.planning && row4.progress ? { ...row4, text: liveResponses.planning(item.planningClaim) || row4.text } : row4;
         });
@@ -11996,6 +12014,14 @@
             wrap2.dataset.lineId = line.id;
             if (!freshConversation && !seenLines.has(line.jobId || line.id)) wrap2.dataset.btEnter = "new";
             appendAttachments(bubble2, line);
+            for (const [index, ref] of (line.references || []).entries()) {
+              if (!ref.text) continue;
+              const quote = el("details", "", "dri-reference");
+              quote.dataset.key = line.id + ":ref:" + index;
+              quote.open = expandedDetails.has(quote.dataset.key);
+              quote.append(el("summary", "引用 · " + [ref.name, ref.who].filter(Boolean).join(" · ")), el("div", ref.text));
+              bubble2.append(quote);
+            }
             bubble2.append(foldMessage(line.text, () => userQuote(line.text, mentionMarkup), false, 1500));
             wrap2.append(bubble2);
             if (line.delivery) {
@@ -12023,6 +12049,12 @@
             const note = el("div", line.text, "dri-system");
             note.dataset.lineId = line.id;
             note.setAttribute("role","status");
+            if (line.canRecover) {
+              const recover = el("button", "核对与恢复", "dri-action");
+              recover.type = "button";
+              recover.onclick = () => features.recovery(line.recoveryId).catch(error => notice(error.message));
+              note.append(recover);
+            }
             rows.add(line, note);
             continue;
           }
@@ -12283,11 +12315,11 @@
     async function refresh() {
       if (closed || booting || rosterPending) return;
       if (refreshing) {
+        // 连续同步（新建群聊后立即发送等）必须等到最新一轮快照，避免用旧成员表回选 Chief。
         refreshAgain = true;
-        return;
+        return refreshing;
       }
-      refreshing = true;
-      try {
+      refreshing = (async () => {
         do {
           refreshAgain = false;
           const epoch = refreshEpoch, reactionRead = reactions.beginRead(), response = await call("team.state", stateSync.request());
@@ -12301,9 +12333,8 @@
           reactions.receive(reactionRead);
           render();
         } while (refreshAgain && !closed);
-      } finally {
-        refreshing = false;
-      }
+      })().finally(() => { refreshing = null; });
+      return refreshing;
     }
     async function bootstrap(retry = false) {
       notice("");
@@ -13448,6 +13479,7 @@
         const chip = el("button", value.name, "draft-chip dri-reference-chip");
         chip.append(icon("CloseIcon"));
         chip.setAttribute("aria-label", "移除引用 " + value.name);
+        chip.title = value.who + " · " + value.text;
         chip.type = "button";
         chip.onclick = () => {
           referencesDraft.splice(index, 1);
@@ -13458,30 +13490,17 @@
       attachmentComposer.sync();
     }
     $("reference").onclick = () => {
-      const menu = $("plus-menu");
-      if (menu.querySelector(".reference-form")) return;
-      const form = el("form", "", "reference-form"), picker = el("select");
-      for (const [kind, items] of [["bot", state.bots], ["room", state.rooms]]) for (const item of items) {
-        const option = el("option", item.name);
-        option.value = kind + ":" + item.id;
-        picker.append(option);
-      }
-      const add = el("button", "引用");
-      add.type = "submit";
-      form.append(picker, add);
-      menu.append(form);
-      form.onsubmit = (event) => {
-        event.preventDefault();
-        if (referencesDraft.length >= 5) {
-          notice("最多引用 5 个聊天。");
-          return;
-        }
-        const [kind, id] = picker.value.split(":");
-        if (!referencesDraft.some((r) => r.kind === kind && r.id === id)) referencesDraft.push({ kind, id, name: picker.selectedOptions[0].textContent });
+      setPlus(false);
+      if (referencesDraft.length >= 5) return notice("最多引用 5 条消息。");
+      const target = selected2.id;
+      chooseBotReference(app, state, target, ref => {
+        if (target !== selected2?.id) return;
+        const index = referencesDraft.findIndex(r => r.id === ref.id && r.lineId === ref.lineId);
+        if (index >= 0) referencesDraft[index] = ref;
+        else referencesDraft.push(ref);
         renderDraft();
-        setPlus(false);
-        form.remove();
-      };
+        $("content").focus({preventScroll:true});
+      });
     };
     function updateChatColors() {
       applyChatColors($("transcript"), selected2?.kind === "bot" ? current() : null, state.prefs, app.hasAttribute("data-ds-dark-theme"));

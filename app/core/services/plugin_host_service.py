@@ -831,7 +831,8 @@ class PluginHostService(QObject):
                     *watch_paths,
                     recursive=True,
                     debounce=500,
-                    step=100,
+                    # 连续写入仍按批交付，普通保存仅等待 50 ms 静默期，再由 Qt 合并同插件事件。
+                    step=50,
                     rust_timeout=500,
                     yield_on_timeout=True,
                     stop_event=stop,
@@ -989,6 +990,7 @@ class PluginHostService(QObject):
         if self._plugin_watcher_refcount > 0:
             return
         self._reload_stopped = True
+        self._reload_timer = None
         self._reload_pending = False
         self._pending_reload_targets = set()
         stop = self._plugin_watcher_stop
@@ -1021,13 +1023,14 @@ class PluginHostService(QObject):
             if name != plugin_name:
                 continue
             normalized_path = PluginHostService._normalize_watch_path(path)
-            if not any(
-                ct == 3 and PluginHostService._normalize_watch_path(cp) == normalized_path
-                for ct, cp in relevant_changes
-            ):
+            deleted = [
+                cp for ct, cp in relevant_changes
+                if ct == 3 and PluginHostService._normalize_watch_path(cp) == normalized_path
+            ]
+            if not deleted:
                 continue
-            # prefix 为小写路径；Windows 文件系统大小写不敏感，isdir 可直接核实
-            if os.path.isdir(path):
+            # 索引已转小写，大小写敏感的卷还需要按原始事件路径复核。
+            if any(os.path.isdir(cp) for cp in deleted) or os.path.isdir(path):
                 logger.info(
                     f"[PluginHost] 插件 [{plugin_name}] 收到根目录删除事件，"
                     f"但磁盘上目录仍存在（watchfiles 误报），忽略全组件卸载"
@@ -1356,7 +1359,17 @@ class PluginHostService(QObject):
         if self.__dict__.get("_reload_pending"):
             return
         self._reload_pending = True
-        QTimer.singleShot(delay, self._do_debounced_reload)
+        self._arm_reload_timer(delay)
+
+    def _arm_reload_timer(self, delay: int):
+        # 静态 singleShot 无法取消。关闭后重新启动时旧回调不能消费新批次或触发全量扫描。
+        token = self._reload_timer = object()
+
+        def run():
+            if self._reload_timer is token and self._pending_reload_targets:
+                self._do_debounced_reload()
+
+        QTimer.singleShot(delay, run)
 
     _RELOAD_BUDGET_MS = 6.0
 
@@ -1367,6 +1380,7 @@ class PluginHostService(QObject):
 
         if self.__dict__.get("_reload_stopped"):
             return
+        self._reload_timer = None
         self._reload_pending = True
         self._last_reload_at = time.time()
         targets = self.__dict__.get("_pending_reload_targets", set())
@@ -1391,6 +1405,12 @@ class PluginHostService(QObject):
                         self._pending_reload_targets.add(("", ""))
                     return
                 group = groups[name]
+                # 前置项刚刚恢复，可能已为本批尚未处理的下游补排了一次完整加载。
+                # 在其重扫之前合并；重扫过程中收到的操作仍由下一批处理。
+                resumed = (name, "__manifest__")
+                if resumed in self._pending_reload_targets:
+                    self._pending_reload_targets.remove(resumed)
+                    group.add(resumed)
                 try:
                     if (self._NEW_PLUGIN_SENTINEL, name) in group:
                         result = self._do_single_reload(self._NEW_PLUGIN_SENTINEL, name)
@@ -1406,7 +1426,7 @@ class PluginHostService(QObject):
         finally:
             self._reload_pending = bool(self._pending_reload_targets)
             if self._reload_pending:
-                QTimer.singleShot(1, self._do_debounced_reload)
+                self._arm_reload_timer(1)
             self._rebuild_watcher_prefixes()
 
     def _emit_targeted_plugin_changed(self, result: dict, plugin_name: str) -> None:
@@ -1427,7 +1447,7 @@ class PluginHostService(QObject):
             emitter(result, plugin_name)
 
     def _do_single_reload(self, plugin_name: str, component: str | tuple[str, ...]) -> dict:
-        """执行单条增量重载（不含 emit / 广播 / 索引重建，由 _flush_reload_intents 统一处理）"""
+        """执行单条增量重载（不含 emit / 广播 / 索引重建，由调用方统一处理）"""
         t0 = time.perf_counter()
         try:
             if plugin_name == self._NEW_PLUGIN_SENTINEL:
@@ -1538,6 +1558,8 @@ class PluginHostService(QObject):
                 logger.warning(f"[PluginHost] New plugin '{plugin_name}' not found after scan")
                 return result
 
+            if getattr(plugin, "disabled_by_user", False) is True:
+                return result
             # P1/P2：版本/平台门禁闸口——被拦截的插件不进任何组件分派
             if not self._load_gate(plugin):
                 if _legacy is not None and getattr(_legacy, "load_blocked", None) is False:
@@ -2084,8 +2106,8 @@ class PluginHostService(QObject):
         Args:
             plugin_name: 插件名称
             component: 变更的组件名
-            previous_components: 调用方在外层 rescan 前拍下的组件快照（识别「已删组件」差集）；
-                缺省用本函数 rescan 前的索引对象
+            previous_components: 外层已重扫时传入旧组件快照（新增传空字典），复用本轮扫描结果。
+                缺省时由本函数负责重扫。
 
         Returns:
             dict: 各组件重载结果；key 集合基于 kernel.KNOWN_COMPONENTS 动态生成，
@@ -2129,9 +2151,10 @@ class PluginHostService(QObject):
                 else None
             )
 
-            if pm.rescan_plugin(plugin_name) is False:
-                return result
-            self._apply_gate_changes(pm, plugin_name)
+            if previous_components is None:
+                if pm.rescan_plugin(plugin_name) is False:
+                    return result
+                self._apply_gate_changes(pm, plugin_name)
             _t_rescan_done = time.perf_counter()
 
             # 1.5 通用模块缓存清理（热重载机制通用化）：插件可在 plugin.json 声明
@@ -2140,6 +2163,9 @@ class PluginHostService(QObject):
             # 在 rescan（拿到最新 manifest）之后、组件分派之前统一清除，
             # 防旧模块对象滞留导致热更新代码不生效。
             plugin_rescanned = pm.get_plugin(plugin_name)
+            # 延迟中的编辑事件可能晚于停用操作送达。仍接受磁盘状态，禁止重挂已停用的代码。
+            if getattr(plugin_rescanned, "disabled_by_user", False) is True:
+                return result
             if plugin_before and plugin_rescanned and getattr(plugin_before, "path", None) != getattr(plugin_rescanned, "path", None):
                 component = "__manifest__"
             declared_prefixes = (getattr(plugin_rescanned, "manifest", None) or {}).get("module_prefixes") or []
@@ -2275,12 +2301,9 @@ class PluginHostService(QObject):
         return result
 
     def _stamp_watcher_dedup_for(self, plugin_name: str, result: dict, started_at: float | None = None) -> None:
-        """把本次已成功重载的组件写入 watcher 10s 去重缓存。
+        """记录主动加载的起点，最多 10 秒内过滤安装前已写完的同组件文件事件。
 
-        安装/更新完成后的 targeted 重载会重建前缀索引，但本批文件事件中属于该
-        插件组件目录的残留事件仍会在随后 ~2s（watchfiles debounce）到达 watcher
-        并触发一次重复组件重载。预写去重键使残留事件被 _is_duplicate 跳过，
-        避免「市场装一个插件 → 组件被全量重载两次」的主线程重复开销。
+        起点以后写入的版本、已删除文件及无法核实版本的大批次仍交给调度器处理。
         """
         dedup = self.__dict__.get("_watcher_dedup_cache")
         if (
@@ -2359,12 +2382,14 @@ class PluginHostService(QObject):
             # 1. 重新扫描插件目录，获取变更详情
             # 组件差集快照：rescan 会把索引里的 PluginInfo 换成新对象，
             # 「被删组件」的声明只存在这份快照里（新对象的 components 已经不含它）。
+            previous = {p.name: p for p in pm.list_plugins()}
+            blocked_before = {n for n, p in previous.items() if getattr(p, "load_blocked", False) is True}
             before_components = {
                 p.name: dict(p.components) if isinstance(p.components, dict) else {}
-                for p in pm.list_plugins()
+                for p in previous.values()
             }
             # force_full（设置面板显式「重载插件」）时绕过目录签名短路，强制全量重扫
-            diff = pm.rescan(force=force_full)
+            diff = pm.rescan(force=force_full, load_ui=False)
             added = diff.get("added", [])
             removed = diff.get("removed", [])
             changed = diff.get("changed", [])
@@ -2383,12 +2408,10 @@ class PluginHostService(QObject):
                 except Exception as e:
                     logger.warning(f"[PluginHost] 能力池声明缓存失效失败: {e}")
 
-            if force_full:
-                # ── 全量路径：设置面板「重载插件」显式语义 ──
-                return self._reload_all_subsystems(pm, result, result_keys)
-
             # ── 精准路径：无变更不重载任何子系统 ──
             if not added and not removed and not changed:
+                if force_full:
+                    return self._reload_all_subsystems(pm, result, result_keys)
                 # 组件差异兑底（2026-08-28）：watcher 300ms 去抖会把同批后到的组件请求
                 # 合并进本方法，而首拍组件的 rescan_plugin 已消费插件级 changed → 此处
                 # diff 恒为空。精准型组件（tools/providers/ui）无自愈轮询，被吞后到重
@@ -2397,10 +2420,9 @@ class PluginHostService(QObject):
                 missed = self._detect_unloaded_components(pm)
                 if missed:
                     for pname, comps in missed.items():
-                        for comp in comps:
-                            logger.info(f"[PluginHost] 组件差异补载: [{pname}] ({comp})")
-                            sub = self._reload_single_plugin(pname, comp)
-                            self._merge_reload_result(result, sub, result_keys)
+                        logger.info(f"[PluginHost] 组件差异补载: [{pname}] ({comps})")
+                        sub = self._reload_single_plugin(pname, comps[0] if len(comps) == 1 else tuple(comps))
+                        self._merge_reload_result(result, sub, result_keys)
                     logger.info(f"[PluginHost] 组件差异补载完成: {missed}")
                 else:
                     logger.debug("[PluginHost] 无插件变更，跳过子系统重载")
@@ -2411,23 +2433,37 @@ class PluginHostService(QObject):
                 f"removed={[p.name for p in removed]}, changed={[p.name for p in changed]}"
             )
 
-            # 2. removed：精准清理。注意 rescan 已把插件移出索引，
-            #    组件信息必须取自 rescan 返回的 Plugin 对象（get_plugin 已反查不到，
-            #    否则 removed_components 为空 → 卸载不干净）。
-            for plugin in removed:
+            # 旧图逆序停止，新图正序加载。清单没改的依赖方也可能被拦截或恢复。
+            from app.plugins.plugin_deps import declared_of, topo_order
+
+            newly_blocked = {
+                p.name for p in changed if p.name in previous and p.name not in blocked_before
+                and getattr(p, "load_blocked", False) is True
+            }
+            stopping = {p.name: p for p in removed}
+            stopping.update((name, previous[name]) for name in newly_blocked)
+            for name in reversed(topo_order(sorted(stopping), {n: declared_of(p) for n, p in stopping.items()})):
+                plugin = stopping[name]
+                if name in newly_blocked:
+                    self._merge_reload_result(result, self._deactivate_blocked(plugin), result_keys)
+                    if self._refresh_gated_plugin_theme_sources(pm.get_plugin(name)):
+                        result["themes"] = True
+                    continue
                 _manifest = dict(plugin.manifest) if isinstance(getattr(plugin, "manifest", None), dict) else None
                 self._cleanup_removed_plugin_components(
-                    plugin.name, dict(plugin.components), result, result_keys, manifest=_manifest,
+                    name, dict(plugin.components), result, result_keys, manifest=_manifest,
                     plugin_dir=getattr(plugin, "path", None),
                 )
 
-            # 3. added/changed：逐插件精准加载全部组件（__manifest__ 语义）
-            # previous_components 用于识别「上一次声明过、本次已删」的组件并卸载。
-            for plugin in list(added) + list(changed):
+            starting = {p.name: p for p in (*added, *changed) if p.name not in newly_blocked}
+            for name in topo_order(sorted(starting), {n: declared_of(p) for n, p in starting.items()}):
                 sub = self._reload_single_plugin(
-                    plugin.name, "__manifest__", previous_components=before_components.get(plugin.name)
+                    name, "__manifest__", previous_components=before_components.get(name, {})
                 )
                 self._merge_reload_result(result, sub, result_keys)
+
+            if force_full:
+                return self._reload_all_subsystems(pm, result, result_keys)
 
             logger.info(f"[PluginHost] 插件精准重载完成: { {k: result[k] for k in result_keys} }")
         except Exception as e:
@@ -2469,7 +2505,7 @@ class PluginHostService(QObject):
         except Exception:
             disabled_components = set()
         for plugin in pm.list_plugins():
-            if not pm.is_enabled(plugin.name):
+            if not pm.is_enabled(plugin.name) or getattr(plugin, "load_blocked", False) is True:
                 continue
             declared = {c for c, v in (plugin.components or {}).items() if v}
             if not declared:

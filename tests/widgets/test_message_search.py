@@ -548,8 +548,12 @@ def test_search_progress_retargets_without_moving_the_input(qtbot, monkeypatch):
 
 @pytest.mark.parametrize(
     ("text", "query", "total"),
-    [("🐾 结论 " * 1200, "结论", 1200), ("AbA" * 1501, "aba", 1501), ("a" * 1025, "Aa", 512),
-     ("İ ı i I " * 300, "i", 1200)],
+    [
+        ("🐾 结论 " * 1200, "结论", 1200),
+        ("AbA" * 1501, "aba", 1501),
+        ("a" * 1025, "Aa", 512),
+        ("İ ı i I " * 300, "i", 1200),
+    ],
 )
 def test_user_search_counts_beyond_highlight_limit(qtbot, text, query, total):
     from app.widgets.message_search import highlight_user_text

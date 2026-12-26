@@ -61,6 +61,9 @@ def filter_tools(name, group, prefixes):
 
 def file_revision(events):
     """仅在可以确认版本相同时消重，缺失文件不依据时间窗口推断。"""
+    # 大规模解压不逐条 stat，也不缓存整批路径，仍按组件合并派发。
+    if len(events) > 128:
+        return None
     files = {}
     for _, path in events:
         if path in files:

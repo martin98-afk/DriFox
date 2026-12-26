@@ -78,3 +78,29 @@ def test_checked_source_is_the_executed_source(loaded, monkeypatch):
     monkeypatch.setattr(_ast_guard, "guard_plugin_module", change_during_check)
     assert registry.reload_plugin(NAME, root)
     assert registry.updates[-1] == 1
+
+
+def test_unchanged_sources_reuse_compilation_but_not_module_state(loaded, monkeypatch):
+    from app.plugins.loaders.webview_imports import _PluginSourceLoader
+
+    registry, root = loaded
+    key = MODULE + ".nested.value"
+    old = sys.modules[key]
+    old.version = 99
+    compile_calls = []
+    original = _PluginSourceLoader.source_to_code
+
+    def counted(self, data, path, **kwargs):
+        compile_calls.append(path)
+        return original(self, data, path, **kwargs)
+
+    monkeypatch.setattr(_PluginSourceLoader, "source_to_code", counted)
+    assert registry.reload_plugin(NAME, root)
+    assert sys.modules[key] is not old and registry.updates[-1] == 1
+    assert not compile_calls
+    path = root / "ui/nested/value.py"
+    stamp = path.stat()
+    write_text_keep_eol(path, "version = 3")
+    os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    assert registry.reload_plugin(NAME, root)
+    assert registry.updates[-1] == 3 and compile_calls == [str(path)]

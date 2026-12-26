@@ -71,5 +71,6 @@ def test_plugin_batch_cost(plugin_reload_host, monkeypatch):
         samples.append((perf_counter() - start) * 1000)
         assert set(calls) == targets and len(calls) == len(targets)
         assert sorted(emitted) == sorted(names)
+        assert sorted(scans) == sorted(names)
     _report(f"batch-48 scans={len(scans)}", samples)
     _report("first-qt-turn", stalls)

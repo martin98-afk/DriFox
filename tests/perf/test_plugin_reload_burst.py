@@ -67,6 +67,7 @@ def test_plugin_reload_burst(plugin_reload_host, monkeypatch):
         assert not any(name in sys.modules for name in names)
         stalls.append(max(gaps))
         timings.append((perf_counter() - start) * 1000)
+    assert sorted(scans) == sorted(names * 10)
     print(f"burst p50_ms={statistics.median(timings):.2f} qt_max_gap_ms={max(stalls):.2f} scans={len(scans) / 10}")
 
 

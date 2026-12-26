@@ -6,7 +6,8 @@ from unittest.mock import patch
 import pytest
 from PyQt5.QtWidgets import QWidget
 
-from app.widgets.tab_panel import PANEL_MODE_LIST, PANEL_MODE_TREE, TabPanel
+from app.widgets.servo_view import servo_host_path
+from app.widgets.tab_panel import PANEL_MODE_LIST, PANEL_MODE_TREE, TabItem, TabPanel
 
 
 @pytest.fixture
@@ -90,3 +91,47 @@ def test_history_waits_for_expanded_conversation_list(panel, fresh_registry, oth
     panel.show_conversation_list()
     assert panel._history_host.isVisibleTo(panel)
     assert service.pages() == [panel._history_page]
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要本地 Servo 宿主")
+def test_embedded_history_owns_expanded_sidebar(panel, fresh_registry, qtbot, monkeypatch):
+    """通过正式插件入口挂载 Web 页，活动条只在收起后才需要原生行。"""
+    from tests.plugins.test_history_web_switcher import _reader
+
+    web = import_module("plugins.history-manager.ui.history_web_page")
+    records = [
+        {"session_id": f"s{i}", "project": "DriFox", "title": title, "pinned": i == 0, "last_time": when}
+        for i, (title, when) in enumerate(
+            [("会话搜索", "刚刚"), ("工作台布局与快捷键", "12 分钟前"), ("聊聊本周的进度", "昨天"),
+             ("模型参数设置", "周一"), ("更新项目日志", "上周")]
+        )
+    ]
+    apis = {
+        "session.history": {"list": lambda *args: records},
+        "window.current": lambda: {"session_id": "s0", "project": "DriFox"},
+    }
+    monkeypatch.setattr(web, "_api", apis.get)
+    monkeypatch.setattr(web.HistoryPage, "_load_preferences", staticmethod(dict))
+    monkeypatch.setattr(web.HistoryPage, "_relative_time", staticmethod(str))
+    import_module("plugins.history-manager.ui").register_ui(fresh_registry)
+    panel.resize(310, 560)
+    panel.refresh_ui_plugins()
+    panel.show()
+    page = panel._history_page
+    assert isinstance(page, web.HistoryPage) and page.isVisible()
+    assert not panel._scroll_area.isVisible()
+    qtbot.waitUntil(lambda: page._ready, timeout=10000)
+    js = _reader(page, qtbot)
+    qtbot.waitUntil(lambda: js("document.querySelectorAll('.tree-body .history').length") >= 2)
+    index = panel.add_tab("会话搜索", project_initials="D", session_id="s0")
+    panel.update_tab_streaming(index, True)
+    assert not panel.findChildren(TabItem)
+    assert not panel._anim_timer or not panel._anim_timer.isActive()
+    panel.set_collapsed(True)
+    row = panel._items[index]
+    assert isinstance(row, TabItem) and row.isVisible()
+    assert row._streaming and row._compact and row._selected and row._project_initials == "D"
+    panel.set_collapsed(False)
+    assert panel._history_page is page and page.isVisible()
+    assert not row.isVisible()
+    assert not panel._anim_timer or not panel._anim_timer.isActive()

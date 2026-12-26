@@ -299,7 +299,10 @@ class ToolRegistry:
         source = f"plugin:{owner}"
         with self.notify_batch(), self._lock:
             old = {name: reg for name, reg in self._tools.items() if reg.source == source}
-            if any(self._tools.get(name) is not previous.get(name) for name in old.keys() | incoming.keys()):
+            owned = {name for name, reg in previous.items() if reg.source == source}
+            if old.keys() != owned or any(
+                self._tools.get(name) is not previous.get(name) for name in owned | incoming.keys()
+            ):
                 raise RuntimeError("重载期间注册项已改变")
             if any(entry.source != source for entry in incoming.values()):
                 raise ValueError("工具来源与插件不一致")

@@ -61,12 +61,23 @@ def decide(data, target, row, payload):
             raise ValueError("原记忆已变化，请重新核对后再保存。")
         entries = data["memories"].setdefault(memory_key(target), [])
         if "replaceId" in candidate:
-            entry = next(e for e in entries if e.get("id") == candidate["replaceId"] and e.get("scope","own") == candidate["scope"])
+            entry = next(
+                e
+                for e in entries
+                if e.get("id") == candidate["replaceId"] and e.get("scope", "own") == candidate["scope"]
+            )
         else:
             entry = dict(id=uid())
             entries.append(entry)
-        entry.update(text=candidate["text"], topic=candidate["topic"], scope=candidate["scope"],
-                     added=now(), source="聊天中确认", evidence=row["text"], lineId=row["id"])
+        entry.update(
+            text=candidate["text"],
+            topic=candidate["topic"],
+            scope=candidate["scope"],
+            added=now(),
+            source="聊天中确认",
+            evidence=row["text"],
+            lineId=row["id"],
+        )
     row.pop("suggestMemory")
 
 
@@ -74,7 +85,7 @@ def _terms(text):
     folded = text.casefold()
     words = set(re.findall(r"[a-z0-9_]{2,}", folded))
     for chunk in re.findall(r"[一-鿿]+", folded):
-        words.update(chunk[i:i + 2] for i in range(len(chunk) - 1))
+        words.update(chunk[i : i + 2] for i in range(len(chunk) - 1))
     return words
 
 

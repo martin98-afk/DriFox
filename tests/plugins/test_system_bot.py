@@ -1744,14 +1744,15 @@ def test_composer_drag_selection(bot, qtbot):
 
     def drag(start, end):
         for kind, point in [
-            (QEvent.MouseButtonPress, start),
-            (QEvent.MouseMove, end),
-            (QEvent.MouseButtonRelease, end),
+            (QEvent.Type.MouseButtonPress, start),
+            (QEvent.Type.MouseMove, end),
+            (QEvent.Type.MouseButtonRelease, end),
         ]:
-            button = Qt.NoButton if kind == QEvent.MouseMove else Qt.LeftButton
-            held = Qt.NoButton if kind == QEvent.MouseButtonRelease else Qt.LeftButton
+            button = Qt.MouseButton.NoButton if kind == QEvent.Type.MouseMove else Qt.MouseButton.LeftButton
+            held = Qt.MouseButton.NoButton if kind == QEvent.Type.MouseButtonRelease else Qt.MouseButton.LeftButton
             QApplication.sendEvent(
-                view, QMouseEvent(kind, QPointF(x + point[0], y + point[1]), button, held, Qt.NoModifier)
+                view,
+                QMouseEvent(kind, QPointF(x + point[0], y + point[1]), button, held, Qt.KeyboardModifier.NoModifier),
             )
 
     def selected():
@@ -1759,16 +1760,16 @@ def test_composer_drag_selection(bot, qtbot):
 
     drag((15, 0), (105, 0))
     qtbot.waitUntil(lambda: selected() == "二三四五六七")
-    for kind in (QEvent.KeyPress, QEvent.KeyRelease):
-        QApplication.sendEvent(view, QKeyEvent(kind, Qt.Key_Right, Qt.ShiftModifier))
+    for kind in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease):
+        QApplication.sendEvent(view, QKeyEvent(kind, Qt.Key.Key_Right, Qt.KeyboardModifier.ShiftModifier))
     qtbot.waitUntil(lambda: selected() == "二三四五六七八")
-    QApplication.sendEvent(view, QKeyEvent(QEvent.KeyRelease, Qt.Key_Shift, Qt.NoModifier))
+    QApplication.sendEvent(view, QKeyEvent(QEvent.Type.KeyRelease, Qt.Key.Key_Shift, Qt.KeyboardModifier.NoModifier))
     drag((45, 24), (120, 0))
     qtbot.waitUntil(lambda: selected() == "九十 ABCDEF\n第二行")
     assert js("return t.selectionDirection") == "backward"
 
-    for kind in (QEvent.KeyPress, QEvent.KeyRelease):
-        QApplication.sendEvent(view, QKeyEvent(kind, Qt.Key_X, Qt.NoModifier, "x"))
+    for kind in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease):
+        QApplication.sendEvent(view, QKeyEvent(kind, Qt.Key.Key_X, Qt.KeyboardModifier.NoModifier, "x"))
     qtbot.waitUntil(lambda: js("return t.value") == "一二三四五六七八x文字测试")
 
 
@@ -1859,13 +1860,20 @@ def test_planner_handoff_progress(bot, qtbot, monkeypatch):
         assert c.start(c.current, "并行评审")
         qtbot.waitUntil(review.is_set)
         qtbot.waitUntil(
-            lambda: evaluate(qtbot, chat, """return root.querySelectorAll('.dri-step[data-status=completed]').length""")
-            == 2
+            lambda: (
+                evaluate(qtbot, chat, """return root.querySelectorAll('.dri-step[data-status=completed]').length""")
+                == 2
+            )
         )
-        assert evaluate(qtbot, chat, """const b=root.querySelector('.dri-assignments');
-            return b.textContent.includes('上游 · 统计') && b.textContent.includes('复核的任务') &&
+        assert evaluate(
+            qtbot,
+            chat,
+            """const b=root.querySelector('.dri-assignments');
+            return root.querySelector('.pi-working-status').textContent.includes('独立') &&
+                b.textContent.includes('上游 · 统计') && b.textContent.includes('复核的任务') &&
                 b.querySelector('[data-status=running]').textContent.includes('独立') &&
-                b.getBoundingClientRect().right <= innerWidth && b.scrollWidth <= b.clientWidth+1""")
+                b.getBoundingClientRect().right <= innerWidth && b.scrollWidth <= b.clientWidth+1""",
+        )
     finally:
         release.set()
     qtbot.waitUntil(lambda: not c.active)
@@ -1873,8 +1881,14 @@ def test_planner_handoff_progress(bot, qtbot, monkeypatch):
     assert "交付-统计" in seen["复核"] and "交付-独立" not in seen["复核"]
     assert all("交付-" + n in seen["Chief"] for n in ["统计", "独立", "复核"])
     assert "复核的任务" in seen["复核"] and "复核的任务" not in seen["统计"]
-    qtbot.waitUntil(lambda: evaluate(qtbot, chat, """return root.querySelectorAll(
-        '.dri-step[data-status=completed]').length === 3 && root.getElementById('transcript').textContent.includes('· 汇总')"""))
+    qtbot.waitUntil(
+        lambda: evaluate(
+            qtbot,
+            chat,
+            """return root.querySelectorAll(
+        '.dri-step[data-status=completed]').length === 3 && root.getElementById('transcript').textContent.includes('· 汇总')""",
+        )
+    )
 
 
 def test_planner_partial_failure_and_cycles(bot, qtbot, monkeypatch):
@@ -2181,7 +2195,9 @@ def test_preset_restrictions_and_handoffs(bot, qtbot, monkeypatch):
     requests = []
 
     def stream(cfg, messages, tools, *args):
-        requests.append((cfg["模型名称"], json.dumps(messages, ensure_ascii=False), [t["function"]["name"] for t in tools]))
+        requests.append(
+            (cfg["模型名称"], json.dumps(messages, ensure_ascii=False), [t["function"]["name"] for t in tools])
+        )
         yield StreamEvent("content_delta", text="交付-" + cfg["模型名称"])
 
     monkeypatch.setattr(bot.model, "stream", stream)
@@ -2196,3 +2212,228 @@ def test_preset_restrictions_and_handoffs(bot, qtbot, monkeypatch):
     c.api.invoke("team.presets", dict(key="research", action="create", confirm=True))
     assert set(c.members(c.current)[1]["hostTools"]) == {"websearch", "webfetch"}
     assert len(c.data["jobs"]) == 1 and len(c.data["rooms"]) == 2
+
+
+def test_repeated_denial_finishes_without_another_prompt(bot, qtbot, monkeypatch, tmp_path):
+    c = bot.controller()
+    b = c.current
+    b.update(files=True, workDir=str(tmp_path))
+    calls = []
+
+    def stream(cfg, messages, tools, *args):
+        calls.append(bool(tools))
+        if tools:
+            params = '{"path":"x","text":"data"}' if len(calls) == 1 else '{"text":"data", "path":"x"}'
+            yield StreamEvent("tool_call_done", tool_call_id=str(len(calls)), name="create_file", arguments=params)
+        else:
+            assert "连续失败" in messages[0]["content"] and "已跳过重复请求" in messages[-1]["content"]
+            yield StreamEvent("content_delta", text="没有写入文件")
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    assert c.start(b, "测试")
+    qtbot.waitUntil(lambda: bool(c.pending.get(b["id"])))
+    c.answer(b["id"], c.pending[b["id"]][0], False)
+    qtbot.waitUntil(lambda: not c.active)
+    assert calls == [True, True, False] and not (tmp_path / "x").exists()
+    assert b["chat"][-1]["text"] == "没有写入文件" and "停止重试" in b["chat"][-1]["toolStop"]
+    assert c.start(b, "再次测试")
+    qtbot.waitUntil(lambda: bool(c.pending.get(b["id"])))
+    c.stop(b["id"])
+
+
+def test_ten_rounds_end_in_a_tool_free_delivery(bot, qtbot, monkeypatch, tmp_path):
+    c = bot.controller()
+    b = c.current
+    b.update(files=True, workDir=str(tmp_path))
+    for i in range(10):
+        (tmp_path / f"{i}.txt").write_bytes(str(i).encode())
+    requests = []
+
+    def stream(cfg, messages, tools, *args):
+        i = len(requests)
+        requests.append(bool(tools))
+        if i < 10:
+            yield StreamEvent(
+                "tool_call_done", tool_call_id=str(i), name="read_file", arguments=json.dumps(dict(path=f"{i}.txt"))
+            )
+        else:
+            assert [m["content"] for m in messages if m["role"] == "tool"] == list("0123456789")
+            yield StreamEvent("content_delta", text="十份材料核对完毕")
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    assert c.start(b, "逐份核对")
+    qtbot.waitUntil(lambda: bool(c.pending.get(b["id"])))
+    c.answer(b["id"], c.pending[b["id"]][0], "read-task")
+    qtbot.waitUntil(lambda: not c.active)
+    assert requests == [True] * 10 + [False]
+    assert b["chat"][-1]["text"] == "十份材料核对完毕"
+    assert c.data["jobs"][-1]["status"] == "completed"
+
+
+def test_bot_progress_batch_cost(bot, monkeypatch):
+    from queue import SimpleQueue
+    from types import SimpleNamespace
+
+    c = bot.controller()
+    b = c.current
+    key = b["id"]
+    user = bot.store.line("User", "背景" * 10240)
+    stable = [bot.store.line("成员", "数据" * 8192, botId=str(i), durationMs=100) for i in range(8)]
+    row = bot.store.line("Chief", "", botId=key)
+    b["chat"] = [user, *stable, row]
+    job = dict(userId=user["id"], toolCalls=0, status="running")
+    turn = SimpleNamespace(job=job, events=SimpleQueue())
+    c.active[key] = turn
+    c.pending[key] = []
+    writes, payloads = [], []
+    save = c.store.save
+    pane = SimpleNamespace(c=c, isVisible=lambda: True, emit_web=lambda event, data: payloads.append(data))
+    c.progress.connect(lambda *args: bot.webview.Pane.progress(pane, *args))
+    monkeypatch.setattr(c.store, "save", lambda: writes.append(save()))
+    try:
+        for _ in range(30):
+            turn.events.put(("delta", row["id"], "测" * 24))
+            c.drain()
+        assert len(payloads) == 30 and sum(len(json.dumps(p).encode()) for p in payloads) < 12_000
+        assert all([r["id"] for r in p["rows"]] == [row["id"]] for p in payloads)
+        assert "".join(p["rows"][0]["appendText"] for p in payloads) == row["text"]
+        assert not writes
+        for i in range(10):
+            turn.events.put(("usage", dict(id=str(i))))
+            turn.events.put(("tool", row["id"], "list"))
+            turn.events.put(("tool_end", row["id"], dict(status="completed", detail="返回结果")))
+        c.drain()
+        assert len(writes) == 1 and len(row["toolEvents"]) == 10
+        assert json.loads(c.store.path.read_bytes())["bots"][0]["chat"][-1]["toolEvents"] == row["toolEvents"]
+    finally:
+        c.active.clear()
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_stream_resync_after_missed_patch(bot, qtbot, monkeypatch):
+    from queue import Queue
+
+    c = bot.controller()
+    chat = bot.webview.Chat()
+    qtbot.addWidget(chat)
+    chat.resize(510, 610)
+    chat.show()
+    wait_web(qtbot, chat)
+    chunks = Queue()
+    received = []
+    emit = chat.emit_web
+
+    def stream(*args):
+        while (part := chunks.get(timeout=10)) is not None:
+            yield StreamEvent("content_delta", text=part)
+
+    def intercept(event, data):
+        if event == "progress" and "appendText" in data["rows"][-1]:
+            received.append(data["rows"][-1])
+            if data["rows"][-1]["appendText"] == "中段":
+                return
+        emit(event, data)
+
+    def visible(text):
+        script = "return root.getElementById('transcript').textContent.includes(" + json.dumps(text) + ")"
+        return bool(evaluate(qtbot, chat, script))
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    monkeypatch.setattr(chat, "emit_web", intercept)
+    try:
+        assert c.start(c.current, "断帧")
+        chunks.put("起点🦊")
+        qtbot.waitUntil(lambda: visible("起点🦊"))
+        received.clear()
+        chunks.put("中段")
+        qtbot.waitUntil(lambda: bool(received))
+        assert not visible("中段")
+        chunks.put("后段")
+        qtbot.waitUntil(lambda: visible("起点🦊中段后段"))
+        chunks.put("继续")
+        qtbot.waitUntil(lambda: visible("起点🦊中段后段继续"))
+        assert [r["appendText"] for r in received] == ["中段", "后段", "继续"]
+    finally:
+        chunks.put(None)
+    qtbot.waitUntil(lambda: not c.active)
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_web_recovery_needs_confirmation(bot, qtbot, monkeypatch):
+    c = bot.controller()
+    chat = bot.webview.Chat()
+    qtbot.addWidget(chat)
+    chat.resize(640, 680)
+    chat.show()
+    wait_web(qtbot, chat)
+    api = c.api.invoke
+    api("team.presets", dict(action="create", key="project", confirm=True))
+    calls = []
+
+    def stream(cfg, *args):
+        calls.append(cfg["模型名称"])
+        if len(calls) == 3:
+            raise ValueError("汇总中断")
+        yield StreamEvent("content_delta", text="交付完成")
+
+    def js(code):
+        return evaluate(qtbot, chat, "const b=root.querySelector('[data-recovery=continue]');" + code)
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    assert c.start(c.current, "/team 检查入口")
+    qtbot.waitUntil(lambda: js("return !!root.querySelector('.dri-system button')"))
+    js("root.querySelector('.dri-system button').click();return true")
+    qtbot.waitUntil(lambda: js("return b?.textContent") == "仅重新汇总")
+    assert js("b.click();return b.textContent.includes('确认')")
+    assert len(calls) == 3
+    js("b.click();return true")
+    qtbot.waitUntil(lambda: len(calls) == 4 and not c.active)
+    qtbot.waitUntil(lambda: js("return !root.querySelector('dialog[open],.dri-system button')"))
+    assert calls == ["代码走查", "回归复核", "巡检负责人", "巡检负责人"]
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_web_reference_shares_only_confirmed_excerpt(bot, qtbot, monkeypatch):
+    c = bot.controller()
+    origin = bot.store.new_bot("复核")
+    origin["chat"] = [
+        bot.store.line("User", "未选中的私聊"),
+        bot.store.line("复核", "交付物正文和内部编号", botId=origin["id"], thinking="不应带入思考内容"),
+        bot.store.line("System", "执行异常"),
+        bot.store.line("User", "侧问隐私", aside=True),
+    ]
+    c.data["bots"].append(origin)
+    c.current["agentMode"] = "agent"
+    chat = bot.webview.Chat()
+    qtbot.addWidget(chat)
+    chat.resize(460, 620)
+    chat.show()
+    wait_web(qtbot, chat)
+    histories = []
+
+    def stream(cfg, messages, *args):
+        histories.append(json.dumps(messages, ensure_ascii=False))
+        yield StreamEvent("content_delta", text="已收到材料")
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+
+    def js(code):
+        return evaluate(qtbot, chat, "const panel=root.querySelector('.dri-quote-picker[open]');" + code)
+
+    js("root.getElementById('plus').click();root.getElementById('reference').click();return true")
+    qtbot.waitUntil(lambda: js("return panel?.querySelector('textarea').value") == "交付物正文和内部编号")
+    assert js("return panel.querySelectorAll('select')[1].options.length") == 2
+    js("""panel.querySelector('textarea').value='交付物正文';
+        panel.querySelector('footer button:last-child').click();return true""")
+    qtbot.waitUntil(lambda: js("return !!root.querySelector('.dri-reference-chip')"))
+    assert not c.data["jobs"]
+    js("""const t=root.getElementById('content');t.value='依据引用检查结论';
+        t.dispatchEvent(new Event('input',{bubbles:true}));root.getElementById('submit').click();return true""")
+    qtbot.waitUntil(lambda: bool(histories) and not c.active)
+    assert "复核" in histories[0] and "交付物正文" in histories[0]
+    assert all(t not in histories[0] for t in ("内部编号", "未选中的私聊", "思考内容", "执行异常", "侧问隐私"))
+    qtbot.waitUntil(lambda: js("return root.querySelector('.dri-reference>div')?.textContent") == "交付物正文")
+    origin["chat"][1]["text"] = "已更新的原文"
+    assert c.start(c.current, "再核对")
+    qtbot.waitUntil(lambda: not c.active)
+    assert "交付物正文" in histories[-1] and "已更新的原文" not in histories[-1]

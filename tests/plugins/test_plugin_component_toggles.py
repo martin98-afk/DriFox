@@ -21,12 +21,13 @@ from pathlib import Path
 import pytest
 
 from app.plugins.component_items import ComponentItem, list_component_items, supports_items
-from app.plugins.managers.plugin_manager import PluginManager
+from app.plugins.managers.plugin_manager import PluginInfo, PluginManager
 
 # 细项枚举在单测里不依赖 PluginManager 初始化——显式给出插件根目录，
 # 既避开单例状态，也让用例意图更清晰
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-SYSTEM_PLUGIN_DIR = PROJECT_ROOT / "plugins" / "system"
+SYSTEM_HOOKS = PROJECT_ROOT / "plugins" / "system-hooks"
+SYSTEM_TEMPLATES = PROJECT_ROOT / "plugins" / "system-team-templates"
 
 
 @pytest.fixture
@@ -133,7 +134,7 @@ def test_supports_items():
 
 def test_enumerate_system_hooks():
     """系统插件的 hooks.json 里每条带 id 的 hook 都应被枚举出来"""
-    items = list_component_items("system", "hooks", SYSTEM_PLUGIN_DIR)
+    items = list_component_items("system-hooks", "hooks", SYSTEM_HOOKS)
     assert items, "系统插件应当有 hook 细项"
     ids = [it.id for it in items]
     assert len(ids) == len(set(ids)), "细项 id 必须唯一（会被写进配置做寻址）"
@@ -143,14 +144,14 @@ def test_enumerate_system_hooks():
 
 
 def test_enumerate_team_templates():
-    items = list_component_items("system", "team_templates", SYSTEM_PLUGIN_DIR)
+    items = list_component_items("system-team-templates", "team_templates", SYSTEM_TEMPLATES)
     assert items, "系统插件应当有团队模板"
     assert all(it.id for it in items)
 
 
 def test_enumerate_unknown_component_returns_empty():
     """未知组件不应抛异常（设置界面不能因一个怪异目录整体崩掉）"""
-    assert list_component_items("system", "no_such_component", SYSTEM_PLUGIN_DIR) == []
+    assert list_component_items("system-hooks", "no_such_component", SYSTEM_HOOKS) == []
 
 
 def test_enumerate_without_plugin_path_is_safe():
@@ -169,13 +170,13 @@ def test_context_tiers_have_readable_label_and_description():
     """回归（2026-09-18 用户反馈）：细项行只有「order N · label」，
     用户不知道每层是干什么的。label 拆进名称列，description 进副标题。"""
     by_id = {it.id: it for it in _ctx_items("context_tiers")}
-    assert set(by_id) >= {"tool_offload", "tool_prune"}
+    assert set(by_id) >= {"tool_offload", "codex_tool_output"}
     offload = by_id["tool_offload"]
     assert offload.display_label == "order 15 · 长工具结果落盘"
     assert "磁盘" in offload.description and "读回" in offload.description
-    prune = by_id["tool_prune"]
-    assert prune.display_label == "order 20 · 工具结果截断"
-    assert "截断" in prune.description or "头尾" in prune.description
+    limit = by_id["codex_tool_output"]
+    assert limit.display_label == "order 20 · 单条工具结果限额"
+    assert "首尾" in limit.description and "完整内容" in limit.description
 
 
 def test_budget_resolver_builtin_has_label_and_description():
@@ -188,23 +189,27 @@ def test_budget_resolver_builtin_has_label_and_description():
 # ── 3. 团队模板来源过滤（回归） ─────────────────────
 
 
-def test_template_sources_honor_component_switch(pm_memory, monkeypatch):
+def test_template_sources_honor_component_switch(pm_memory, monkeypatch, tmp_path):
     """回归：system / user 源此前绕过 PluginManager，关掉 team_templates 仍会列出"""
     from app.core.team.template_manager import TemplateManager
 
     pm, _store = pm_memory
-    # 让 TemplateManager 的插件存在性检查成立
+    # 让真实的目录枚举、组件开关与归属判断都参与测试，不依赖用户的启用配置。
+    name = "system-team-templates"
+    plugin = PluginInfo(name, {"components": {"team_templates": True}}, SYSTEM_TEMPLATES, "system")
     monkeypatch.setattr(pm, "is_initialized", lambda: True)
-    monkeypatch.setattr(pm, "has_plugin", lambda name: True)
-
+    monkeypatch.setattr(pm, "_plugins", {name: plugin, "user-custom": PluginInfo("user-custom", {}, tmp_path)})
+    monkeypatch.setattr(pm, "_get_enabled_set", lambda: {name, "user-custom"})
     tm = TemplateManager.get_instance()
-    baseline = tm._template_sources()
-    assert baseline, "应当至少解析出一路模板来源"
+    monkeypatch.setattr(tm, "_get_user_dir", lambda: tmp_path)
+    assert tm._template_sources() == [
+        (tmp_path, tm.SOURCE_USER, "user-custom"),
+        (SYSTEM_TEMPLATES / "team_templates", tm.SOURCE_SYSTEM, name),
+    ]
 
-    # 整类停用 system 插件 → system 源消失
-    pm.set_component_enabled("system", "team_templates", False)
+    pm.set_component_enabled(name, "team_templates", False)
     sources = tm._template_sources()
-    assert all(src != tm.SOURCE_SYSTEM for _d, src, _p in sources), "system 源未被停用开关过滤"
+    assert sources == [(tmp_path, tm.SOURCE_USER, "user-custom")]
 
     # 整类停用 user-custom → user 源消失
     pm.set_component_enabled("user-custom", "team_templates", False)

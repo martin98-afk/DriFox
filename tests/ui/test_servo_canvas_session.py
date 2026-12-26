@@ -10,7 +10,7 @@ import psutil
 import pytest
 
 from tests.perf.test_servo_shared_canvas import MEMORY_METRIC, canvas_platform, cpu_ms, footprint_mb, p95
-from tests.ui.test_scroll_stability import _wheel, chat  # noqa: F401
+from tests.ui.test_scroll_stability import _wheel
 
 
 @pytest.fixture(autouse=True)
@@ -33,6 +33,34 @@ def variable_heights(monkeypatch):
     monkeypatch.setattr(stability, "_make_messages", mixed)
 
 
+@pytest.fixture
+def chat(ui_app, qtbot, variable_heights):
+    from tests.ui import test_scroll_stability as stability
+
+    mw = ui_app["chat_window"]
+    qtbot.waitUntil(lambda: not mw._initialization_in_progress, timeout=30000)
+    stability._reset_to_empty_session(mw)
+    session = stability._seed_history(mw, stability._make_messages(50, True), "scroll-stability")
+    early = os.getenv("DRIFOX_CANVAS_SETTLE_MS") == "0"
+    parent = psutil.Process()
+    before = {p.pid: cpu_ms(p) for p in (parent, *parent.children()) if p.is_running()}
+    started = time.perf_counter()
+    try:
+        mw._switch_to_session_by_id(session)
+        bar = mw.chat_scroll_area.verticalScrollBar()
+        # 零等待组在首屏放行后直接发输入，不能再等虚拟滚动的防抖定时器结束。
+        qtbot.waitUntil(lambda: (
+            not mw._loading_session and not mw._history_first_paint_gate().is_waiting
+            and bar.value() == bar.maximum() > 1000
+            and (early or (not mw._virtual_scroll_timer.isActive() and not mw._scroll_sync_timer.isActive()))
+        ), timeout=10000)
+        mw._canvas_measurement = (before, started)
+        yield mw
+    finally:
+        mw.__dict__.pop("_canvas_measurement", None)
+        stability._reset_to_empty_session(mw)
+
+
 @pytest.mark.ui
 @pytest.mark.skipif(not canvas_platform() or not os.getenv("DRIFOX_CANVAS_SESSION"), reason="显式运行主窗口基准")
 def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
@@ -52,9 +80,11 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
     host = psutil.Process(int(view._process.processId()))
     assert Path(host.exe()).samefile(servo_host_path())
     processes = (host, psutil.Process())
-    prep_before = [cpu_ms(p) for p in processes]
-    qtbot.wait(500)
-    prep_cpu = [cpu_ms(p) - before for p, before in zip(processes, prep_before)]
+    before, started = chat._canvas_measurement
+    prep_before = [before.get(p.pid, 0) for p in processes]
+    settle_ms = max(0, int(os.getenv("DRIFOX_CANVAS_SETTLE_MS", "500")))
+    if settle_ms:
+        qtbot.wait(settle_ms)
 
     def usage():
         return [cpu_ms(p) for p in processes]
@@ -237,7 +267,8 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
         # 默认保留历史口径。往返组压缩在边界停留的时间，覆盖重复穿越同一批卡片。
         alternate = os.getenv("DRIFOX_CANVAS_ALTERNATE") == "1"
         sequence = ([step] * 35 + [-step] * 35) * 4 if alternate else [step] * 120 + [-step] * 135
-        for dy in sequence:
+        first_outbound = []
+        for tick, dy in enumerate(sequence):
             direction = "outbound" if dy > 0 else "return"
             previous_y = bar.value()
             before = time.perf_counter()
@@ -260,6 +291,8 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
             else:
                 phase = "edge" if y in (0, limit) else "stationary"
             phases[phase].append(gaps[-1])
+            if phase == "outbound" and tick < (35 if alternate else 120):
+                first_outbound.append(gaps[-1])
             offsets.append(limit - y)
             if probe in ("all", "trace") and os.getenv("DRIFOX_CANVAS_TIMELINE") and len(gaps) <= 90:
                 print("步进", len(gaps), chat._viewport_batch_range(), len(chat._pending_lazy_cards),
@@ -348,6 +381,7 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
             compared=len(comparisons) if probe else None,
             different=comparisons.count(False) if probe else None,
             tick_p95_ms=p95(gaps),
+            first_outbound_p95_ms=p95(first_outbound) if first_outbound else None,
             steps_by_motion={
                 key: {"ticks": len(times), "p95_ms": p95(times) if times else None}
                 for key, times in phases.items()
@@ -375,6 +409,7 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
                 if len(slots) > 4 and groups == 2:
                     assert surfaces == 1
         return dict(
+            direct_acks=replies[0].get("direct_acks", 0),
             replays=body.__dict__.get("_scene_replays", 0),
             groups=replies[0].get("canvas_count"),
             surfaces=replies[0].get("surface_count"),
@@ -387,7 +422,7 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
             recycling=sum(slot.get("canvas_admission_limit", 4) < slot.get("canvas_capacity", 4) for slot in slots),
         )
 
-    initial_canvas = canvas_stats()
+    initial_canvas = canvas_stats() if settle_ms else {}
     initial_canvas["mib"] = footprint()
     if os.getenv("DRIFOX_CANVAS_INK") == "trace":
         print(
@@ -402,12 +437,17 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
     if os.getenv("DRIFOX_CANVAS_VERIFY_READ"):
         assert "画布逐字节一致" in view._process.stderr
     warmed = body.__dict__.get("_session_scene")
-    prep = dict(cpu_ms=prep_cpu, mib=footprint(), prepared=warmed.prepared if warmed else 0)
+    prep = dict(wait_ms=settle_ms, elapsed_ms=round((time.perf_counter() - started) * 1000, 2),
+                cpu_ms=elapsed(prep_before), mib=footprint(), prepared=warmed.prepared if warmed else 0)
     scroll = run_wheel()
     scroll["preparation"] = prep
     if scene := body.__dict__.get("_session_scene"):
         assert not scene.active
         scroll["session_scene"] = [scene.saved, scene.hits, scene.paints, scene.store.used]
+        if scene.cache is not None:
+            cache = scene.cache
+            scroll["rows"] = dict(hits=cache.hits, misses=cache.misses, peak=cache.peak, retained=cache.used)
+            assert not cache.used and cache.peak <= cache.budget
         users = scene.store.users
         scroll["resources"] = dict(
             references=sum(users.values()), unique=len(users),
@@ -449,7 +489,9 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
         bottom_gap=bar.maximum() - bar.value(),
     )
     assert stream["bottom_gap"] <= 2
-    print("流式后画布", canvas_stats(), flush=True)
+    final_canvas = canvas_stats()
+    stream["direct_acks_total"] = final_canvas["direct_acks"]
+    print("流式后画布", final_canvas, flush=True)
     card.finish_streaming()
     assert not view._error
     print("WINDOW_RESULT", json.dumps(dict(shared=enabled, metric=MEMORY_METRIC, scroll=scroll, stream=stream)), flush=True)

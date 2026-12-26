@@ -298,6 +298,8 @@ class PluginInfo:
     plugin_deps_reason: str = ""  # 前置插件依赖不满足的原因（非空=拦截，见 plugin_deps.py）
     manifest_warnings: List[str] = field(default_factory=list)  # 契约1：schema 校验 warning 清单（UI 角标后续）
     overridden_by: str = ""  # 同名覆盖标记：被覆盖方 plugin_type（"system"/"claude"），空=未被覆盖
+    # 运行期独立记录显式停用状态。与兼容性分开，避免被解释成版本不符。
+    disabled_by_user: bool = field(default=False, compare=False)
     # icon_config 解析缓存（实例级）：重扫/热重载/安装/更新走 _scan_one_plugin_dir
     # 或 _plugin_info_from_cached 重建实例，缓存随旧实例丢弃，无需主动失效钩子
     _icon_config_cache: Any = field(default=_ICON_CONFIG_UNRESOLVED, repr=False, compare=False)
@@ -1098,15 +1100,31 @@ class PluginManager:
             if self._app_data_dir:
                 yield "user", self._app_data_dir / self._USER_PLUGIN_DIR_NAME
 
-    def _scan_selected_plugins(self):
+    def _scan_selected_plugins(self, *, retained: set[str] | None = None):
         groups: dict[str, dict[str, PluginInfo]] = {"system": {}, "claude": {}, "user": {}}
+        roots = set()
         for kind, root in self._discovery_roots():
+            roots.add((kind, root))
             groups[kind].update((p.name, p) for p in self._scan_plugins(root, kind))
+        if retained is not None:
+            # 只保留原来源、原目录中仍有清单却未解析成功的实例。改名、删清单、
+            # 切安全模式和覆盖优先级变化仍按正常发现规则处理。
+            parsed_paths = {p.path for group in groups.values() for p in group.values()}
+            for name, old in self._plugins.items():
+                if not isinstance(old, PluginInfo) or old.path in parsed_paths:
+                    continue
+                if (old.plugin_type, old.path.parent) not in roots:
+                    continue
+                group = groups[old.plugin_type]
+                if name not in group and self._manifest_file_for(old.path):
+                    group[name] = old
+                    retained.add(name)
+                    logger.warning(f"[PluginManager] {name} 的清单暂不可用，保留上次成功加载的版本")
         self._discovery_candidates = groups
         return self._merge_discovered(groups["system"], groups["claude"], groups["user"], self._allow_user_override())
 
     def _activate_discovery(self, plugin: PluginInfo):
-        if not plugin.load_blocked:
+        if not plugin.load_blocked and not plugin.disabled_by_user:
             ensure_deps_on_path(plugin.path)
         self._register_config_schema(plugin.name, plugin.manifest, self._manifest_file_for(plugin.path))
 
@@ -1260,6 +1278,11 @@ class PluginManager:
             for p in plugins.values()
             if _hard_gate_blocked(p) or bool(p.deps_conflict_reason)
         }
+        for name, plugin in plugins.items():
+            plugin.disabled_by_user = name in disabled
+            live = live_map.get(name)
+            if live is not None and live is not plugin:
+                live.disabled_by_user = plugin.disabled_by_user
         reasons = evaluate(plugins, disabled=disabled, blocked=blocked)
         for name, reason in reasons.items():
             p = plugins.get(name)
@@ -1271,19 +1294,20 @@ class PluginManager:
                 live.plugin_deps_reason = reason
             logger.warning(f"[PluginManager] {name} 因前置插件不满足被拦截（组件不加载）: {reason}")
 
-    def rescan(self, force: bool = False) -> dict:
+    def rescan(self, force: bool = False, *, load_ui: bool = True) -> dict:
         """运行时重新扫描插件目录，检测新增/移除的插件
 
         仅扫描目录级别变化（新增/删除插件目录），不追踪插件内部文件变更。
 
         Args:
             force: True 时忽略目录签名缓存，强制全量重扫（显式「重载插件」场景）
+            load_ui: 独立调用方自动装卸 UI。组件宿主会按依赖顺序分派，传 False 避免执行两次。
 
         Returns:
             {"added": [PluginInfo], "removed": [PluginInfo], "changed": [PluginInfo]}
             - added: 新发现的插件列表
             - removed: 不再存在的插件列表（已从 _plugins 中移除）
-            - changed: 因用户插件覆盖系统插件而变化的所有插件
+            - changed: 来源、清单或加载门禁发生变化的存量插件
         """
         if not self._initialized:
             logger.warning("[PluginManager] PluginManager not initialized, cannot rescan")
@@ -1302,15 +1326,22 @@ class PluginManager:
         result: Dict[str, list] = {"added": [], "removed": [], "changed": []}
         old_names = set(self._plugins.keys())
         old_plugins = self._plugins.copy()
-        new_plugins, _ = self._scan_selected_plugins()
-        changed_list = [
-            p for name, p in new_plugins.items()
-            if name in old_plugins and (p.path != old_plugins[name].path or p.manifest != old_plugins[name].manifest)
-        ]
+        # 门禁计算会把新状态同步到旧实例，必须在此之前保存布尔值。
+        blocked_before = self._blocked_names()
+        retained: set[str] = set()
+        new_plugins, _ = self._scan_selected_plugins(retained=retained)
         # L2：全量扫完后裁决跨插件依赖冲突（注入已在扫描阶段完成，此处撤销让出方）
         self._apply_deps_conflict_gate(new_plugins)
         # L3：前置插件门禁（必须在 L2 之后：让出方算被拦截，其依赖方跟着拦）
         self._apply_plugin_deps_gate(new_plugins)
+        changed_list = [
+            p for name, p in new_plugins.items()
+            if name in old_plugins and (
+                p.path != old_plugins[name].path
+                or p.manifest != old_plugins[name].manifest
+                or (name in blocked_before) != (getattr(p, "load_blocked", False) is True)
+            )
+        ]
         result["changed"] = changed_list
 
         new_names = set(new_plugins.keys())
@@ -1321,18 +1352,23 @@ class PluginManager:
 
         for plugin in new_plugins.values():
             self._plugins[plugin.name] = plugin
-            self._activate_discovery(plugin)
+            if plugin is not old_plugins.get(plugin.name):
+                self._activate_discovery(plugin)
 
-        for name in added_names:
-            result["added"].append(new_plugins[name])
-            self._plugins[name] = new_plugins[name]
-            logger.info(f"[PluginManager] Rescan: new plugin '{name}' detected")
-            # 自动加载新插件的 UI 组件
-            self._load_plugin_ui(name)
+        if added_names:
+            from app.plugins.plugin_deps import declared_of, topo_order
+
+            deps = {name: declared_of(new_plugins[name]) for name in added_names}
+            for name in topo_order(sorted(added_names), deps):
+                result["added"].append(new_plugins[name])
+                logger.info(f"[PluginManager] Rescan: new plugin '{name}' detected")
+                if load_ui:
+                    self._load_plugin_ui(name)
 
         for name in removed_names:
             result["removed"].append(self._plugins[name])
-            self._unload_plugin_ui(name)
+            if load_ui:
+                self._unload_plugin_ui(name)
             self._unregister_config_schema(name)
             del self._plugins[name]
             logger.info(f"[PluginManager] Rescan: plugin '{name}' removed")
@@ -1350,12 +1386,16 @@ class PluginManager:
             changed_names = {p.name for p in changed_list}
             for _name in set(added_names) | set(removed_names) | changed_names:
                 self.invalidate_capability_declared(_name)
-        # [T26] 全量重扫成功 → 回写发现缓存（短路路径不回写，缓存仍有效）
-        self._save_discovery_cache()
+        # 不能把旧清单缓存到损坏文件的新签名下，下一次扫描和冷启动都要重试。
+        if retained:
+            self._last_scan_signature = None
+            self._invalidate_discovery_cache()
+        else:
+            self._save_discovery_cache()
         return result
 
     def _blocked_names(self) -> set[str]:
-        return {name for name, plugin in self._plugins.items() if plugin.load_blocked is True}
+        return {name for name, plugin in self._plugins.items() if getattr(plugin, "load_blocked", False) is True}
 
     def _record_gate_changes(self, before: set[str], target: str) -> None:
         """只保留其它插件的净状态变化，等待组件宿主在主线程消费。"""
@@ -1381,7 +1421,7 @@ class PluginManager:
         ]
         return [p for p in reversed(changed) if p.load_blocked], [p for p in changed if not p.load_blocked]
 
-    def rescan_plugin(self, name: str):
+    def rescan_plugin(self, name: str) -> bool:
         """只重新扫描指定插件目录，更新其 PluginInfo
 
         用于 watchfiles 热更新：已知变更属于某个插件时，
@@ -1391,7 +1431,10 @@ class PluginManager:
         搜索匹配后扫描注册（避免调用方需要先全量 rescan）。
 
         Args:
-            name: 插件名称。如果插件不存在且目录被删除，则静默返回。
+            name: 插件名称。
+
+        返回 False 表示现有清单无法解析，此时保留旧实例并停止分派。
+        返回 True 表示已完成扫描，包括确认删除与已无该插件两种情况。
         """
         old = self._plugins.get(name)
         before = self._blocked_names()
@@ -1506,6 +1549,7 @@ class PluginManager:
             if name in disabled:
                 disabled.discard(name)
                 self._save_disabled_set(disabled)
+            self._plugins[name].disabled_by_user = False
             self.invalidate_mcp_cache()  # 启用插件可能带入新 MCP 配置
             # S7：启用后组件重载，该插件声明可见性变化，能力池声明缓存同步失效
             self.invalidate_capability_declared(name)
@@ -1566,6 +1610,7 @@ class PluginManager:
             disabled = self._get_disabled_set()
             disabled.add(name)
             self._save_disabled_set(disabled)
+            p.disabled_by_user = True
             self.invalidate_mcp_cache()  # 禁用插件需剔除其 MCP 配置
             # S7：禁用后组件卸载，该插件声明可见性变化，能力池声明缓存同步失效
             self.invalidate_capability_declared(name)
@@ -1687,23 +1732,19 @@ class PluginManager:
 
     def _load_plugin_ui(self, name: str):
         """加载指定插件的 UI 组件"""
-        # UI 导入同样可能首导 mcp（bili-scroll 的实现层在 ui 包里），先等预热完成
+        plugin = self._plugins.get(name)
+        if plugin is None or not plugin.has_component("ui") or plugin.load_blocked or plugin.disabled_by_user:
+            return
+        # D9：ui 组件被整类停用时不再挂载（插件的浮动卡/侧边栏等槽位随之消失）
+        if not self.is_component_enabled(name, "ui"):
+            logger.debug(f"[PluginManager] ui 组件已停用，跳过加载: {name}")
+            return
+        # 只有需要实际导入 UI 时才等待 MCP 首导。
         self._prepare_mcp_imports(name)
         _wait_mcp_warmup()
         try:
             from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
         except ImportError:
-            return
-        plugin = self._plugins.get(name)
-        if plugin is None or not plugin.has_component("ui"):
-            return
-        # 前置插件不满足 → 不挂载界面（与组件 loader 同口径）
-        if plugin.plugin_deps_reason:
-            logger.warning(f"[PluginManager] 前置插件不满足，跳过 UI 加载: {name}（{plugin.plugin_deps_reason}）")
-            return
-        # D9：ui 组件被整类停用时不再挂载（插件的浮动卡/侧边栏等槽位随之消失）
-        if not self.is_component_enabled(name, "ui"):
-            logger.debug(f"[PluginManager] ui 组件已停用，跳过加载: {name}")
             return
         UIPluginRegistry.get_instance().ensure_plugin_loaded(name, plugin.path)
 
@@ -2252,7 +2293,10 @@ class PluginManager:
         enabled_names = self._get_enabled_set()
         disabled_components = self._get_disabled_components() if component else set()
         for plugin in self._plugins.values():
-            if plugin.name not in enabled_names:
+            if plugin.name not in enabled_names or getattr(plugin, "disabled_by_user", False) is True:
+                continue
+            # 纯文件主题无需执行插件代码，其余组件的惰性发现也须经过门禁。
+            if component != "themes" and getattr(plugin, "load_blocked", False) is True:
                 continue
             if component and f"{plugin.name}:{component}" in disabled_components:
                 continue

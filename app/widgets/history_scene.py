@@ -1,5 +1,6 @@
 """历史正文的只读绘制命令。资源不引用网页、画布、进程或映射。"""
 
+from collections import OrderedDict
 from weakref import WeakValueDictionary, ref
 
 from PyQt5 import sip
@@ -39,6 +40,35 @@ class _Strip:
 
 # 压缩结果完全相同才合并，弱索引不延长资源生命期。每条指令自带行号和行数。
 _strips = WeakValueDictionary()
+
+
+class RowCache:
+    """只在滚动期间保留共享行带的解码结果。借用的图像指针不得存入缓存。"""
+
+    def __init__(self, users, budget=2 * 1024 * 1024):
+        self.users = users
+        self.budget = budget
+        self.rows = OrderedDict()
+        self.used = self.peak = self.hits = self.misses = 0
+
+    def clear(self):
+        self.rows.clear()
+        self.used = 0
+
+    def read(self, resource, size):
+        if resource in self.rows:
+            self.rows.move_to_end(resource)
+            self.hits += 1
+            return None, self.rows[resource]
+        owner, data = resource.borrowed_rows(size)
+        self.misses += 1
+        if owner is None and self.users[resource] > 1 and size <= self.budget:
+            while self.used + size > self.budget:
+                self.used -= len(self.rows.popitem(last=False)[1])
+            self.rows[resource] = data
+            self.used += size
+            self.peak = max(self.used, self.peak)
+        return owner, data
 
 
 class RasterScene:
@@ -83,7 +113,7 @@ class RasterScene:
                 resource.source = owner, key, y * stride, (end - y) * stride
         return image
 
-    def paint(self, painter, rect, width, ratio):
+    def paint(self, painter, rect, width, ratio, cache=None):
         # 只解开与本次曝光重叠的行带。物理行号除以原始倍率，保留亚像素位置。
         top, bottom = rect.top() * ratio, (rect.bottom() + 1) * ratio
         for y, end, resource in self.commands:
@@ -91,7 +121,9 @@ class RasterScene:
                 break
             if end <= top:
                 continue
-            if self.incremental:
+            if cache is not None:
+                owner, data = cache.read(resource, (end - y) * width * 4)
+            elif self.incremental:
                 owner, data = resource.borrowed_rows((end - y) * width * 4)
             else:
                 data = codec.decompress(resource.data)

@@ -84,3 +84,80 @@ def test_one_scan_for_two_components_and_failed_plugin_yields(plugin_reload_host
     assert len(sent) == 1 and len(timers) == 1
     timers.pop()()
     assert sent[-1] == ("b", {"skills": True})
+
+
+def test_full_scan_removes_and_recovers_dependents_in_order(plugin_reload_host, monkeypatch):
+    pm, svc = plugin_reload_host
+    manifest, actions = _chain(pm, svc, monkeypatch)
+    monkeypatch.setattr(pm, "_load_plugin_ui", lambda name: None)
+    monkeypatch.setattr(pm, "_get_enabled_set", lambda: set(pm._plugins))
+    monkeypatch.setattr(pm, "_plugins_dir_signature", lambda **kw: object())
+    svc._agent_manager = None
+    monkeypatch.setattr(pm, "_save_discovery_cache", lambda: None)
+    manifest.unlink()
+    svc.reload_plugin_subsystems()
+    assert actions == [("leaf", False), ("middle", False), ("base", False)]
+    assert {p.name for p in pm._iter_enabled_plugins("hooks")} == {"other"}
+    write(manifest, '{"name":"base","version":"2.0.0"}')
+    svc.reload_plugin_subsystems()
+    assert actions[3:] == [("base", True), ("middle", True), ("leaf", True)]
+
+
+def test_restoring_dependency_while_dependents_are_already_queued(plugin_reload_host, monkeypatch):
+    pm, svc = plugin_reload_host
+    manifest, actions = _chain(pm, svc, monkeypatch)
+    manifest.unlink()
+    svc._reload_single_plugin("base", "__manifest__")
+    write(manifest, '{"name":"base","version":"2.0.0"}')
+    svc._RELOAD_BUDGET_MS = 1000
+    svc._pending_reload_targets = {("base", "__manifest__"), ("leaf", "skills"), ("middle", "skills")}
+    timers = []
+    monkeypatch.setattr("app.core.services.plugin_host_service.QTimer.singleShot", lambda ms, fn: timers.append(fn))
+    svc._do_debounced_reload()
+    assert actions[3:] == [("base", True), ("middle", True), ("leaf", True)]
+    assert not svc._pending_reload_targets and not timers
+
+
+def test_ui_discovery_applies_gates_and_only_registers_once(plugin_reload_host, monkeypatch):
+    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+    pm, svc = plugin_reload_host
+    svc._agent_manager = None
+    monkeypatch.setattr(pm, "_save_discovery_cache", lambda: None)
+    monkeypatch.setattr(pm, "_get_disabled_set", lambda: {"disabled"})
+    monkeypatch.setattr(pm, "is_component_enabled", lambda *a: True)
+    calls = []
+    reg = UIPluginRegistry()
+    monkeypatch.setattr(UIPluginRegistry, "_instance", reg)
+    monkeypatch.setattr(reg, "ensure_plugin_loaded", lambda name, path: calls.append(name) or True)
+    monkeypatch.setattr(reg, "reload_plugin", lambda name, path: calls.append(name) or True)
+    for name in ("active", "disabled", "incompatible"):
+        root = pm._SYSTEM_PLUGIN_DIR / name
+        manifest = root / ".drifox-plugin" / "plugin.json"
+        manifest.parent.mkdir(parents=True)
+        (root / "ui").mkdir()
+        write(root / "ui" / "__init__.py", "def register_ui(reg): pass")
+        write(
+            manifest, json.dumps({"name": name, "min_host_version": "9999.0.0" if name == "incompatible" else "0.0.1"})
+        )
+    svc.reload_plugin_subsystems()
+    assert calls == ["active"]
+    pm._load_plugin_ui("incompatible")
+    pm._load_plugin_ui("disabled")
+    assert calls == ["active"]
+
+
+def test_full_scan_does_not_remove_or_cache_a_half_written_manifest(plugin_reload_host, monkeypatch):
+    pm, svc = plugin_reload_host
+    manifest, actions = _chain(pm, svc, monkeypatch)
+    svc._agent_manager = None
+    write(manifest, '{"name":"base",')
+    svc.reload_plugin_subsystems()
+    assert actions == []
+    assert pm.get_plugin("base").version == "1.0.0"
+    assert not pm.get_plugin("leaf").load_blocked
+    assert not pm._discovery_cache_path().exists()
+    write(manifest, '{"name":"base","version":"2.0.0"}')
+    svc.reload_plugin_subsystems()
+    assert pm.get_plugin("base").version == "2.0.0"
+    assert actions == [("base", True)]

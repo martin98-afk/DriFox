@@ -38,9 +38,11 @@ def test_native_watcher_updates_a_tool_without_an_extra_save(plugin_reload_host,
             yield batch
 
     monkeypatch.setattr(watchfiles, "watch", observe)
-    monkeypatch.setattr(svc, "emit_plugin_changed", lambda result, plugin: calls.append(
-        (plugin, result["tools"], threading.current_thread())
-    ))
+    monkeypatch.setattr(
+        svc,
+        "emit_plugin_changed",
+        lambda result, plugin: calls.append((plugin, result["tools"], threading.current_thread())),
+    )
     svc._watcher_suppress_refs = 0
     svc._suppress_watcher_until = 0.0
     try:
@@ -97,3 +99,41 @@ def test_slice_preserves_reentrant_requests_and_isolates_failures(plugin_reload_
     outstanding.pop()()
     assert emitted[-1] == ("c", {"ui": True})
     assert not outstanding and not svc._reload_pending
+
+
+def test_retired_timer_cannot_consume_reopened_window_batch(plugin_reload_host, monkeypatch):
+    _, svc = plugin_reload_host
+    timers, calls = [], []
+    monkeypatch.setattr(
+        "app.core.services.plugin_host_service.QTimer.singleShot", lambda delay, task: timers.append(task)
+    )
+    monkeypatch.setattr(svc, "_do_single_reload", lambda name, part: calls.append((name, part)) or {})
+    monkeypatch.setattr(svc, "emit_plugin_changed", lambda *args: None)
+    svc._schedule_debounced_reload("old", "tools")
+    svc._stop_plugin_watcher()
+    svc._reload_stopped = False
+    svc._schedule_debounced_reload("new", "ui")
+    timers[0]()
+    assert calls == []
+    timers[1]()
+    assert calls == [("new", "ui")]
+
+
+def test_root_check_uses_original_event_spelling(plugin_reload_host, monkeypatch):
+    _, svc = plugin_reload_host
+    path = "/Data/Test-Plugin"
+    monkeypatch.setattr("os.path.isdir", lambda p: p == path)
+    assert not svc._confirm_plugin_root_deleted("test", {path.lower(): "test"}, [(3, path)])
+
+
+def test_large_batch_skips_revision_cache_without_losing_reload(monkeypatch):
+    from app.plugins import reload_events
+
+    def unexpected(path):
+        raise AssertionError(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(reload_events.os, "stat", unexpected)
+        revision = reload_events.file_revision([(2, str(i)) for i in range(5000)])
+    assert revision is None
+    assert not reload_events.RecentChanges().duplicate(("demo", "ui"), revision, time.time())

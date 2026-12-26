@@ -28,7 +28,7 @@ class _FakePM:
     def is_initialized(self):
         return True
 
-    def rescan(self, force=False):
+    def rescan(self, force=False, *, load_ui=True):
         return dict(self._diff)
 
     def list_plugins(self):

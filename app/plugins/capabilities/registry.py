@@ -9,6 +9,8 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack, contextmanager
+from threading import RLock, local
 from typing import Any, Dict, FrozenSet, List, Optional, Set, Tuple
 
 from loguru import logger
@@ -20,6 +22,11 @@ from app.plugins.contracts.capabilities import CapabilityProvider
 
 _UNSET = object()
 _CACHE_MAX = 512
+
+
+class _ToolTrialState(local):
+    def __init__(self) -> None:
+        self.scopes: dict[tuple[str, str], PluginScope] = {}
 
 
 class _Entry:
@@ -40,7 +47,12 @@ class CapabilityRegistry:
     UNGATED: Tuple[str, ...] = ("state.kv", "plugin.log")
 
     def __init__(self) -> None:
-        self._scopes: dict[str, PluginScope] = {}
+        # 同步发布 provider、规格和作用域。provider、清理回调及 Qt 断连均在锁外执行。
+        self._lock = RLock()
+        self._loading = _ToolTrialState()
+        # 候选池只在试载线程解析，但撤权和卸载须能同时触达它们。
+        self._tool_trials: set[PluginScope] = set()
+        self._scopes: dict[tuple[str, str], PluginScope] = {}
         self._entries: Dict[Tuple[str, str], _Entry] = {}
         # 旧键具名变体：(legacy_key, surface) -> 有该旧键专属实现的 provider。
         # 一个能力（授权单位）可对应多个语义不同的旧键（API 单位）：
@@ -110,11 +122,12 @@ class CapabilityRegistry:
                 raise KeyError(f"能力 {cap_id} 未在 catalog 登记；确需注册请传 experimental=True")
             logger.warning(f"[CapabilityExperimental] 注册未登记能力 cap={cap_id} owner={owner}")
         self._arity(provider)
-        if legacy_key:
-            self._legacy_entries[(legacy_key, surface)] = (cap_id, provider)
-        else:
-            self._entries[(cap_id, surface)] = _Entry(provider, owner, experimental)
-        self._providers_changed({surface})
+        with self._lock:
+            if legacy_key:
+                self._legacy_entries[(legacy_key, surface)] = (cap_id, provider)
+            else:
+                self._entries[(cap_id, surface)] = _Entry(provider, owner, experimental)
+            self._providers_changed({surface})
 
     def _providers_changed(self, surfaces: set[str]) -> None:
         self._entries_version += 1
@@ -126,37 +139,84 @@ class CapabilityRegistry:
                     cache.pop(key, None)
 
     def unregister(self, cap_id: str, *, surface: Optional[str] = None) -> None:
-        affected = set()
-        for key in tuple(self._entries):
-            if key[0] == cap_id and (surface is None or surface == key[1]):
-                self._entries.pop(key, None)
-                affected.add(key[1])
-        for key, (owner, _) in tuple(self._legacy_entries.items()):
-            if owner == cap_id and (surface is None or surface == key[1]):
-                self._legacy_entries.pop(key, None)
-                affected.add(key[1])
-        self._providers_changed(affected)
+        with self._lock:
+            affected = set()
+            for key in tuple(self._entries):
+                if key[0] == cap_id and (surface is None or surface == key[1]):
+                    self._entries.pop(key, None)
+                    affected.add(key[1])
+            for key, (owner, _) in tuple(self._legacy_entries.items()):
+                if owner == cap_id and (surface is None or surface == key[1]):
+                    self._legacy_entries.pop(key, None)
+                    affected.add(key[1])
+            self._providers_changed(affected)
 
-    def scope_for(self, plugin: str) -> PluginScope:
-        """同一插件的所有池共享资源生存期；卸载后重建不会复用旧清理动作。"""
-        scope = self._scopes.get(plugin)
-        if scope is None:
-            scope = self._scopes.setdefault(plugin, PluginScope(plugin))
-        return scope
+    @contextmanager
+    def stage_tool_reload(self, plugin: str, cleanup: ExitStack):
+        """注册期间的资源仅对试载线程可见。工具表发布后再切换，失败时只释放候选资源。"""
+        key = (plugin, "tool")
+        staged = self._loading.scopes
+        if key in staged:
+            raise RuntimeError(f"插件 {plugin} 重复进入工具注册")
+        candidate = staged[key] = PluginScope(plugin)
+        with self._lock:
+            self._tool_trials.add(candidate)
+        retiring: PluginScope | None = candidate
+
+        @contextmanager
+        def publish():
+            nonlocal retiring
+            # 仅覆盖已校验工具表的替换。通知、插件代码和资源回收均在锁外。
+            with self._lock:
+                if candidate.closed or candidate not in self._tool_trials:
+                    raise RuntimeError(f"插件 {plugin} 试载已失效")
+                yield
+                self._tool_trials.remove(candidate)
+                retiring = self._scopes.get(key)
+                if retiring is not None:
+                    retiring.closed = True
+                self._scopes[key] = candidate
+                for sig in tuple(self._hostless_pools):
+                    if sig[:2] == key:
+                        del self._hostless_pools[sig]
+
+        try:
+            yield publish
+        finally:
+            del staged[key]
+            with self._lock:
+                self._tool_trials.discard(candidate)
+                if retiring is not None:
+                    retiring.closed = True
+                    cleanup.callback(retiring.close)
+
+    def scope_for(self, plugin: str, surface: str = "ui") -> PluginScope:
+        """同插件的 UI 和后台工具独立释放，避免改界面中断正在执行的工具。"""
+        if candidate := self._loading.scopes.get((plugin, surface)):
+            return candidate
+        with self._lock:
+            scope = self._scopes.get((plugin, surface))
+            if scope is None:
+                scope = self._scopes[plugin, surface] = PluginScope(plugin)
+            return scope
 
     def clear(self) -> None:
-        for plugin in set(self._scopes) | set(self._plugin_subs):
+        with self._lock:
+            plugins = {name for name, _ in self._scopes} | set(self._plugin_subs)
+            plugins.update(scope.plugin for scope in self._tool_trials)
+        for plugin in plugins:
             self.release_plugin(plugin)
-        self._providers_changed(set(self._surface_versions))
-        self._entries.clear()
-        self._legacy_entries.clear()
-        self._declared_cache.clear()
-        self._plugin_subs.clear()
-        # S2：三处派生缓存随注册面全清（原实现漏清 _hostless_pools/_audited，
-        # 热重载后会残留旧池与旧审计记录），并递增版本戳使 _pool_specs 全失效。
-        self._hostless_pools.clear()
-        self._audited.clear()
-        self._pool_specs.clear()
+        with self._lock:
+            self._providers_changed(set(self._surface_versions))
+            self._entries.clear()
+            self._legacy_entries.clear()
+            self._declared_cache.clear()
+            self._plugin_subs.clear()
+            # S2：三处派生缓存随注册面全清（原实现漏清 _hostless_pools/_audited，
+            # 热重载后会残留旧池与旧审计记录），并递增版本戳使 _pool_specs 全失效。
+            self._hostless_pools.clear()
+            self._audited.clear()
+            self._pool_specs.clear()
 
     def registered(self, surface: Optional[str] = None) -> List[str]:
         ids = {k[0] for k in self._entries if surface is None or k[1] == surface}
@@ -180,29 +240,20 @@ class CapabilityRegistry:
         declared 传 _UNSET（缺省）时按插件 manifest 解析；
         显式传 None = 兼容期全量放行；传集合 = 按集合裁剪。
         """
-        decl = self.resolve_declared(plugin) if declared is _UNSET else declared
+        with self._lock:
+            decl = self.resolve_declared(plugin) if declared is _UNSET else declared
+            return self._build_pool_locked(surface, host, plugin, decl, host is None and declared is not _UNSET)
 
+    def _build_pool_locked(self, surface, host, plugin, decl, reuse) -> CapabilityPool:
         # host 无关的调用（tool/hook/context tier：host=None 且声明显式给出）
         # 走缓存：避免每次调用重建池导致审计日志刷屏。
-        if host is None and declared is not _UNSET:
-            sig = (
-                plugin,
-                surface,
-                None if decl is None else tuple(sorted(decl)),
-            )
-            cached = self._hostless_pools.get(sig)
-            if cached is not None:
-                return cached
-
-        # S3：host 无关池规格（声明/允许集/providers/legacy）缓存一次预算。
-        # 键含 _entries_version：register/unregister/clear 任一注册面变化即失效。
-        # 缓存键禁含 host/窗口身份（host 相关的惰性值留池实例内，不进 spec）。
-        spec_sig = (
-            plugin,
-            surface,
-            None if decl is None else tuple(sorted(decl)),
-            self._surface_versions.get(surface, 0),
-        )
+        # 试载不得从常驻缓存拿到旧池，也不能提前把候选池暴露给并行中的工具。
+        if reuse and (plugin, surface) in self._loading.scopes:
+            reuse = False
+        sig = (plugin, surface, None if decl is None else frozenset(decl))
+        if reuse and (cached := self._hostless_pools.get(sig)) is not None:
+            return cached
+        spec_sig = (*sig, self._surface_versions.get(surface, 0))
         spec = self._pool_specs.get(spec_sig)
         if spec is None:
             allowed, ungated = self._select(surface, decl)
@@ -212,13 +263,13 @@ class CapabilityRegistry:
                 for key, provider in self._legacy_entries.items()
                 if key[1] == surface
             }
-            spec = (None if decl is None else set(decl), providers, ungated, legacy)
+            spec = (sig[2], providers, ungated, legacy)
             if len(self._pool_specs) >= _CACHE_MAX:
                 self._pool_specs.clear()
             self._pool_specs[spec_sig] = spec
 
         pool = self._make_pool(surface, host, plugin, spec)
-        if host is None and declared is not _UNSET:
+        if reuse:
             if len(self._hostless_pools) >= _CACHE_MAX:
                 self._hostless_pools.clear()
             self._hostless_pools[sig] = pool
@@ -273,11 +324,19 @@ class CapabilityRegistry:
         try:
             from app.plugins.managers.plugin_manager import PluginManager
 
-            info = PluginManager.get_instance().get_plugin(plugin)
+            pm = PluginManager.get_instance()
+            info = pm.get_plugin(plugin)
+            # 已建立索引时，已卸载插件不得以“旧版无清单”的身份重新申请权限。
+            if info is None and getattr(pm, "is_initialized", lambda: False)() is True:
+                self._declared_cache.pop(plugin, None)
+                return frozenset()
         except Exception as e:
             query_failed = True
             logger.warning(f"[CapabilityAudit] 查询插件 {plugin} 失败: {e}")
-        manifest = dict(getattr(info, "manifest", None) or {}) if info is not None else {}
+        if getattr(info, "load_blocked", False) is True or getattr(info, "disabled_by_user", False) is True:
+            self._declared_cache.pop(plugin, None)
+            return frozenset()
+        manifest = getattr(info, "manifest", None) or {}
         path = getattr(info, "path", "") if info is not None else ""
 
         cached = self._declared_cache.get(plugin)
@@ -285,6 +344,8 @@ class CapabilityRegistry:
             return cached[1] if cached is not None else frozenset()
 
         raw = manifest.get("capabilities")
+        if "capabilities" in manifest and not isinstance(raw, list):
+            raw = []
         # S1：签名去掉 mtime（原实现每次取用一次 os.stat(path)，实测占取用开销
         # 约 69%）。声明的唯一数据源是 PluginManager 内存里的 manifest dict：
         # 内容变更必改 repr(raw)，磁盘 mtime 在此冗余；变更感知由 S7 在热重载/
@@ -319,44 +380,67 @@ class CapabilityRegistry:
         plugin 为空 → 全量失效：declared/池规格/无 host 特例池三缓存全清并递增
         注册表版本戳（「重载插件」全量语义 / bootstrap 复位配套）。
         """
-        if plugin:
-            self._declared_cache.pop(plugin, None)
-            if scope := self._scopes.get(plugin):
+        with self._lock:
+            for trial in self._tool_trials:
+                if not plugin or trial.plugin == plugin:
+                    trial.policy_version += 1
+            if plugin:
+                self._declared_cache.pop(plugin, None)
+                for (name, _), scope in self._scopes.items():
+                    if name == plugin:
+                        scope.policy_version += 1
+                for key in tuple(self._hostless_pools):
+                    if key[0] == plugin:
+                        self._hostless_pools.pop(key, None)
+                return
+            for scope in tuple(self._scopes.values()):
                 scope.policy_version += 1
-            for key in tuple(self._hostless_pools):
-                if key[0] == plugin:
-                    self._hostless_pools.pop(key, None)
-            return
-        for scope in tuple(self._scopes.values()):
-            scope.policy_version += 1
-        self._declared_cache.clear()
-        self._hostless_pools.clear()
-        self._pool_specs.clear()
-        self._entries_version += 1
+            self._declared_cache.clear()
+            self._hostless_pools.clear()
+            self._pool_specs.clear()
+            self._entries_version += 1
 
     # ── 订阅跟踪（stream.subscribe 等需要显式释放的连接） ──
 
     def track_subscription(self, plugin: str, signal: Any, slot: Any) -> None:
-        self._plugin_subs.setdefault(plugin or "", []).append((signal, slot))
+        with self._lock:
+            self._plugin_subs.setdefault(plugin or "", []).append((signal, slot))
 
     def forget_subscription(self, plugin: str, signal: Any, slot: Any) -> None:
         """已在宿主退订，只移除该连接的卸载登记。"""
-        key = plugin or ""
-        pairs = self._plugin_subs.get(key)
-        if pairs is None:
-            return
-        pairs[:] = [(s, cb) for s, cb in pairs if s is not signal or cb is not slot]
-        if not pairs:
-            del self._plugin_subs[key]
+        with self._lock:
+            key = plugin or ""
+            pairs = self._plugin_subs.get(key)
+            if pairs is None:
+                return
+            pairs[:] = [(s, cb) for s, cb in pairs if s is not signal or cb is not slot]
+            if not pairs:
+                del self._plugin_subs[key]
 
-    def release_plugin(self, plugin: str) -> int:
-        """断开该插件登记的全部订阅，返回成功断开数。卸载插件时调用。"""
-        if plugin:
-            self.invalidate_declared(plugin)
-        scope = self._scopes.pop(plugin or "", None)
-        pairs = self._plugin_subs.pop(plugin or "", [])
-        if scope is not None:
-            scope.close()
+    def release_plugin(self, plugin: str, *, surface: str | None = None, cleanup: ExitStack | None = None) -> int:
+        """按插件或指定 surface 撤销旧池，返回成功断开的 UI 订阅数。"""
+        with self._lock:
+            scopes = []
+            if surface in (None, "tool"):
+                for trial in self._tool_trials:
+                    if trial.plugin == plugin:
+                        trial.closed = True
+            for key in tuple(self._scopes):
+                if key[0] == plugin and (surface is None or key[1] == surface):
+                    scope = self._scopes.pop(key)
+                    scope.closed = True
+                    scopes.append(scope)
+            for cache in (self._hostless_pools, self._pool_specs):
+                for key in tuple(cache):
+                    if key[0] == plugin and (surface is None or key[1] == surface):
+                        del cache[key]
+            self._declared_cache.pop(plugin, None)
+            pairs = self._plugin_subs.pop(plugin or "", []) if surface in (None, "ui") else []
+        for scope in scopes:
+            if cleanup is None:
+                scope.close()
+            else:
+                cleanup.callback(scope.close)
         n = 0
         for signal, slot in reversed(pairs):
             try:

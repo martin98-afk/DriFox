@@ -86,6 +86,105 @@ def test_body_reuses_original_rows_and_partial_pixels(scene_data):
     assert target == expected
 
 
+def test_exact_border_and_transient_row_cache(scene_data, monkeypatch):
+    from app.widgets.history_scene import RowCache
+
+    monkeypatch.setenv("DRIFOX_STAGE17", "1")
+    data = scene_data
+    # 四周使用不对称标记，能检测窄边行距和局部坐标错误。
+    data.chrome.setPixel(4, 10, 0xFFE44831)
+    data.chrome.setPixel(data.chrome.width() - 3, 104, 0xFF334455)
+    data.chrome.setPixel(23, data.chrome.height() - 4, 0xFF7F2188)
+    item = data.capture()
+    assert len(item.layers) == 5
+    assert all(not area.intersects(item.rect) for area, _, _ in item.layers[:-1])
+    scene = SessionScene(data.chat)
+    scene.remember(data.slot, item)
+    other = HistorySpan(data.body)
+    scene.remember(other, data.capture())
+    expected = data.chrome.copy()
+    painter = QPainter(expected)
+    painter.drawImage(data.rect.topLeft(), data.frame_image)
+    painter.end()
+    for _ in range(2):
+        actual = expected.copy()
+        actual.fill(Qt.transparent)
+        painter = QPainter(actual)
+        item.paint(painter, data.card.rect(), scene.cache)
+        painter.end()
+        assert actual == expected
+    assert scene.cache.hits and 0 < scene.cache.used <= scene.cache.budget
+    scene.restore()
+    assert not scene.cache.rows and not scene.cache.used
+    cache = RowCache(scene.store.users, budget=64)
+    stripe = next(item.resources())
+    size = len(stripe.borrowed_rows(-1)[1])
+    cache.read(stripe, size)
+    assert not cache.rows and not cache.used
+
+
+def test_borrowed_image_never_pinned_by_decoding(scene_data):
+    from collections import Counter
+    from weakref import ref
+
+    from app.widgets.history_scene import RowCache
+
+    data = scene_data
+    image = data.frame.data.decode(data.frame.size, share_rows=True)
+    top, end, strip = data.frame.data.commands[0]
+    cache = RowCache(Counter({strip: 2}))
+    size = (end - top) * image.bytesPerLine()
+    assert cache.read(strip, size)[0] is image and not cache.used
+    handle = ref(image)
+    del image
+    assert handle() is None
+    original = cache.read(strip, size)[1]
+    assert cache.read(strip, size)[1] is original
+    assert cache.hits == 1 and cache.used == size
+
+
+def test_retain_decoded_rows_only_if_image_is_identical(scene_data):
+    data = scene_data
+    view = QWidget(data.card)
+    view.setGeometry(data.rect)
+    view._shared_script_thread = view._scene_replay = True
+    view._streaming = view._image_y = False
+    view._band_pending = None
+    view._frame_generation = view._image_generation = 1
+    view._image = data.frame_image
+    view.page = SimpleNamespace
+    view._canvas_visibility = SimpleNamespace(has_snapshot=lambda: True, _decoded=(view._image.cacheKey(), data.frame))
+    data.card.viewer = view
+    data.card.is_layout_height_settled = lambda: True
+    frame = HistoryFrame.capture([data.card], [data.message])
+    assert frame is not data.frame and frame.data is data.frame.data
+    view._image.setPixel(10, 10, 0xFF987654)
+    changed = HistoryFrame.capture([data.card], [data.message])
+    assert changed.data is not frame.data and changed.decode(view) == view._image
+
+
+def test_initial_run_respects_quota_and_complex_cards(scene_data, monkeypatch):
+    from app.widgets.history_prefetch import initial_run
+
+    monkeypatch.setenv("DRIFOX_SERVO_SHARED_CANVAS", "1")
+    monkeypatch.setenv("DRIFOX_SESSION_SCENE", "1")
+    monkeypatch.delenv("DRIFOX_FIRST_PAINT_BATCHES", raising=False)
+    monkeypatch.setattr("app.widgets.card_render_core._qt_renderer_enabled", lambda: False)
+    chat = scene_data.chat
+    chat._initial_visible_batch_count = 12
+    chat._is_lazy_render_page_active = lambda: True
+    chat._effective_max_rendered_cards = lambda: 5
+    chat._message_batch = [[{"role": role, "content": "问题或答复"}] for role in ["user", "assistant"] * 20]
+    assert initial_run(chat) == 10
+    chat._message_batch[-7][0]["tool_calls"] = [{}]
+    assert initial_run(chat) == 6
+    chat._message_batch[-2][0]["_image_attachments"] = ["图"]
+    assert not initial_run(chat)
+    del chat._message_batch[-2][0]["_image_attachments"]
+    monkeypatch.setenv("DRIFOX_FIRST_PAINT_BATCHES", "2")
+    assert not initial_run(chat)
+
+
 def test_angle_wheel_and_invalidation(scene_data, monkeypatch):
     data = scene_data
     chat = data.chat

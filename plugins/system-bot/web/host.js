@@ -147,8 +147,18 @@ window.connectDriFox = function ({app, shadow, icon, openRowMenu, sidebarSection
     // Structural updates still go through the original renderer and keyed row cache.
     let structural = false;
     const patches = [];
-    for (const row of rows) {
+    for (let row of rows) {
       const current = log.findLast(m => m.id === row.id);
+      if (row.baseCursor) {
+        if (current?.streamCursor === row.streamCursor) continue;
+        if (!current?.progress || current.streamCursor !== row.baseCursor) {
+          // 切换会话或重载时可能漏过一帧。重新取快照，不能拼接缺段的文本。
+          refresh().catch(error => notice(error.message));
+          return;
+        }
+        row = {...current, streamCursor:row.streamCursor, text:current.text + row.appendText,
+          thinking:(current.thinking || "") + row.appendThinking};
+      }
       if (!current) {
         log.push(row);
         structural = true;

@@ -7,6 +7,39 @@ from PyQt5 import sip
 from PyQt5.QtCore import QTimer
 
 
+def initial_run(window):
+    """首次打开长历史时，按页面配额组装连续的普通问答，最靠近底部的回复先派发。"""
+    if "DRIFOX_FIRST_PAINT_BATCHES" in os.environ or os.getenv("DRIFOX_SESSION_SCENE") == "0":
+        return 0
+    import sys
+
+    from app.widgets.card_render_core import _qt_renderer_enabled
+    from app.widgets.history_scene import can_reserve
+    from app.widgets.servo_view import _canvas_options
+
+    batches = window._message_batch
+    if len(batches) <= window._initial_visible_batch_count or window.__dict__.get("_message_search_query"):
+        return 0
+    if not _canvas_options(sys.platform, os.getenv("DRIFOX_SERVO_SHARED_CANVAS")) or _qt_renderer_enabled():
+        return 0
+    if not window.chat_container.devicePixelRatioF().is_integer() or not window._is_lazy_render_page_active():
+        return 0
+    # 不提高原配额，也不提前建工具、图片或链接卡。最多触及一个共享表面。
+    limit = min(8, window._effective_max_rendered_cards())
+    pairs = 0
+    for i in range(len(batches) - 1, 0, -2):
+        user, reply = batches[i - 1], batches[i]
+        if (
+            len(user) != 1 or len(reply) != 1 or user[0].get("role") != "user"
+            or user[0].get("_image_attachments") or not can_reserve(reply[0])
+        ):
+            break
+        pairs += 1
+        if pairs >= limit:
+            break
+    return pairs * 2 if pairs >= 2 else 0
+
+
 def _bank_page(window, viewport, start, depth):
     """把首屏保护区之外的一张已验收页面交给会话，再借同一个宿主页准备远端。"""
     from app.main_widget import _defer_placeholder_layout
@@ -24,12 +57,19 @@ def _bank_page(window, viewport, start, depth):
             continue
         view = card.__dict__.get("viewer")
         if (
-            view is None or sip.isdeleted(view) or not view.__dict__.get("_history_frame_verified")
+            view is None or sip.isdeleted(view) or view.__dict__.get("_history_frame_verified") is False
             or not card.visibleRegion().isEmpty() or not window._batch_fully_rendered(cards)
-            or view._frames_paused or not view._is_js_ready or view._band_pending is not None
-            or view._image.isNull() or view._image_generation != view._frame_generation
+            or not view._is_js_ready or view._band_pending is not None or card.underMouse() or card.hasFocus()
+            or card.error or not view.__dict__.get("_settled_canvas")
             or view._image_y or view.hasFocus() or view.page().selectedText()
         ):
+            continue
+        control = view.__dict__.get("_canvas_visibility")
+        parked = control is not None and control.has_snapshot()
+        if view._image.isNull():
+            if not parked or control._frozen is None or not control._frozen.matches(view):
+                continue
+        elif not parked and view._image_generation != view._frame_generation:
             continue
         with _defer_placeholder_layout(window):
             window._unload_batch(index)
@@ -95,8 +135,8 @@ def seed_history(chat):
         start = viewport[0]
         depth = window._virtual_buffer_batches() + 2 * reserve
         if bank:
-            # 只提前一个物理组，且最多再走当前视口的五屏，避免长历史无限预渲染。
-            depth += min(16, 5 * window.chat_scroll_area.viewport().height() // 80)
+            # 最多额外推进八对问答，遇到复杂交互或配额耗尽即停。
+            depth += 16
         for idx in range(start - 1, max(-1, start - depth - 1), -1):
             if window._batch_cards[idx] is not None:
                 continue

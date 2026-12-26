@@ -2,10 +2,12 @@
 
 import builtins
 from functools import cached_property
+from hashlib import sha256
 from importlib.machinery import PathFinder, SourceFileLoader
 from pathlib import Path
 import sys
-from types import ModuleType
+from types import CodeType, ModuleType
+from weakref import WeakValueDictionary
 
 _WIDGETS = "PyQt5.QtWebEngineWidgets"
 _POLICY = "__drifox_webview_imports__"
@@ -60,10 +62,21 @@ class WebViewImports:
 
 
 class _PluginSourceLoader(SourceFileLoader):
+    # 缓存只弱引用不可变代码，不保留插件模块、窗口、源码或实例。每次导入仍执行新模块的顶层代码。
+    _compiled: WeakValueDictionary[tuple[str, str, bytes], CodeType] = WeakValueDictionary()
+
     def get_code(self, fullname):
-        # 嵌套包也可能在同一秒内等长改写。仅编译真正导入的源码，不递归删除插件的缓存目录。
+        # 相同时间戳、相同长度的文件也可能已改变。以实际读取的内容判断，同时避免递归删除 pyc。
         path = self.get_filename(fullname)
-        return self.source_to_code(self.get_data(path), path)
+        source = self.get_data(path)
+        key = (fullname, path, sha256(source).digest())
+        code = self._compiled.get(key)
+        if code is None:
+            code = self.source_to_code(source, path)
+            self._compiled[key] = code
+        # 存活的 loader 持有本次代码，下一次重载备份旧模块时即可命中。
+        self._code = code
+        return code
 
     def exec_module(self, module):
         root = sys.modules[module.__name__.split(".", 1)[0]]

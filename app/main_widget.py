@@ -13462,7 +13462,16 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._visible_batch_start = self._visible_batch_end
         if history_first_paint:
             self._begin_history_first_paint(session.session_id, previous_frame)
-        self._load_message_batch(initial=True)
+        first_run = 0
+        if history_first_paint and position is None and os.getenv("DRIFOX_STAGE17") == "1":
+            from app.widgets.history_prefetch import initial_run
+
+            first_run = initial_run(self)
+        if first_run:
+            self._visible_batch_start = min(self._visible_batch_start, self._visible_batch_end - first_run)
+            self._load_message_batch(initial=True, first_run=first_run)
+        else:
+            self._load_message_batch(initial=True)
         self._restore_session_reading_position(position)
         # 🐛 修复（工作台刷新不及时）：会话显示完成的统一出口，按新 session_id
         # 重拉工作台数据（_load_session_from_record / _create_new_session /
@@ -14152,7 +14161,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             pass
         cached.deleteLater()
 
-    def _load_message_batch(self, initial: bool = False):
+    def _load_message_batch(self, initial: bool = False, *, first_run: int = 0):
         """按当前可见窗口加载消息。"""
         session = self.session_manager.get_current_session()
         if session:
@@ -14170,7 +14179,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._initial_scroll_to_bottom = False  # 重置滚底标记，让首次懒渲染强制滚底
         # [T-011 §3] 首屏只建视口内的 tail 批，其余批次用等高占位撑住总高，
         # 占位进入视口或邻域时复用正常的恢复路径。DRIFOX_FIRST_PAINT_BATCHES=0 时整批建卡。
-        tail_n = self._first_paint_batch_count() if initial else 0
+        tail_n = (first_run or self._first_paint_batch_count()) if initial else 0
         head_count = max(0, len(visible_batches) - tail_n) if tail_n else 0
         try:
             if head_count > 0:

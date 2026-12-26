@@ -1,5 +1,6 @@
 """滚动期间，将已验收的静态消息交给会话内容区统一绘制。"""
 
+import os
 from collections import Counter, OrderedDict
 from time import monotonic
 from weakref import ref
@@ -10,7 +11,7 @@ from PyQt5.QtGui import QCursor, QImage, QPainter, QRegion
 from PyQt5.QtWidgets import QApplication, QWidget
 
 from app.widgets.history_frame import MAX_HISTORY_IMAGE_BYTES, _style
-from app.widgets.history_scene import RasterScene, can_reserve
+from app.widgets.history_scene import RasterScene, RowCache, can_reserve
 
 
 class SceneStore:
@@ -61,25 +62,40 @@ class StaticCard:
         self.size = image.size()
         self.identity = id(message)
         self.text = message["content"]
-        pixels = image.constBits()
-        pixels.setsize(image.sizeInBytes())
-        self.scene = RasterScene(
-            memoryview(pixels), image.width(), image.height(), image.format(), incremental=True
-        )
-        self.cost = 512 + 4 * len(self.text) + 128 * (len(self.scene.commands) + len(self.body.commands))
+        # 正文由独立的原尺寸行带覆盖。外框不再编码和反复解开整个透明内区。
+        areas = [card.rect()]
+        if os.getenv("DRIFOX_STAGE17") == "1" and self.ratio.is_integer():
+            areas = QRegion(card.rect()).subtracted(QRegion(rect)).rects()
+        self.layers = []
+        self.cost = 512 + 4 * len(self.text) + 128 * len(self.body.commands)
+        for area in areas:
+            physical = QRect(area.topLeft() * self.ratio, area.size() * self.ratio)
+            # 整行直接读取，左右窄边才需要一次紧凑拷贝。
+            stripe = image if physical.width() == image.width() else image.copy(physical)
+            offset = physical.y() * image.bytesPerLine() if stripe is image else 0
+            pixels = stripe.constBits()
+            pixels.setsize(stripe.sizeInBytes())
+            scene = RasterScene(
+                memoryview(pixels)[offset:], physical.width(), physical.height(), image.format(), incremental=True
+            )
+            self.layers.append((area, scene, physical.width()))
+            self.cost += 128 * (1 + len(scene.commands))
+        self.layers.append((self.rect, self.body, self.width))
 
     def resources(self):
-        for scene in (self.scene, self.body):
+        for _, scene, _ in self.layers:
             for _, _, resource in scene.commands:
                 yield resource
 
-    def paint(self, painter, clip):
-        self.scene.paint(painter, clip, self.size.width(), self.ratio)
-        exposed = clip.intersected(self.rect)
-        if not exposed.isEmpty():
-            origin = self.rect.topLeft()
+    def paint(self, painter, clip, cache=None):
+        for area, scene, width in self.layers:
+            exposed = clip.intersected(area)
+            if exposed.isEmpty():
+                continue
+            origin = area.topLeft()
             painter.translate(origin)
-            self.body.paint(painter, exposed.translated(-origin), self.width, self.ratio)
+            scene.paint(painter, exposed.translated(-origin), width, self.ratio, cache)
+            painter.translate(-origin)
 
     def matches(self, slot, message):
         return (
@@ -131,6 +147,7 @@ class SessionScene(QObject):
         super().__init__(body)
         self.owner = ref(chat)
         self.store = SceneStore()
+        self.cache = RowCache(self.store.users) if os.getenv("DRIFOX_STAGE17") == "1" else None
         self.active = {}
         self.prepared = self.paints = self.hits = self.saved = 0
         self.idle = QTimer(self)
@@ -177,6 +194,8 @@ class SessionScene(QObject):
         return True
 
     def restore(self):
+        if self.cache is not None:
+            self.cache.clear()
         chat = self.owner()
         if chat is None or sip.isdeleted(chat) or chat.chat_container is not self.parent():
             self.active.clear()
@@ -207,6 +226,12 @@ class SessionScene(QObject):
             if kind == QEvent.Wheel and event.pixelDelta().isNull() and event.angleDelta().y():
                 self.last_wheel = monotonic()
             return False
+        if self.cache is not None:
+            if kind in (QEvent.Hide, QEvent.StyleChange):
+                self.cache.clear()
+            if kind == QEvent.Resize and event.size().width() == event.oldSize().width():
+                # 等高槽的纵向增减不改变字形、横向约束或命中区。绘制时仍检查完整几何。
+                return False
         if not self.active:
             return False
         if kind in (QEvent.Resize, QEvent.MouseButtonPress, QEvent.Hide, QEvent.StyleChange):
@@ -244,7 +269,7 @@ class SessionScene(QObject):
                     painter.save()
                     origin = QPoint(item.x, slot.y())
                     painter.translate(origin)
-                    item.paint(painter, rect.translated(-origin))
+                    item.paint(painter, rect.translated(-origin), self.cache)
                     painter.restore()
                     self.paints += 1
             finally:

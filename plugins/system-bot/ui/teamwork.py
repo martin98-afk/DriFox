@@ -43,8 +43,15 @@ def plan_from(text, workers):
             continue
         if not isinstance(deps, list) or not all(isinstance(d, str) for d in deps):
             raise ValueError("管理员返回的任务依赖无效，未派发任务。")
-        steps.append(dict(botId=key, name=by_id.pop(key)["name"], task=task.strip(),
-                          dependsOn=list(dict.fromkeys(deps)), status="queued"))
+        steps.append(
+            dict(
+                botId=key,
+                name=by_id.pop(key)["name"],
+                task=task.strip(),
+                dependsOn=list(dict.fromkeys(deps)),
+                status="queued",
+            )
+        )
     if assignments and not steps:
         raise ValueError("没有匹配到可执行任务的成员，请核对分工。")
     return obj["reply"].strip(), steps
@@ -94,7 +101,9 @@ def execute_steps(turn, history, steps, plan_id=None):
         if not running:
             # 未知依赖、环或上游失败都不能降级成无依赖执行。
             for key, step in pending.items():
-                missing = [members[d]["name"] if d in members else "未知成员" for d in step["dependsOn"] if d not in outputs]
+                missing = [
+                    members[d]["name"] if d in members else "未知成员" for d in step["dependsOn"] if d not in outputs
+                ]
                 reason = "未收到上游结果：" + "、".join(missing)
                 step.update(status="blocked", error=reason)
                 failures[key] = reason

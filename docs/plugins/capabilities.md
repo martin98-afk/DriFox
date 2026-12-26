@@ -44,12 +44,13 @@
 
 | manifest 状态 | 行为 |
 |---|---|
-| 有 `capabilities` 字段 | 按清单 + 通配裁剪 |
+| `capabilities` 是数组 | 按清单和通配符裁剪 |
+| `capabilities` 存在但不是数组，含 `null` | 记录警告，按空清单处理 |
 | `"capabilities": []` | 只剩 `state.kv` 与 `plugin.log` |
 | 无该字段，`api_version <= 1`（含缺省） | 兼容期：全量放行 + 一行 warning |
 | 无该字段，`api_version >= 2` | 等同 `[]` |
 
-新插件一律写 `"api_version": 2` 并显式声明清单。存量插件（`api_version` 缺省 = 1）继续全量放行，不受影响。
+新插件使用 `"api_version": 2` 并显式声明能力。旧版全量兼容仅适用于省略清单的旧插件。插件索引就绪后，未知、已停用或被门禁拦截的插件按空清单处理。宿主查询异常时优先沿用上次有效结果，没有缓存时按空清单处理。
 
 > **⚠️ 升 `api_version` 前先确认宿主门槛**：`app/plugins/version_gate.py` 的
 > `HOST_PLUGIN_API_VERSION` 是硬闸，插件声明值高于它会被 `VersionGate` 拒载
@@ -59,9 +60,9 @@
 > 回归守卫：`tests/core/test_api_version_contract.py::test_shipped_plugins_declare_supported_api_version`
 > 会扫仓库内全部 manifest，声明值高于宿主的直接测试失败。
 
-### 扁平名兼容
+### 能力名与旧服务键
 
-历史 manifest 可能写 `["lsp", "mcp", "subagent", "window_state"]`，这些会被映射到命名空间 ID（`lsp.query` / `mcp.call` / `net.upload` / `subagent.run` / `state.kv`）。
+清单请写完整 ID，例如 `lsp.query`。旧扁平名 `lsp` 不会自动展开。旧服务接口按注册时绑定的能力 ID 查验权限，不能用另一个已授权 ID 读取同一缓存键。通过 SDK 指定插件名时，宿主还会核对识别到的调用来源。
 
 ---
 
@@ -94,6 +95,47 @@ def _on_click(ctx):
     models = caps.group("model")
 ```
 
+### 同时申请能力并登记清理动作
+
+`ScopedCapabilityPoolView` 在原有 `CapabilityPoolView` 上增加 `status`、`require` 和 `on_dispose`。下面的回调需要声明 `session.read` 和 `session.lifecycle`。
+
+```python
+def watch_session(ctx, on_session_event):
+    caps = ctx["capabilities"]
+    ready = caps.require("session.read", "session.lifecycle")
+    snapshot = ready["session.read"]()
+    handle = ready["session.lifecycle"]()["subscribe"](on_session_event)
+    stop = caps.on_dispose(handle["close"])
+    return snapshot, stop
+```
+
+`require` 先检查所有 ID，再按需构造实现。缺任一权限时抛出 `CapabilityDenied`，不会先执行前面几个实现的构造函数。构造函数自身抛错时，已发生的外部副作用仍由插件处理。
+
+`on_dispose` 接受同步无参回调。可在页面关闭时主动调用返回的 `stop()`，重复调用安全。宿主在释放该插件的对应能力池时，按登记的逆序执行尚未释放的回调。单个回调报错会记录日志，其余回调继续执行。回调应快速返回，避免在 UI 线程等待网络或进程。UI 和工具分别管理资源，重载 UI 不会关闭工具池。
+
+### 查询能力为何不可用
+
+`caps.status("ui.notify")` 只检查当前池，不构造实现，也不会记录首次使用。可以在构建可选菜单时查询，再决定是否显示操作。真正取值时仍会核对当前授权。
+
+| 返回值 | 含义 | 调用方处理 |
+|---|---|---|
+| `available` | 当前池允许取用 | 按需取值，构造时仍可能失败 |
+| `undeclared` | 当前池未获得该能力 | 检查清单与启用状态，按需重新取池 |
+| `unsupported_surface` | 能力目录未列出当前 UI 或工具入口 | 在支持该能力的入口调用 |
+| `unavailable` | 已声明，当前没有注册实现 | 检查提供者加载情况，暂时关闭可选功能 |
+| `unknown` | 能力目录中没有这个 ID，当前池也没有可用实现 | 检查拼写和宿主版本 |
+| `disposed` | 当前插件实例的作用域已关闭 | 停止使用旧引用 |
+
+通过 `caps[cap_id]` 或 `require` 取值失败时，可读取 `CapabilityDenied.reason`。提供者在构造期间被替换会返回 `replaced`，本次旧结果不会写入新缓存。无关能力的变化不会打断本次构造。
+
+### 热重载后的权限与引用
+
+- 清单收紧后，旧池下次访问会重新检查权限。新增权限需从宿主重新取池。替换能力实现后，受影响的池会在访问时更新，未变的实例继续复用。
+- 卸载使旧池失效。同名重装会拿到新的作用域。工具候选版本注册失败时只释放本次试载的资源，成功发布后才释放旧版资源。
+- 高风险能力返回的 Python 函数和绑定方法在调用时也会检查作用域、授权与实现是否仍有效。不要把它当作进程隔离。已返回的数据、嵌套对象里的方法、已启动的任务以及插件自行创建的资源无法统一撤回。只加载可信插件，并为自建资源登记清理函数。
+
+重载触发、依赖顺序和测试方法见[插件热重载](plugin-reload.md)。
+
 ### 未声明时抛异常
 
 ```python
@@ -114,7 +156,7 @@ app.plugins.capabilities.pool.CapabilityDenied:
 
 ## 4. 能力清单
 
-`level` 用于审核分级，不参与运行时裁剪（运行时只看声明）。
+`level` 标记审核等级。可用能力由清单与注册面决定，`high` 级的直接函数还会在调用时复核授权。
 
 ### 模型
 

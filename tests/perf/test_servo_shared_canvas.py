@@ -388,6 +388,9 @@ def test_history_scroll_and_stream(qtbot):
             "read_ratio": round(sum(p for p, _ in reads) / sum(f for _, f in reads), 3),
             "last_chunk_to_check_ms": round(1000 * drain, 2),
         }
+        if os.getenv("DRIFOX_STREAM_TRACE") == "1":
+            output = getattr(view._process, "stderr", "") + view._stderr
+            stream["trace_joins"] = output.count("流式尾段拼接")
         if enabled:
             assert stream["partial"] > 0
         assert scroll["missing_ticks"] == 0

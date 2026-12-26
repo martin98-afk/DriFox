@@ -108,7 +108,7 @@ def host_alive(host: Any) -> bool:
     if host is None:
         return False
     try:
-        import sip
+        from PyQt5 import sip
 
         if sip.isdeleted(host):
             return False

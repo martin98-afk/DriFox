@@ -44,13 +44,11 @@ def test_builtin_system_type_plugin_can_be_disabled(tmp_path, monkeypatch):
 
     plugin_dir = _make_fake_plugin(tmp_path, _TEST_PLUGIN, "system")
 
-    # 构造 PluginInfo 假对象：manifest type=system 但名字不在黑名单
-    class _Info:
-        name = _TEST_PLUGIN
-        path = plugin_dir
-        manifest = {"name": _TEST_PLUGIN, "type": "system"}
+    # 依赖检查会读取平台、API 和前置版本，使用与正式扫描相同的 PluginInfo。
+    from app.plugins.managers.plugin_manager import PluginInfo
 
-    info = _Info()
+    info = PluginInfo(_TEST_PLUGIN, {"name": _TEST_PLUGIN, "type": "system"}, plugin_dir)
+    monkeypatch.setattr(pm, "_unload_plugin_components", lambda name: None)
     monkeypatch.setattr(pm, "_plugins", {_TEST_PLUGIN: info}, raising=False)
     monkeypatch.setattr(pm, "_get_enabled_set", lambda: {_TEST_PLUGIN})
     monkeypatch.setattr(pm, "_get_disabled_set", lambda: set())

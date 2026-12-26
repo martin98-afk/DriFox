@@ -48,7 +48,7 @@ def test_tools_probe_requires_register_entry(tmp_path):
     assert "tools" not in _detect_components(tmp_path)
 
 
-def test_reloaders_dispatch_runtime_components(monkeypatch):
+def test_reloaders_dispatch_runtime_components(monkeypatch, plugin_reload_host):
     """reloader 分派链：model_adapters → runtime loader scan"""
     from app.plugins import kernel
 
@@ -63,9 +63,7 @@ def test_reloaders_dispatch_runtime_components(monkeypatch):
         reg.register(comp, _fake_reloader)
     monkeypatch.setattr(kernel, "get_reloader_registry", lambda: reg)
 
-    from app.core.services.plugin_host_service import PluginHostService
-
-    host = PluginHostService()
+    _, host = plugin_reload_host
     fake_pm = MagicMock()
     fake_pm.is_initialized.return_value = True
     fake_pm.get_plugin.return_value.components = {"model_adapters": True}

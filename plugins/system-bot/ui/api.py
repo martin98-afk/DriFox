@@ -24,7 +24,24 @@ def live_rows(target, job, pending=(), changed=None):
                 found = True
                 break
             continue
-        live = dict(row, progress=row["who"] != "User" and "durationMs" not in row)
+        streaming = row["who"] != "User" and "durationMs" not in row and not row.get("assignments")
+        live = dict(row, progress=streaming)
+        if streaming:
+            text, thinking = row["text"], row.get("thinking", "")
+            # 游标由 Python 产生，网页只比较不切片，表情符号不会造成 UTF-16 偏移。
+            live["streamCursor"] = f"{len(text)}/{len(thinking)}"
+            if changed and (offsets := changed[row["id"]]) is not None:
+                start, thought = offsets
+                result.append(
+                    dict(
+                        id=row["id"],
+                        baseCursor=f"{start}/{thought}",
+                        streamCursor=live["streamCursor"],
+                        appendText=text[start:],
+                        appendThinking=thinking[thought:],
+                    )
+                )
+                continue
         events = row.get("toolEvents")
         if (
             events
@@ -48,6 +65,7 @@ class Api(Services):
             job["persisted"] = True
             job.setdefault("task", "")
         state["waiting"] = [k for k, q in self.c.pending.items() if any("card" not in req for req in q)]
+        recoverable = {j.get("id") for j in state["jobs"] if j.get("status") in ISSUES and not j.get("dismissed")}
         for target in state["bots"] + state["rooms"]:
             turn = self.c.active.get(target["id"])
             if turn:
@@ -55,6 +73,8 @@ class Api(Services):
                 if live:
                     lines(target)[-len(live) :] = live
             for row in lines(target):
+                if row.get("recoveryId") in recoverable and row.get("recoveryId"):
+                    row["canRecover"] = True
                 if row.pop("suggestMemory", False):
                     row["memorySuggestion"] = memory.suggestion(self.data, target, row)
                 for event in row.get("toolEvents") or []:
@@ -465,7 +485,7 @@ class Api(Services):
             jobs = [
                 dict(j, botName=t["name"], status="aborted" if j["status"] == "stopped" else j["status"])
                 for category, t, j in self.reports()
-                if category == "issues"
+                if category == "issues" and (not p.get("jobId") or j["id"] == p["jobId"])
             ]
             return dict(jobs=jobs, note="恢复会使用当前模型、成员和工具权限，重新发送原附件。请先核对已执行的操作。")
         job = next(j for j in self.data["jobs"] if j["id"] == p["jobId"])

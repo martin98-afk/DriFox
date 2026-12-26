@@ -10,9 +10,9 @@ from tests.perf.test_servo_stream_cadence import stream_card  # noqa: F401
 pytestmark = [pytest.mark.perf, pytest.mark.skipif(os.getenv("DRIFOX_STREAM_PLAN") == "0", reason="已关闭预塑形")]
 
 
-def _hits(view):
+def _hits(view, marker="流式塑形复用"):
     output = getattr(view._process, "stderr", "") + view._stderr
-    return output.count("流式塑形复用")
+    return output.count(marker)
 
 
 def test_plan_geometry(stream_card, qtbot):
@@ -54,6 +54,7 @@ def test_plan_geometry(stream_card, qtbot):
     """)
     live = bool(view.__dict__.get("_live_tail"))
     times = [[], [], []]
+    joins = hits = 0
     for i, suffix in enumerate("甲乙丙"):
         order = (i, (i + 1) % 3, (i + 2) % 3) if live else (i % 2, 1 - i % 2)
         for prepared in order:
@@ -63,10 +64,18 @@ def test_plan_geometry(stream_card, qtbot):
                 assert records[-2][0] > records[0][0] and all(row[-1] > 0 for row in records[:-1])
             assert records == reference
             times[prepared].append(elapsed)
+            if os.getenv("DRIFOX_STREAM_TRACE") == "1":
+                qtbot.wait(20)
+                joins = max(joins, _hits(view, "流式尾段拼接"))
+                hits = max(hits, _hits(view))
     qtbot.wait(60)
-    print("PLAN_RESULT", json.dumps(dict(normal=times[0], prepared=times[1], tail=times[2], trace_hits=_hits(view))), flush=True)
+    print("PLAN_RESULT", json.dumps(dict(
+        normal=times[0], prepared=times[1], tail=times[2], trace_hits=hits, trace_joins=joins
+    )), flush=True)
     if os.getenv("DRIFOX_STREAM_TRACE") == "1":
-        assert _hits(view)
+        assert hits
+        if live:
+            assert joins
 
 
 def test_plan_reveal(stream_card, qtbot):

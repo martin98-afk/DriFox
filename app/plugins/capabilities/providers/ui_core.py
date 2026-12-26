@@ -2946,6 +2946,8 @@ def _task_background(host: Any, ctx: Any):
     由宿主派回主线程执行，插件不必自己碰 Qt 线程。
     """
     plugin_name = _plugin_name_of(ctx)
+    registry = getattr(ctx, "registry", None)
+    scope = registry.scope_for(plugin_name, ctx.surface) if registry is not None and plugin_name else None
 
     def run(fn: Any, name: str = "", on_done: Any = None, on_error: Any = None) -> Any:
         if not callable(fn):
@@ -2953,27 +2955,61 @@ def _task_background(host: Any, ctx: Any):
         import uuid
 
         task = _PluginBackgroundTask(uuid.uuid4().hex[:12], str(name or "")[:60], plugin_name)
+
+        def cancel_on_unload() -> None:
+            if scope is not None and scope.closed and task._state["status"] == "running" and not task.cancelled():
+                task.cancel()
+
+        # 绑定创建该能力的原作用域，避免旧闭包在同名重装后把任务挂到新插件。
+        release = scope.on_dispose(cancel_on_unload) if scope is not None else None
         with _BG_LOCK:
             _BG_TASKS[task.task_id] = task
             _bg_prune_locked()
 
+        def stopped() -> bool:
+            return task.cancelled() or (scope is not None and scope.closed)
+
+        def post(callback, value) -> None:
+            # 任务完成与主线程真正执行之间可能发生重载。参数单独绑定，
+            # 不捕获 except 块退出后 Python 自动清空的异常变量。
+            def deliver() -> None:
+                if not stopped():
+                    callback(value)
+
+            if callable(callback):
+                post_to_main(deliver)
+
         def _work() -> None:
+            if stopped():
+                task._state["status"] = "cancelled"
+                return
             try:
                 result = fn(task)
             except Exception as e:  # noqa: BLE001 - 任务异常不拖垮线程池
+                if stopped():
+                    task._state["status"] = "cancelled"
+                    return
                 task._state.update(status="error", error=str(e))
                 logger.warning(f"[Capability] 后台任务失败 {task.task_id}（{plugin_name}）: {e}")
-                if callable(on_error):
-                    post_to_main(lambda: on_error(e))
+                post(on_error, e)
                 return
-            if task.cancelled():
+            if stopped():
                 task._state["status"] = "cancelled"
                 return
             task._state["status"] = "done"
-            if callable(on_done):
-                post_to_main(lambda: on_done(result))
+            post(on_done, result)
 
-        task._future = _bg_pool().submit(_work)
+        try:
+            task._future = _bg_pool().submit(_work)
+        except Exception:
+            if release is not None:
+                release()
+            with _BG_LOCK:
+                _BG_TASKS.pop(task.task_id, None)
+            raise
+        if release is not None:
+            # 已完成和排队阶段已取消的任务均须摘掉登记，避免作用域长期持有任务。
+            task._future.add_done_callback(lambda _: release())
         return task
 
     return run

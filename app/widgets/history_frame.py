@@ -1,5 +1,6 @@
 """只在同一个历史占位的交接期复用真实 Servo 像素。"""
 
+from copy import copy
 from weakref import WeakKeyDictionary
 
 from PyQt5.QtGui import QImage
@@ -50,8 +51,10 @@ class HistoryFrame:
         visibility = view.__dict__.get("_canvas_visibility")
         frozen = getattr(visibility, "_frozen", None)
         if frozen is not None and view._image.isNull() and visibility.has_snapshot() and frozen.matches(view):
-            frozen.text = text
-            return frozen
+            # 共享只读行带，消息归属单独保存，不能改写仍由停放页持有的元数据。
+            frame = copy(frozen)
+            frame.text = text
+            return frame
         image = view._image
         ratio = view.devicePixelRatioF()
         height = round(view.height() * ratio)
@@ -68,6 +71,13 @@ class HistoryFrame:
             )
         ):
             return None
+        decoded = getattr(visibility, "_decoded", None)
+        if decoded is not None and visibility.has_snapshot():
+            key, frozen = decoded
+            if key == image.cacheKey() and frozen.matches(view) and frozen.image_format == image.format():
+                frame = copy(frozen)
+                frame.text = text
+                return frame
         return cls(
             image, text, replay=view.__dict__.get("_scene_replay", False), rows=height,
             incremental=view.__dict__.get("_incremental_canvas", False),

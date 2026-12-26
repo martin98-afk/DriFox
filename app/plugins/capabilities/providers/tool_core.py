@@ -15,6 +15,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from loguru import logger
+
 from app.plugins.capabilities.providers import model_meta, net_sync, process_core
 from app.plugins.capabilities.providers._shared_policy import tool_policy_api as _tool_policy_api
 
@@ -547,8 +549,6 @@ def register(registry) -> None:
         记录名带 ``plugin.`` 前缀 → 路由进 plugins.log，不再混入 all.log。
         诊断信息用 ``.info()``：打包版 sink 级别是 INFO，``.debug()`` 会被过滤。
         """
-        from loguru import logger
-
         name = ctx.plugin or "(builtin)"
         return logger.bind(plugin=name).patch(lambda r: r.update(name=f"plugin.{name}"))
 

@@ -271,13 +271,30 @@ QT_QPA_PLATFORM=offscreen DRIFOX_SELECTION_LIVE=1 .venv/bin/python -m pytest -s 
 
 追加诊断复现了一个具体问题。模型已经取到正确库存原值，却用 Markdown 加粗包裹，纠正时又在值前加了标签，严格比对失败。没有原始草稿的其余失败不能统一归因为格式。后续只在用户明确要求单个原值、完整答复恰好是该值加一对允许的展示标记时移除标记。错值、模糊匹配、带其他内容的句子都不自动替换。
 
+### 换名复测
+
+加入上述展示格式处理后，在当前工作区用 `DRIFOX_DISCOVERY_SEED=repeat-v1` 更换工具名，再独立运行同一组任务。下列 24 项没有发生限流补测。
+
+| 真实模型 | 正确调用 | 只返回最终原值 | 业务调用 | 检索次数 | 主模型请求 | 主模型输入 token，含缓存读取 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| MiniMax-M3.1-Flash | 8/8 | 8/8 | 14 | 9 | 32 | 45,128 |
+| MiniMax-M3 | 8/8 | 7/8 | 14 | 8 | 31 | 41,825 |
+| DeepSeek-Flash | 8/8 | 8/8 | 14 | 9 | 30 | 40,147 |
+| 合计 | 24/24 | 23/24 | 42 | 26 | 93 | 127,100 |
+
+18 项正常任务全部正确调用，17 项原值严格一致，共检索 20 次、主模型请求 69 次、输入 92,060 token。关闭首轮候选提示的三次万项目录查询均一次检索成功，仍有通用检索说明和目录概览。6 项故障注入均正确调用并按要求交付。所有场景合计无错参、乱序或诱饵调用。样本量有限，且工具名、回执和模型采样有变化，不能把两轮差值单独归因于格式处理。
+
+唯一未按原值交付的是 MiniMax-M3 的礼貌查询，初稿与纠正稿都包含正确值及附加内容。随后把单值纠正提示改为明确禁止附加标签、说明和格式。独立追加 `labelled` 用例，在真实取值后注入一次带说明的草稿，三款模型均一次纠正成功，未重调业务工具。MiniMax-M3 的礼貌查询另跑一次也成功，该次初稿即完全匹配。四次追加测试不替换上表结果。
+
+### 上下文边界
+
 用 4,096 的上下文配置，在 100、1,000、10,000 个同类合成工具下分别模拟 100 次换轮。系统消息和工具定义序列化前缀均为 1,969 字符，工具定义本地估算 716 token。一次推荐与一次纠正合计最多 166 token。该测试只衡量前缀和当轮提示，没有模拟百轮实际模型历史及上下文压缩。
 
 ### 复查方法
 
-第一条命令完全离线。第二条会调用可能计费的模型，需要在环境中提供 ANTHROPIC_BASE_URL 和 ANTHROPIC_API_KEY。每次指定一个模型顺序运行，默认 MiniMax-M3.1-Flash。可用 DRIFOX_DISCOVERY_SEED 换一组工具名。
+第一条命令完全离线。第二条会调用可能计费的模型，需要在环境中提供 ANTHROPIC_BASE_URL 和 ANTHROPIC_API_KEY。每次指定一个模型顺序运行，默认 MiniMax-M3.1-Flash。下例运行换名复测的 8 个场景。若只检查追加的带标签草稿纠正，将过滤条件改成 `autonomy_live and labelled`。移除种子设置可使用主对照的工具名。
 
 ```bash
 QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q tests/core/test_capability_delivery.py tests/perf/test_discovery_delivery.py -k 'not autonomy_live'
-QT_QPA_PLATFORM=offscreen DRIFOX_DISCOVERY_LIVE=1 DRIFOX_DEFERRED_MODEL=DeepSeek-Flash .venv/bin/python -m pytest -sq tests/perf/test_discovery_delivery.py -k autonomy_live
+QT_QPA_PLATFORM=offscreen DRIFOX_DISCOVERY_LIVE=1 DRIFOX_DEFERRED_MODEL=DeepSeek-Flash DRIFOX_DISCOVERY_SEED=repeat-v1 .venv/bin/python -m pytest -sq tests/perf/test_discovery_delivery.py -k 'autonomy_live and not labelled'
 ```

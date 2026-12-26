@@ -1,17 +1,32 @@
 """内置工作组。预览和执行共用同一份分工，创建本身不发送消息或授权。"""
 
+from typing import TypedDict
+
 from .store import new_bot, now, uid
 
 READ = ["list", "read", "glob", "grep", "scan_repo"]
 WEB = ["websearch", "webfetch"]
 
 
-def role(name, task, tools=()):
-    return dict(name=name, task=task, tools=list(tools))
+class Role(TypedDict):
+    name: str
+    task: str
+    tools: list[str]
 
 
-PRESETS = {
-    "review": dict(
+class Preset(TypedDict):
+    name: str
+    flow: str
+    example: str
+    roles: list[Role]
+
+
+def role(name, task, tools=()) -> Role:
+    return Role(name=name, task=task, tools=list(tools))
+
+
+PRESETS: dict[str, Preset] = {
+    "review": Preset(
         name="方案评审",
         flow="两人独立评审，主持人汇总分歧与决策条件。",
         example="请评估下面的方案，给出优先级和验收标准。\n",
@@ -21,17 +36,19 @@ PRESETS = {
             role("风险审查", "独立寻找反例、边界条件和隐性成本，按影响排序并给出缓解办法。"),
         ],
     ),
-    "research": dict(
+    "research": Preset(
         name="资料调研",
         flow="先查一手资料，再交叉核对，最后整理带出处的结论。",
         example="请调研以下问题，核对时效性并附上可查来源。\n",
         roles=[
             role("调研主编", "只采纳有出处的结论。给出可打开的原始链接、日期、相互矛盾的说法和证据缺口。"),
-            role("资料检索", "查找与问题直接相关的原始资料，给出标题、日期、链接和支持的具体说法。无法联网须说明。", WEB),
+            role(
+                "资料检索", "查找与问题直接相关的原始资料，给出标题、日期、链接和支持的具体说法。无法联网须说明。", WEB
+            ),
             role("来源核查", "核查前一步的来源是否直接支持结论，检查日期、样本和适用范围。标明哪些资料未能核实。", WEB),
         ],
     ),
-    "project": dict(
+    "project": Preset(
         name="项目巡检",
         flow="先定位代码，再复核影响，最后按严重程度给出修复建议。",
         example="请只读检查当前项目，列出关键问题、文件位置与验证办法。\n",
@@ -70,8 +87,18 @@ def create_group(store, key):
         bots.append(bot)
     ids = [b["id"] for b in bots]
     room = dict(
-        id=uid(), kind="room", name=unique(spec["name"]), createdAt=now(), adminId=ids[0], members=ids,
-        replyMode="admin", executionMode="parallel", log=[], workDir="", preset=key, presetMembers=ids.copy(),
+        id=uid(),
+        kind="room",
+        name=unique(spec["name"]),
+        createdAt=now(),
+        adminId=ids[0],
+        members=ids,
+        replyMode="admin",
+        executionMode="parallel",
+        log=[],
+        workDir="",
+        preset=key,
+        presetMembers=ids.copy(),
     )
     store.data["bots"].extend(bots)
     store.data["rooms"].append(room)
@@ -85,8 +112,12 @@ def fixed_steps(room, members):
         raise ValueError("此群没有可用的预设分工或成员已变化，请去掉 /team 后发送。")
     return [
         dict(
-            botId=bot["id"], name=bot["name"], task=spec["roles"][i]["task"], status="queued",
+            botId=bot["id"],
+            name=bot["name"],
+            task=spec["roles"][i]["task"],
+            status="queued",
             dependsOn=[ids[1]] if i == 2 and room["preset"] != "review" else [],
         )
-        for i, bot in enumerate(members) if i
+        for i, bot in enumerate(members)
+        if i
     ]

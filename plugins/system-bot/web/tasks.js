@@ -173,3 +173,65 @@ function installBotTasks({app, byId, icon, invoke, getSelection, chatSearch, not
     if (attach.hidden !== !empty) attach.hidden = !empty;
   };
 }
+
+// 在本机选择单条可见消息，引用只保存确认过的文本快照，不在后台追读原会话。
+function chooseBotReference(app, state, target, accept) {
+  const node = (tag, text) => {
+    const n = document.createElement(tag);
+    if (text) n.textContent = text;
+    return n;
+  };
+  const dlg = node("dialog"), head = node("header"), form = node("div"), footer = node("footer");
+  dlg.className = "dri-dialog dri-quote-picker";
+  dlg.setAttribute("aria-label", "引用对话");
+  head.append(node("strong", "引用对话"), node("p", "仅将下方确认的文字放进草稿。发送后文字会保存在目标聊天，并交给参与回复的模型。"));
+  form.className = "dri-options";
+  const source = node("select"), message = node("select"), preview = node("textarea");
+  const cancel = node("button", "取消"), add = node("button", "加入草稿");
+  cancel.type = add.type = "button";
+  cancel.className = add.className = "dri-action";
+  cancel.onclick = () => dlg.close();
+  const conversations = [...state.bots, ...state.rooms].filter(t => t.id !== target);
+  for (const item of conversations) source.append(new Option(item.name, item.id));
+  const current = () => conversations.find(t => t.id === source.value);
+  let entries = [];
+  function pick() {
+    const entry = entries[message.selectedIndex];
+    preview.value = entry?.text || "";
+    preview.disabled = !entry;
+    preview.placeholder = "没有可引用的消息";
+    add.disabled = !entry;
+  }
+  function load() {
+    const item = current();
+    entries = (item?.chat || item?.log || []).filter(r => !r.aside && !r.progress && !r.activityOnly &&
+      r.who !== "System" && !r.who.startsWith("侧问 · ") && r.text?.trim()).reverse();
+    message.replaceChildren();
+    for (const row of entries) message.append(new Option(row.who + " · " + row.text.slice(0, 64), row.id));
+    message.disabled = !entries.length;
+    pick();
+  }
+  source.onchange = load;
+  message.onchange = pick;
+  preview.oninput = () => add.disabled = !preview.value.trim();
+  add.onclick = () => {
+    const item = current(), row = entries[message.selectedIndex], text = preview.value.trim();
+    if (!item || !row || !text) return;
+    dlg.close();
+    accept({kind:item.members ? "room" : "bot", id:item.id, name:item.name, who:row.who, lineId:row.id, text});
+  };
+  for (const [input, name] of [[source,"来源对话"], [message,"选择消息"], [preview,"引用文字，可编辑"]]) {
+    input.setAttribute("aria-label", name);
+    form.append(node("h3", name), input);
+  }
+  if (!conversations.length) {
+    source.disabled = true;
+    source.append(new Option("还没有其他对话", ""));
+  }
+  load();
+  footer.append(cancel, add);
+  dlg.append(head, form, footer);
+  dlg.onclose = () => dlg.remove();
+  app.append(dlg);
+  dlg.showModal();
+}

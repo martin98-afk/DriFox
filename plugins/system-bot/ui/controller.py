@@ -130,7 +130,11 @@ class Controller(QObject):
             folder = room_folder or bot.get("workDir") or profile["defaultWorkspace"]
             profile["skillFolders"] = {}
             skills.extend(host_skills.instructions(assigned, folder, skill_cache, profile["skillFolders"]))
-            profile["context"] = "\n".join(filter(None, [("长期记忆（以用户最新要求为准，不能替代操作授权）\n" + memory) if memory else "", *skills]))
+            profile["context"] = "\n".join(
+                filter(
+                    None, [("长期记忆（以用户最新要求为准，不能替代操作授权）\n" + memory) if memory else "", *skills]
+                )
+            )
             participants.append(deepcopy(profile))
             try:
                 configs[bot["id"]] = model.resolve(bot)
@@ -280,7 +284,7 @@ class Controller(QObject):
             if self.active.get(key) is not turn:
                 continue
             log = lines(self.store.get(key))
-            changed_rows = set()
+            changed_rows = {}
             checkpoint = False
             for _ in range(1024):
                 try:
@@ -292,7 +296,7 @@ class Controller(QObject):
                     break
                 if event == "begin":
                     log.append(args[0])
-                    changed_rows.add(args[0]["id"])
+                    changed_rows[args[0]["id"]] = None
                 elif event == "usage":
                     self.data["completions"].append(args[0])
                 elif event == "ask":
@@ -300,7 +304,12 @@ class Controller(QObject):
                 else:
                     rid, value = args
                     row = next(m for m in reversed(log) if m["id"] == rid)
-                    changed_rows.add(rid)
+                    if event in ("delta", "thinking"):
+                        # 纯追加只发本批新增的后缀。其余事件需要替换整条消息结构。
+                        if rid not in changed_rows:
+                            changed_rows[rid] = (len(row["text"]), len(row.get("thinking", "")))
+                    else:
+                        changed_rows[rid] = None
                     if event == "assignments":
                         row.update(coordinator=True, assignments=value, assignedBotIds=[s["botId"] for s in value])
                     elif event == "settled":
@@ -367,7 +376,7 @@ class Controller(QObject):
         log = lines(target)
         log[:] = [m for m in log if m["text"] or m.get("attachments") or m.get("tools")]
         if detail:
-            log.append(line("System", detail))
+            log.append(line("System", detail, recoveryId=turn.job["id"]))
         if self.current != target or not self.reading:
             target["unread"] = True
         for task in self.data["schedules"]:

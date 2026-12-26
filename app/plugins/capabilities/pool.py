@@ -11,6 +11,9 @@
 from __future__ import annotations
 
 import inspect
+from collections.abc import Set as AbstractSet
+from contextlib import nullcontext
+from functools import wraps
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Set
 
 from loguru import logger
@@ -35,11 +38,11 @@ def provider_arity(provider: Any) -> int:
             if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
         ]
         arity = len(params)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         arity = 1
     try:
         provider._cap_arity = arity
-    except (AttributeError, TypeError):
+    except AttributeError, TypeError:
         pass
     return arity
 
@@ -47,9 +50,22 @@ def provider_arity(provider: Any) -> int:
 class CapabilityDenied(PermissionError):
     """插件未获授权访问某能力。"""
 
-    def __init__(self, plugin: str, cap_id: str, declared: Optional[Set[str]]):
+    def __init__(
+        self, plugin: str, cap_id: str, declared: Optional[AbstractSet[str]], *, reason: str = "undeclared"
+    ) -> None:
         name = plugin or "(builtin)"
-        if declared is None:
+        self.reason = reason
+        if reason == "disposed":
+            hint = "当前实例已卸载，请从新实例的上下文取能力池"
+        elif reason == "unavailable":
+            hint = "当前入口尚未提供该能力，请检查提供者的加载状态"
+        elif reason == "unsupported_surface":
+            hint = "该能力不支持当前入口，请检查 UI 或工具调用位置"
+        elif reason == "unknown":
+            hint = "能力目录中没有这个 ID，请检查拼写和宿主版本"
+        elif reason == "replaced":
+            hint = "提供者已更换，请重新取用该能力"
+        elif declared is None:
             hint = "该插件未声明 capabilities 清单，已按兼容期规则处理"
         else:
             hint = f'在 .drifox-plugin/plugin.json 的 capabilities 数组加入 "{cap_id}" 后重载插件'
@@ -68,7 +84,7 @@ class CapabilityPool(Mapping):
         plugin: str,
         surface: str,
         host: Any,
-        declared: Optional[Set[str]],
+        declared: Optional[AbstractSet[str]],
         providers: Dict[str, Any],
         ungated: Set[str],
         legacy_providers: Optional[Dict[str, Any]] = None,
@@ -77,12 +93,12 @@ class CapabilityPool(Mapping):
         self._plugin = plugin or ""
         self._surface = surface
         self._host = host
-        self._declared = declared
+        self._declared = None if declared is None else frozenset(declared)
         self._providers = dict(providers)
         self._ungated = set(ungated)
         self._legacy_providers = dict(legacy_providers or {})
         self._registry = registry
-        self._scope = registry.scope_for(self._plugin) if registry is not None and self._plugin else None
+        self._scope = registry.scope_for(self._plugin, surface) if registry is not None and self._plugin else None
         self._policy_version = self._scope.policy_version if self._scope else 0
         self._surface_version = registry._surface_versions.get(surface, 0) if registry is not None else 0
         # 优化点 S4：允许集合由 providers 键与 ungated 求并集，构造期只算一次，
@@ -105,13 +121,84 @@ class CapabilityPool(Mapping):
 
     def __getitem__(self, cap_id: str) -> Any:
         if cap_id not in self._allowed():
-            raise CapabilityDenied(self._plugin, cap_id, self._declared)
+            raise self._denied(cap_id)
         if cap_id in self._values:
             return self._values[cap_id]
+        return self._materialize(cap_id, cap_id, self._providers.get(cap_id))
+
+    def _materialize(self, key: str, cap_id: str, provider: Any) -> Any:
         self._audit(cap_id)
-        provider = self._providers.get(cap_id)
-        self._values[cap_id] = None if provider is None else self._call(provider)
-        return self._values[cap_id]
+        value = None if provider is None else self._call(provider)
+        # provider 可能重入宿主，或在等待时发生重载。只锁住发布步骤，按本次绑定校验结果。
+        with self._registry._lock if self._registry is not None else nullcontext():
+            if cap_id not in self._allowed():
+                raise self._denied(cap_id)
+            if key == cap_id:
+                current = self._providers.get(cap_id)
+            else:
+                current = self._legacy_providers.get(key.removeprefix("\x00legacy::"))
+                if isinstance(current, tuple):
+                    current = current[1] if current[0] == cap_id else None
+            if current is not provider:
+                raise CapabilityDenied(self._plugin, cap_id, self._declared, reason="replaced")
+            if self._scope is not None and (inspect.isfunction(value) or inspect.ismethod(value)):
+                spec = catalog.get(cap_id)
+                if spec is not None and spec.level is CapabilityLevel.HIGH:
+                    value = self._guard_function(key, cap_id, provider, value)
+            return self._values.setdefault(key, value)
+
+    def _guard_function(self, key: str, cap_id: str, provider, fn):
+        """插件可能保存从池中取出的高风险函数。调用时也核对授权，不持有窗口或整个池。"""
+        scope, registry = self._scope, self._registry
+        assert scope is not None and registry is not None
+        plugin, surface = self._plugin, self._surface
+        revision = self._policy_version
+        generation = self._surface_version
+        legacy = key.removeprefix("\x00legacy::") if key != cap_id else ""
+        denial = ""
+
+        def check():
+            nonlocal revision, generation, denial
+            if scope.closed or denial:
+                raise CapabilityDenied(plugin, cap_id, set(), reason="disposed" if scope.closed else denial)
+            if revision == scope.policy_version and generation == registry._surface_versions.get(surface, 0):
+                return
+            # 只在清单或所在 surface 变化时重验。锁内不调用插件函数。
+            with registry._lock:
+                entry = registry._entries.get((cap_id, surface))
+                binding = registry._legacy_entries.get((legacy, surface)) if legacy else None
+                if scope.closed:
+                    denial = "disposed"
+                elif entry is None:
+                    denial = "unavailable"
+                elif legacy and (not binding or binding[0] != cap_id or binding[1] is not provider):
+                    denial = "replaced"
+                elif not legacy and entry.provider is not provider:
+                    denial = "replaced"
+                if not denial and revision != scope.policy_version:
+                    declared = registry.resolve_declared(plugin)
+                    if declared is not None and cap_id not in declared:
+                        denial = "undeclared"
+                if denial:
+                    raise CapabilityDenied(plugin, cap_id, set(), reason=denial)
+                generation = registry._surface_versions.get(surface, 0)
+                revision = scope.policy_version
+
+        if inspect.iscoroutinefunction(fn):
+
+            @wraps(fn)
+            async def invoke_async(*args, **kwargs):
+                check()
+                return await fn(*args, **kwargs)
+
+            return invoke_async
+
+        @wraps(fn)
+        def invoke(*args, **kwargs):
+            check()
+            return fn(*args, **kwargs)
+
+        return invoke
 
     # ── 查询辅助 ──
 
@@ -121,12 +208,31 @@ class CapabilityPool(Mapping):
             raise RuntimeError("只有绑定插件的能力池能登记清理动作")
         return self._scope.on_dispose(callback)
 
+    def status(self, cap_id: str) -> str:
+        """只查当前可用性和缺失原因，不调用 provider，不产生首次使用审计。"""
+        if cap_id in self._allowed():
+            return "available"
+        if self._scope is not None and self._scope.closed:
+            return "disposed"
+        spec = catalog.get(cap_id)
+        if spec is None:
+            return "unknown"
+        if self._surface not in spec.surfaces:
+            return "unsupported_surface"
+        ungated = self._registry.UNGATED if self._registry is not None else self._ungated
+        if self._declared is not None and cap_id not in self._declared and cap_id not in ungated:
+            return "undeclared"
+        return "unavailable"
+
+    def _denied(self, cap_id: str) -> CapabilityDenied:
+        return CapabilityDenied(self._plugin, cap_id, self._declared, reason=self.status(cap_id))
+
     def require(self, *cap_ids: str) -> dict[str, Any]:
         """先检查所有必需能力，再按需构建，避免缺权限时只初始化一部分。"""
         allowed = self._allowed()
         for cap_id in cap_ids:
             if cap_id not in allowed:
-                raise CapabilityDenied(self._plugin, cap_id, self._declared)
+                raise self._denied(cap_id)
         return {cap_id: self[cap_id] for cap_id in cap_ids}
 
     def names(self) -> List[str]:
@@ -142,6 +248,7 @@ class CapabilityPool(Mapping):
         return out
 
     def declared(self) -> Optional[Set[str]]:
+        self._allowed()
         return None if self._declared is None else set(self._declared)
 
     def legacy(self, key: str, cap_id: str) -> Any:
@@ -163,10 +270,9 @@ class CapabilityPool(Mapping):
         if owner != cap_id or owner not in allowed:
             raise CapabilityDenied(self._plugin, owner, self._declared)
         cache_key = f"\x00legacy::{key}"
-        if cache_key not in self._values:
-            self._audit(cap_id)
-            self._values[cache_key] = self._call(provider)
-        return self._values[cache_key]
+        if cache_key in self._values:
+            return self._values[cache_key]
+        return self._materialize(cache_key, cap_id, provider)
 
     def _allowed(self) -> frozenset[str]:
         reg, scope = self._registry, self._scope
@@ -174,25 +280,44 @@ class CapabilityPool(Mapping):
             return self._allowed_set
         if scope is not None and scope.closed:
             self._values.clear()
+            self._declared = frozenset()
             return frozenset()
         version = reg._surface_versions.get(self._surface, 0)
-        changed = scope is not None and scope.policy_version != self._policy_version
-        if changed or self._surface_version != version:
-            if changed:
-                self._policy_version = scope.policy_version
+        if self._surface_version != version or (scope is not None and scope.policy_version != self._policy_version):
+            self._refresh(reg, scope)
+        return self._allowed_set
+
+    def _refresh(self, reg, scope) -> None:
+        with reg._lock:
+            declared = self._declared
+            if scope is not None and scope.closed:
+                self._values.clear()
+                self._allowed_set = frozenset()
+                self._declared = frozenset()
+                return
+            if scope is not None and scope.policy_version != self._policy_version:
                 current = reg.resolve_declared(self._plugin)
                 if current is not None:
                     # 旧池只随声明收窄，新增权限必须重新从宿主取池。
-                    self._declared = set(current) if self._declared is None else self._declared.intersection(current)
-            fresh = reg.build_pool(
-                surface=self._surface, plugin=self._plugin, host=self._host, declared=self._declared
-            )
-            self._values.clear()
+                    declared = frozenset(current) if declared is None else frozenset(declared).intersection(current)
+            fresh = reg._build_pool_locked(self._surface, self._host, self._plugin, declared, False)
+            # 保留未变的惰性实例，避免无关能力更新导致重复构造、重复订阅。
+            retained = {}
+            for key, value in tuple(self._values.items()):
+                if key.startswith("\x00legacy::"):
+                    alias = key.removeprefix("\x00legacy::")
+                    binding = fresh._legacy_providers.get(alias)
+                    if binding is self._legacy_providers.get(alias) and binding and binding[0] in fresh._allowed_set:
+                        retained[key] = value
+                elif key in fresh._providers and fresh._providers[key] is self._providers.get(key):
+                    retained[key] = value
+            self._values = retained
+            self._declared = declared
             self._providers = fresh._providers
             self._legacy_providers = fresh._legacy_providers
             self._allowed_set = fresh._allowed_set
-            self._surface_version = version
-        return self._allowed_set
+            self._surface_version = fresh._surface_version
+            self._policy_version = fresh._policy_version
 
     def _call(self, provider: Any) -> Any:
         if provider_arity(provider) >= 2:

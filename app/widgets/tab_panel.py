@@ -217,8 +217,8 @@ _LEADER_AGENT = "leader"
 
 
 @dataclass(slots=True, eq=False)
-class _TeamTabState:
-    """团队成员侧栏状态。成员加入团队后不再持有隐藏 TabItem 和其 Qt 子控件。"""
+class _TabState:
+    """团队成员和 Web 侧栏的活动会话状态，无需创建隐藏的 Qt 行。"""
 
     _title: str
     _project_initials: str = ""
@@ -241,7 +241,7 @@ class _TeamTabState:
     _selected: bool = False
 
     @classmethod
-    def from_item(cls, item: "TabItem") -> "_TeamTabState":
+    def from_item(cls, item: "TabItem") -> "_TabState":
         return cls(
             _title=item._title,
             _project_initials=item._project_initials,
@@ -2550,7 +2550,8 @@ class TabPanel(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._items: list[TabItem | _TeamTabState] = []
+        self._items: list[TabItem | _TabState] = []
+        self._native_layout_pending = False
         self._active_index: int = -1
         # 活动会话行身份：与 _items 同长、按 index 对齐（单窗口化后每行=活动会话条上的
         # 一条会话，不能再用 host._windows 下标推会话）。add_tab 写入、remove_tab 弹出。
@@ -3031,6 +3032,8 @@ class TabPanel(QWidget):
 
         # 历史插件隐藏了自己的入口，延迟注册、热重载和卸载都可能不改变按钮签名。
         self._sync_history_list()
+        if self._native_layout_pending and self._native_rows_active():
+            self._rebuild_layout()
         icon_paths = tuple(self._plugin_icon_path(pm, e[3]) for e in self._plugin_infos)
         signature = (tuple(system_infos), tuple(custom_infos), tuple(sorted(pinned)), icon_paths)
         if (
@@ -3775,8 +3778,16 @@ class TabPanel(QWidget):
 
         item.mousePressEvent = _on_tab_click
 
-    def _create_tab_item(self, state: _TeamTabState) -> TabItem:
-        """把团队的轻量状态物化为独立会话行，例如成员离开团队时。"""
+    def _native_rows_active(self) -> bool:
+        """按当前容器判断，面板尚未 show 时也能区分 Web 页和原生列表。"""
+        return self._active_titlebar_list_id is None and self._history_host.isHidden()
+
+    def _native_row(self, index: int) -> TabItem:
+        """仅在图标栏、回退列表或原生工作区树排版时创建独立会话行。"""
+        state = self._items[index]
+        if isinstance(state, TabItem):
+            return state
+        assert not self._item_team.get(index)
         item = TabItem(
             state._title,
             None,
@@ -3787,6 +3798,11 @@ class TabPanel(QWidget):
         )
         item._project_text_color = state._project_text_color
         item._apply_project_to_icon()
+        if state._role_text:
+            item.set_capsule(state._role_text, state._capsule_color)
+        item.set_team_mode(state._team_mode)
+        item.set_unified_title(state._unified_title)
+        item.set_member_time(state._member_time_text)
         item.set_pinned(state._pinned)
         item.set_streaming(state._streaming, state._stream_error)
         item.set_question(state._question)
@@ -3794,6 +3810,7 @@ class TabPanel(QWidget):
         item.set_compact(self._collapsed)
         item.set_selected(state._selected)
         self._wire_tab_item(item)
+        self._items[index] = item
         return item
 
     def _replace_team_state(self, index: int, replacement: Any) -> Any:
@@ -3822,10 +3839,11 @@ class TabPanel(QWidget):
         team_id: str = "",
         session_id: str = "",
     ) -> int:
-        """添加 Tab 项。团队成员从创建时起只保留轻量状态记录。"""
+        """Web 历史页和团队成员只登记状态，原生列表按需创建行。"""
         idx = len(self._items)
-        if team_id:
-            item = _TeamTabState(
+        if team_id or not self._native_rows_active():
+            item = _TabState(
+                _team_mode=bool(team_id),
                 _title=title,
                 _project_initials=project_initials,
                 _project_color=project_color,
@@ -3886,9 +3904,13 @@ class TabPanel(QWidget):
             return  # 无变化
         item = self._items[index]
         if team_id and isinstance(item, TabItem):
-            item = self._replace_team_state(index, _TeamTabState.from_item(item))
-        elif not team_id and isinstance(item, _TeamTabState):
-            item = self._replace_team_state(index, self._create_tab_item(item))
+            item = self._replace_team_state(index, _TabState.from_item(item))
+        if isinstance(item, _TabState):
+            item.set_team_mode(bool(team_id))
+            if not team_id:
+                item.clear_capsule()
+                item.set_unified_title("")
+                item.set_member_time("")
 
         # 活跃增量计数随成员迁移：从旧团队框减、向新团队框加（仅活跃中的成员有量可迁）
         for _src, _cnt in (
@@ -4612,9 +4634,7 @@ class TabPanel(QWidget):
 
         # 2) 再放独立 TabItem（无 team 归属，置于团队框下方）
         for i in independent_indices:
-            row = self._items[i]
-            assert isinstance(row, TabItem)
-            self._list_layout.addWidget(row)
+            self._list_layout.addWidget(self._native_row(i))
 
         # 3) 末尾 stretch：找到的真 stretch（QSpacerItem）放回末尾；
         #    找不到（历史损坏 stretch 已丢失）则 addStretch() 自愈重建。
@@ -4759,6 +4779,10 @@ class TabPanel(QWidget):
             self._top_bar.layout().setContentsMargins(3, 6, 5, 0 if history_active else 8)
         self._scroll_area.setVisible(not tree_active and not history_active)
         self._history_host.setVisible(history_active)
+        if history_active:
+            self._stop_anim_timer()
+        elif self._streaming_count + self._question_count + self._error_count + self._unread_count:
+            self._ensure_anim_timer()
 
     def _apply_plugin_bar_visibility(self):
         """独占列表只保留页签行。切回编码时按最新注册表恢复插件入口。"""
@@ -4783,6 +4807,7 @@ class TabPanel(QWidget):
         self._apply_plugin_bar_visibility()
         custom_list_active = self._active_titlebar_list_id is not None
         if custom_list_active:
+            self._stop_anim_timer()
             self._top_bar.setVisible(False)
             if self._tree_scroll is not None:
                 self._tree_scroll.setVisible(False)
@@ -4811,17 +4836,20 @@ class TabPanel(QWidget):
         # return —— 表现为「切回列表后空白」或「树模式专属状态没复位」。
         self._layout_snapshot = None
         self._tree_snapshot = None
-        if rebuild:
+        if rebuild or self._native_layout_pending:
             self._rebuild_layout()
 
     def _rebuild_layout(self):
-        """布局重建分发：按当前生效模式选用列表/树实现
-
-        所有原 _rebuild_team_layout 调用点都改走这里，列表模式下行为与
-        改动前完全一致（既有的批量快照保护也照旧生效）。
-        """
+        """Web 页或插件列表占用侧栏时只记下变更，返回原生容器后统一排版。"""
         if self._batch_adding() or getattr(self, "_batch_remove_depth", 0):
             return
+        if not self._native_rows_active():
+            self._native_layout_pending = True
+            # 隐藏期间可能等量替换行，单看数量和团队索引会错误命中快照。
+            self._layout_snapshot = None
+            self._tree_snapshot = None
+            return
+        self._native_layout_pending = False
         if self._mode == PANEL_MODE_TREE and not self._collapsed:
             self._rebuild_tree_layout()
         else:
@@ -5251,8 +5279,7 @@ class TabPanel(QWidget):
                 indent=_TREE_INDENT_TAB,
                 widget=self._team_groups[team_id],
             )
-        row = self._items[index]
-        assert isinstance(row, TabItem)
+        row = self._native_row(index)
         sub, when = self._session_subtitle_parts(rec, wt)
         sid = self._opened_session_id(index)
         return TreeNodeSpec(
@@ -5616,7 +5643,7 @@ class TabPanel(QWidget):
         装饰性**的无限循环动画，关掉后仍有静态状态色与图标反馈，不需要运动。
         放在这个唯一入口上，``set_resizing(False)`` 的恢复路径也自动受控。
         """
-        if self._is_resizing or not self.isVisible() or not Animations.motion_enabled():
+        if self._is_resizing or not self.isVisible() or not self._native_rows_active() or not Animations.motion_enabled():
             return
         if self._anim_timer is None:
             from PyQt5.QtCore import QTimer

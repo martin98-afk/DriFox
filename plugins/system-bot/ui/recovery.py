@@ -6,8 +6,13 @@ from .store import lines
 
 ISSUES = {"interrupted", "error", "stopped", "failed"}
 LABELS = {
-    "running": "运行中", "completed": "回合已结束，结果尚未独立核验", "stopped": "已停止",
-    "interrupted": "意外中断", "error": "执行出错", "failed": "执行失败", "cancelled": "已取消",
+    "running": "运行中",
+    "completed": "回合已结束，结果尚未独立核验",
+    "stopped": "已停止",
+    "interrupted": "意外中断",
+    "error": "执行出错",
+    "failed": "执行失败",
+    "cancelled": "已取消",
 }
 
 
@@ -17,11 +22,11 @@ def segment(target, job):
     if start is None:
         raise ValueError("已找不到原始消息，不能自动恢复。")
     end = next((i for i in range(start + 1, len(log)) if log[i]["who"] == "User"), len(log))
-    return start, log[start], log[start + 1:end]
+    return start, log[start], log[start + 1 : end]
 
 
-def receipt(job, rows, user):
-    events = [dict(at=job["at"], status="running", label="提交任务")]
+def receipt(job, rows, user) -> dict:
+    events: list[dict] = [dict(at=job["at"], status="running", label="提交任务")]
     tools = {}
     results = []
     calls = 0
@@ -41,21 +46,35 @@ def receipt(job, rows, user):
             stats["failures"] += status == "failed"
             stats["cancelled"] += status == "cancelled"
             if tool.get("at"):
-                events.append(dict(at=tool["at"], label=row["who"] + " · " + name + " · " +
-                                   ("已返回" if status == "completed" else LABELS.get(status, status))))
+                events.append(
+                    dict(
+                        at=tool["at"],
+                        label=row["who"]
+                        + " · "
+                        + name
+                        + " · "
+                        + ("已返回" if status == "completed" else LABELS.get(status, status)),
+                    )
+                )
     status = job["status"]
     if job.get("endedAt"):
         events.append(dict(at=job["endedAt"], status=status, label=LABELS.get(status, status)))
     events.sort(key=lambda e: e["at"])
     total = max(job.get("toolCalls") or 0, calls)
-    verified = LABELS.get(status, status)
+    verified = LABELS.get(status) or str(status)
     note = verified
     if total:
         note += f"。已记录 {calls} 次工具调用，恢复前请检查文件和外部操作，避免重复执行。"
     return dict(
-        events=events, note=note, verification=verified, tools=list(tools.values()), toolCalls=total,
-        files=f"原消息附件 {len(user.get('attachments') or [])} 个", evidenceLimited=total > calls,
-        observedEvents=len(events), canRetry=status in ISSUES and not job.get("dismissed"),
+        events=events,
+        note=note,
+        verification=verified,
+        tools=list(tools.values()),
+        toolCalls=total,
+        files=f"原消息附件 {len(user.get('attachments') or [])} 个",
+        evidenceLimited=total > calls,
+        observedEvents=len(events),
+        canRetry=status in ISSUES and not job.get("dismissed"),
         result="\n".join(results)[-12000:],
     )
 
@@ -85,7 +104,7 @@ def resume_plan(target, rows, members, root):
         if key == lead or key not in ids or key in graph:
             raise ValueError("参与分工的成员已变更，请检查后重新规划。")
         graph[key] = deps
-        new = dict(botId=key, name=step["name"], task=step["task"], dependsOn=deps, status="queued")
+        new: dict = dict(botId=key, name=step["name"], task=step["task"], dependsOn=deps, status="queued")
         if step["status"] == "completed":
             row = results.get(step.get("resultId"))
             if not row or row.get("botId") != key or not row["text"]:

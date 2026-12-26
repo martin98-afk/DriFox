@@ -398,3 +398,17 @@
 .dri-team-options button[aria-pressed=true]{color:var(--dri-text);background:var(--dri-tint);border-color:var(--bt-accent)}
 .dri-team-preview .bt-set-section h3{line-height:1.55;white-space:normal}
 .dri-team-preview button[data-create-team]{background:var(--bt-accent);color:var(--bt-accent-ink)}
+
+.dri-team-preview{display:flex;flex-direction:column;gap:22px}
+.dri-team-preview .bt-set-copy .bt-set-hint{line-height:1.55}
+
+.dri-system button.dri-action{color:var(--dri-text);margin-inline-start:5px}
+.dri-recovery-output{max-height:30vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text}
+
+.dri-quote-picker :is(select,textarea){box-sizing:border-box;width:100%;min-width:0;padding:8px;
+  color:var(--bt-ink);background:var(--bt-main);font:inherit;font-size:13px;border:1px solid var(--bt-line);border-radius:8px}
+.dri-quote-picker textarea{height:clamp(92px,23vh,200px);line-height:1.55;resize:vertical}
+.dri-quote-picker button:disabled{opacity:.5}
+.dri-reference{max-width:100%;border-inline-start:2px solid currentColor;padding-left:9px;margin:2px 0 8px;font-size:12px}
+.dri-reference summary{cursor:pointer;overflow-wrap:anywhere}
+.dri-reference>div{max-height:24vh;white-space:pre-wrap;overflow:auto;overflow-wrap:anywhere}

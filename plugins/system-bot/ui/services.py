@@ -682,7 +682,8 @@ class Services:
         entries = self.data["memories"].get(key, [])
         before = len(entries)
         self.data["memories"][key] = [
-            row for row in entries
+            row
+            for row in entries
             if row.get("text") != payload.get("text")
             or (payload.get("scope") and row.get("scope") != payload["scope"])
             or (payload.get("entryId") and row.get("id") != payload["entryId"])

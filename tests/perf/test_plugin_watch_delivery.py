@@ -54,6 +54,14 @@ def test_actual_watcher_last_save_and_bad_source(plugin_reload_host, tmp_path, q
             write_text_keep_eol(source, SOURCE + f"VERSION = {version}")
             qtbot.waitUntil(lambda: registry.get("live_entry").impl() == version, timeout=4000)
             delays.append((perf_counter() - start) * 1000)
+        # 一串紧邻保存只关心最后一份完整文件。至少比逐次执行更少，容许慢文件系统跨批。
+        events.clear()
+        for version in range(10, 22):
+            write_text_keep_eol(source, SOURCE + f"VERSION = {version}")
+        qtbot.waitUntil(lambda: registry.get("live_entry").impl() == 21, timeout=4000)
+        qtbot.wait(300)
+        burst_calls = len(events)
+        assert 0 < burst_calls < 12 and all(e["tools"] for e in events)
         stable = registry.get("live_entry")
         events.clear()
         write_text_keep_eol(source, "def register(")
@@ -64,7 +72,7 @@ def test_actual_watcher_last_save_and_bad_source(plugin_reload_host, tmp_path, q
         source.unlink()
         qtbot.waitUntil(lambda: registry.get("live_entry") is None, timeout=4000)
         assert all(event["_plugin_name"] == name for event in events)
-        print(f"watchfiles delivery_ms={[round(ms, 1) for ms in delays]}")
+        print(f"watchfiles delivery_ms={[round(ms, 1) for ms in delays]} burst_calls={burst_calls}")
     finally:
         svc._stop_plugin_watcher()
         watcher.unload_plugin(name)
