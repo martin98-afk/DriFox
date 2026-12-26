@@ -1,6 +1,6 @@
 ## [v0.8.0b4] - 2026-12-27
 
-自 v0.8.0 以来的变更 | 提交数：80 · 文件变更：1194 · +123919/-39485 | 贡献者：dingma, drifox-bot, martin98-afk
+自 v0.8.0 以来的变更 | 提交数：82 · 文件变更：1195 · +124044/-39538 | 贡献者：dingma, drifox-bot, martin98-afk
 
 ### ✨ 新功能 (New Features)
 - **独立会话与委派线程** (`app/core/conversation/delegated_threads.py` · `app/plugins/capabilities/providers/tool_core.py` · `git_worktree.py` · `f922d8d6` · `a4d28add`): 新增委派线程与独立会话管理、会话管理能力与超时处理；同步开放 capability 目录与插件离线测试工具包接口。
@@ -30,6 +30,7 @@
 - **插件与测试结构重构**: 重构 `ui-plugin-creator` 与会话处理 (`0857fc73`)；大量测试模块导入路径、reload 生命周期、多编辑、定时器、沙箱命令路径与 UI 交互测试整理 (`d2014f34` · `ca357ca6` · `47c429bf` · `27286b2c` · `82de927a` · `df644f0c`)。
 
 ### 🔧 其他 (Chores & Build)
+- **修复发版打包链残留引用**：恢复 `native/servo-host/VERSION` 与 `macos-runtime.txt`，清理 `build.py` 与 `release.yml` 中已删除 `native/browser-webview2` 的死引用。
 - **版本号升级** (`97e19699`): `pyproject.toml`、`app/utils/config.py`、`dist/installer.iss`、`uv.lock` 同步升级至 `v0.8.0b4`；README 徽章已在前序重构中移除，无需改动。
 - **插件市场清单自动同步** (`73bd7f69` · `994238af` · `c4923bb1` · `881e2c53` · `cf538c7d`): GitHub Actions 根据各插件 `plugin.json` 自动重新生成 `marketplace.json`。
 

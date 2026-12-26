@@ -152,16 +152,6 @@ jobs:
           gh run download "$run_id" --repo martin98-afk/DriFox-Servo --name drifox-servo-host-windows-x86_64 --dir native/bin
 
       # ── PyInstaller ──
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache native webview builds
-        uses: Swatinem/rust-cache@v2
-        with:
-          cache-on-failure: true
-          workspaces: |
-            native/browser-webview2
-
       - name: PyInstaller build
         env:
           CLANG_PATH: 'C:\Program Files\LLVM\bin\clang.exe'
@@ -285,16 +275,6 @@ jobs:
           chmod +x native/bin/drifox-servo-host
 
       # ── PyInstaller ──
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache native webview builds
-        uses: Swatinem/rust-cache@v2
-        with:
-          cache-on-failure: true
-          workspaces: |
-            native/browser-webview2
-
       - name: PyInstaller build
         run: uv run --no-sync python build.py
         env:
@@ -417,16 +397,6 @@ jobs:
           chmod +x native/bin/drifox-servo-host
 
       # ── PyInstaller ──
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache native webview builds
-        uses: Swatinem/rust-cache@v2
-        with:
-          cache-on-failure: true
-          workspaces: |
-            native/browser-webview2
-
       - name: PyInstaller build
         env:
           # bindgen 从 clang 获取内置头文件路径，再用 libclang 解析。

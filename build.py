@@ -266,11 +266,8 @@ if any(_oauth_public.values()):
 
 
 def build_native_webviews(root: Path):
-    """构建当前平台的 Servo 宿主、媒体依赖及系统视频桥。"""
+    """准备当前平台的 Servo 宿主二进制（由预编译产物提供）。"""
     binaries = []
-    build_env = os.environ.copy()
-    build_env.setdefault("PYTHON3", sys.executable)
-    build_env.setdefault("PYTHON", sys.executable)
     # Servo 宿主一律取 DriFox-Servo 的 CI 产物，主仓不再自行编译。
     # 自建单平台需要 30 分钟以上，且要本地维护 servo 源码克隆与版本对齐。
     prebuilt = os.environ.get("DRIFOX_SERVO_HOST_PREBUILT")
@@ -288,19 +285,6 @@ def build_native_webviews(root: Path):
     for dll in sorted(prebuilt_path.parent.glob("*.dll")):
         binaries.append((str(dll), "native/bin"))
     media_runtime = []
-    if sys.platform in ("win32", "darwin"):
-        player_manifest = root / "native" / "browser-webview2" / "Cargo.toml"
-        player_build = subprocess.run(
-            ["cargo", "build", "--release", "--locked", "--manifest-path", str(player_manifest),
-             "--message-format=json-render-diagnostics"],
-            check=True, stdout=subprocess.PIPE, encoding="utf-8", env=build_env,
-        )
-        player_dll = next(
-            name for line in player_build.stdout.splitlines()
-            for name in json.loads(line).get("filenames", [])
-            if Path(name).name in {"drifox_browser_webview2.dll", "libdrifox_browser_webview2.dylib"}
-        )
-        binaries.append((player_dll, "native/bin"))
     return binaries, media_runtime
 
 
