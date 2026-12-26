@@ -1,11 +1,10 @@
-"""独立会话的创建、等待和文本读取。"""
+"""宿主提供的后台会话创建、状态订阅和可见文本读取。"""
 
 from __future__ import annotations
 
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
-from threading import Event
-from time import monotonic
 from typing import Any
 from uuid import uuid4
 
@@ -14,7 +13,18 @@ from app.core.conversation.message_content import content_to_text
 from app.utils.git_worktree import GitWorktreeDetector, _run_git
 
 _SOURCE_KEY = "delegated_from_session"
-_WAIT_EVENTS = frozenset({ev.RUN_FINISHED, ev.RUN_STOPPED, ev.ERROR, ev.QUESTION_REQUESTED, ev.PERMISSION_REQUESTED})
+_STATE_EVENTS = frozenset(
+    {
+        ev.RUN_STARTED,
+        ev.RUN_FINISHED,
+        ev.RUN_STOPPED,
+        ev.ERROR,
+        ev.QUESTION_REQUESTED,
+        ev.QUESTION_ANSWERED,
+        ev.PERMISSION_REQUESTED,
+        ev.PERMISSION_DECIDED,
+    }
+)
 
 
 def _create_worktree(workdir: str, session_id: str) -> str:
@@ -37,12 +47,9 @@ def _create_worktree(workdir: str, session_id: str) -> str:
     return path
 
 
-def create(backend: Any, source_id: str, *, prompt: str, title: str = "", environment: str = "local") -> dict:
-    prompt = str(prompt or "").strip()
-    if not prompt:
-        raise ValueError("首条任务不能为空")
-    if environment not in {"local", "worktree"}:
-        raise ValueError("environment 必须是 local 或 worktree")
+def create(backend: Any, source_id: str, *, prompt: str, title: str, isolated_worktree: bool = False) -> dict:
+    if not prompt.strip() or not title.strip():
+        raise ValueError("首条任务和标题不能为空")
     history = backend.history_manager
     if history is None:
         raise RuntimeError("会话历史不可用")
@@ -56,12 +63,12 @@ def create(backend: Any, source_id: str, *, prompt: str, title: str = "", enviro
     sid = session.session_id
     worktree_path = ""
     try:
-        if environment == "worktree":
+        if isolated_worktree:
             workdir = worktree_path = _create_worktree(workdir, sid)
         elif workdir and GitWorktreeDetector.is_worktree(workdir):
             worktree_path = workdir
         session.originating_project = project
-        session.set_topic_summary(" ".join(str(title or "").split())[:120] or prompt.splitlines()[0][:60])
+        session.set_topic_summary(title)
         session.set_user_edited_title()
         session.metadata.update(
             {_SOURCE_KEY: source_id, "project": project, "workdir": workdir, "worktree_path": worktree_path}
@@ -81,7 +88,7 @@ def create(backend: Any, source_id: str, *, prompt: str, title: str = "", enviro
         )
     except Exception as exc:
         backend.forget_session(sid)
-        suffix = f"（工作树已创建：{worktree_path}）" if environment == "worktree" and worktree_path else ""
+        suffix = f"（工作树已创建：{worktree_path}）" if isolated_worktree and worktree_path else ""
         raise RuntimeError(f"新会话创建失败：{exc}{suffix}") from exc
 
     request_id = uuid4().hex
@@ -97,21 +104,15 @@ def create(backend: Any, source_id: str, *, prompt: str, title: str = "", enviro
     }
 
 
-def _target(backend: Any, source_id: str, thread_id: str, *, messages: bool = False) -> dict:
-    history = backend.history_manager
-    record = backend._session_location_record(thread_id) if history is not None and thread_id else None
+def _target(backend: Any, source_id: str, thread_id: str) -> dict:
+    record = backend._session_location_record(thread_id) if backend.history_manager is not None and thread_id else None
     if not record or (record.get("metadata") or {}).get(_SOURCE_KEY) != source_id:
         raise ValueError("未找到由本会话发起的独立会话")
-    if messages:
-        runner = backend._service_instance().runner_of(thread_id)
-        if runner is not None:
-            return {**record, "messages": list(runner.session.messages)}
-        stored = history.get_session_by_session_id(thread_id, cache_messages=False)
-        return {**record, "messages": list((stored or {}).get("messages") or [])}
     return record
 
 
-def _state(backend: Any, thread_id: str) -> dict:
+def status(backend: Any, source_id: str, thread_id: str) -> dict:
+    _target(backend, source_id, thread_id)
     snapshot = backend.session_snapshot(thread_id)
     activity = snapshot.get("activity") or {}
     result = {"thread_id": thread_id, "seq": snapshot.get("seq", 0)}
@@ -128,58 +129,31 @@ def _state(backend: Any, thread_id: str) -> dict:
     return result
 
 
-def read(backend: Any, source_id: str, *, thread_id: str, offset: int = 0, limit: int = 20) -> dict:
-    if offset < 0 or not 1 <= limit <= 50:
-        raise ValueError("offset 必须为非负数，limit 必须在 1 到 50 之间")
-    record = _target(backend, source_id, thread_id, messages=True)
-    # 仅返回聊天正文，工具内部输入、隐藏注入与附件原始数据仍由原会话保存。
-    page = []
-    for message in record["messages"]:
+def messages(backend: Any, source_id: str, thread_id: str) -> dict:
+    record = _target(backend, source_id, thread_id)
+    runner = backend._service_instance().runner_of(thread_id)
+    if runner is not None:
+        history = list(runner.session.messages)
+    else:
+        stored = backend.history_manager.get_session_by_session_id(thread_id, cache_messages=False)
+        history = (stored or {}).get("messages") or []
+
+    # 授权只包括会话可见正文，隐藏注入、工具结果及原始附件留在宿主。
+    visible = []
+    for message in history:
         role = message.get("role")
         if role not in {"user", "assistant"} or message.get("_partial") or message.get("_hook_event"):
             continue
         if content := content_to_text(message.get("content")):
-            page.append({"role": role, "content": content[:8000]})
-    end = offset + limit
-    return {
-        **_state(backend, thread_id),
-        "title": record.get("title", ""),
-        "messages": page[offset:end],
-        "next_offset": end if end < len(page) else None,
-    }
+            visible.append({"role": role, "content": content})
+    return {"title": record.get("title", ""), "messages": visible}
 
 
-def wait(backend: Any, source_id: str, *, thread_ids: list[str], timeout: int = 10, cancelled=None) -> dict:
-    if not isinstance(thread_ids, list) or not 1 <= len(thread_ids) <= 16 or not 0 <= timeout <= 10:
-        raise ValueError("请传入 1 到 16 个会话 ID，等待时间范围为 0 到 10 秒")
-    ids = list(dict.fromkeys(thread_ids))
-    for sid in ids:
-        _target(backend, source_id, sid)
-
-    service = backend._service_instance()
-    changed = Event()
+def subscribe(backend: Any, source_id: str, thread_id: str, notify: Callable[[], None]) -> Callable[[], None]:
+    _target(backend, source_id, thread_id)
 
     def on_event(_session_id: str, event: dict) -> None:
-        if event.get("type") in _WAIT_EVENTS:
-            changed.set()
+        if event.get("type") in _STATE_EVENTS:
+            notify()
 
-    subscriptions = []
-    deadline = monotonic() + timeout
-    try:
-        for sid in ids:
-            subscriptions.append(service.subscribe(sid, on_event))
-        while True:
-            changed.clear()
-            states = [_state(backend, sid) for sid in ids]
-            ready = next((state for state in states if state["status"] not in {"running", "queued"}), None)
-            if ready is not None:
-                return ready
-            if callable(cancelled) and cancelled():
-                raise RuntimeError("等待已取消")
-            remaining = deadline - monotonic()
-            if remaining <= 0:
-                return {"status": "timeout", "threads": states}
-            changed.wait(min(remaining, 0.25) if callable(cancelled) else remaining)
-    finally:
-        for subscription in subscriptions:
-            subscription.unsubscribe()
+    return backend._service_instance().subscribe(thread_id, on_event).unsubscribe

@@ -240,6 +240,7 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | `session.interrupt` / `session.new` / `session.send` | 停流 / 新建会话 / 发消息驱动一轮对话（均入队语义；send 支持 mode=queue/skip/hook、ephemeral、`window_id` 与 `expected_session_id` 定向） | ui, tool |
 | `session.lifecycle` | 会话状态、所属窗口、后台事件与移除通知 | ui |
 | `session.handoff` | 在原请求成功结束后将文档与继续指令交给新会话 | tool |
+| `session.thread` | 值式接口字典。创建后台普通会话，按发起会话授权读取目标状态、可见正文和订阅状态变化 | tool |
 | `session.persist` | 把会话快照落库，不依赖窗口（headless 会话用） | ui |
 | `session.title.commit` | 带守卫地提交会话标题（落库 + 首存团队元数据 + 跨窗口 UI 刷新） | ui |
 | `session.focus` | 激活指定窗口并切换到指定 `session_id` | ui |

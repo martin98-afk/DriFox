@@ -29,6 +29,15 @@ def start_monitor(plugin_name, callback):
 
 声明 `session.handoff`，在工具执行上下文中调用 `submit(source_session_id=tool_ctx["session_id"], title=title, content=body, text=next_prompt)`。来源必须与当前请求一致。仅在请求正常结束后创建目标并发送继续指令，取消或失败时丢弃。目标 `SessionStart` 钩子核对 `handoff.target_session_id` 后再注入正文，避免全局待领取文件。
 
+## 后台普通会话
+
+工具声明 `session.thread`，从 `tool_ctx["capabilities"]["session.thread"]` 取接口字典。该能力以当前执行会话作为发起方，目标作为普通会话出现在工作区侧栏。
+
+- `create(prompt=..., title=..., isolated_worktree=False)` 提交首条任务，返回 `thread_id` 和 `request_id`。可指定以当前 Git HEAD 新建工作树。
+- `status(thread_id)` 返回运行状态和序号。处理审批或提问时的状态为 `needs_attention`。
+- `subscribe(thread_id, notify)` 登记无参状态回调，返回可重复调用的退订函数。回调可能在后台线程触发，应只通知等待方；需要状态时由工具调用方重新读取。插件卸载会清理订阅。
+- `messages(thread_id)` 返回标题和可见文本消息，插件自行决定分页和展示方式。等待上限和取消策略也由插件控制。
+
 ## 验证
 
 同窗口 A 发起任务后切到 B，A 的结果只回 A。两个窗口并发时分开统计。测试会话移除、停止或失败、权限缺失、卸载重载后订阅仅一次。离线用 `assets/offline_testkit` 验证 surface 和声明裁剪，真实生命周期仍需在宿主中验证。

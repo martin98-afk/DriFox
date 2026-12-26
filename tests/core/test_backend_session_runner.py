@@ -419,13 +419,13 @@ def test_background_session_emits_session_scoped_callback_event(qapp):
 
 
 def test_independent_thread_tools_use_sidebar_session_and_keep_parent_running(qapp, tmp_path, monkeypatch):
-    from importlib import import_module
-    from types import SimpleNamespace
+    from pathlib import Path
+    from shutil import copyfile
 
-    from app.core.tools.execution_context import activate_tool_context, reset_tool_context
-    from app.plugins.capabilities.bootstrap import ensure_registered
+    from app.core.tools.tool_executor import ToolExecutor
     from app.plugins.capabilities.registry import CapabilityRegistry
-    from app.plugins.loaders.plugin_tool_loader import _PluginRegistryProxy
+    from app.plugins.loaders.plugin_tool_loader import PluginToolWatcher
+    from app.plugins.managers.plugin_manager import PluginManager
     from app.tools.registry import ToolRegistry
     from app.utils.history_manager import HistoryManager
 
@@ -436,30 +436,50 @@ def test_independent_thread_tools_use_sidebar_session_and_keep_parent_running(qa
     backend.set_current_session(source)
     assert backend.send_to_session(source.session_id, "父会话", session=source)
 
-    host = SimpleNamespace(_backend=backend)
-    ensure_registered("tool")
-    capabilities = CapabilityRegistry.get_instance().build_pool(
-        surface="tool", host=host, plugin="system-subagent", declared={"session.thread"}
-    )
+    plugin_name = "system-subagent"
+    source_path = Path(__file__).resolve().parents[2] / "plugins" / plugin_name
+    root = tmp_path / "plugin-root"
+    plugin_path = root / plugin_name
+    tool_path = plugin_path / "tools/session_tools.py"
+    for relative_path in (".drifox-plugin/plugin.json", "tools/session_tools.py"):
+        target_path = plugin_path / relative_path
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        copyfile(source_path / relative_path, target_path)
+    manager = PluginManager()
+    plugin = manager._scan_one_plugin_dir(plugin_path, "system", activate=False)
+    assert plugin is not None
+    manager._plugins[plugin_name] = plugin
+    manager._initialized = True
+    monkeypatch.setattr(manager, "is_enabled", lambda _name: True)
+    monkeypatch.setattr(PluginManager, "_instance", manager)
+    monkeypatch.setattr(CapabilityRegistry, "_instance", CapabilityRegistry())
+
     registry = ToolRegistry()
-    tools = import_module("plugins.system-subagent.tools.session_tools")
-    tools.register(_PluginRegistryProxy(registry, "system-subagent"))
+    monkeypatch.setattr(ToolRegistry, "_instance", registry)
+    watcher = PluginToolWatcher(registry, roots=[root])
+    assert watcher.reload_plugin(plugin_name)
+    assert {tool.name for tool in registry.list()} == {"create_thread", "read_thread", "wait_threads"}
+    executor = ToolExecutor(workdir=str(tmp_path), backend=backend)
 
     def invoke(name, owner=source, **kwargs):
         tool = registry.get(name)
         assert tool is not None and tool.group == "子代理"
-        token = activate_tool_context({"tool_executor": host, "session_id": owner.session_id})
-        try:
-            return tool.impl({"capabilities": capabilities}, **kwargs)
-        finally:
-            reset_tool_context(token)
+        return executor.execute(
+            name,
+            kwargs,
+            trigger_hooks=False,
+            hook_context={"session_id": owner.session_id, "_expected_entry": tool, "_cancelled": lambda: False},
+        )
 
     created = invoke("create_thread", title="独立验证", prompt="检查日志")
     assert created.success
     target = created.content["thread_id"]
     assert created.content["status"] == "submitted"
     assert backend.history_manager.peek_session_record(target)["title"] == "独立验证"
+    wait_schema = registry.get("wait_threads").schema["function"]["parameters"]["properties"]["timeout"]
+    assert wait_schema["default"] == wait_schema["maximum"] == 120
     assert invoke("wait_threads", thread_ids=[target], timeout=0).content["status"] == "timeout"
+    assert not invoke("wait_threads", thread_ids=[target], timeout=121).success
     qapp.processEvents()
 
     assert backend.get_current_session() is source
@@ -479,7 +499,7 @@ def test_independent_thread_tools_use_sidebar_session_and_keep_parent_running(qa
 
     monkeypatch.setattr(service, "subscribe", subscribe)
     result = []
-    waiter = threading.Thread(target=lambda: result.append(invoke("wait_threads", thread_ids=[target])))
+    waiter = threading.Thread(target=lambda: result.append(invoke("wait_threads", thread_ids=[target], timeout=120)))
     waiter.start()
     assert subscribed.wait(2)
     service.publish(target, ev.QUESTION_REQUESTED, {"question": "验证？"})
@@ -495,6 +515,34 @@ def test_independent_thread_tools_use_sidebar_session_and_keep_parent_running(qa
     assert page.content["messages"] == [{"role": "assistant", "content": "通过"}]
     service.release_runtime(target)
     assert invoke("read_thread", thread_id=target, offset=1).content["messages"] == page.content["messages"]
+
+    follow_up = invoke("create_thread", prompt="等待中卸载插件")
+    assert follow_up.success
+    follow_up_id = follow_up.content["thread_id"]
+    qapp.processEvents()
+    subscribed.clear()
+    result.clear()
+    waiter = threading.Thread(target=lambda: result.append(invoke("wait_threads", thread_ids=[follow_up_id])))
+    waiter.start()
+    assert subscribed.wait(2)
+    capabilities = CapabilityRegistry.get_instance()
+    original_plugin = tool_path.read_bytes()
+    assert b"_WAIT_TIMEOUT_SECONDS = 120" in original_plugin
+    tool_path.write_bytes(original_plugin.replace(b"_WAIT_TIMEOUT_SECONDS = 120", b"_WAIT_TIMEOUT_SECONDS = 121"))
+    assert watcher.reload_plugin(plugin_name)
+    waiter.join(timeout=2)
+    assert not waiter.is_alive()
+    assert not result[0].success
+    with service._lock:
+        assert not service._runtimes[follow_up_id].subscriptions
+    assert service.snapshot(follow_up_id)["running"]
+    reloaded_schema = registry.get("wait_threads").schema["function"]["parameters"]["properties"]["timeout"]
+    assert reloaded_schema["default"] == reloaded_schema["maximum"] == 121
+    assert invoke("wait_threads", thread_ids=[follow_up_id], timeout=0).content["status"] == "timeout"
+
+    capabilities.unregister("session.thread", surface="tool")
+    unavailable = invoke("wait_threads", thread_ids=[target])
+    assert not unavailable.success and "请重启应用" in unavailable.error
 
 
 def test_independent_worktree_uses_source_head_and_leaves_source_changes(tmp_path):

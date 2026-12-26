@@ -478,26 +478,41 @@ def register(registry) -> None:
     def _session_new(host: Any):
         return _session_control(host)["new"]
 
-    def _session_thread(host: Any):
+    def _session_thread(host: Any, ctx):
         from app.core.conversation import delegated_threads
-        from app.core.tools.execution_context import get_active_tool_context
 
-        def thread(action: str, **kwargs):
+        def source():
             backend = _backend(host)
             source_id = _active_tool_session_id(host)
-            if not backend or not source_id or not backend.owns_session(source_id):
-                raise RuntimeError("独立会话工具需要一个已绑定的来源会话")
-            if action == "create":
-                return delegated_threads.create(backend, source_id, **kwargs)
-            if action == "read":
-                return delegated_threads.read(backend, source_id, **kwargs)
-            if action == "wait":
-                return delegated_threads.wait(
-                    backend, source_id, cancelled=get_active_tool_context().get("cancelled"), **kwargs
-                )
-            raise ValueError(f"未知会话动作：{action}")
+            if backend is None or not source_id or not backend.owns_session(source_id):
+                raise RuntimeError("独立会话能力需要一个已绑定的来源会话")
+            return backend, source_id
 
-        return thread
+        def create(*, prompt: str, title: str, isolated_worktree: bool = False):
+            return delegated_threads.create(*source(), prompt=prompt, title=title, isolated_worktree=isolated_worktree)
+
+        def status(thread_id: str):
+            return delegated_threads.status(*source(), thread_id)
+
+        def messages(thread_id: str):
+            return delegated_threads.messages(*source(), thread_id)
+
+        def subscribe(thread_id: str, notify):
+            if not callable(notify):
+                raise TypeError("状态订阅需要一个回调")
+            unsubscribe = delegated_threads.subscribe(*source(), thread_id, notify)
+
+            def close():
+                unsubscribe()
+                notify()
+
+            try:
+                return ctx.scope.on_dispose(close)
+            except RuntimeError:
+                unsubscribe()
+                raise
+
+        return {"create": create, "status": status, "messages": messages, "subscribe": subscribe}
 
     def _session_send(host: Any):
         return _session_control(host)["send"]
