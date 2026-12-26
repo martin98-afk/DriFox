@@ -252,12 +252,12 @@ class _FakeGatewayWatcher:
         self.reloaded.append(plugin_name)
 
 
-def test_delete_gateways_path_stops_and_unregisters(monkeypatch):
+def test_delete_gateways_path_stops_and_unregisters(monkeypatch, bind_im_manager):
     """gateways 删除分支：先 stop 该插件平台 + 清 module + unload_plugin(精准注销)；
     不触发 rebuild（删除路径用旧 def 无法重建）。"""
     mgr = _FakeGatewayManager()
     watcher = _FakeGatewayWatcher()
-    monkeypatch.setattr("app.core.services.gateway_access.get_platform_manager", lambda: mgr)
+    bind_im_manager(mgr)
     monkeypatch.setattr(
         "app.plugins.loaders.runtime_component_loader.ensure_gateway_watcher",
         lambda: watcher,
@@ -278,11 +278,11 @@ def test_delete_gateways_path_stops_and_unregisters(monkeypatch):
     assert "drifox_rt_gateways_gwplug_wecom" not in sys.modules  # module 已清
 
 
-def test_update_gateways_path_stops_and_rebuilds(monkeypatch):
+def test_update_gateways_path_stops_and_rebuilds(monkeypatch, bind_im_manager):
     """gateways 更新分支：先 stop + 清 module + reload_plugin(精准重载) + 用新 def 重建 adapter。"""
     mgr = _FakeGatewayManager()
     watcher = _FakeGatewayWatcher()
-    monkeypatch.setattr("app.core.services.gateway_access.get_platform_manager", lambda: mgr)
+    bind_im_manager(mgr)
     monkeypatch.setattr(
         "app.plugins.loaders.runtime_component_loader.ensure_gateway_watcher",
         lambda: watcher,

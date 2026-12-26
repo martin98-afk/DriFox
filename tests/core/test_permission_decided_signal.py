@@ -53,7 +53,7 @@ def _make_backend(engine):
     """构造只带 _chat_engine 的 backend 替身（验证门面转发）"""
     from app.core.conversation.backend import ChatBackend
 
-    backend = ChatBackend.__new__(ChatBackend)
+    backend = ChatBackend()
     backend._chat_engine = engine
     return backend
 
@@ -124,7 +124,7 @@ def test_backend_facade_no_engine_is_noop():
     """engine 未就绪（None）时门面静默返回，不抛异常"""
     from app.core.conversation.backend import ChatBackend
 
-    backend = ChatBackend.__new__(ChatBackend)
+    backend = ChatBackend()
     backend._chat_engine = None
     backend.decide_tool_permission("call_8", "allow")
     backend.deny_tool_permission("call_9", "x")

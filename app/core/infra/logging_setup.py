@@ -33,7 +33,6 @@ LOG_ROUTES: list[tuple[str, tuple[str, ...], tuple[str, ...]]] = [
         "gateway.log",
         (
             "app.gateway",
-            "app.core.services.gateway_access",
             "system_im_",
             "drifox_rt_gateways_",
         ),

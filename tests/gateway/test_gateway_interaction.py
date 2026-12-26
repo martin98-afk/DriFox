@@ -97,21 +97,9 @@ class _FakeWorker:
     def __init__(self):
         self.answers = []
 
-    def provide_answer(self, answer):
+    def provide_answer(self, call_id, answer):
+        assert call_id == "t1"
         self.answers.append(answer)
-
-
-class _FakeExecutor:
-    def __init__(self, worker):
-        self._current_worker = worker
-
-
-class _FakeEngine:
-    def __init__(self, worker):
-        self._conversation_executor = _FakeExecutor(worker)
-
-    def provide_question_answer(self, answer):
-        self._conversation_executor._current_worker.provide_answer(answer)
         return True
 
 
@@ -129,7 +117,6 @@ def service(qapp_stub=None, monkeypatch=None):
     svc.question_state_cleared = mod.GatewayService.question_state_cleared
     svc._manager = None  # 消息发送在测试里被拦截
     svc._pending_questions = {}
-    svc._engine = None
     # 拦截平台发送：只记录文本（原生卡优先逻辑由 _present_question 负责）
     svc.sent = []
     svc._present_question = lambda platform, chat_id, state: svc.sent.append(
@@ -140,13 +127,12 @@ def service(qapp_stub=None, monkeypatch=None):
 
 def test_question_asked_registers_state(service):
 
-    engine_worker = _FakeWorker()
-    service._engine = _FakeEngine(engine_worker)
+    worker = _FakeWorker()
     service._on_question_asked(
         {
             "platform": "feishu",
             "chat_id": "chat1",
-            "payload": {"tool_call_id": "t1", "questions": [Q_SINGLE]},
+            "payload": {"answer": worker.provide_answer, "tool_call_id": "t1", "questions": [Q_SINGLE]},
         }
     )
     key = service._question_key("feishu", "chat1")
@@ -157,12 +143,11 @@ def test_question_asked_registers_state(service):
 def test_single_question_answer_fills_worker(service):
 
     worker = _FakeWorker()
-    service._engine = _FakeEngine(worker)
     service._on_question_asked(
         {
             "platform": "feishu",
             "chat_id": "chat1",
-            "payload": {"tool_call_id": "t1", "questions": [Q_SINGLE]},
+            "payload": {"answer": worker.provide_answer, "tool_call_id": "t1", "questions": [Q_SINGLE]},
         }
     )
     consumed = service._consume_pending_question("feishu", "chat1", "u1", "1")
@@ -174,13 +159,12 @@ def test_single_question_answer_fills_worker(service):
 def test_multi_question_advances_then_fills_once(service):
 
     worker = _FakeWorker()
-    service._engine = _FakeEngine(worker)
     q2 = {"question": "第二个问题？", "options": [{"label": "X"}, {"label": "Y"}]}
     service._on_question_asked(
         {
             "platform": "feishu",
             "chat_id": "chat1",
-            "payload": {"tool_call_id": "t1", "questions": [Q_SINGLE, q2]},
+            "payload": {"answer": worker.provide_answer, "tool_call_id": "t1", "questions": [Q_SINGLE, q2]},
         }
     )
     assert service._consume_pending_question("feishu", "chat1", "u1", "2") is True
@@ -198,12 +182,12 @@ def test_unknown_chat_not_consumed(service):
 
 def test_slash_command_not_consumed(service):
 
-    service._engine = _FakeEngine(_FakeWorker())
+    worker = _FakeWorker()
     service._on_question_asked(
         {
             "platform": "feishu",
             "chat_id": "chat1",
-            "payload": {"tool_call_id": "t1", "questions": [Q_SINGLE]},
+            "payload": {"answer": worker.provide_answer, "tool_call_id": "t1", "questions": [Q_SINGLE]},
         }
     )
     assert service._consume_pending_question("feishu", "chat1", "u1", "/stop") is False
@@ -212,14 +196,13 @@ def test_slash_command_not_consumed(service):
 def test_timeout_skips_remaining(service, monkeypatch):
 
     worker = _FakeWorker()
-    service._engine = _FakeEngine(worker)
     service._QUESTION_TIMEOUT_SEC = 300
     q2 = {"question": "第二个？"}
     service._on_question_asked(
         {
             "platform": "feishu",
             "chat_id": "chat1",
-            "payload": {"tool_call_id": "t1", "questions": [Q_SINGLE, q2]},
+            "payload": {"answer": worker.provide_answer, "tool_call_id": "t1", "questions": [Q_SINGLE, q2]},
         }
     )
     service._consume_pending_question("feishu", "chat1", "u1", "1")
@@ -234,12 +217,11 @@ def test_stale_timer_ignored(service):
     """多题换表后旧 timer 到期不应提前收尾。"""
 
     worker = _FakeWorker()
-    service._engine = _FakeEngine(worker)
     service._on_question_asked(
         {
             "platform": "feishu",
             "chat_id": "chat1",
-            "payload": {"tool_call_id": "t1", "questions": [Q_SINGLE]},
+            "payload": {"answer": worker.provide_answer, "tool_call_id": "t1", "questions": [Q_SINGLE]},
         }
     )
     key = service._question_key("feishu", "chat1")
@@ -268,33 +250,6 @@ def test_gateway_tools_keep_question_block_others():
     assert "read" in kept and "bash" in kept
     for n in ("subagent_para", "subagent_status", "todowrite"):
         assert n not in kept
-
-
-def test_engine_forwards_question_asked():
-    """engine 的 callback 包装层要把 question_asked 透传给 GatewayService。"""
-    from PyQt5.QtCore import QObject
-
-    import system_im_engine as engine_mod
-
-    # 只验证纯映射逻辑：直接构造 _make_gateway_callbacks 的输出字典
-    class _Stub(engine_mod.GatewayEngine):
-        def __init__(self):
-            QObject.__init__(self)
-            self._pending_queue = []
-            self._saved = False
-
-        def _save_to_store(self, session):
-            self._saved = True
-
-        def _process_next(self):
-            pass
-
-    stub = _Stub()
-    got = []
-    callbacks = {"question_asked": lambda payload: got.append(payload)}
-    wrapped = stub._make_gateway_callbacks(None, callbacks, {})
-    wrapped["question_asked"]("tc1", [{"question": "q?"}], {})
-    assert got == [{"tool_call_id": "tc1", "questions": [{"question": "q?"}]}]
 
 
 # ==================== 原生提问卡优先 ====================
@@ -328,7 +283,6 @@ def _service_with_manager(adapter):
 
     QObject.__init__(svc)
     svc._pending_questions = {}
-    svc._engine = None
 
     class _Mgr:
         def get_adapter(self, platform):

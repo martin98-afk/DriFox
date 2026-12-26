@@ -156,13 +156,8 @@ else:
 # 需显式声明的隐藏导入（因 importlib.import_module() 动态加载而无法被 PyInstaller 自动检测）
 _hidden_imports = [
     "quickjs",  # 本地 PTC 独立进程动态加载
-    # gateway adapter 模块（也是 importlib.import_module 动态加载）
-    "app.gateway.adapters.wecom",
-    "app.gateway.adapters.dingtalk",
-    "app.gateway.adapters.telegram",
-    "app.gateway.adapters.discord",
-    "app.gateway.adapters.feishu",
-    "app.gateway.adapters.extra",
+    "app.gateway.base",
+    "app.gateway.group_history",
     # system 插件工具（plugins/system/tools/*.py 运行时加载）引用的 app 内模块
     "app.tools.process_job",
     "app.tools.command_runtime",

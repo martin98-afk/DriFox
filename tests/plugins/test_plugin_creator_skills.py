@@ -164,13 +164,38 @@ def test_example_in_host(tmp_path, example, qapp, monkeypatch):
         block = {"type": "tool_result", "name": tool.name, "success": True, "result": result.content}
         prepare_result_view(block, None)
         assert block["_result_view"].items[0].text == result.content
-    elif info.has_component("gateways"):
-        from app.plugins.registries.gateway_platform_registry import GatewayPlatformRegistry
+    elif example.name == "config-schema-plugin":
+        from app.plugins.capabilities.registry import CapabilityRegistry
+        from app.plugins.capabilities.bootstrap import ensure_registered
+        from system_im_core.platforms import platforms
+        from system_im_service import GatewayService
 
-        gateway = GatewayPlatformRegistry()
-        runpy.run_path(str(root / "gateways/example_gateway.py"))["register"](gateway)
-        registered_gateway = gateway.get("example")
-        assert registered_gateway and not registered_gateway.is_enabled()
+        reg = CapabilityRegistry()
+        monkeypatch.setattr(CapabilityRegistry, "get_instance", lambda: reg)
+        ensure_registered("ui")
+        im = PLUGIN.parents[2] / "system-im"
+        im_manifest = json.loads((im / ".drifox-plugin/plugin.json").read_text())
+        declarations = {name: manifest, "system-im": im_manifest}
+        monkeypatch.setattr(reg, "resolve_declared", lambda plugin: frozenset(declarations[plugin]["capabilities"]))
+        monkeypatch.setattr(GatewayService, "_instance", None)
+        reg.register("plugin.config.read", lambda _: lambda k, default: False, surface="ui", owner="core:ui")
+        ui = UIPluginRegistry()
+        try:
+            assert ui.load_plugin(name, root)
+            assert platforms.get("example") is None
+            assert ui.load_plugin("system-im", im)
+            definition = platforms.get("example")
+            assert definition and definition.source == f"plugin:{name}" and not definition.is_enabled()
+            assert definition.adapter_factory().platform_id == "example"
+            ui.unload_plugin("system-im")
+            assert platforms.get("example") is None
+            assert ui.load_plugin("system-im", im)
+            assert platforms.get("example") is not None
+            ui.unload_plugin(name)
+            assert platforms.get("example") is None
+        finally:
+            ui.unload_plugin(name)
+            ui.unload_plugin("system-im")
     else:
         ui = UIPluginRegistry()
         try:

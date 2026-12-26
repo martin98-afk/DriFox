@@ -141,12 +141,6 @@ class BasePlatformAdapter(ABC):
         self._message_handler: Optional[MessageHandler] = None
         # start/stop 串行化锁（懒建：首次在事件循环内使用时创建）
         self._lifecycle_lock_obj: Optional[asyncio.Lock] = None
-        # 会话活跃状态
-        self._active_sessions: Dict[str, asyncio.Event] = {}
-        self._pending_messages: Dict[str, MessageEvent] = {}
-
-        # 消息去重：记录当前正在处理的消息 ID，防止平台重复投递
-        self._active_message_ids: Dict[str, str] = {}  # session_key -> message_id
 
     @property
     def platform(self) -> str:
@@ -255,56 +249,7 @@ class BasePlatformAdapter(ABC):
             logger.warning(f"[{self.name}] No message handler configured")
             return
 
-        session_key = self._get_session_key(event)
-
-        # 消息去重：如果正在处理的消息 ID 与新消息相同，丢弃重复投递
-        active_msg_id = self._active_message_ids.get(session_key)
-        if active_msg_id and event.message_id and active_msg_id == event.message_id:
-            logger.info(f"[{self.name}] Dropping duplicate message {event.message_id[:12]} for session: {session_key}")
-            return
-
-        # 检查是否有活跃会话
-        if session_key in self._active_sessions:
-            # 活跃会话中：排队消息，但跳过与当前处理中相同 ID 的重复消息
-            if event.message_id and active_msg_id == event.message_id:
-                logger.info(f"[{self.name}] Dropping queued duplicate {event.message_id[:12]} for busy session: {session_key}")
-                return
-            logger.info(f"[{self.name}] Queuing message for busy session: {session_key}")
-            self._pending_messages[session_key] = event
-            self._active_sessions[session_key].set()
-            return
-
-        # 启动新会话处理
-        if event.message_id:
-            self._active_message_ids[session_key] = event.message_id
-        try:
-            await self._message_handler(event)
-        except Exception as e:
-            logger.error(f"[{self.name}] Error handling message: {e}", exc_info=True)
-        finally:
-            self._active_sessions.pop(session_key, None)
-            self._active_message_ids.pop(session_key, None)
-
-            # 处理待处理消息（跳过与刚完成的重复消息）
-            if session_key in self._pending_messages:
-                pending = self._pending_messages.pop(session_key)
-                # 去重检查：排队的消息是否与刚处理完的消息相同
-                duplicate = bool(
-                    event.message_id
-                    and pending.message_id
-                    and event.message_id == pending.message_id
-                )
-                if duplicate:
-                    logger.info(
-                        f"[{self.name}] Dropping pending duplicate {pending.message_id[:12]} "
-                        f"after session completed: {session_key}"
-                    )
-                else:
-                    await self.handle_message(pending)
-
-    def _get_session_key(self, event: MessageEvent) -> str:
-        """获取会话键（platform 兼容 str 直通：第三方平台 id 不经 Platform 枚举）"""
-        return f"{event.platform}:{event.chat_id}"
+        await self._message_handler(event)
 
     # ── 可选流式回复钩子（平台支持打字机式输出时覆写） ──
 
@@ -367,9 +312,6 @@ class BasePlatformAdapter(ABC):
             self._running = False
             await self.disconnect()
             self._connected = False
-            self._active_sessions.clear()
-            self._pending_messages.clear()
-            self._active_message_ids.clear()
             logger.info(f"[{self.name}] Stopped")
 
 

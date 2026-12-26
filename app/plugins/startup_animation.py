@@ -120,7 +120,11 @@ def start_animation(app, settings) -> StartupAnimation | None:
 
 class _Player(QWidget):
     def __init__(self, animation):
-        super().__init__(None, Qt.SplashScreen | Qt.FramelessWindowHint | Qt.WindowDoesNotAcceptFocus)
+        # 系统窗口阴影按透明区域轮廓生成，会透过半透明光晕、影子在边缘形成黑边圈。
+        super().__init__(
+            None,
+            Qt.SplashScreen | Qt.FramelessWindowHint | Qt.WindowDoesNotAcceptFocus | Qt.NoDropShadowWindowHint,
+        )
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setAttribute(Qt.WA_ShowWithoutActivating)
         if sys.platform == "darwin":

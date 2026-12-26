@@ -98,6 +98,7 @@ _EVENT_CAPABILITIES = frozenset(
         "stream.subscribe",
         "stream.errors",
         "session.lifecycle",
+        "session.background",
         "ui.events",
         "window.events",
         "conversation.activity",
@@ -150,6 +151,7 @@ _GUARDED_FACTORIES = frozenset(
         "team.send",
         "ui.events",
         "session.lifecycle",
+        "session.background",
     }
 )
 

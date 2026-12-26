@@ -58,10 +58,10 @@ def _install_pm(monkeypatch, components: dict, plugin_name: str):
 
 
 @pytest.fixture()
-def gateway_reload_spies(monkeypatch):
+def gateway_reload_spies(monkeypatch, bind_im_manager):
     """替换 _reload_gateways 依赖的两个平台句柄为 spy，捕获调用"""
     mgr = MagicMock()
-    monkeypatch.setattr("app.core.services.gateway_access.get_platform_manager", lambda: mgr)
+    bind_im_manager(mgr)
 
     watcher = MagicMock()
     monkeypatch.setattr(

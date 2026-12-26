@@ -1746,7 +1746,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         # 不在 __init__ 设位置，等第一次 showEvent 时再设
 
         # ── 应用级服务启动已挪至 main.py（壳显示后、首窗构造前）──
-        # [PERF 2026-09-14] GatewayService/PluginHostService.ensure_started()
+        # [PERF 2026-09-14] PluginHostService.ensure_started()
         # （插件发现 55 个 + tools/agents/hooks 注册，实测 ~1.1s）原先同步卡在
         # __init__ 里挡住壳窗口出现。挪出后本构造只负责 UI；时序约束不变：
         # 首个 ChatWindow 仍必须在 ensure_started 之后构造（由 main.py 保证），
@@ -9253,17 +9253,13 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 self._splitter_corners = None
         except Exception:
             pass
-        # ★ 停止应用级服务（Gateway 平台 WebSocket 断连 + 插件 watcher 线程）
         try:
-            from app.core.services.gateway_access import shutdown_gateway_service
             from app.core.services.plugin_host_service import PluginHostService
 
-            # 网关实现归 system-im 插件：停平台连接 + 关事件循环线程 + 释放引擎
-            shutdown_gateway_service()
             PluginHostService.get_instance().stop()
         except Exception:
             pass
-        # ★ 关闭清理缺口（审计 #3 P1-1）：LSP 子进程 / gateway 事件循环 /
+        # ★ 关闭清理缺口（审计 #3 P1-1）：LSP 子进程 /
         #   LLM API 服务 / 云同步线程原先全凭 daemon 兜底，退出瞬间端口与
         #   线程未有序关闭。四者均幂等，未启动时为 no-op。
         try:

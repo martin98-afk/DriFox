@@ -1,8 +1,7 @@
 # -*- coding: utf-8 -*-
-"""Gateway 平台插件契约（万物即插件 Phase E）。
+"""平台插件通过能力池的 service.system-im:register_platform 发布适配器定义。
 
-``plugins/<name>/gateways/<platform>.py`` 暴露 ``register(registry)``，注册本 def。
-宿主与 system-im 只按 ``platform_id`` 查表，不认识任何具体平台，也不承载
+兼容旧 gateways/ 组件的 register(registry) 入口。宿主不承载
 任何平台配置字段——**配置由平台插件自己管**（``config_schema`` +
 ``PluginConfigStore``，或 ``plugin.config.read/write`` 能力）。
 

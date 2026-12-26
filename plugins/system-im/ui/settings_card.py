@@ -1,14 +1,5 @@
 # -*- coding: utf-8 -*-
-"""IM 网关设置卡：服务总开关 + 平台在线列表（每平台启停与重连）。
-
-数据全部来自 system-im 插件自己的 ``GatewayService``（经宿主
-``WindowServiceRegistry`` 全局槽取用），卡片只做展示与转发，不碰
-PlatformManager 私有状态。平台清单来自宿主 ``GatewayPlatformRegistry``：
-新增一个 gateway-* 插件后本卡片自动多出一行，本文件无需改动。
-
-形态：普通 QWidget 配置区块（无卡片边框/标题栏/关闭按钮），与
-``system-message-output`` 的设置卡一致，直接铺在插件详情页配置面里。
-"""
+"""即时通讯网关的设置卡，展示插件持有的平台和连接状态。"""
 
 from __future__ import annotations
 
@@ -31,12 +22,13 @@ from app.utils.design_tokens import Colors, font_size_css
 
 icons = caps_for("ui.icons", plugin="system-im", surface="ui") or AppIcon
 
-SERVICE_KEY = "im_gateway"
 _PLUGIN_NAME = "system-im"
 _POLL_MS = 2000
 
 _STATE_TEXT = {
     "online": "在线",
+    "offline": "未连接",
+    "paused": "服务已停止",
     "connecting": "连接中",
     "off": "已关闭",
     "unavailable": "未就绪",
@@ -45,24 +37,15 @@ _STATE_TEXT = {
 
 
 def _resolve_service() -> Optional[Any]:
-    """从窗口服务全局槽取插件持有的 GatewayService（未加载返回 None）。"""
-    try:
-        from app.plugins.registries.window_services import get_window_services
+    from . import _service
 
-        return get_window_services().get(SERVICE_KEY)
-    except Exception as e:  # noqa: BLE001 - 服务表不可用按未就绪展示
-        logger.debug(f"[system-im] 服务查询失败: {e}")
-        return None
+    return _service
 
 
 def _persist_service_enabled(enabled: bool) -> None:
-    """记住总开关状态，下次启动按此决定是否自动连接。"""
-    try:
-        from app.plugins.managers.plugin_config_store import PluginConfigStore
-
-        PluginConfigStore().set_values(_PLUGIN_NAME, {"service_enabled": enabled})
-    except Exception as e:  # noqa: BLE001 - 写失败只影响下次自动启动
-        logger.warning(f"[system-im] 服务开关保存失败: {e}")
+    write = caps_for("plugin.config.write", plugin=_PLUGIN_NAME, surface="ui")
+    if not write or not write("service_enabled", enabled):
+        logger.warning("[system-im] 服务开关保存失败")
 
 
 def _hint_style(widget: QWidget) -> None:
@@ -127,7 +110,11 @@ class _PlatformRow(QWidget):
         available = bool(info.get("available"))
         error = info.get("error") or ""
 
-        if not available:
+        running = info.get("running", True)
+        connecting = info.get("connecting", enabled and not connected and not error)
+        if not running:
+            state, color = "paused", Colors.TEXT_MUTED
+        elif not available:
             state, color = "unavailable", Colors.TEXT_MUTED
         elif error:
             state, color = "error", Colors.ERROR
@@ -135,17 +122,21 @@ class _PlatformRow(QWidget):
             state, color = "off", Colors.TEXT_MUTED
         elif connected:
             state, color = "online", Colors.SUCCESS
-        else:
+        elif connecting:
             state, color = "connecting", Colors.WARNING
+        else:
+            state, color = "offline", Colors.TEXT_MUTED
 
         text = _STATE_TEXT[state]
         if state == "error":
             text = f"错误：{str(error)[:40]}"
+        if state == "connecting" and info.get("connecting_seconds"):
+            text += f"（已等待 {info['connecting_seconds']} 秒）"
         self.state_label.setText(text)
         # 完整错误放 tooltip，避免截断后丢信息
         self.state_label.setToolTip(str(error) if state == "error" else "")
         self.state_label.setStyleSheet(f"color: {color};")
-        self.reconnect_btn.setEnabled(available and enabled)
+        self.reconnect_btn.setEnabled(running and available and enabled and not connecting)
 
         if self.enable_switch.isChecked() != enabled:
             self.enable_switch.blockSignals(True)
@@ -241,9 +232,12 @@ class ImGatewaySettingsCard(QWidget):
 
     def _platform_defs(self) -> list:
         try:
-            from app.plugins.registries.gateway_platform_registry import GatewayPlatformRegistry
+            from .core_loader import load_core
 
-            return GatewayPlatformRegistry.get_instance().list_platforms()
+            load_core()
+            from system_im_core.platforms import platforms as catalog
+
+            return catalog.list_platforms()
         except Exception as e:  # noqa: BLE001 - 注册表不可用按无平台展示
             logger.debug(f"[system-im] 平台注册表查询失败: {e}")
             return []
@@ -309,7 +303,7 @@ class ImGatewaySettingsCard(QWidget):
         )
 
         for pid, row in self._rows.items():
-            row.update_state(platforms.get(pid) or {})
+            row.update_state({**(platforms.get(pid) or {}), "running": running})
 
     # ── 交互 ──
 

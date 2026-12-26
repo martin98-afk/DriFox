@@ -9,11 +9,13 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from time import monotonic
 from typing import Any, Callable, Dict, List, Optional
 
 from loguru import logger
+from system_im_core.platforms import platforms as catalog
 
-from app.gateway.base import (
+from app.plugins.sdk import (
     BasePlatformAdapter,
     SendResult,
 )
@@ -45,11 +47,17 @@ class PlatformManager:
         """
         self._adapters: Dict[str, BasePlatformAdapter] = {}
         self._running = False
+        self._connecting = {}  # platform_id -> (adapter, task, started_at)
 
         # 持久事件循环（后台线程运行）
         self._loop = asyncio.new_event_loop()
         self._loop_thread = threading.Thread(target=self._run_loop, daemon=True)
+        ready = threading.Event()
+        self._loop.call_soon(ready.set)
         self._loop_thread.start()
+        if not ready.wait(timeout=5):
+            self._loop.call_soon_threadsafe(self._loop.stop)
+            raise RuntimeError("平台事件循环启动超时")
 
         # 会话管理器
         self._session_manager = GatewaySessionManager()
@@ -108,9 +116,8 @@ class PlatformManager:
 
     def _load_adapters(self) -> None:
         """加载平台适配器（Phase E / E2 Task 5：纯 registry 分派，无内置回退段）"""
-        from app.plugins.registries.gateway_platform_registry import GatewayPlatformRegistry
 
-        for d in GatewayPlatformRegistry.get_instance().list_platforms():
+        for d in catalog.list_platforms():
             try:
                 if not d.check_requirements():
                     logger.info(f"[PlatformManager] {d.display_name} adapter skipped (missing dependencies)")
@@ -137,11 +144,8 @@ class PlatformManager:
             # 未连接：校验当前配置是否仍有效；无效（如 token 后写入）则重建
             if not existing.is_connected:
                 try:
-                    from app.plugins.registries.gateway_platform_registry import (
-                        GatewayPlatformRegistry as _Reg,
-                    )
 
-                    d0 = _Reg.get_instance().get(platform)
+                    d0 = catalog.get(platform)
                     if d0 is not None and d0.validate is not None:
                         ok0, _ = d0.validate()
                         if ok0 and existing._last_error:
@@ -157,11 +161,8 @@ class PlatformManager:
                         return existing
                 except Exception:
                     return existing
-        from app.plugins.registries.gateway_platform_registry import (
-            GatewayPlatformRegistry,
-        )
 
-        d = GatewayPlatformRegistry.get_instance().get(platform)
+        d = catalog.get(platform)
         if d is None:
             logger.warning(f"[PlatformManager] {platform} 未注册，无法动态加载 adapter")
             return None
@@ -241,6 +242,11 @@ class PlatformManager:
 
         取消挂起任务 → 停止并关闭事件循环 → join 后台线程，避免线程与 loop 泄漏。
         """
+        global _manager_instance
+        if _manager_instance is self:
+            _manager_instance = None
+        if self._loop is None:
+            return
         # 先停所有平台适配器
         try:
             future = asyncio.run_coroutine_threadsafe(self._stop_all_async(), self._loop)
@@ -272,61 +278,17 @@ class PlatformManager:
             return {p: True for p in self._adapters}
 
         self._running = True
-        results: Dict[str, bool] = {}
-
-        # 设置消息处理器
-        if self._message_handler:
-            for adapter in self._adapters.values():
-                adapter.set_message_handler(self._message_handler.handle)
-
-        # 启动列表 = registry（不再硬编码 7 项）
-        from app.plugins.registries.gateway_platform_registry import GatewayPlatformRegistry
-
-        all_platforms = [d.platform_id for d in GatewayPlatformRegistry.get_instance().list_platforms()]
-
-        for platform in all_platforms:
-            adapter = self._ensure_adapter(platform)
-            if adapter is None:
-                results[platform] = False
-                continue
-
-            # 启用判定与配置校验都交给平台 def（宿主不认识任何平台字段）
-            from app.plugins.registries.gateway_platform_registry import (
-                GatewayPlatformRegistry as _Reg,
-            )
-
-            d = _Reg.get_instance().get(platform)
-            if d is None or not d.is_enabled():
-                logger.info(f"[PlatformManager] {platform} not enabled, skipping")
-                continue
-            if d.validate is not None:
-                ok, err = d.validate()
-                if not ok:
-                    logger.error(f"[PlatformManager] {platform} 配置校验失败: {err}")
-                    adapter._last_error = err
-                    results[platform] = False
-                    continue
-
+        # 首次握手可能包含长轮询，各平台互不等待。与动态注册共用启动路径。
+        enabled = []
+        for definition in catalog.list_platforms():
             try:
-                success = await adapter.start()
-                results[platform] = success
-
-                if success:
-                    adapter._last_error = None
-                    logger.info(f"[PlatformManager] {platform} started")
-                else:
-                    if not getattr(adapter, "_last_error", None):
-                        # 适配器自己没说原因也要让 UI 看到「错误」而不是无限「连接中」
-                        adapter._last_error = "启动失败（详见网关日志）"
-                    logger.warning(f"[PlatformManager] {platform} failed to start")
-
-            except Exception as e:
-                logger.error(f"[PlatformManager] {platform} start error: {e}")
-                adapter._last_error = f"{type(e).__name__}: {e}"
-                results[platform] = False
-
+                if definition.is_enabled():
+                    enabled.append(definition.platform_id)
+            except Exception:
+                logger.exception(f"[PlatformManager] 无法读取 {definition.platform_id} 启用状态")
+        results = await asyncio.gather(*(self._start_platform_async(pid) for pid in enabled))
         self._notify_status()
-        return results
+        return dict(zip(enabled, results))
 
     async def _stop_all_async(self) -> None:
         """后台停止所有平台
@@ -339,7 +301,7 @@ class PlatformManager:
 
         self._running = False
 
-        for platform, adapter in self._adapters.items():
+        for platform, adapter in list(self._adapters.items()):
             try:
                 await adapter.stop()
                 logger.info(f"[PlatformManager] {platform} stopped")
@@ -365,6 +327,9 @@ class PlatformManager:
         pid = str(platform)
 
         async def _restart() -> None:
+            # 长轮询探活期间重复点击重连会让刚成功的连接立刻被关闭。
+            if pid in self._connecting:
+                return
             await self._stop_platform_async(pid)
             await self._start_platform_async(pid)
 
@@ -383,11 +348,11 @@ class PlatformManager:
                 释放后再删文件时使用，如市场卸载/残留清理）；默认 False 保持
                 热重载路径的非阻塞行为。
         """
-        from app.plugins.registries.gateway_platform_registry import (
-            GatewayPlatformRegistry,
-        )
 
-        pids = GatewayPlatformRegistry.get_instance().get_platform_ids_by_source(f"plugin:{plugin_name}")
+        pids = catalog.get_platform_ids_by_source(f"plugin:{plugin_name}")
+        self.remove_adapters(pids, wait=wait)
+
+    def remove_adapters(self, pids, *, wait):
         futures = []
         for pid in pids:
             adapter = self._adapters.pop(pid, None)
@@ -401,7 +366,7 @@ class PlatformManager:
                 except Exception as e:  # noqa: BLE001
                     logger.warning(f"[PlatformManager] stop {pid} 失败: {e}")
         if pids:
-            logger.info(f"[PlatformManager] 已停止并摘除插件 [{plugin_name}] 的 {len(pids)} 个平台: {pids}")
+            logger.info(f"[PlatformManager] 已停止并摘除 {len(pids)} 个平台: {pids}")
         if wait:
             for fut in futures:
                 try:
@@ -428,70 +393,67 @@ class PlatformManager:
         从 registry 读取最新 def（含新 adapter_factory），重建 adapter 实例放入
         _adapters；若此前整个 gateway 在运行且平台启用，则重新 start 使新代码生效。
         """
-        from app.plugins.registries.gateway_platform_registry import (
-            GatewayPlatformRegistry,
-        )
 
-        reg = GatewayPlatformRegistry.get_instance()
-        pids = reg.get_platform_ids_by_source(f"plugin:{plugin_name}")
+        pids = catalog.get_platform_ids_by_source(f"plugin:{plugin_name}")
+        self.remove_adapters(pids, wait=True)
         for pid in pids:
-            d = reg.get(pid)
-            if d is None or not d.check_requirements():
-                logger.info(f"[PlatformManager] {pid} 重建跳过（def 缺失/依赖不满足）")
-                continue
-            try:
-                self._adapters[pid] = d.adapter_factory()
-            except Exception as e:  # noqa: BLE001
-                logger.warning(f"[PlatformManager] {pid} adapter 重建失败: {e}")
-                continue
-            if self._message_handler:
-                self._adapters[pid].set_message_handler(self._message_handler.handle)
-            if restart_if_running and self._running and d.is_enabled():
-                self._schedule_coro(self._start_platform_async(pid))
+            self.activate_platform(pid, restart_if_running)
+
         if pids:
             logger.info(f"[PlatformManager] 已重建插件 [{plugin_name}] 的 {len(pids)} 个平台: {pids}")
 
+    def activate_platform(self, pid, restart_if_running=True):
+        definition = catalog.get(pid)
+        if definition is None or self._ensure_adapter(pid) is None:
+            return
+        if restart_if_running and self._running and definition.is_enabled():
+            self.start_platform_async(pid)
+
     async def _start_platform_async(self, platform: str) -> bool:
-        """在后台事件循环上启动平台（registry 驱动，无平台 if-elif）"""
-        logger.info(f"[PlatformManager] 开始启动平台 {platform}")
+        """同一适配器并发启动只等待一次握手，重载后的新实例独立启动。"""
         adapter = self._ensure_adapter(platform)
         if adapter is None:
-            logger.error(f"[PlatformManager] No adapter for {platform}")
+            return False
+        pending = self._connecting.get(platform)
+        if pending and pending[0] is adapter:
+            return await asyncio.shield(pending[1])
+        if adapter.is_connected:
+            return True
+
+        async def connect():
+            try:
+                definition = catalog.get(platform)
+                if definition is None or self._adapters.get(platform) is not adapter:
+                    return False
+                if definition.validate:
+                    ok, error = definition.validate()
+                    if not ok:
+                        adapter._last_error = error or "平台配置无效"
+                        return False
+                if self._message_handler:
+                    adapter.set_message_handler(self._message_handler.handle)
+                logger.info(f"[PlatformManager] 开始启动平台 {platform}")
+                adapter._last_error = None
+                async with asyncio.timeout(60):
+                    success = await adapter.start()
+                if not success:
+                    adapter._last_error = adapter.last_error or "启动失败（详见网关日志）"
+                return success
+            except TimeoutError:
+                adapter._last_error = "连接超时，请检查网络后重试"
+            except Exception as exc:
+                adapter._last_error = f"{type(exc).__name__}: {exc}"
+                logger.exception(f"[PlatformManager] {platform} 启动失败")
             return False
 
-        # 配置校验：registry def.validate()（无则跳过）
-        from app.plugins.registries.gateway_platform_registry import (
-            GatewayPlatformRegistry as _Reg,
-        )
-
-        d = _Reg.get_instance().get(platform)
-        if d is not None and d.validate is not None:
-            ok, err = d.validate()
-            if not ok:
-                logger.error(f"[PlatformManager] {platform} 配置校验失败: {err}")
-                adapter._last_error = err
-                self._notify_status()
-                return False
-
-        if self._message_handler:
-            adapter.set_message_handler(self._message_handler.handle)
-
+        task = asyncio.create_task(connect())
+        pending = self._connecting[platform] = (adapter, task, monotonic())
         try:
-            success = await adapter.start()
-        except Exception as e:
-            logger.error(f"[PlatformManager] {platform} start 异常: {e}", exc_info=True)
-            adapter._last_error = f"{type(e).__name__}: {e}"
+            return await task
+        finally:
+            if self._connecting.get(platform) is pending:
+                self._connecting.pop(platform)
             self._notify_status()
-            return False
-        if success:
-            adapter._last_error = None
-        else:
-            if not getattr(adapter, "_last_error", None):
-                # 无原因的 start 失败以前只落日志，UI 恒显示「连接中」
-                adapter._last_error = "启动失败（详见网关日志）"
-            logger.warning(f"[PlatformManager] {platform} 启动失败: {adapter.last_error}")
-        self._notify_status()
-        return success
 
     async def _stop_platform_async(self, platform: str) -> None:
         """在后台事件循环上停止平台
@@ -516,17 +478,25 @@ class PlatformManager:
         platforms = {}
 
         # 启动列表 = registry（不再硬编码 7 项）
-        from app.plugins.registries.gateway_platform_registry import GatewayPlatformRegistry
 
-        all_platforms = [d.platform_id for d in GatewayPlatformRegistry.get_instance().list_platforms()]
+        all_platforms = [d.platform_id for d in catalog.list_platforms()]
 
         for platform in all_platforms:
             adapter = self._adapters.get(platform)
-            d = GatewayPlatformRegistry.get_instance().get(platform)
+            d = catalog.get(platform)
+            pending = self._connecting.get(platform)
+            connecting = bool(pending and pending[0] is adapter and not pending[1].done())
+            try:
+                enabled = bool(d and d.is_enabled())
+                error = adapter.last_error if adapter else None
+            except Exception as exc:
+                enabled, error = False, str(exc)
             platforms[platform] = {
-                "enabled": bool(d.is_enabled()) if d is not None else False,
+                "enabled": enabled,
+                "connecting": connecting,
+                "connecting_seconds": int(monotonic() - pending[2]) if connecting else 0,
                 "connected": adapter.is_connected if adapter else False,
-                "error": adapter.last_error if adapter else None,
+                "error": error,
                 "available": platform in self._adapters,
             }
 

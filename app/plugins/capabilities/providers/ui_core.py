@@ -2242,15 +2242,11 @@ def _plugin_control(host: Any, ctx: Any = None):
             return run_on_main_thread(lambda: UIPluginRegistry.get_instance().unload_plugin(name), wait=True, timeout=timeout)
 
         def stop_gateways(name: str, *, wait=False) -> None:
-            from app.core.services.gateway_access import get_platform_manager
+            from app.core.infra.ui_event_bus import UIEventBus
             from app.plugins.registries.gateway_platform_registry import GatewayPlatformRegistry
 
-            try:
-                manager = get_platform_manager()
-                if manager is not None:
-                    manager.stop_plugin_platforms(name, wait=wait)
-            finally:
-                GatewayPlatformRegistry.get_instance().unregister_source(f"plugin:{name}")
+            UIEventBus.get_instance().publish("plugin.component.stopping", component="gateways", plugin_name=name, wait=wait)
+            GatewayPlatformRegistry.get_instance().unregister_source(f"plugin:{name}")
 
         return {
             "suppress_watcher": lambda duration=180.0: suppress_plugin_watcher(
@@ -3250,7 +3246,10 @@ def register(registry) -> None:
     reg.register("session.persist", _session_persist, surface="ui", owner="core:ui")
     reg.register("session.interrupt", _session_interrupt, surface="ui", owner="core:ui")
     reg.register("session.new", _session_new, surface="ui", owner="core:ui")
+    from app.plugins.capabilities.providers.background_session import background_session
     from app.plugins.capabilities.providers.session_lifecycle import session_lifecycle
+
+    reg.register("session.background", background_session, surface="ui", owner="core:ui")
 
     reg.register("session.lifecycle", session_lifecycle, surface="ui", owner="core:ui")
     reg.register("session.send", _session_send, surface="ui", owner="core:ui")

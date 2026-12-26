@@ -272,6 +272,14 @@ class UIEngine(BaseEngine):
     # ========== 权限检查 ==========
 
     def _check_tool_permission(self, tool_name: str, arguments: dict) -> str:
+        if tool_name in getattr(self, "_excluded_tools", ()):
+            return "deny"
+        result = self._resolve_tool_permission(tool_name, arguments)
+        if not getattr(self, "_interactive_permissions", True) and result != "allow":
+            return "deny"
+        return result
+
+    def _resolve_tool_permission(self, tool_name: str, arguments: dict) -> str:
         # 团队工具无条件放行
         # 团队工具在 schema 层已按 is_in_team 过滤（get_agent_tools_schema），
         # 仅团队成员可见。因此到执行层的工具调用必然来自团队成员，
@@ -406,6 +414,9 @@ class UIEngine(BaseEngine):
             return "allow"
 
     def _on_permission_approval_requested(self, tool_call_id: str, tool_name: str, arguments: dict):
+        if not getattr(self, "_interactive_permissions", True):
+            self.deny_tool_permission(tool_call_id, "本轮不支持交互审批")
+            return
         self._emit("permission_approval_requested", tool_call_id, tool_name, arguments)
 
     def approve_tool_permission(self, tool_call_id: str, auto_allow: bool = False, session_allow: bool = False):
@@ -649,6 +660,10 @@ class UIEngine(BaseEngine):
 
         # 上一轮的排队信号在本轮预处理的嵌套事件循环中也可能送达。
         self._callback_token = None
+        # 每次派发重新读取，后台任务的限制不能延续到下一轮。
+        guidance = kwargs.pop("_turn_guidance", "")
+        self._excluded_tools = frozenset(kwargs.pop("_excluded_tools", ()))
+        self._interactive_permissions = kwargs.pop("_interactive_permissions", True)
         llm_config = kwargs.pop("_llm_config", None) or self._get_model_config()
         if not llm_config:
             logger.error("[ChatEngine] No LLM config available")
@@ -814,6 +829,19 @@ class UIEngine(BaseEngine):
                     return False
                 worker._messages.extend(fragments)
                 return self._start_worker(worker._messages, llm_config, worker._available_tools, ticket=ticket)
+            if self._excluded_tools:
+                blocked = self._excluded_tools
+                worker._available_tools = [
+                    t for t in worker._available_tools
+                    if t.get("function", {}).get("name") not in blocked and t.get("name") not in blocked
+                ]
+            if guidance:
+                # 不修改会话缓存的 system_prompt，避免影响后续桌面轮次。
+                messages = worker._messages
+                if messages and messages[0].get("role") == "system":
+                    messages[0] = {**messages[0], "content": (messages[0].get("content") or "") + "\n\n" + guidance}
+                else:
+                    messages.insert(0, {"role": "system", "content": guidance})
             return self._start_worker(worker._messages, llm_config, worker._available_tools)
         finally:
             _presend_timer.stop()

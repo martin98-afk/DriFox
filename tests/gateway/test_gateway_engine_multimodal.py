@@ -1,16 +1,9 @@
 # -*- coding: utf-8 -*-
-"""GatewayEngine 多模态/文件入参单测：内容怎么进会话、视觉能力如何降级。
+"""IM 入站多模态转换。"""
 
-不构造 QObject（用 __new__ 跳过 __init__），只验证纯逻辑分支。
-"""
 import pytest
 
-from system_im_engine import GatewayEngine
-
-
-@pytest.fixture()
-def engine():
-    return GatewayEngine.__new__(GatewayEngine)
+from system_im_core.media import build_user_content
 
 
 @pytest.fixture()
@@ -36,42 +29,41 @@ def text_file(tmp_path):
     return str(path)
 
 
-def test_no_media_keeps_plain_text(engine):
-    assert engine._build_user_content("你好", [], [], {}) == "你好"
-    assert engine._build_user_content("你好", None, None, {}) == "你好"
+def test_no_media_keeps_plain_text():
+    assert build_user_content("你好", [], supports_vision=False) == "你好"
+    assert build_user_content("你好", None, supports_vision=True) == "你好"
 
 
-def test_vision_model_gets_multimodal_content(engine, image_file):
-    content = engine._build_user_content(
-        "看图", [image_file], ["image"], {"模型名称": "vision-model", "声明_支持图像": True}
+def test_vision_model_gets_multimodal_content(image_file):
+    content = build_user_content(
+        "看图", [image_file], kinds=["image"], supports_vision=True
     )
     assert isinstance(content, list)
     assert content[0]["type"] == "text"
     assert content[1]["type"] == "image_url"
 
 
-def test_non_vision_model_degrades_to_text(engine, image_file):
-    content = engine._build_user_content(
-        "看图", [image_file], ["image"], {"模型名称": "text-model", "声明_支持图像": False}
+def test_non_vision_model_degrades_to_text(image_file):
+    content = build_user_content(
+        "看图", [image_file], kinds=["image"], supports_vision=False
     )
     assert isinstance(content, str)
     assert image_file in content
     assert "无法直接看到图片" in content
 
 
-def test_text_file_content_is_inlined(engine, text_file):
-    content = engine._build_user_content("看文件", [text_file], ["file"], {})
+def test_text_file_content_is_inlined(text_file):
+    content = build_user_content("看文件", [text_file], kinds=["file"], supports_vision=False)
     assert isinstance(content, str)
     assert "正文内容" in content
     assert text_file in content
 
 
-def test_image_and_file_mixed(engine, image_file, text_file):
-    content = engine._build_user_content(
+def test_image_and_file_mixed(image_file, text_file):
+    content = build_user_content(
         "两个都看",
         [image_file, text_file],
-        ["image", "file"],
-        {"模型名称": "vision-model", "声明_支持图像": True},
+        kinds=["image", "file"], supports_vision=True,
     )
     assert isinstance(content, list)
     kinds = [block["type"] for block in content]

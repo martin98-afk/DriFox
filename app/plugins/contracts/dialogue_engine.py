@@ -14,7 +14,7 @@ from typing import Any, Protocol, runtime_checkable
 
 ENGINE_SLOT_UI = "ui"
 
-# gateway = 消息平台引擎（GatewayEngine，全局单例语义）
+# 旧插件导入兼容。宿主已不再创建该槽位的实例。
 ENGINE_SLOT_GATEWAY = "gateway"
 
 

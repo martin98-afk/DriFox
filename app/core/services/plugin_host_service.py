@@ -289,6 +289,9 @@ class PluginHostService(QObject):
             # debounce/step 窗口结束才检出 stop_event（实测主线程 join 阻塞
             # 535ms，看门狗日志 4 次），而线程是 daemon、进程马上就要退出，
             # 在主线程干等只换来关软件那半秒卡顿。
+            from app.core.infra.ui_event_bus import UIEventBus
+
+            UIEventBus.get_instance().publish("plugin.host.stopping")
             self._stop_plugin_watcher(wait=False)
             from app.plugins.capabilities.execution import shutdown_tasks
 
@@ -426,7 +429,7 @@ class PluginHostService(QObject):
         queue.register_async("runtime_components", self._deferred_warmup_runtime_components, delay_ms=2000)
         # 网络栈预热：与 warmup 无依赖，越早越好；httpx 首次导入从同步段挤出来
         queue.register_async("net_preheat", self._deferred_preheat_http, delay_ms=0)
-        queue.register("gateway_sync", self._deferred_sync_gateway_platforms, delay_ms=2000)
+        queue.register("runtime_ready", self._notify_runtime_ready, delay_ms=2000)
         queue.register("lsp_init", self._deferred_init_lsp, delay_ms=2000)
         queue.register("mcp_discover", self._deferred_discover_mcp, delay_ms=2000)
         queue.register("mcp_connect", self._deferred_connect_mcp, delay_ms=2000)
@@ -434,12 +437,10 @@ class PluginHostService(QObject):
         # 保序约束（T14 代码证据）：
         # 1) reloader → watcher：watcher 首轮扫描会触发热重载分类，需要 reloader
         #    注册表已就绪（否则新插件识别路径缺 builtin 重载器）。
-        # 2) runtime_components → gateway_sync：gateway 平台由 runtime component
-        #    loader 注册进 registry（warmup 未完成时 sync_platforms 看不到平台，
-        #    漏启连接）。
+        # 2) 运行时组件提交后再通知插件。
         # 3) mcp_discover → mcp_connect：连接前必须先完成发现（发现结果决定连接目标）。
         queue.add_order_constraint("reloader", "watcher")
-        queue.add_order_constraint("runtime_components", "gateway_sync")
+        queue.add_order_constraint("runtime_components", "runtime_ready")
         queue.add_order_constraint("mcp_discover", "mcp_connect")
 
         # 逐项计时：定位队列内慢项（每项 yield 后单测耗时才有意义）
@@ -544,7 +545,7 @@ class PluginHostService(QObject):
         内置实现先注册，插件目录可覆盖内置
 
         以 register_async 投递：本函数在后台线程执行（组件模块 import 与 registry
-        注册均不碰 Qt widget），完成后由队列回主线程放行 gateway_sync。
+        注册均不碰 Qt widget），完成后由队列回主线程发布就绪事件。
         """
         try:
             from app.plugins.loaders.runtime_component_loader import warmup_runtime_components
@@ -566,19 +567,10 @@ class PluginHostService(QObject):
         except Exception as e:
             logger.warning(f"[PluginHost] HTTP 栈预热失败（不影响功能）: {e}")
 
-    def _deferred_sync_gateway_platforms(self):
-        """gateway 平台此时才注册进 registry（warmup 晚于 GatewayService
-        ensure_started 的 start_all_async → 启动期平台漏启）。注册完成后补一次
-        同步：对"已注册 + 已启用 + 未连接"的平台补启连接（幂等）。
-        修复：初始化时已启用的 gateway 插件必须手动关闭/打开才连接。"""
-        try:
-            from app.core.services.gateway_access import get_gateway_service
+    def _notify_runtime_ready(self):
+        from app.core.infra.ui_event_bus import UIEventBus
 
-            svc = get_gateway_service()
-            if svc is not None:
-                svc.sync_platforms()
-        except Exception as e:
-            logger.error(f"[PluginHost] gateway 平台补启失败: {e}")
+        UIEventBus.get_instance().publish("plugin.runtime.ready")
 
     def _deferred_init_lsp(self):
         """初始化 LSP 管理器（多窗口共享单例）。
@@ -633,7 +625,7 @@ class PluginHostService(QObject):
         修复：aa8f7a6b 重构把 _discover_mcp_servers/_init_mcp_connections 迁入
         PluginHostService 时调用点丢失（原 ChatBackend 延迟创建尾部两段 try），
         启动后已启用的 MCP 服务器不会自动连接（须手动关闭+开启才启动）。
-        与上方 gateway sync_platforms() 补启同构。"""
+        用于加载后补启。"""
         try:
             self._discover_mcp_servers()
             # 发现完成后才知道哪些连接已启用。将 SDK 首导放在连接前的后台间隙。

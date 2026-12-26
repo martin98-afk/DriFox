@@ -27,6 +27,7 @@ GROUPS: list[tuple[str, str, list[str]]] = [
         "IM 网关平台",
         "写网关插件（接微信/飞书/Telegram 等）必须用。适配器继承 `BasePlatformAdapter`。",
         [
+            "GatewayPlatformDef",
             "BasePlatformAdapter",
             "MessageEvent",
             "MessageType",
@@ -35,9 +36,7 @@ GROUPS: list[tuple[str, str, list[str]]] = [
             "MessageHandler",
             "get_gateway_data_dir",
             "get_cache_dir",
-            "get_gateway_service",
             "get_platform_manager",
-            "shutdown_gateway_service",
             "get_group_history_store",
         ],
     ),

@@ -2,11 +2,12 @@
 """
 Gateway 会话管理器
 
-管理企业微信/钉钉的独立会话，与桌面端会话隔离。
+管理平台聊天与宿主会话的映射。
 """
 from __future__ import annotations
 
 import time
+from threading import RLock
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -14,7 +15,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from loguru import logger
 
-from app.gateway.base import MessageEvent, get_gateway_data_dir
+from app.plugins.sdk import MessageEvent, get_gateway_data_dir
 
 
 @dataclass
@@ -41,14 +42,7 @@ class GatewaySession:
 
 
 class GatewaySessionManager:
-    """
-    Gateway 会话管理器
-    
-    管理企业微信/钉钉的独立会话：
-    - 每个用户创建一个会话
-    - 会话与桌面端完全隔离
-    - 支持 /new, /reset 等命令
-    """
+    """私聊按用户、群聊按群映射，允许每条路由切换多个宿主会话。"""
 
     def __init__(self, data_dir: Optional[Path] = None):
         """
@@ -59,6 +53,7 @@ class GatewaySessionManager:
         """
         if data_dir is None:
             data_dir = get_gateway_data_dir()
+        self._lock = RLock()
         self._data_dir = data_dir
         self._data_dir.mkdir(parents=True, exist_ok=True)
 
@@ -97,6 +92,7 @@ class GatewaySessionManager:
                         created_at=datetime.fromisoformat(info.get("created_at", datetime.now().isoformat())),
                         last_active=datetime.fromisoformat(info.get("last_active", datetime.now().isoformat())),
                         message_count=info.get("message_count", 0),
+                        metadata=info.get("metadata") or {},
                     )
                     self._sessions[session_id] = session
 
@@ -109,7 +105,7 @@ class GatewaySessionManager:
             except Exception as e:
                 logger.warning(f"[GatewaySession] Failed to load sessions: {e}")
 
-    def _save_sessions(self) -> None:
+    def _save_sessions(self) -> bool:
         """保存会话列表"""
         sessions_file = self._data_dir / "sessions.json"
         try:
@@ -125,12 +121,28 @@ class GatewaySessionManager:
                     "created_at": session.created_at.isoformat(),
                     "last_active": session.last_active.isoformat(),
                     "message_count": session.message_count,
+                    "metadata": session.metadata,
                 }
 
-            with open(sessions_file, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
+            tmp = sessions_file.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(sessions_file)
         except Exception as e:
             logger.warning(f"[GatewaySession] Failed to save sessions: {e}")
+            return False
+        return True
+
+    def bind(self, route: GatewaySession, session_id: str, project: str) -> None:
+        """只存指向宿主会话的索引，模型、角色和消息由宿主管理。"""
+        with self._lock:
+            if self._sessions.get(route.session_id) is not route:
+                raise ValueError("平台会话已失效")
+            previous = route.metadata
+            sessions = {**previous.get("sessions", {}), session_id: project}
+            route.metadata = {"chat_session_id": session_id, "sessions": sessions}
+            if not self._save_sessions():
+                route.metadata = previous
+                raise RuntimeError("未能保存平台会话映射")
 
     def _index_key(self, chat_type: str, user_id: str, chat_id: str) -> str:
         """会话索引键：群聊按 chat_id（群内所有成员共享一条会话），私聊按 user_id。"""
@@ -146,6 +158,10 @@ class GatewaySessionManager:
         return hashlib.md5(raw.encode()).hexdigest()[:16]
 
     def get_or_create_session(self, event: MessageEvent) -> GatewaySession:
+        with self._lock:
+            return self._get_or_create_session(event)
+
+    def _get_or_create_session(self, event: MessageEvent) -> GatewaySession:
         """
         获取或创建会话
         
@@ -212,6 +228,10 @@ class GatewaySessionManager:
 
 
     def delete_session(self, session_id: str) -> bool:
+        with self._lock:
+            return self._delete_session(session_id)
+
+    def _delete_session(self, session_id: str) -> bool:
         """
         删除会话
         

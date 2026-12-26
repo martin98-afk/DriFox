@@ -83,10 +83,12 @@ def test_manifest_declares_system_plugin():
     assert data["type"] == "system"
     assert data["components"]["ui"] is True
     prefixes = data["module_prefixes"]
-    for prefix in ("system_im_core", "system_im_engine", "system_im_service"):
+    for prefix in ("system_im_core", "system_im_service"):
         assert prefix in prefixes
     caps = set(data["capabilities"])
-    assert {"engine.session", "engine.session.resume", "session.persist"} <= caps
+    assert {"session.background", "model.enumerate", "provider.list", "agent.read", "project.read"} <= caps
+    assert caps.isdisjoint({"engine.session", "engine.session.resume", "session.persist", "model.config", "host.raw"})
+    assert "system_im_engine" not in prefixes
 
 
 def test_core_loader_registers_core_package():
@@ -124,35 +126,76 @@ def test_platform_row_forwards_toggle_and_reconnect(monkeypatch):
     assert fake.calls == [("set_platform_enabled", "feishu", True), ("restart_platform", "feishu")]
 
 
-def test_register_ui_registers_service_and_settings_card(monkeypatch):
-    """register_ui：服务进 WindowServiceRegistry 全局槽 + 设置卡挂 plugins 分区。"""
+def test_register_ui_publishes_and_withdraws_platform_services(qapp, monkeypatch):
+    from app.plugins.capabilities.bootstrap import ensure_registered
+    from app.plugins.capabilities.registry import CapabilityRegistry
+    from app.plugins.sdk import GatewayPlatformDef
+    from system_im_core.platforms import platforms
+    from system_im_service import GatewayService
+
+    reg = CapabilityRegistry()
+    monkeypatch.setattr(CapabilityRegistry, "get_instance", lambda: reg)
+    ensure_registered("ui")
     ui = _load_ui_module()
-    fake = _FakeService()
+    caps = reg.build_pool(plugin="system-im", host=None, surface="ui", declared=_manifest()["capabilities"])
+    monkeypatch.setattr(ui, "pool_for", lambda **kwargs: caps)
+    monkeypatch.setattr(GatewayService, "_instance", None)
+    svc = GatewayService()
+    calls = []
+    monkeypatch.setattr(ui, "_ensure_service", lambda: svc)
+    monkeypatch.setattr(svc, "start", lambda: calls.append("start"))
+    monkeypatch.setattr(svc, "shutdown", lambda: calls.append("shutdown"))
+    reg.register("plugin.config.read", lambda _: lambda k, default: default, surface="ui", owner="core:ui")
 
-    class _Registry:
-        def __init__(self):
-            self.cards = []
-
+    class Registry:
         def register_settings_card(self, *args, **kwargs):
-            self.cards.append((args, kwargs))
+            assert args[:2] == ("system-im", "im_gateway")
+            assert kwargs["section"] == "plugins"
 
-    monkeypatch.setattr(ui, "_ensure_service", lambda: fake)
-    monkeypatch.setattr(ui, "_service_enabled_pref", lambda: True)
-    registry = _Registry()
+    cid = "service.system-im:register_platform"
+    consumer = reg.build_pool(plugin="test-adapter", surface="ui", host=None, declared={cid})
+    def attach(ready):
+        definition = GatewayPlatformDef("sample", "演示", lambda: None)
+        return ready[cid]("test-adapter", definition)
+
+    handle = consumer.inject(cid, attach)
     try:
-        ui.register_ui(registry)
-        assert fake.calls == [("start",)]
-        assert len(registry.cards) == 1
-        args, kwargs = registry.cards[0]
-        assert args[0] == "system-im" and args[1] == "im_gateway"
-        assert kwargs["section"] == "plugins"
+        assert handle.snapshot()["status"] == "waiting"
+        ui.register_ui(Registry())
+        assert calls == ["start"]
+        assert platforms.get("sample").source == "plugin:test-adapter"
+        assert handle.snapshot()["status"] == "active"
+        old = consumer[cid]
+        assert caps["service.system-im:control"]("status")["ok"]
+        from app.plugins.capabilities.providers.platform import im_action
 
-        from app.plugins.registries.window_services import get_window_services
+        assert im_action("control")("status")["ok"]
+        from app.plugins.sdk import get_platform_manager
+        from unittest.mock import MagicMock
 
-        assert get_window_services().get("im_gateway") is fake
-    finally:
+        assert get_platform_manager() is None
+        manager = MagicMock()
+        svc._manager = manager
+        controls = get_platform_manager()
+        assert not hasattr(controls, "get_adapter")
+        controls.rebuild_plugin_platforms("sample", restart_if_running=True)
+        manager.rebuild_plugin_platforms.assert_called_once_with("sample", restart_if_running=True)
         ui.unload_ui()
-    assert get_window_services().get("im_gateway") is None
+        assert calls == ["start", "shutdown"]
+        manager.remove_adapters.assert_called_once_with(["sample"], wait=True)
+        assert get_platform_manager() is None
+        assert platforms.get("sample") is None
+        assert handle.snapshot()["status"] == "waiting"
+        with pytest.raises(PermissionError):
+            old("test-adapter", None)
+        ui.register_ui(Registry())
+        assert platforms.get("sample")
+        manager.activate_platform.assert_called_once_with("sample")
+        handle()
+        assert platforms.get("sample") is None
+    finally:
+        handle()
+        ui.unload_ui()
 
 
 def test_settings_card_refresh_reflects_service_status(monkeypatch, qtbot):

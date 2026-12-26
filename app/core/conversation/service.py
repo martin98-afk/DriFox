@@ -283,6 +283,28 @@ class ConversationService:
             self.publish(session_id, ev.RUN_STOPPED, {"request_id": req.request_id})
         return req is not None or bool(dropped)
 
+    def cancel_request(self, session_id: str, request_id: str) -> bool:
+        """只取消指定请求。订阅方退出时保留同会话其他来源的消息。"""
+        with self._lock:
+            current = self._running.get(session_id)
+            rt = self._runtimes.get(session_id)
+            runner = rt.runner if rt is not None else None
+            queued = current is None or current.request_id != request_id
+            if queued:
+                queue = self._queues.get(session_id)
+                request = next((r for r in queue or () if r.request_id == request_id), None)
+                if request is None:
+                    return False
+                queue.remove(request)
+                if not queue:
+                    self._clear_queue_locked(session_id)
+        if queued:
+            self._notify_dropped([request])
+        else:
+            self._stop_run(session_id, request_id, runner)
+            self.publish(session_id, ev.RUN_STOPPED, {"request_id": request_id})
+        return True
+
     def pending_count(self, session_id: str) -> int:
         with self._lock:
             return len(self._queues.get(session_id) or ())

@@ -1,16 +1,6 @@
 # -*- coding: utf-8 -*-
-"""system-im UI 组件入口。
+"""IM 网关通过能力池发布平台服务，设置卡与服务共用插件生命周期。"""
 
-两件事：
-1. **服务注册**：把插件持有的 ``GatewayService`` 写入宿主
-   ``WindowServiceRegistry`` 全局槽（key = ``im_gateway``），宿主 UI、
-   ``platform.*`` 能力提供方与 plugin-marketplace 按 key 取用，不再
-   import ``app.gateway.manager``。
-2. **设置卡**：注册「设置 → 插件」页的 IM 网关卡（服务总开关 + 平台在线
-   列表 + 每平台启停/重连）。
-
-模块级 ``_service`` 必须活到插件卸载：``unload_ui`` 里停平台连接并摘除服务。
-"""
 from __future__ import annotations
 
 from typing import Any, Optional
@@ -18,24 +8,13 @@ from typing import Any, Optional
 from loguru import logger
 
 from .core_loader import load_core, load_root_module
-from .settings_card import SERVICE_KEY, ImGatewaySettingsCard
+from app.plugins.sdk import pool_for
+
+from .settings_card import ImGatewaySettingsCard
 
 _PLUGIN_NAME = "system-im"
-_PREF_KEY = "service_enabled"
-
 _service: Optional[Any] = None
-
-
-def _service_enabled_pref() -> bool:
-    """总开关的持久化状态（缺省开启，与迁移前的启动即连行为一致）。"""
-    try:
-        from app.plugins.managers.plugin_config_store import PluginConfigStore
-
-        value = PluginConfigStore().get(_PLUGIN_NAME, _PREF_KEY)
-        return True if value is None else bool(value)
-    except Exception as e:  # noqa: BLE001 - 配置不可读按默认值
-        logger.debug(f"[{_PLUGIN_NAME}] 服务开关读取失败: {e}")
-        return True
+_binding = None
 
 
 def _ensure_service() -> Optional[Any]:
@@ -53,26 +32,38 @@ def _ensure_service() -> Optional[Any]:
     return _service
 
 
-def _register_service(service: Any) -> None:
-    """把服务挂到窗口服务全局槽（幂等：热重载会清空本插件注册项）。"""
-    try:
-        from app.plugins.registries.window_services import get_window_services
+def _publish(ready):
+    service = _ensure_service()
+    if service is None:
+        raise RuntimeError("IM 服务不可用")
+    from system_im_core.group_history import get_group_history_store
 
-        get_window_services().register(SERVICE_KEY, service, plugin_name=_PLUGIN_NAME)
-    except Exception as e:  # noqa: BLE001
-        logger.warning(f"[{_PLUGIN_NAME}] 服务注册失败: {e}")
+    ready.on_dispose(service.shutdown)
+    ready.provide("service.system-im:register_platform", service.register_platform)
+    ready.provide("service.system-im:send", service.send_to_platform)
+    ready.provide("service.system-im:sessions", service.list_platform_sessions)
+    ready.provide("service.system-im:platforms", service.list_platforms)
+    ready.provide("service.system-im:control", service.control)
+    ready.provide("service.system-im:legacy_controls", service.legacy_controls)
+    ready.provide("service.system-im:group_history", get_group_history_store)
+
+    events = pool_for(plugin=_PLUGIN_NAME, surface="ui").branch("ui.events")
+    ready.on_dispose(events.close)
+    subscribe = events["ui.events"]()["subscribe"]
+    subscribe("plugin.config.changed", service.on_config_changed)
+    subscribe("plugin.component.stopping", service.on_component_stopping)
+    subscribe("plugin.component.ready", service.on_component_ready)
+    subscribe("plugin.runtime.ready", lambda _: service.sync_platforms())
+    subscribe("plugin.host.stopping", lambda _: service.shutdown())
+    if ready["plugin.config.read"]("service_enabled", True):
+        service.start()
 
 
 def register_ui(registry) -> None:
-    """全局网关服务 + 设置卡。"""
-    service = _ensure_service()
-    if service is not None:
-        _register_service(service)
-    if service is not None and _service_enabled_pref():
-        try:
-            service.start()
-        except Exception as e:  # noqa: BLE001 - 启动失败留给设置卡手动重试
-            logger.warning(f"[{_PLUGIN_NAME}] 网关服务启动失败: {e}")
+    global _binding
+    pool = pool_for(plugin=_PLUGIN_NAME, surface="ui")
+    if pool is not None and _binding is None:
+        _binding = pool.inject(["session.background", "ui.events", "plugin.config.read"], _publish)
 
     try:
         registry.register_settings_card(
@@ -89,17 +80,8 @@ def register_ui(registry) -> None:
 
 
 def unload_ui(registry=None) -> None:
-    """插件卸载/热重载：停平台连接并摘除全局服务（宿主传 registry，本插件不用）。"""
-    global _service
-    service, _service = _service, None
-    if service is not None:
-        try:
-            service.stop()
-        except Exception as e:  # noqa: BLE001
-            logger.warning(f"[{_PLUGIN_NAME}] 停止网关服务失败: {e}")
-    try:
-        from app.plugins.registries.window_services import get_window_services
-
-        get_window_services().unregister_plugin(_PLUGIN_NAME)
-    except Exception as e:  # noqa: BLE001
-        logger.debug(f"[{_PLUGIN_NAME}] 服务摘除失败: {e}")
+    global _binding, _service
+    stop, _binding = _binding, None
+    if stop:
+        stop()
+    _service = None

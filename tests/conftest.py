@@ -50,7 +50,7 @@ def _bootstrap_system_im_modules() -> None:
     IM 网关实现已从 ``app/gateway/{manager,session_manager,...}``、
     ``app/core/services/gateway_service.py``、``app/core/engines/gateway``
     迁入 ``plugins/system-im``。测试按固定模块名 import 插件实现
-    （``system_im_core.*`` / ``system_im_service`` / ``system_im_engine``），
+    （``system_im_core.*`` / ``system_im_service``），
     必须在测试模块 import 之前完成注册，故放在 conftest 模块级。
     加载失败不影响其余测试（相关用例会自行报 import 错误）。
     """
@@ -67,7 +67,7 @@ def _bootstrap_system_im_modules() -> None:
         module = importlib.util.module_from_spec(spec)
         sys.modules[spec.name] = module
         spec.loader.exec_module(module)
-        for name in ("core", "engine", "service"):
+        for name in ("core", "service"):
             if name == "core":
                 module.load_core()
             else:
@@ -80,6 +80,22 @@ def _bootstrap_system_im_modules() -> None:
 
 
 _bootstrap_system_im_modules()
+
+
+@pytest.fixture
+def bind_im_manager(monkeypatch):
+    """旧 gateways/ 重载器仅发布事件，由 IM 处理连接的释放和重建。"""
+    from app.core.infra.ui_event_bus import UIEventBus
+    from system_im_service import GatewayService
+
+    bus = UIEventBus.get_instance()
+    monkeypatch.setattr(GatewayService, "_instance", None)
+    service = GatewayService()
+    bus.subscribe("plugin.component.stopping", service.on_component_stopping)
+    bus.subscribe("plugin.component.ready", service.on_component_ready)
+    yield lambda mgr: setattr(service, "_manager", mgr)
+    bus.unsubscribe("plugin.component.stopping", service.on_component_stopping)
+    bus.unsubscribe("plugin.component.ready", service.on_component_ready)
 
 
 @pytest.fixture(scope="session", autouse=True)

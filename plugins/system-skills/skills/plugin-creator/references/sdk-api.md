@@ -35,10 +35,9 @@ description: SDK 稳定符号 API 参考——可导入符号的签名与用途�
 | `MessageHandler` | `(*args, **kwargs)` | 消息处理回调类型别名：``Callable[[MessageEvent], Any]``。网关适配器收到消息后调用它。 |
 | `get_gateway_data_dir` | `() -> 'Path'` | 网关数据目录（``<app_data>/gateway``）。 |
 | `get_cache_dir` | `(name: 'str') -> 'Path'` | 获取缓存目录 |
-| `get_gateway_service` | `() -> 'Optional[Any]'` | 取插件持有的 GatewayService（未加载返回 None）。 |
-| `get_platform_manager` | `() -> 'Optional[Any]'` | 取插件持有的 PlatformManager（服务未启动返回 None）。 |
-| `shutdown_gateway_service` | `() -> 'None'` | 退出清理：停连接 + 关闭事件循环线程 + 释放引擎（幂等）。 |
-| `get_group_history_store` | `() -> 'GroupHistoryStore'` | 全局存档单例（插件与宿主共用）。 |
+| `GatewayPlatformDef` | `(platform_id, display_name, adapter_factory, ...)` | 平台适配器声明，交给 IM 注册服务。 |
+| `get_platform_manager` | `()` | 兼容旧版登录页，仅转发 IM 提供的启停和状态接口。 |
+| `get_group_history_store` | `() -> 'GroupHistoryStore'` | 旧平台兼容入口，转发到 IM 群消息存档服务。 |
 
 ## token 与模型能力
 

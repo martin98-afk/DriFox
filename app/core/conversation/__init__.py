@@ -16,7 +16,6 @@ _LAZY_IMPORTS: dict[str, tuple[str, str | None]] = {
     "ConversationExecutor": ("app.core.conversation.executor", "ConversationExecutor"),
     "BaseConversationAdapter": ("app.core.conversation.adapters", "BaseConversationAdapter"),
     "UIConversationAdapter": ("app.core.conversation.adapters", "UIConversationAdapter"),
-    "GatewayConversationAdapter": ("app.core.conversation.adapters", "GatewayConversationAdapter"),
 }
 
 __all__ = list(_LAZY_IMPORTS.keys())

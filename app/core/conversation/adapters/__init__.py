@@ -12,15 +12,10 @@ def __getattr__(name):
         from app.core.conversation.adapters.ui import UIConversationAdapter
 
         return UIConversationAdapter
-    if name == "GatewayConversationAdapter":
-        from app.core.conversation.adapters.gateway import GatewayConversationAdapter
-
-        return GatewayConversationAdapter
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 __all__ = [
     "BaseConversationAdapter",
     "UIConversationAdapter",
-    "GatewayConversationAdapter",
 ]

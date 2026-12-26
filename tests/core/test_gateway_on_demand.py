@@ -1,253 +1,312 @@
-# -*- coding: utf-8 -*-
-"""GatewayService 按需构造契约测试（PERF T34）
+"""通过真实能力池、会话调度器和 SQLite 验证 IM。模型出口用可控的离线回调。"""
 
-背景（T19 定案）：GatewayService.ensure_started 原用
-`QTimer.singleShot(4000, self._ensure_engine)` 无条件预热引擎，代价：
-- 不用网关的用户白付 4s 时间点的主线程 ~370ms 尖峰 + 20-50MB 常驻
-- `_ensure_components` 覆盖全局单例 `AgentManager._builtin_tools`，污染窗口
-  fallback 并造成关闭泄漏
-
-T34 改为按需：
-- 4s 检查点走 `_maybe_prebuild_engine`：无启用平台直接跳过
-- 有启用平台则后台 daemon 线程预热 import 链 + 组件（双检锁保护竞争），
-  完成后 QTimer.singleShot(0) 回主线程建引擎
-- 删除 `_builtin_tools` 覆盖行
-
-本测试锁定上述契约。
-
-运行: python -m pytest tests/core/test_gateway_on_demand.py -v
-"""
-
-import os
-import sys
-from pathlib import Path
+from concurrent.futures import Future
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
-
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-
-from system_im_service import GatewayService  # noqa: E402
-
-
-@pytest.fixture()
-def fresh_service():
-    """独立 GatewayService 实例（绕过单例，避免测试间互踩）"""
-    saved = GatewayService._instance
-    GatewayService._instance = None
-    try:
-        svc = GatewayService.__new__(GatewayService)
-        from PyQt5.QtCore import QObject
-
-        QObject.__init__(svc)
-        svc._manager = None
-        svc._engine = None
-        svc._tool_executor = None
-        svc._agent_manager = None
-        svc._initialized = False
-        svc._last_selfheal_ts = 0.0
-        import threading
-
-        svc._components_lock = threading.Lock()
-        yield svc
-    finally:
-        GatewayService._instance = saved
+import system_im_service as im
+from app.core.conversation.backend import ChatBackend
+from app.core.conversation.chat_session import SessionManager
+from app.core.conversation.service import ConversationService
+from app.gateway.base import MessageEvent
+from app.plugins.capabilities.bootstrap import ensure_registered
+from app.plugins.capabilities.registry import CapabilityRegistry
+from app.utils.history_manager import HistoryManager
+from system_im_core.commands import resolve
+from system_im_core.session_manager import GatewaySessionManager
 
 
-class TestNoEnabledPlatform:
-    """①无启用平台 → 4s 检查点后 _engine 仍 None（不预热）"""
+@pytest.fixture
+def env(qapp, tmp_path, monkeypatch):
+    from app.core.store.session_store import SessionStore
+    from app.utils.db_manager import DatabaseManager
+    from app.plugins.capabilities.providers import history_core
+    from app.plugins.capabilities.providers import session_lifecycle
+    from app.plugins.sdk import pool_for
 
-    def test_no_enabled_platform_skips_prebuild(self, fresh_service, monkeypatch):
-        monkeypatch.setattr(fresh_service, "_has_enabled_platform", lambda: False)
-        called = {"prebuild": 0}
-        monkeypatch.setattr(
-            fresh_service,
-            "_prebuild_components_background",
-            lambda: called.__setitem__("prebuild", called["prebuild"] + 1),
-        )
-
-        fresh_service._maybe_prebuild_engine()
-
-        assert fresh_service._engine is None, "无启用平台不得建引擎"
-        assert called["prebuild"] == 0, "无启用平台不得触发后台预热"
-
-    def test_has_enabled_platform_false_on_registry_error(self, fresh_service, monkeypatch):
-        """registry 异常 → 返回 False（保守跳过）+ 不抛"""
-        import app.plugins.registries.gateway_platform_registry as gpr
-
-        def _boom():
-            raise RuntimeError("registry 未就绪")
-
-        monkeypatch.setattr(gpr.GatewayPlatformRegistry, "get_instance", staticmethod(_boom))
-        assert fresh_service._has_enabled_platform() is False
-
-
-class TestEnabledPlatform:
-    """②启用平台 → 预热后 _engine 就绪"""
-
-    def test_enabled_platform_triggers_prebuild(self, fresh_service, monkeypatch):
-        monkeypatch.setattr(fresh_service, "_has_enabled_platform", lambda: True)
-        called = {"prebuild": 0}
-        monkeypatch.setattr(
-            fresh_service,
-            "_prebuild_components_background",
-            lambda: called.__setitem__("prebuild", called["prebuild"] + 1),
-        )
-
-        fresh_service._maybe_prebuild_engine()
-        assert called["prebuild"] == 1, "有启用平台应触发后台预热"
-
-    def test_prebuild_then_engine_ready(self, fresh_service, monkeypatch):
-        """后台预热完成后（模拟）引擎就绪；_maybe_prebuild_engine 幂等不重复触发"""
-        monkeypatch.setattr(fresh_service, "_has_enabled_platform", lambda: True)
-        calls = {"n": 0}
-
-        def _fake_prebuild():
-            calls["n"] += 1
-            # 模拟后台线程完成 + 回主线程建好引擎
-            fresh_service._engine = MagicMock(is_active=True)
-
-        monkeypatch.setattr(fresh_service, "_prebuild_components_background", _fake_prebuild)
-
-        fresh_service._maybe_prebuild_engine()
-        assert fresh_service._engine is not None
-        # 引擎已活 → 再调用应直接返回（不再预热）
-        fresh_service._maybe_prebuild_engine()
-        assert calls["n"] == 1, "引擎已活时不得重复预热"
-
-    def test_prebuild_uses_daemon_thread(self, fresh_service, monkeypatch):
-        """_prebuild_components_background 必须用 daemon 线程（不阻塞退出）"""
-        captured = {}
-
-        class _FakeThread:
-            def __init__(self, target=None, name=None, daemon=None):
-                captured["name"] = name
-                captured["daemon"] = daemon
-                captured["target"] = target
-
-            def start(self):
-                captured["started"] = True
-
-        import system_im_service as gs_mod
-
-        monkeypatch.setattr(gs_mod.threading, "Thread", _FakeThread)
-        fresh_service._prebuild_components_background()
-
-        assert captured.get("started") is True, "应启动线程"
-        assert captured.get("daemon") is True, "预热线程必须是 daemon"
+    monkeypatch.setenv("DRIFOX_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(SessionStore, "_instance", None)
+    monkeypatch.setattr(DatabaseManager, "_instance", None)
+    store = SessionStore(str(tmp_path / "db"))
+    monkeypatch.setattr("app.core.conversation.backend.get_session_storage", lambda: store)
+    monkeypatch.setattr("app.utils.history_manager.get_app_data_dir", lambda: tmp_path)
+    history = HistoryManager()
+    monkeypatch.setattr(history, "get_project_list", lambda: ["默认项目", "项目 A"])
+    monkeypatch.setattr(history_core, "_history", lambda: history)
+    monkeypatch.setattr(ConversationService, "_instance", None)
+    monkeypatch.setattr(im.GatewayService, "_instance", None)
+    monkeypatch.setattr(session_lifecycle, "registered_windows", lambda: {})
+    backend = ChatBackend()
+    backend._history_manager = history
+    backend._session_manager = SessionManager()
+    current = backend._session_manager.create_new_session()
+    backend._ui_session_id = current.session_id
+    backend._memory_manager = SimpleNamespace(get_working_directory=lambda p: str(tmp_path / p))
+    agents = [SimpleNamespace(name=name, description=name) for name in ("plan", "build")]
+    backend._agent_manager = SimpleNamespace(list_primary_agents=lambda: agents, get_agent=lambda n: agents[1])
+    configs = {k: {"provider_name": k, "模型名称": k + "1", "API密钥": "private-" + k} for k in ("a", "b")}
+    host = SimpleNamespace(backend=backend, _valid_configs=configs, _current_provider_name="b",
+        cfg=SimpleNamespace(llm_selected_model=SimpleNamespace(value="a")),
+        _resolve_model_config_for=lambda k,n: {**configs[k], "config_id":k,"模型名称":n},
+        _get_model_list_for_provider=lambda k: [k+"1",k+"2"], _resolve_service_provider=lambda k:k)
+    reg = CapabilityRegistry()
+    monkeypatch.setattr(CapabilityRegistry, "get_instance", lambda: reg)
+    ensure_registered("ui")
+    import json
+    from pathlib import Path
+    caps = json.loads((Path(im.__file__).parent / ".drifox-plugin/plugin.json").read_text())["capabilities"]
+    monkeypatch.setattr(reg, "resolve_declared", lambda plugin: frozenset(caps))
+    pool = pool_for(plugin="system-im", host=host, surface="ui")
+    monkeypatch.setattr(im, "_pool", lambda: pool)
+    manager = GatewaySessionManager(tmp_path)
+    route = manager.get_or_create_session(MessageEvent(user_id="me", platform="demo", chat_id="room"))
+    svc = im.GatewayService()
+    svc._manager = SimpleNamespace(session_manager=manager, get_adapter=lambda _: None)
+    engines = {}
+    def factory(session):
+        engine = MagicMock(is_streaming=False)
+        engine.send_message.return_value = True
+        engine.callbacks = {}
+        engine.set_callback.side_effect = engine.callbacks.__setitem__
+        engines[session.session_id] = engine
+        return engine
+    backend._session_engine_factory = factory
+    def dispatch(text, target=route, **extra):
+        future = Future()
+        svc._on_gateway_input(dict(session_id=target.session_id, platform=target.platform, chat_id=target.chat_id,
+                                   user_id=target.user_id,text=text,future=future,**extra))
+        return future
+    yield SimpleNamespace(**locals())
+    svc._disconnect_requests()
+    reg.release_plugin("system-im")
+    # cleanup 等待后台落盘队列退出，不能在 SQLite 仍写入时关闭连接。
+    backend.cleanup()
+    assert not backend._runner_persist_worker_running
+    store.close()
 
 
-class TestSelfHealPath:
-    """③引擎未建时首条消息自愈建引擎正常"""
-
-    def test_ensure_engine_builds_when_missing(self, fresh_service, monkeypatch):
-        """自愈路径：_ensure_engine 在无组件时能构造（不依赖 4s 预热）"""
-        fake_executor = MagicMock()
-        fake_executor._builtin_tools = MagicMock()
-        fake_am = MagicMock()
-        fake_engine = MagicMock(is_active=True)
-
-        monkeypatch.setattr(fresh_service, "_ensure_components", lambda: True)
-        fresh_service._tool_executor = fake_executor
-        fresh_service._agent_manager = fake_am
-
-        import system_im_engine as gw_mod
-
-        monkeypatch.setattr(
-            gw_mod.GatewayEngine,
-            "get_instance",
-            staticmethod(lambda **kw: fake_engine),
-        )
-        monkeypatch.setattr(fresh_service, "_get_session_store", staticmethod(lambda: MagicMock()))
-
-        assert fresh_service._ensure_engine() is True
-        assert fresh_service._engine is fake_engine, "消息自愈路径应建好引擎"
-
-    def test_ensure_engine_idempotent_when_active(self, fresh_service):
-        fresh_service._engine = MagicMock(is_active=True)
-        assert fresh_service._ensure_engine() is True
+def test_startup_has_no_conversation_components(monkeypatch, qapp):
+    import system_im_core.manager as manager
+    monkeypatch.setattr(im.GatewayService, "_instance", None)
+    fake = MagicMock()
+    monkeypatch.setattr(manager, "create_platform_manager", lambda *_: fake)
+    svc = im.GatewayService()
+    svc.ensure_started()
+    svc.ensure_started()
+    fake.start_all_async.assert_called_once()
+    assert not any(hasattr(svc, k) for k in ("_engine", "_tool_executor", "_agent_manager", "_components_lock"))
+    svc.shutdown()
+    fake.shutdown.assert_called_once()
 
 
-class TestBuiltinToolsNotOverwritten:
-    """④AgentManager._builtin_tools 不被 gateway ensure 覆盖"""
+def test_project_model_agent_and_restore(env, tmp_path, qtbot):
+    e = env
+    def command(text):
+        return resolve(e.pool, e.manager, e.route, text)[1]
+    assert "a1" in command("/model")
+    assert "b2" in command("/model b")
+    assert "✅" in command("/model b b2")
+    assert "✅" in command("/agent build")
+    assert "项目 A" in command("/project")
+    old = e.route.metadata["chat_session_id"]
+    assert "项目 A" in command("/project 2")
+    sid = e.route.metadata["chat_session_id"]
+    assert old != sid and old[:12] in command("/session")
+    assert "b2" in command("/status")
+    future = e.dispatch("hello")
+    assert not future.done()
+    engine = e.engines[sid]
+    cfg = engine.send_message.call_args.kwargs["_llm_config"]
+    assert cfg["模型名称"] == "b2" and cfg["API密钥"] == "private-b"
+    assert e.backend.get_session_workdir(sid) == str(tmp_path / "项目 A")
+    assert e.backend.get_session_project(sid) == "项目 A"
+    assert e.backend.get_current_session(sid).metadata["agent"] == "build"
+    assert e.backend.get_current_session() is e.current
+    assert e.backend._ui_session_id == e.current.session_id
+    engine.callbacks["messages_updated"]([{"role":"user","content":"hello"},{"role":"assistant","content":"world"}])
+    engine.callbacks["stream_finished"]("world")
+    assert future.result(timeout=1)["response"] == "world"
+    qtbot.waitUntil(lambda: not e.backend.session_removal_busy(sid))
+    assert e.backend.bind_service().release_runtime(sid)
+    restored = GatewaySessionManager(tmp_path)
+    route = restored.get_session(e.route.session_id)
+    assert route.metadata["chat_session_id"] == sid
+    assert "private-" not in (tmp_path / "sessions.json").read_text()
+    assert e.store.get_session(sid)["metadata"]["model"]["model_name"] == "b2"
+    assert len(e.store.get_full_messages(sid)) == 2
+    assert "2 条" in command("/status")
+    assert "✅" in command(f"/session {old[:12]}")
+    assert e.route.metadata["chat_session_id"] == old
+    assert "✅" in command("/new")
+    assert len(e.route.metadata["sessions"]) == 3
 
-    def test_build_components_does_not_overwrite_builtin_tools(self, fresh_service, monkeypatch):
-        """T34 核心：删掉覆盖行后，全局 AgentManager 的 _builtin_tools 不被改写"""
-        import app.core.conversation.agent as agent_mod
 
-        sentinel = object()  # 模拟「窗口已设置的」_builtin_tools
-        fake_am = MagicMock()
-        fake_am._builtin_tools = sentinel
-
-        monkeypatch.setattr(
-            agent_mod.AgentManager,
-            "get_instance",
-            classmethod(lambda cls, *a, **k: fake_am),
-        )
-        fake_executor = MagicMock()
-        fake_executor._builtin_tools = MagicMock(name="gateway_bt")
-
-        import app.core.tools.tool_executor as te_mod
-
-        monkeypatch.setattr(te_mod, "ToolExecutor", lambda backend=None: fake_executor)
-
-        assert fresh_service._ensure_components() is True
-        assert fake_am._builtin_tools is sentinel, (
-            "gateway ensure 不得覆盖全局 AgentManager._builtin_tools（T19 实证无功能依赖，"
-            "覆盖只造成窗口 fallback 污染 + 关闭泄漏）"
-        )
-
-    def test_late_window_schema_still_works(self, fresh_service, monkeypatch):
-        """后建窗口的 schema 生成不受影响（显式传表路径仍可用）"""
-        from app.core.conversation.agent import AgentManager
-
-        am = AgentManager.get_instance(None, None)
-        # 显式传入 builtin_tools（GatewayEngine engine.py:768/773 的做法）
-        bt = MagicMock()
-        schemas = am.get_agent_tools_schema("build", builtin_tools=bt)
-        assert isinstance(schemas, list)
+def test_scoped_delivery_queue_stop_and_answer(env):
+    e = env
+    api, _ = resolve(e.pool,e.manager,e.route,"hi")
+    sid = api["info"]()["session_id"]
+    assert api["info"]()["model_name"] == "a1"
+    with pytest.raises(PermissionError):
+        e.pool["session.background"]("other",sid)
+    with pytest.raises(PermissionError):
+        e.pool["session.background"](e.route.session_id,e.current.session_id)
+    first, second = [], []
+    api["send"]("one",first.append)
+    api["send"]("two",second.append)
+    engine = e.engines[sid]
+    engine.callbacks["content_received"]("first")
+    engine.callbacks["tool_call_started"]("tool", "read", {}, 1)
+    engine.callbacks["question_asked"]("q1",[{"question":"choose"}],{})
+    assert not api["answer"]("stale","wrong")
+    assert api["answer"]("q1","yes")
+    engine.provide_question_answer.assert_called_once_with("yes")
+    assert not second
+    engine.callbacks["stream_finished"]("done")
+    assert first[-1]["response"]=="done"
+    assert engine.send_message.call_count == 2
+    engine.callbacks["content_received"]("second")
+    assert second[-1]["text"] == "second"
+    assert api["stop"]()
+    assert second[-1]["type"] == "run_stopped"
+    assert e.backend.bind_service().release_runtime(sid)
 
 
-class TestComponentsLock:
-    """附加：_ensure_components 双检锁在并发下只构造一次"""
+def test_questions_and_stop_are_isolated_by_chat(env):
+    e=env
+    other = e.manager.get_or_create_session(MessageEvent(user_id="you", platform="demo",chat_id="room2"))
+    f1 = e.dispatch("one")
+    f2 = e.dispatch("two",other)
+    a = e.engines[e.route.metadata["chat_session_id"]]
+    b = e.engines[other.metadata["chat_session_id"]]
+    for engine in (a,b):
+        engine.callbacks["question_asked"]("id",[{"question":"choose"}],{})
+    assert e.dispatch("/status").done()
+    assert e.dispatch("yes").done()
+    a.provide_question_answer.assert_called_once()
+    b.provide_question_answer.assert_not_called()
+    assert "已停止" in e.dispatch("/stop",other).result(timeout=1)
+    assert f2.done() and not f1.done()
+    a.callbacks["error"]("offline")
+    assert f1.done() and not e.svc._requests and not e.svc._pending_questions
 
-    def test_concurrent_ensure_components_single_build(self, fresh_service, monkeypatch):
-        import threading as _th
 
-        builds = {"n": 0}
+def test_window_release_and_start_failure_complete_future(env):
+    e = env
+    f = e.dispatch("hello")
+    sid=e.route.metadata["chat_session_id"]
+    e.backend.bind_service().forget_session(sid)
+    assert f.done()
+    e.backend._session_engine_factory = lambda _: None
+    assert e.dispatch("again").done()
+    assert not e.svc._requests
 
-        def _fake_build():
-            builds["n"] += 1
-            import time as _t
 
-            _t.sleep(0.05)  # 放大竞争窗口
-            fresh_service._tool_executor = MagicMock()
-            fresh_service._agent_manager = MagicMock()
-            return True
+def test_unstarted_and_cleared_sessions_survive_maintenance(env):
+    import sqlite3
+    from threading import Event
 
-        monkeypatch.setattr(fresh_service, "_build_components_locked", _fake_build)
+    e = env
+    assert "✅" in e.dispatch("/model b b2").result()
+    sid = e.route.metadata["chat_session_id"]
+    for command in ("/status", "/clear"):
+        assert not e.dispatch(command).result().startswith("❌")
+        with sqlite3.connect(e.store._db_path) as db:
+            e.store._clean_empty_sessions(db, Event())
+            assert db.execute("SELECT 1 FROM sessions WHERE session_id=?", (sid,)).fetchone()
+        saved = e.store.get_session(sid)
+        assert saved and saved["metadata"]["model"]["model_name"] == "b2"
+        assert saved["metadata"]["background_owner"] == ["system-im", e.route.session_id]
 
-        results = []
-        threads = [_th.Thread(target=lambda: results.append(fresh_service._ensure_components())) for _ in range(8)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join(timeout=10.0)
 
-        assert all(results), "全部调用应返回 True"
-        assert builds["n"] == 1, f"并发下应只构造一次，实际 {builds['n']} 次"
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_platform_message_reaches_host_and_returns_once(env, streaming):
+    import asyncio
+    from unittest.mock import AsyncMock
+    from app.plugins.sdk import SendResult
+    from system_im_core.message_handler import MessageHandler
 
-    def test_fast_path_no_lock_when_ready(self, fresh_service, monkeypatch):
-        """已就绪时走无锁快路径（不调用 _build_components_locked）"""
-        fresh_service._tool_executor = MagicMock()
-        fresh_service._agent_manager = MagicMock()
-        called = {"n": 0}
-        monkeypatch.setattr(
-            fresh_service, "_build_components_locked", lambda: called.__setitem__("n", called["n"] + 1) or True
-        )
-        assert fresh_service._ensure_components() is True
-        assert called["n"] == 0, "已就绪应走快路径，不进构造段"
+    e = env
+    adapter = SimpleNamespace(
+        supports_streaming=lambda chat_id: streaming,
+        start_stream=AsyncMock(return_value="card"),
+        update_stream=AsyncMock(return_value=True),
+        finish_stream=AsyncMock(return_value=SendResult(success=True)),
+        send=AsyncMock(return_value=SendResult(success=True)),
+    )
+    e.svc._manager.get_adapter = lambda _: adapter
+    handler = MessageHandler(e.manager, e.svc._process_message, e.svc._send_message)
+    message = MessageEvent(text="hi", platform="demo", user_id="me", chat_id="room", message_id="001")
+    task = asyncio.create_task(handler.handle(message))
+    await asyncio.sleep(0)
+    await handler.handle(message)
+    engine = e.engines[e.route.metadata["chat_session_id"]]
+    engine.send_message.assert_called_once()
+    engine.callbacks["content_received"]("partial")
+    engine.callbacks["stream_finished"]("final")
+    await asyncio.wait_for(task, timeout=2)
+    if streaming:
+        adapter.update_stream.assert_awaited_once_with("card", "partial")
+        adapter.finish_stream.assert_awaited_once_with("card", "final")
+        adapter.send.assert_not_awaited()
+    else:
+        adapter.start_stream.assert_not_awaited()
+        assert [c.args[1] for c in adapter.send.await_args_list] == ["🤔 正在思考，请稍候...", "final"]
+    await handler.handle(MessageEvent(text="/status", platform="demo", user_id="me", chat_id="room"))
+    assert "会话状态" in adapter.send.await_args.args[1]
+    assert adapter.start_stream.await_count == int(streaming)
+
+
+def test_real_ui_engine_applies_background_request_options(env, monkeypatch):
+    from app.core.conversation.adapters.ui import UIConversationAdapter
+    from app.core.engines.ui.engine import UIEngine
+
+    e = env
+    e.backend._session_engine_factory = None
+    e.backend._tool_executor = SimpleNamespace(_builtin_tools=None)
+    captured = []
+    tools = [{"type":"function","function":{"name":n}} for n in ("read", "todowrite")]
+    monkeypatch.setattr(UIEngine, "_model_tools_snapshot", lambda *_: tools)
+    monkeypatch.setattr(UIConversationAdapter, "build_messages",
+                        lambda self, session, *a, **kw: [{"role":"system","content":"base"}, *session.messages])
+    def capture(engine, messages, config, schemas):
+        captured.append((engine, messages, config, schemas))
+        return True
+    monkeypatch.setattr(UIEngine, "_start_worker", capture)
+    assert "✅" in e.dispatch("/model b b2").result()
+    future = e.dispatch("hello")
+    assert captured
+    engine, messages, config, schemas = captured[0]
+    assert config["模型名称"] == "b2"
+    assert engine._current_agent == "plan"
+    assert "即时通讯" in messages[0]["content"]
+    assert messages[-1]["content"] == "hello"
+    assert schemas == tools[:1]
+    assert not engine._interactive_permissions
+    assert engine._check_tool_permission("todowrite", {}) == "deny"
+    engine._emit("stream_finished", "ok")
+    assert future.result(timeout=1)["response"] == "ok"
+
+
+def test_detach_cancels_only_own_requests(env):
+    e = env
+    api, _ = resolve(e.pool, e.manager, e.route, "hi")
+    sid = api["info"]()["session_id"]
+    cancel = api["send"]("first", lambda event: None)
+    other = []
+    api["send"]("second", other.append)
+    cancel()
+    assert other[0]["type"] == "run_started"
+    cancel()
+    assert api["info"]()["running"]
+    pending = e.dispatch("third")
+    assert not pending.done()
+    assert e.backend.bind_service().pending_count(sid) == 1
+    e.svc._disconnect_requests()
+    assert pending.done()
+    assert api["info"]()["running"] and not api["info"]()["queued"]
+    e.reg.release_plugin("system-im")
+    assert not e.backend.bind_service().snapshot(sid)["running"]
+    with pytest.raises(PermissionError):
+        api["send"]("after unload", other.append)

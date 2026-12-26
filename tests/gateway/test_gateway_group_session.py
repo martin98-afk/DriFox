@@ -105,6 +105,7 @@ class _FakeSignal:
 
     def emit(self, payload):
         self.payloads.append(payload)
+        payload["progress"]({"type": "run_started"})
         payload["future"].set_result("")
 
 

@@ -212,9 +212,9 @@ _SYMBOLS: dict[str, tuple[str, str]] = {
     "unescape_newlines": ("app.widgets.render_helpers", "_unescape_newlines"),
     "summarize_diff": ("app.widgets.render_helpers", "_summarize_diff"),
     "render_diff_preview": ("app.widgets.render_helpers", "_render_diff_preview"),
-    # ── IM 网关平台契约（adapters 子类化基类 + 数据结构 + 宿主侧访问器） ──
+    # ── IM 网关平台契约（adapters 子类化基类 + 数据结构） ──
     # 零 Qt 依赖：base 只用 asyncio/abc/dataclasses/enum/pathlib/loguru。
-    # gateway_access 是宿主唯一取用入口，取不到返回 None，调用方按「网关不可用」降级。
+    "GatewayPlatformDef": ("app.plugins.contracts.gateway_platform", "GatewayPlatformDef"),
     "BasePlatformAdapter": ("app.gateway.base", "BasePlatformAdapter"),
     "MessageEvent": ("app.gateway.base", "MessageEvent"),
     "MessageType": ("app.gateway.base", "MessageType"),
@@ -223,10 +223,8 @@ _SYMBOLS: dict[str, tuple[str, str]] = {
     "MessageHandler": ("app.gateway.base", "MessageHandler"),
     "get_gateway_data_dir": ("app.gateway.base", "get_gateway_data_dir"),
     "get_cache_dir": ("app.gateway.base", "get_cache_dir"),
-    "get_gateway_service": ("app.core.services.gateway_access", "get_gateway_service"),
-    "get_platform_manager": ("app.core.services.gateway_access", "get_platform_manager"),
-    "shutdown_gateway_service": ("app.core.services.gateway_access", "shutdown_gateway_service"),
     # ── 群历史存储（网关插件的群聊上下文） ──
+    "get_platform_manager": ("app.plugins.capabilities.providers.platform", "get_platform_manager"),
     "get_group_history_store": ("app.gateway.group_history", "get_group_history_store"),
     # ── 主题单例（插件订阅主题刷新、读当前主题） ──
     "theme_manager": ("app.utils.theme_manager", "theme_manager"),
@@ -375,6 +373,7 @@ _STABLE: frozenset[str] = frozenset(
         "clear_cache",
         "provider_quota_exclude_keys",
         # IM 网关平台契约（adapters 必须继承 BasePlatformAdapter，否则运行时拒绝加载）
+        "GatewayPlatformDef",
         "BasePlatformAdapter",
         "MessageEvent",
         "MessageType",
@@ -383,9 +382,7 @@ _STABLE: frozenset[str] = frozenset(
         "MessageHandler",
         "get_gateway_data_dir",
         "get_cache_dir",
-        "get_gateway_service",
         "get_platform_manager",
-        "shutdown_gateway_service",
         "get_group_history_store",
         # 主题 / 事件总线 / 窗口注册 / 团队（插件订阅宿主状态）
         "theme_manager",

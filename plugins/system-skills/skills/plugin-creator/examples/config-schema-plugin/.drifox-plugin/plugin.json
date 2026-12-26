@@ -3,10 +3,11 @@
   "description": "网关配置示例，不连接外部平台",
   "version": "0.1.0",
   "components": {
-    "gateways": true
+    "ui": true
   },
   "api_version": 2,
   "capabilities": [
+    "service.system-im:register_platform",
     "plugin.config.read",
     "plugin.config.write"
   ],

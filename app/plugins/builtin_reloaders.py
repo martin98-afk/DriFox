@@ -353,29 +353,13 @@ def _purge_gateway_plugin_modules(plugin_name: str) -> None:
 
 
 def _reload_gateways(ctx: ReloadContext) -> Any:
-    """gateways 分支
-
-    正确顺序（解决卸载依赖残留 + 热更新不生效）：
-    1. 关闭该插件的 gateway 平台（stop 连接 + 摘除 manager._adapters 实例）
-    2. 清理 sys.modules 中 runtime loader 加载的模块引用
-    3. 删除路径(ctx.plugin is None)：unload_plugin 精准注销该插件 gateway 组件
-       更新路径(ctx.plugin 非 None)：reload_plugin 注销旧 + 恢复覆盖 + 重注册最新 def
-       （均不触发全量重扫，不波及他插件 gateway）
-    4. 更新路径：用新 def 重建 adapter（热更新生效）
-    """
+    """兼容 gateways/ 组件。连接生命周期由订阅插件处理。"""
     try:
-        from app.core.services.gateway_access import get_platform_manager
+        from app.core.infra.ui_event_bus import UIEventBus
         from app.plugins.loaders.runtime_component_loader import ensure_gateway_watcher
 
-        # 1. 先关闭该插件的 gateway（卸载/热更新都应先断连）
-        #    wait=True：等待 stop 协程完成（含 ws 线程 join）再走后续 purge/rebuild，
-        #    否则非阻塞 stop 与 rebuild 的 start 并发交错 → 同插件双连接 +
-        #    旧 ws 线程持 deps .pyd 引用导致卸载文件占用（历史 bug）
-        mgr = get_platform_manager()
-        if mgr is not None:
-            mgr.stop_plugin_platforms(ctx.plugin_name, wait=True)
-
-        # 2. 清理 module 引用（彻底去除依赖）
+        bus = UIEventBus.get_instance()
+        bus.publish("plugin.component.stopping", component=ctx.component, plugin_name=ctx.plugin_name, wait=True)
         if ctx.plugin is None:
             _purge_gateway_plugin_modules(ctx.plugin_name)
 
@@ -389,9 +373,8 @@ def _reload_gateways(ctx: ReloadContext) -> Any:
         else:
             ok = watcher.reload_plugin(ctx.plugin_name) is not False
 
-        # 4. 更新路径：用新 def 重建 adapter（热更新生效）
-        if ctx.plugin is not None and mgr is not None:
-            mgr.rebuild_plugin_platforms(ctx.plugin_name, restart_if_running=True)
+        if ctx.plugin is not None:
+            bus.publish("plugin.component.ready", component=ctx.component, plugin_name=ctx.plugin_name)
         return ok
     except Exception as e:
         logger.warning(f"[builtin_reloaders] gateways 重载失败: {e}")

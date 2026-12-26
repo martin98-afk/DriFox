@@ -11,7 +11,7 @@ from app.core.conversation.config import PermissionCache
 class ConversationCore:
     """共享对话基础设施包
 
-    聚合三个组件为单一实体，消除 ChatEngine / GatewayEngine 中的重复声明。
+    聚合对话依赖，供会话引擎统一使用。
     每个消费者拥有自己的 ConversationCore 实例，Session 互相隔离。
 
     历史压缩器已退役：上下文只走 ContextPipeline 的无损 tier 链，

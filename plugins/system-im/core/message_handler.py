@@ -12,7 +12,7 @@ from typing import Any, Callable
 
 from loguru import logger
 
-from app.gateway.base import (
+from app.plugins.sdk import (
     MessageEvent,
     SendResult,
 )
@@ -45,17 +45,24 @@ class MessageHandler:
                 async def process(session_id: str, text: str, ...) -> str
             send_message_callback: 发送消息的回调
         """
+        self._inflight = set()
         self._session_manager = session_manager
         self._process_message = process_message_callback
         self._send_message = send_message_callback
 
     async def handle(self, event: MessageEvent) -> None:
-        """
-        处理消息 — 统一入口，命令和文本都由主引擎处理
+        """只去重，不阻塞同聊天的提问答案、命令和后续排队消息。"""
+        key = (event.platform, event.chat_id, event.message_id)
+        if event.message_id:
+            if key in self._inflight:
+                return
+            self._inflight.add(key)
+        try:
+            await self._dispatch(event)
+        finally:
+            self._inflight.discard(key)
 
-        Args:
-            event: 消息事件
-        """
+    async def _dispatch(self, event: MessageEvent) -> None:
         # 获取或创建 Gateway 会话
         session = self._session_manager.get_or_create_session(event)
 
@@ -70,6 +77,7 @@ class MessageHandler:
                 chat_type=event.chat_type,
                 message_id=event.message_id,
                 media_urls=event.media_urls,
+                media_types=event.media_types,
             )
 
             if response:

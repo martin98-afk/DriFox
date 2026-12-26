@@ -240,6 +240,7 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | `session.interrupt` / `session.new` / `session.send` | 停流 / 新建会话 / 发消息驱动一轮对话（均入队语义；send 支持 mode=queue/skip/hook、ephemeral、`window_id` 与 `expected_session_id` 定向） | ui, tool |
 | `session.lifecycle` | 会话状态、所属窗口、后台事件与移除通知 | ui |
 | `session.handoff` | 在原请求成功结束后将文档与继续指令交给新会话 | tool |
+| `session.background` | 按插件和通道路由创建、恢复、配置、发送和停止后台会话，复用主程序会话调度 | ui |
 | `session.thread` | 值式接口字典。创建后台普通会话，按发起会话授权读取目标状态、可见正文和订阅状态变化 | tool |
 | `session.persist` | 把会话快照落库，不依赖窗口（headless 会话用） | ui |
 | `session.title.commit` | 带守卫地提交会话标题（落库 + 首存团队元数据 + 跨窗口 UI 刷新） | ui |
@@ -452,7 +453,7 @@ endpoint = store.get("my-plugin", "endpoint") or "wss://example.com/ws"  # ③ �
 secret = store.get("my-plugin", "api_secret") or ""
 ```
 
-设置卡保存回调（gateway 组件完整链路见 `examples/config-schema-plugin/`）：
+设置卡保存回调（IM 注册服务完整链路见 `examples/config-schema-plugin/`）：
 
 ```python
 PluginConfigStore().set_values("my-plugin", {"endpoint": endpoint, "api_secret": secret})

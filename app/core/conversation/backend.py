@@ -1082,7 +1082,6 @@ class ChatBackend(QObject):
         except Exception as e:
             logger.error(f"[ChatBackend] ChatEngine 延迟创建失败: {e}")
 
-        # GatewayEngine 已上移 GatewayService（应用级单例），窗口不再创建
 
     def _deferred_warm_git_cache(self):
         """600ms 批：git 缓存预热（子智能体宿主由 system-subagent 插件自建）"""
@@ -1259,6 +1258,10 @@ class ChatBackend(QObject):
         except Exception as exc:  # noqa: BLE001 - 读取失败按无记录处理
             logger.debug(f"[ChatBackend] 读取历史会话失败 {session_id[:8]}: {exc}")
             return None
+        return self._session_from_history_record(session_id, record)
+
+    @staticmethod
+    def _session_from_history_record(session_id: str, record):
         if not record:
             return None
         try:
@@ -2335,7 +2338,8 @@ class ChatBackend(QObject):
             rid = request_id
             if rid is None:
                 rid = str((svc.snapshot(sid) or {}).get("request_id") or "")
-            event = svc.publish(sid, ev.RUN_FINISHED, {"ok": True, "request_id": rid})
+            response = args[0] if args and isinstance(args[0], str) else ""
+            event = svc.publish(sid, ev.RUN_FINISHED, {"ok": True, "request_id": rid, "response": response})
             if explicit_sid and rid and event and not event.get("stale"):
                 self.session_run_finished.emit(sid, event["seq"])
         elif name == "error":

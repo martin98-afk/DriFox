@@ -8,7 +8,7 @@ import pytest
 def test_catalog_size_and_ids():
     from app.plugins.capabilities import catalog
 
-    assert len(catalog.CATALOG) == 111
+    assert len(catalog.CATALOG) == 113
     for name in ("ui.settings.open", "ui.settings.close", "input.subscribe", "ui.clipboard.write", "ui.url.open"):
         assert catalog.CATALOG[name].surfaces == {"ui"}
         assert catalog.CATALOG[name].value_style == "factory"
@@ -48,6 +48,8 @@ def test_high_level_set_is_stable():
         "subagent.run",
         "engine.session",
         "engine.session.resume",
+        "session.background",
+        "session.thread",
         # 既有漏登（HIGH 但先前未进守护集合），随本次能力补件一并登记
         "session.title.commit",
         "engine.stack",
