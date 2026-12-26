@@ -112,7 +112,17 @@ def test_platform_row_state_mapping():
     for info, expected in cases:
         row = card_mod._PlatformRow("wecom", "企业微信")
         row.update_state(info)
-        assert row.state_label.text() == expected, info
+        assert row.state_label.text() == expected
+    info = {"enabled": True, "connected": False, "available": True, "connecting": True, "connecting_seconds": 19}
+    row.update_state(info)
+    assert row.state_label.text() == "连接中（已等待 19 秒）"
+    assert not row.reconnect_btn.isEnabled()
+    row.update_state({**info, "connecting": False})
+    assert row.state_label.text() == "未连接"
+    assert row.reconnect_btn.isEnabled()
+    row.update_state({**info, "running": False})
+    assert row.state_label.text() == "服务已停止"
+    assert not row.reconnect_btn.isEnabled(), info
 
 
 def test_platform_row_forwards_toggle_and_reconnect(monkeypatch):

@@ -15,12 +15,13 @@ E2 Task 6（主仓清理）：
   - manager / config 零硬编码「if platform == Platform.X」分支断言
     （inspect.getsource 锁，与 platform 模块所在位置无关）
   - 「6 def 齐备」断言：默认 skip；环境变量 DRIFOX_GATEWAY_PLUGINS2 指向
-    drifox-plugins2 仓根时启用，从该路径 sys.path 注入后再验证。
+    drifox-plugins2 仓根时启用，按各插件的 gateways/ 路径读取定义。
 """
 
 from __future__ import annotations
 
-import importlib
+import runpy
+from pathlib import Path
 import inspect
 import os
 
@@ -59,17 +60,11 @@ def _load_all_from_plugins2(plugins2_root: str):
     """从社区仓根加载 6 个 platform 模块并注册到 fresh registry"""
     from app.plugins.registries.gateway_platform_registry import GatewayPlatformRegistry
 
-    if plugins2_root not in sys.path:
-        sys.path.insert(0, plugins2_root)
-
     reg = GatewayPlatformRegistry()
     for pid in BUILTIN_IDS:
-        mod = importlib.import_module(f"plugins.gateway_{pid}")
-        mod.register(reg)
+        path = Path(plugins2_root) / "plugins" / f"gateway-{pid}" / "gateways" / f"{pid}.py"
+        runpy.run_path(str(path))["register"](reg)
     return reg
-
-
-import sys  # noqa: E402
 
 
 @pytest.mark.skipif(
@@ -90,9 +85,9 @@ class TestAllDefsRegistered:
                 d = reg.get(pid)
                 assert d is not None, f"{pid} 未注册"
                 assert d.adapter_factory is not None, f"{pid} 缺 adapter_factory"
-                assert d.config_builder is not None, f"{pid} 缺 config_builder"
-                assert d.config_writer is not None, f"{pid} 缺 config_writer"
-                assert d.build_config_values is not None, f"{pid} 缺 build_config_values"
+                assert callable(d.is_enabled), f"{pid} 缺 is_enabled"
+                assert callable(d.set_enabled), f"{pid} 缺 set_enabled"
+                assert callable(d.validate), f"{pid} 缺 validate"
                 assert d.check_requirements is not None, f"{pid} 缺 check_requirements"
                 assert d.display_name, f"{pid} 缺 display_name"
         finally:
