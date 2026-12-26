@@ -2,6 +2,7 @@
 
 import hashlib
 from importlib import import_module
+from io import StringIO
 
 import pytest
 
@@ -242,3 +243,56 @@ def test_grep_bom_first_line_matches_read(tmp_path):
     result = ft._grep_impl(ctx, path=path.name, pattern="^value")
     assert result.success and result.data["refs"][path.name]
     assert result.content.splitlines()[1] == "1:value = 1"
+
+
+@pytest.mark.parametrize("size", [1, 7, 61, 1024, 65536])
+def test_literal_chunks_preserve_rows_and_cross_chunk_matches(monkeypatch, size):
+    monkeypatch.setattr(ft, "_GREP_CHUNK", size)
+    lines = ["", "中文needle", "needle" + " " * 330 + "needle", *(["miss"] * 400), "end needle"]
+    text = "\n".join(lines)
+    expected = [(n, line) for n, line in enumerate(lines, 1) if "needle" in line]
+    assert list(ft._literal_rows(StringIO(text), "needle")) == expected
+    for needle in ["needle", "中文", "文", "end needle", "missend", " " * 330 + "needle", "Z"]:
+        assert ft._contains_literal(StringIO(text), needle) == (needle in text)
+
+
+def test_literal_files_only_does_not_read_to_end_of_long_line(monkeypatch):
+    monkeypatch.setattr(ft, "_GREP_CHUNK", 8)
+    stream = StringIO("needle" + "x" * 10000)
+    assert ft._contains_literal(stream, "needle")
+    assert stream.tell() == 8
+
+
+def test_grep_recursion_is_opt_out(tmp_path):
+    ctx = {"workdir": str(tmp_path)}
+    (tmp_path / "top.py").write_bytes(b"hello")
+    child = tmp_path / "child"
+    child.mkdir()
+    (child / "other.py").write_bytes(b"hello")
+    assert "other.py" in ft._grep_impl(ctx, pattern="hello").content
+    result = ft._grep_impl(ctx, pattern="hello", recursive=False)
+    assert result.success and "top.py" in result.content and "other.py" not in result.content
+    assert not ft._grep_impl(ctx, pattern="hello", recursive="false").success
+
+
+@pytest.mark.parametrize("link", ["symlink_to", "hardlink_to"])
+def test_nonrecursive_grep_skips_file_links(tmp_path, link):
+    child = tmp_path / "child"
+    child.mkdir()
+    target = child / "source.py"
+    target.write_bytes(b"hello")
+    try:
+        getattr(tmp_path / "mirror.py", link)(target)
+    except OSError:
+        pytest.skip("当前环境不支持创建该链接")
+    result = ft._grep_impl({"workdir": str(tmp_path)}, pattern="hello", recursive=False)
+    assert result.success and "无匹配" in result.content
+
+
+def test_missing_subdirectory_does_not_redirect_read(tmp_path):
+    (tmp_path / "module.py").write_bytes(b"other file")
+    ctx = {"workdir": str(tmp_path)}
+    result = ft._read_impl(ctx, path="src/module.py")
+    assert not result.success and "glob" in result.error and "other file" not in result.error
+    result = ft._read_impl({**ctx, "structured_result": True}, path="src/module.py")
+    assert not result.success and result.error == "File not found: src/module.py"

@@ -1652,6 +1652,7 @@ class CodeWebViewer(ServoView):
             self._stream_plan = bool(event.get("stream_plan") and self._settled_canvas)
             self._live_tail = bool(event.get("live_tail") and self._stream_plan)
             self._adaptive_rows = bool(event.get("adaptive_rows") and self._settled_canvas)
+            self._scene_rows = bool(self._adaptive_rows and event.get("scene_rows"))
             self._session_replay = (
                 self._settled_canvas and os.getenv("DRIFOX_SESSION_SCENE", "1" if "stream_plan" in event else "0") == "1"
             )

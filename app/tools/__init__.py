@@ -374,13 +374,24 @@ def get_builtin_tools_schema(
     return _session_schemas(copy.deepcopy(schemas), builtin_tools, session_id, projection)
 
 
+def _snapshot_mcp_manager(builtin_tools):
+    if type(builtin_tools) is BuiltinTools and builtin_tools._mcp_manager is None:
+        from app.tools.mcp_tools import MCPClientManager
+
+        if MCPClientManager._instance is None:
+            return None
+    # 其他窗口可能刚建立连接。仍由原属性做配置检查和引用计数，兼容插件提供的 owner。
+    return builtin_tools.mcp_manager
+
+
 def _session_schemas(result: List[Dict], builtin_tools, session_id: str, projection=None) -> List[Dict]:
     # 只缓存注册表。每次新建会话快照都重读当前连接，避免复用已关闭服务或漏掉新连接。
-    # 动态注入 MCP 工具 schema（走 mcp_manager property：未配置 MCP 时返回
-    # None 且不加载 SDK；异常吞护保持原样）
+    # 工具目录只读取已有连接。首次构造管理器会同步加载 SDK 并启动循环，
+    # 却不建立连接。真正的启用和调用入口仍经 mcp_manager 走完整的懒加载。
     if builtin_tools is not None:
         try:
-            mcp_schemas = builtin_tools.mcp_manager.get_tool_schemas() if builtin_tools.mcp_manager else None
+            manager = _snapshot_mcp_manager(builtin_tools)
+            mcp_schemas = manager.get_tool_schemas() if manager else None
             if mcp_schemas:
                 result.extend(mcp_schemas)
                 logger.debug(f"[BuiltinTools] 注入 {len(mcp_schemas)} 个 MCP 工具 schema")

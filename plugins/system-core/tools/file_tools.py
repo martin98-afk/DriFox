@@ -393,14 +393,14 @@ _READ_SCHEMA = {
         "name": "read",
         "description": (
             "直接读取文件或查看本地图片（PNG/JPG 等）。文本返回 edit 用的 [ref]，默认沿用最近快照。"
-            "Python 多处代码先 outline 再 symbols（可用 A.b）。"
-            "range 默认 500 行，按行号翻页。各模式共享可编辑快照。"
+            "Python 多处代码可用 outline 再 symbols（可用 A.b）。筛选行优先 grep。"
+            "range 默认 500 行，has_more=true 表示未读完，需全量时用 next_startline 续读。"
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "文件路径"},
-                "mode": {"type": "string", "enum": ["range", "outline", "symbols"], "description": "连续行（默认）/符号索引/按名读取"},
+                "mode": {"type": "string", "enum": ["range", "outline", "symbols"], "description": "正文（默认）/仅函数和类索引/按名读取"},
                 "symbols": {"type": "array", "items": {"type": "string"}, "description": "Python 符号名列表"},
                 "startline": {"type": "integer", "description": "起始行（从 1 起）", "default": 1},
                 "endline": {"type": "integer", "description": "末行（含）"},
@@ -440,7 +440,11 @@ def _read_impl(tool_ctx, **kwargs):
     try:
         full_path = _resolve(workdir, path)
         if not full_path.exists():
-            return ToolResult(False, error=f"File not found: {path}")
+            # 模型可能在用户给的相对路径前猜测目录。只提示核对，不自动试读其他文件。
+            hint = ""
+            if not tool_ctx.get("structured_result") and not Path(path).is_absolute() and Path(path).parent != Path("."):
+                hint = "（请核对用户给出的原路径，勿自行添加目录。路径不详时可用 glob 查文件名）"
+            return ToolResult(False, error=f"File not found: {path}{hint}")
         if full_path.is_dir():
             if tool_ctx.get("structured_result"):
                 return ToolResult(False, error="目录请用 list 读取")
@@ -706,7 +710,7 @@ def _write_result(ctx, content, diff, **data):
     if "write_verified" in ctx:
         verified = data["write_verified"] = ctx["write_verified"]
         if verified is True:
-            content += "（回读字节一致）"
+            content += "（已校验全文，回读字节一致。仅核对落盘无需重复 read）"
         elif verified is False:
             content += "（回读不一致，可能有外部修改，请先核对现状，勿重复写入）"
         else:
@@ -990,16 +994,17 @@ _GREP_SCHEMA = {
     "type": "function",
     "function": {
         "name": "grep",
-        "description": "查定义、配置或日志优先用此工具。按正则返回行号和命中行，未列全会标注，足以回答时勿重复查询。限定 path 可直接搜单文件。命中行可凭 ref 编辑，长行仅授权可见窗口。",
+        "description": "查变量、定义或日志，直接用 grep 搜正文。查标识符只传 pattern=原名，默认全项目递归。已知文件加 path。返回命中行号和内容，截断会标注。ref 可编辑命中行，长行仅限可见窗口。",
         "parameters": {
             "type": "object",
             "properties": {
                 "pattern": {"type": "string", "description": "正则表达式"},
-                "path": {"type": "string", "description": "起始搜索目录 (默认当前目录)", "default": "."},
+                "path": {"type": "string", "description": "文件或目录，默认整个项目", "default": "."},
                 "include": {"type": "string", "description": "文件过滤模式 (如 '*.py')"},
+                "recursive": {"type": "boolean", "description": "默认递归。false 只查当前层普通文件，跳过链接"},
                 "context": {"type": "integer", "minimum": 0, "maximum": 50, "description": "每处匹配前后各取几行，默认 0"},
                 "files_only": {"type": "boolean", "description": "仅需路径时启用，无正文和 ref"},
-                "max_files": {"type": "integer", "minimum": 1, "description": "候选文件扫描上限；超出时只扫描前 N 个，并在结果末尾标注不完整"},
+                "max_files": {"type": "integer", "minimum": 1, "description": "默认省略以免漏查。设为 N 仅扫描前 N 个候选文件"},
                 "max_matches": {"type": "integer", "minimum": 1, "description": "最多返回的命中行数，files_only 时按文件计"},
             },
             "required": ["pattern"],
@@ -1018,17 +1023,26 @@ def _grep_literal(pattern: re.Pattern) -> str | None:
     return re.sub(r"\\([^\w])", r"\1", pattern.pattern)
 
 
-def _literal_rows(stream, needle: str, *, files_only: bool = False):
-    """整行分块。只查路径时首命中即停，稀疏命中不拆分整块。"""
+def _contains_literal(stream, needle: str) -> bool:
+    """只查路径时无需补齐超长行。保留可能跨块的匹配前缀。"""
+    carry = ""
+    size = max(_GREP_CHUNK, len(needle))
+    while block := stream.read(size):
+        block = carry + block
+        if needle in block:
+            return True
+        carry = block[1 - len(needle) :] if len(needle) > 1 else ""
+    return False
+
+
+def _literal_rows(stream, needle: str):
+    """整行分块，稀疏命中不拆分整块。"""
     offset = 0
     while block := stream.read(_GREP_CHUNK):
         if not block.endswith("\n"):
             block += stream.readline()
         hit = block.find(needle)
         if hit >= 0:
-            if files_only:
-                yield 0, ""
-                return
             # 密集命中批量拆行。稀疏时跳过未命中区间，用换行数恢复原始行号。
             if block.find(needle, hit + len(needle), hit + 256) >= 0:
                 for number, line in enumerate(block.removesuffix("\n").split("\n"), offset + 1):
@@ -1106,7 +1120,11 @@ def _grep_file(file_path: Path, display: str, pattern: re.Pattern, context: int,
     omitted = False
     try:
         with file_path.open(encoding="utf-8-sig", errors="replace") as stream:
-            rows = _literal_rows(stream, needle, files_only=files_only) if needle else enumerate(stream, 1)
+            if files_only and needle:
+                if not _contains_literal(stream, needle):
+                    return 0, "", False
+                return (0, "", True) if limit == 0 else (1, display, False)
+            rows = _literal_rows(stream, needle) if needle else enumerate(stream, 1)
             for number, raw in rows:
                 line = raw.rstrip("\n")
                 match = needle is not None or pattern.search(line) is not None
@@ -1158,6 +1176,9 @@ def _grep_impl(tool_ctx, **kwargs):
             if limit < 1:
                 return ToolResult(False, error="max_matches 至少为 1")
         files_only = kwargs.get("files_only", False)
+        recursive = kwargs.get("recursive", True)
+        if not isinstance(recursive, bool):
+            return ToolResult(False, error="recursive 必须是布尔值")
         search_root = _resolve(workdir, path)
         if not search_root.exists():
             return ToolResult(False, error=f"Path not found: {path}")
@@ -1173,10 +1194,17 @@ def _grep_impl(tool_ctx, **kwargs):
                 return
             scanned = 0
             for root, dirs, names in os.walk(search_root):
-                dirs[:] = sorted(d for d in dirs if not _excluded_dir(d, _GREP_EXCLUDE_DIRS))
+                dirs[:] = sorted(d for d in dirs if not _excluded_dir(d, _GREP_EXCLUDE_DIRS)) if recursive else []
                 for name in sorted(names):
                     if include and not fnmatch.fnmatch(name, include):
                         continue
+                    if not recursive:
+                        candidate = Path(root) / name
+                        try:
+                            if candidate.is_symlink() or not candidate.is_file() or candidate.stat().st_nlink != 1:
+                                continue
+                        except OSError:
+                            continue
                     if max_files is not None:
                         if scanned >= max_files:
                             files_truncated = True
@@ -1210,7 +1238,7 @@ def _grep_impl(tool_ctx, **kwargs):
         refs = {}
         marker = "\n…（结果未全部展示，请缩小 path 或 pattern）"
         cut_marker = (
-            f"\n…（候选文件超过 max_files={max_files}，已扫描前 {max_files} 个，结果不完整，请缩小 path 或 include）"
+            f"\n…（候选文件超过 max_files={max_files}，已扫描前 {max_files} 个，结果不完整。请去掉 max_files 重查或缩小 path 或 include）"
             if max_files is not None and not single_file
             else ""
         )
@@ -1327,11 +1355,11 @@ _GLOB_SCHEMA = {
     "type": "function",
     "function": {
         "name": "glob",
-        "description": "通配符递归查文件名，支持 ** * ?。只匹配路径；按内容找用 grep。",
+        "description": "仅按路径通配符找文件。查变量、配置或文本直接用 grep。",
         "parameters": {
             "type": "object",
             "properties": {
-                "pattern": {"type": "string", "description": "匹配模式，如 *.py、src/**/*.ts"},
+                "pattern": {"type": "string", "description": "文件名模式，如 *.py、**/*.ts"},
                 "include_hidden": {"type":"boolean", "description":"通配符也匹配点文件和点目录；保留默认排除项"},
                 "max_entries": {"type":"integer", "minimum":1, "description":"扫描目录项上限；超出时返回已扫描部分并标注不完整"},
                 "path": {"type": "string", "description": "搜索起始路径 (默认当前目录)", "default": "."},
@@ -1443,7 +1471,7 @@ def _glob_impl(tool_ctx, **kwargs):
             head = f"未找到匹配: {pattern}" if empty else page.content
             return ToolResult(True, content=f"{head}\n{note}", data={**(page.data or {}), "truncated": True})
         if empty:
-            return ToolResult(True, content=f"未找到匹配: {pattern}", data=page.data)
+            return ToolResult(True, content=f"未找到匹配: {pattern}（只查路径，查正文用 grep）", data=page.data)
         return page
     except Exception as e:
         return ToolResult(False, error=f"Glob error: {str(e)}")

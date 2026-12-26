@@ -62,6 +62,11 @@ def main():
         for i in range(120):
             (grep / f"match{i:04}.txt").write_bytes(b"needle\n" * 4096)
 
+        sparse = Path(td) / "sparse"
+        sparse.mkdir()
+        for i in range(60):
+            save(sparse / f"part{i:03}.txt", "other\n" * 6800 + "needle\n" + "other\n" * 3980)
+
         def bench(label, action, n=11, prepare=None):
             ts = [[], []]
             for j in range(n + 2):
@@ -88,6 +93,9 @@ def main():
         bench("glob_3000", lambda m: m._glob_impl(ctx, path="files", pattern="*.txt"))
         bench("grep_dense_120", lambda m: m._grep_impl(ctx, path="grep", pattern="needle"))
         bench("grep_files_only_120", lambda m: m._grep_impl(ctx, path="grep", pattern="needle", files_only=True))
+        bench("grep_sparse_60", lambda m: m._grep_impl(ctx, path="sparse", pattern="needle"))
+        bench("grep_sparse_paths_60", lambda m: m._grep_impl(ctx, path="sparse", pattern="needle", files_only=True))
+        bench("grep_nomatch_60", lambda m: m._grep_impl(ctx, path="sparse", pattern="missing"))
         target = Path(td) / "edit.txt"
         before = "".join(f"line{i:04}=original\n" for i in range(500)).encode()
         edits = [dict(oldString=f"line{i:04}=original", newString=f"line{i:04}=changed") for i in range(500)]

@@ -3175,7 +3175,7 @@ class OpenAIChatWorker(QThread):
                 self._last_llm_elapsed_ms = 0.0
                 self._last_ttft_ms = 0.0
                 review = getattr(self._session_events, "review", None)
-                # 用户明确点名的小文件可直接进入同一工具循环。只省去模型选工具的一次往返，
+                # 明确的文本读取或符号查找可直接进入工具循环。只省去模型选工具的一次往返，
                 # 仍走权限、插话、Hook、结果投影和持久化。该轮没有模型用量或首字计时。
                 self._read_batch = None
                 if self._loop_round_count == 1 and not self._stop_hook_active and budget >= 16384:
@@ -6222,7 +6222,7 @@ class OpenAIChatWorker(QThread):
 
         extra = {}
         batch = self.__dict__.get("_read_batch")
-        if batch and tool_call_id in batch.files:
+        if batch and tool_call_id in batch.calls:
             extra["_explicit_read"] = batch
         if expected is not None:
             extra["_expected_entry"] = expected

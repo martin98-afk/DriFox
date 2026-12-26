@@ -148,6 +148,8 @@ class ContextTier(Protocol):
     """上下文降级层。
 
     可选声明（为兼容旧插件，不增加 Protocol 必需属性）：
+    历史策略可选 should_compact_early(view)，独立判断工具历史预算。只读且不能触发摘要调用，
+    返回 True 仅允许进入正常过滤和投影，apply 仍须复核过滤后的历史。实时 UI 重放跳过该判断。
     default_enabled=False 仅显式加入后运行。pipeline_phase 仅建议初始位置（-1 前置、0 常规、1 后置），手动排序优先。
     preview_safe=True 可提供 preview_sample 文本、字典或函数(stage)。
     字典含 messages 列表及可选 system、context_limit，仅用于工作台试跑。

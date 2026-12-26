@@ -23,6 +23,7 @@ _HEADER = (
 
 _MARKERS = ("<enabled_skills>",)
 
+
 def _session_has_inventory() -> bool:
     """会话消息里是否已带清单（SessionStart 注入过）。
 
@@ -46,15 +47,12 @@ def _session_has_inventory() -> bool:
         content = msg.get("content")
         texts = [content] if isinstance(content, str) else []
         if isinstance(content, list):
-            texts = [
-                str(b.get("text", ""))
-                for b in content
-                if isinstance(b, dict) and b.get("type") == "text"
-            ]
+            texts = [str(b.get("text", "")) for b in content if isinstance(b, dict) and b.get("type") == "text"]
         for text in texts:
             if any(marker in text for marker in _MARKERS):
                 return True
     return False
+
 
 def _enabled_names() -> set:
     """用户显式启用的技能名集合（能力池读配置；该键非密钥类）。"""
@@ -67,6 +65,7 @@ def _enabled_names() -> set:
     except Exception as e:
         logger.debug(f"[inject_skills_content] 读启用名单失败: {e}")
         return set()
+
 
 def _build_block(workdir: str) -> str:
     """按「偏好技能」段格式拼清单；无启用技能返回空串。
@@ -94,6 +93,7 @@ def _build_block(workdir: str) -> str:
             parts.append(line)
             remaining -= len(line) + 1
     return "\n".join(parts) if len(parts) > 1 else ""
+
 
 def hook(event: str, context: dict) -> str:
     """输出 <enabled_skills> 包裹的技能清单

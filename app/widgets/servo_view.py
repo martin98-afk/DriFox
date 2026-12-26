@@ -686,6 +686,23 @@ def _apply_servo_process_defaults(environment: QProcessEnvironment, platform: st
         environment.insert("DRIFOX_SERVO_PREFS", '{"layout_threads":2}')
 
 
+_FRAME_NOTICE = struct.Struct("<4sQQ8I")
+
+
+def _decode_frame_notice(payload):
+    if len(payload) != _FRAME_NOTICE.size:
+        raise ValueError("共享帧通知长度无效")
+    tag, generation, band, w, h, top, bottom, left, right, pixels, native = _FRAME_NOTICE.unpack(payload)
+    if (
+        tag != b"\0DF1" or native > 1 or not 0 < w <= 16000 or not 0 < h <= 16000
+        or not 0 <= top < bottom <= h or not 0 <= left < right <= w or not 0 < pixels <= w * h
+    ):
+        raise ValueError("共享帧通知范围无效")
+    return dict(event="frame", generation=generation, band_token=band, width=w, height=h,
+                first_row=top, end_row=bottom, first_col=left, end_col=right, read_pixels=pixels,
+                native_rows=bool(native), canvas=True)
+
+
 class _ChatServoProcess(_ServoProcess):
     _header = struct.Struct("<IIII")
     # 插件网页常开开关关：最后一个视图卸下后留一段复用窗口，避免每次重开都
@@ -900,6 +917,9 @@ class _ChatServoProcess(_ServoProcess):
             try:
                 if width:
                     view._receive_pixels(payload, width, height)
+                elif payload and not payload[0] and view.__dict__.get("_frame_notice_requested"):
+                    # 仍走原来的换代、帧带、映射容量和回执检查，不能直接使用通知里的坐标。
+                    view._dispatch(_decode_frame_notice(payload))
                 else:
                     view._dispatch(json.loads(payload))
             except (ValueError, TypeError, KeyError) as exc:
@@ -996,6 +1016,11 @@ class ServoView(QWidget):
                     environment.insert("DRIFOX_STREAM_PLAN", "1")
                 if not environment.contains("DRIFOX_STAGE17") and history_frames_enabled():
                     environment.insert("DRIFOX_STAGE17", "1")
+                if (
+                    not environment.contains("DRIFOX_STAGE18") and history_frames_enabled()
+                    and not os.getenv("DRIFOX_SERVO_HOST")
+                ):
+                    environment.insert("DRIFOX_STAGE18", "1")
             # Windows 系统代理通常只保存在 Internet Settings 注册表中，
             # 不会出现在子进程环境里；Servo 通过 HTTP(S)_PROXY 读取代理。
             for key, value in _servo_proxy_environment().items():
@@ -1283,6 +1308,9 @@ class ServoView(QWidget):
                     self._quad_canvas = True
         elif canvas and getattr(self, "_paired_canvas", False):
             options["paired_canvas"] = True
+        self._frame_notice_requested = bool(canvas and os.getenv("DRIFOX_STAGE19") == "1")
+        if self._frame_notice_requested:
+            options["frame_notice"] = True
         self._send("create_view", **options)
         self._started()
 

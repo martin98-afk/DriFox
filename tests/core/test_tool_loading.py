@@ -147,3 +147,26 @@ def test_budget_does_not_drop_tools_if_discovery_is_unavailable():
 
     schemas = _schemas("read", "tool_search", "bash")
     assert fit_tool_budget(schemas, {"context_limit": 500}, set()) == schemas
+
+
+def test_auto_defers_specialists_without_losing_pins_or_team():
+    tools = _schemas(
+        "read", "grep", "edit", "write", "bash", "tool_search", "tool_execute",
+        "programmatic", "multi_edit", "subagent", "team_manage", "team_send_message",
+    )
+    before = deepcopy(tools)
+    cfg = _config(pins=["multi_edit", "absent"])
+
+    def names(schemas, **kwargs):
+        return [s["function"]["name"] for s in project_tools(schemas, cfg, **kwargs)]
+
+    direct = ["read", "grep", "edit", "write", "bash", "tool_search", "tool_execute", "multi_edit"]
+    assert names(tools) == direct
+    assert names(tools + _schemas("team_task")) == direct + ["team_manage", "team_send_message", "team_task"]
+    explicit = {"tool_execute", "tool_search", "programmatic"}
+    assert names(tools, direct_names=explicit) == ["tool_search", "tool_execute", "programmatic"]
+    assert project_tools(tools, _config("full")) == before
+    assert project_tools([s for s in tools if s["function"]["name"] != "tool_execute"], cfg) == [
+        s for s in before if s["function"]["name"] != "tool_execute"
+    ]
+    assert tools == before

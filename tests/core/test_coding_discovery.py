@@ -307,6 +307,28 @@ def _hint(coding, text, schemas):
     return messages[0]["content"] if messages else ""
 
 
+def test_short_unique_builtin_can_skip_search(coding, monkeypatch):
+    schemas = [coding.reg.get(n).schema for n in ("tool_search", "tool_execute")]
+    query = "列出当前文件夹下有哪些子目录"
+    entry = coding.reg.get("list")
+    note = _hint(coding, query, schemas)
+    assert 'tool_execute(tool_name="list"' in note, note
+    assert json.loads(note.split("参数定义 ", 1)[1].splitlines()[0]) == entry.schema["function"]["parameters"]
+    assert not _hint(coding, query, [*schemas, entry.schema])
+    assert not _hint(coding, query, schemas[:1])
+    coding.denied.add("tool_execute")
+    assert "参数定义 " not in _hint(coding, query, schemas)
+    coding.denied.clear()
+    with monkeypatch.context() as mp:
+        mp.setitem(entry.metadata, "_plugin_root_kind", "user")
+        assert "参数定义 " not in _hint(coding, query, schemas)
+    with monkeypatch.context() as mp:
+        mp.setitem(entry.schema["function"], "parameters", {"type": "object", "description": "x" * 280})
+        assert "参数定义 " not in _hint(coding, query, schemas)
+    coding.denied.add("list")
+    assert "list" not in _hint(coding, query, schemas)
+
+
 def test_hints_for_deferred_tools_and_negative_controls(coding):
     projected = project_tools(coding.schemas, coding.cfg)
     small = fit_tool_budget(projected, {"context_limit": 4096}, set())

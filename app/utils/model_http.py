@@ -69,7 +69,7 @@ class _NetworkStream(httpcore.NetworkStream):
             for _ in range(8):
                 if next(lines, None) is None:
                     break
-        except httpx.TransportError:
+        except (httpx.TransportError, httpx.DecodingError):
             pass
         finally:
             _TAIL_DEADLINE.reset(token)

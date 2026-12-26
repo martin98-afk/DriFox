@@ -112,3 +112,22 @@ def test_skill_and_mcp_paging(patch_sdk, monkeypatch, tmp_path):
     servers = [{"name":f"server{i}"} for i in range(25)]
     assert "server24" not in interaction._mcp_render_list(servers)
     assert "server24" in interaction._mcp_render_list(servers, page=3)
+
+
+def test_short_inventory_preserves_full_skill_description(skills_hook, patch_sdk, tmp_path):
+    from app.utils.utils import _parse_skill_dir
+    from tools.eol_guard import write_text_keep_eol
+
+    file = tmp_path / "SKILL.md"
+    write_text_keep_eol(
+        file,
+        "---\nname: query\ndescription: 详细的使用条件和说明\nmetadata:\n  short-description: 查询记录\n---\n# 操作步骤",
+    )
+    skill = _parse_skill_dir(tmp_path, "builtin")
+    patch_sdk([skill], enabled=["query"])
+    for event in ("SessionStart", "BuildSystemPrompt"):
+        preview = skills_hook.hook(event, {})
+        assert "查询记录" in preview and "使用条件" not in preview and "操作步骤" not in preview
+    assert skill["description"] == "详细的使用条件和说明"
+    skill["short_description"] = " "
+    assert "详细的使用条件和说明" in skills_hook.hook("SessionStart", {})

@@ -308,6 +308,7 @@ def suggest(worker, events):
         and not (advice and (advice.hints or advice.reflection))
         and (entry := candidates.get(matched[0]))
         and reg.get(entry.name) is entry
+        and can_discover("tool_execute", events.sid, denied)
         and (definition := _inline_definition(entry, reg.get("tool_execute")))
     ):
         return definition

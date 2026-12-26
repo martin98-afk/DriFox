@@ -175,10 +175,10 @@ def compress_output(command: str, output: str) -> Optional[str]:
         if result:
             return _shorter_only(result, output) or result
 
-    if cmd_starts_with(command, "pytest") or cmd_starts_with(command, "python -m pytest"):
-        result = _compress_pytest(output)
-        if result:
-            return _shorter_only(result, output) or result
+    if _PYTEST_CMD.match(command):
+        if re.search(r"[|<>\n]|(?:^|\s)(?:-[A-Za-z]*s[A-Za-z]*|--capture(?:=|\s+)no|--collect-only)(?=\s|$)", command):
+            return output.strip()
+        return _compress_pytest(output)
 
     if cmd_starts_with(command, "ruff "):
         result = _compress_ruff(output)
@@ -886,38 +886,24 @@ def _compress_cargo_run(output: str) -> str:
 # pytest / 测试压缩
 # =============================================================================
 
+_PYTEST_CMD = re.compile(
+    r"^\s*(?:\w+=[^\s;&|]+\s+)*(?:uv\s+run\s+)?(?:[^\s;&|]*[/\\])?"
+    r"(?:pytest(?:\.exe)?|python(?:\d+(?:\.\d+)?)?(?:\.exe)?\s+-m\s+pytest)(?=\s|$)",
+    re.I,
+)
+_PYTEST_SUMMARY = re.compile(
+    r"(?:=+\s*)?\d+ passed(?:, \d+ (?:skipped|deselected|xfailed|xpassed|warnings?|rerun))*"
+    r" in \d+(?:\.\d+)?s(?: \([\d:]+\))?(?:\s*=+)?"
+)
+_PYTEST_PROGRESS = re.compile(r"(?:[^\s]+\.py::.+ PASSED|(?:[^\s]+\.py\s+)?\.+)\s+\[\s*\d{1,3}%\]")
+
+
 def _compress_pytest(output: str) -> str:
-    """pytest 压缩"""
-    lines = [l.strip() for l in output.split('\n') if l.strip()]
-
-    for line in lines:
-        # 通过摘要
-        m = re.search(r'(\d+)\s+passed', line)
-        if m:
-            failed_m = re.search(r'(\d+)\s+failed', line)
-            skipped_m = re.search(r'(\d+)\s+skipped', line)
-            time_m = re.search(r'in\s+([\d.]+)s', line)
-
-            parts = [f"{m.group(1)} passed"]
-            if failed_m:
-                parts.append(f"{failed_m.group(1)} failed")
-            if skipped_m:
-                parts.append(f"{skipped_m.group(1)} skipped")
-            if time_m:
-                parts.append(f"({time_m.group(1)}s)")
-            return ', '.join(parts)
-
-    # 失败详情
-    for line in lines:
-        if 'FAILED' in line or 'ERROR' in line:
-            return line
-
-    # 收集错误
-    errors = [l for l in lines if 'error' in l.lower() and ('Error' in l or 'error:' in l)]
-    if errors:
-        return '\n'.join(errors[:5])
-
-    return output.strip()
+    """只消除已通过的进度行，保留告警、跳过原因及原始汇总。"""
+    lines = output.strip().splitlines()
+    if not lines or not _PYTEST_SUMMARY.fullmatch(lines[-1]):
+        return output.strip()
+    return "\n".join(line for line in lines if not _PYTEST_PROGRESS.fullmatch(line))
 
 
 # =============================================================================

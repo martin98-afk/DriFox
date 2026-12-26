@@ -85,6 +85,8 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
     qtbot.waitUntil(lambda: bool(visible_viewers()), timeout=10000)
     view = visible_viewers()[-1]
     assert view._shared_canvas == enabled
+    if os.getenv("DRIFOX_ASSERT_ADAPTIVE") == "1":
+        assert view.__dict__.get("_adaptive_rows")
     host = psutil.Process(int(view._process.processId()))
     assert Path(host.exe()).samefile(servo_host_path())
     processes = (host, psutil.Process())

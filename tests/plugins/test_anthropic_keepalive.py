@@ -45,8 +45,11 @@ def test_worker_stream_observes_end_of_message(monkeypatch, framing):
                 self.send_header("Transfer-Encoding", "chunked")
                 self.end_headers()
                 self.wfile.write(b"%x\r\n" % len(raw) + raw + b"\r\n")
-                if framing == "stall" and not release.wait(1.5):
-                    stalled.set()
+                if framing == "stall":
+                    if not release.wait(1.5):
+                        stalled.set()
+                    self.close_connection = True
+                    return
                 self.wfile.write(b"0\r\n\r\n")
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server, build_model_http_client() as client:

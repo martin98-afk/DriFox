@@ -54,6 +54,11 @@ def cli_case(folder, kind, rounds):
     data = folder / "data"
     work = folder / "work"
     prepare(work, count)
+    # 默认提示和工具定义会变。用实际文件负载稳定触发多次摘要，避免依赖提示本身挤满上下文。
+    if kind == "compact":
+        for i in range(count):
+            path = work / f"r{i}.txt"
+            write(path, path.read_text() + "".join(f"component_{i}_{j} = {i * j}\n" for j in range(24)))
     data.mkdir()
     env = environment(data)
     if kind == "timeout":
@@ -99,7 +104,11 @@ def cli_case(folder, kind, rounds):
             ) as proc:
                 scenario.process = proc
                 try:
-                    out, err = proc.communicate("resume-781" if sid else "task-781", timeout=240)
+                    task = "resume-781" if sid else "task-781"
+                    if kind == "small":
+                        # 确保仅用户消息就超过显式窗口。短输入可能已能在缩减的工具快照下正常执行。
+                        task += "\n" + "\n".join(f"constraint-{i}" for i in range(2048))
+                    out, err = proc.communicate(task, timeout=240)
                 except BaseException:
                     proc.kill()
                     proc.communicate()
@@ -119,6 +128,7 @@ def cli_case(folder, kind, rounds):
             if killed:
                 require(proc.returncode == (1 if os.name == "nt" else -9), f"强杀退出码错误 {proc.returncode}")
             else:
+                require(not scenario.failure, scenario.failure)
                 require(proc.returncode == int(bool(reason)), (proc.returncode, events[-1], err[-600:]))
             return check_events(events, scenario, reason, killed)
 

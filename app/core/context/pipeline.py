@@ -250,9 +250,9 @@ class ContextPipeline:
 
     @staticmethod
     def _allow(tier: ContextTier, view: ContextView) -> bool:
-        """缓存门控：破坏前缀的层只在真的超预算时放行。
+        """缓存门控：破坏前缀的层按预算或历史策略声明的压缩线放行。
 
-        常态（used <= budget）只跑前缀安全层（cache_impact != invalidate），
+        除管理历史的策略外，常态（used <= budget）只跑前缀安全层，
         prompt cache 不被无谓打掉；超预算（used > budget）才允许有损层介入，
         此时不压就发不出去。紧急层可自行读 view.hard_limit（模型窗口）做更强判定。
         """

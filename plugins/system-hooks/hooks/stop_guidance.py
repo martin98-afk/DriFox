@@ -17,23 +17,77 @@ _DIRTY_MAX = 256
 # 保守原则：拿不准一律返回 False（照旧打标），宁可多提醒也不漏收尾。
 import re as _re
 
-_READONLY_COMMANDS = frozenset({
-    # 文件/目录列举与查看
-    "ls", "dir", "find", "cat", "type", "head", "tail", "wc", "stat", "tree",
-    "grep", "egrep", "fgrep", "rg", "sed", "awk", "less", "more",
-    "pwd", "which", "where", "echo", "printf", "true", "false", "test",
-    "hg", "svn",
-    # PowerShell 只读 cmdlet（大小写不敏感匹配）
-    "get-childitem", "get-content", "get-item", "get-command", "get-location",
-    "select-object", "where-object", "foreach-object", "measure-object",
-    "format-list", "format-table", "write-output", "write-host", "out-string",
-    "resolve-path", "test-path",
-})
+_READONLY_COMMANDS = frozenset(
+    {
+        # 文件/目录列举与查看
+        "ls",
+        "dir",
+        "find",
+        "cat",
+        "type",
+        "head",
+        "tail",
+        "wc",
+        "stat",
+        "tree",
+        "grep",
+        "egrep",
+        "fgrep",
+        "rg",
+        "sed",
+        "awk",
+        "less",
+        "more",
+        "pwd",
+        "which",
+        "where",
+        "echo",
+        "printf",
+        "true",
+        "false",
+        "test",
+        "hg",
+        "svn",
+        # PowerShell 只读 cmdlet（大小写不敏感匹配）
+        "get-childitem",
+        "get-content",
+        "get-item",
+        "get-command",
+        "get-location",
+        "select-object",
+        "where-object",
+        "foreach-object",
+        "measure-object",
+        "format-list",
+        "format-table",
+        "write-output",
+        "write-host",
+        "out-string",
+        "resolve-path",
+        "test-path",
+    }
+)
 # git 只认只读子命令；commit/push/add 等写子命令不在集合内 → 照旧打标
-_GIT_READONLY_SUBCMDS = frozenset({
-    "status", "diff", "log", "show", "branch", "blame", "ls-files", "ls-tree",
-    "grep", "remote", "tag", "rev-parse", "config", "describe", "cat-file", "count-objects",
-})
+_GIT_READONLY_SUBCMDS = frozenset(
+    {
+        "status",
+        "diff",
+        "log",
+        "show",
+        "branch",
+        "blame",
+        "ls-files",
+        "ls-tree",
+        "grep",
+        "remote",
+        "tag",
+        "rev-parse",
+        "config",
+        "describe",
+        "cat-file",
+        "count-objects",
+    }
+)
 # 命令替换/重定向视为有副作用；管道与分号是只读组合，改为分段处理
 _WRITE_OPS = (">>", ">", "$(", "`")
 _CMD_SEPARATORS = _re.compile(r"[;|&]+|\n")
@@ -72,6 +126,7 @@ def _is_readonly_command(ctx: dict) -> bool:
 # 状态挂 sys.modules 固定键（见 _state 注释），不能用模块级 dict
 _STATE_KEY = "_drifox_stop_guidance_state"
 
+
 def _state():
     """取跨模块实例共享的状态（DIRTY / LOCK）
 
@@ -84,6 +139,7 @@ def _state():
     created.DIRTY = {}
     created.LOCK = threading.Lock()
     return sys.modules.setdefault(_STATE_KEY, created)
+
 
 def record_write(event: str, context: dict) -> str:
     """每轮只在首次可能写入时提示，和下一轮必需的工具结果一起发送。"""
@@ -107,7 +163,7 @@ def record_write(event: str, context: dict) -> str:
         state.DIRTY[session_id] = now
         while len(state.DIRTY) > _DIRTY_MAX:
             state.DIRTY.pop(next(iter(state.DIRTY)), None)
-    return "交付前核对本轮实际改动和未完成项，做相应验证，只清理自己生成的临时文件。"
+    return "交付前核对改动和未完成项，只清理自建临时文件。工具已回读确认的内容无需重复读取，逻辑改动仍须验证。"
 
 
 def reset_round(event: str, context: dict) -> str:
