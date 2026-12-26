@@ -1,0 +1,207 @@
+"""从试用中的 Qt 控件和 Web 文档提取定位信息。标注不持有插件实例，也不采集表单值。"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+
+from PyQt5 import sip
+from PyQt5.QtCore import QPoint, QRect, QSize
+from PyQt5.QtWidgets import (
+    QAbstractButton,
+    QAbstractItemView,
+    QComboBox,
+    QLabel,
+    QLineEdit,
+    QPlainTextEdit,
+    QTextEdit,
+    QWidget,
+)
+
+
+@dataclass(frozen=True)
+class Target:
+    name: str
+    rect: QRect
+    point: QPoint
+    size: QSize
+    path: tuple[str, ...] = ()
+    selector: str = ""
+    cell: tuple[int, int] | None = None
+
+    def describe(self):
+        x, y = self.point.x(), self.point.y()
+        w, h = max(1, self.size.width()), max(1, self.size.height())
+        locator = "网页元素 " + self.selector if self.selector else " > ".join(self.path)
+        return (
+            f"{self.name} {locator}，范围 x,y,w,h={self.rect.getRect()}，"
+            f"预览 {w}×{h}，距左 {x / w:.1%}，距顶 {y / h:.1%}"
+        )
+
+    def scaled(self, size):
+        fx, fy = size.width() / max(1, self.size.width()), size.height() / max(1, self.size.height())
+        x, y, w, h = self.rect.getRect()
+        return QRect(round(x * fx), round(y * fy), max(1, round(w * fx)), max(1, round(h * fy)))
+
+
+def _children(parent):
+    counts = {}
+    for child in parent.children():
+        if isinstance(child, QWidget) and not child.isWindow():
+            name = type(child).__name__
+            if child.objectName():
+                name += "#" + child.objectName()[:60]
+            counts[name] = counts.get(name, 0) + 1
+            yield f"{name}[{counts[name]}]", child
+
+
+def _bounds(root, node, cell=None):
+    if cell and isinstance(node, QAbstractItemView):
+        model = node.model()
+        if model is None:
+            return QRect()
+        index = model.index(cell[0], cell[1], node.rootIndex())
+        rect = node.visualRect(index)
+        node = node.viewport()
+    else:
+        rect = node.rect()
+    while node is not root:
+        if node is None or not node.isVisibleTo(root):
+            return QRect()
+        rect = rect.intersected(node.rect()).translated(node.pos())
+        node = node.parentWidget()
+    return rect.intersected(root.rect())
+
+
+def resolve(root, target):
+    """同一控件滚动、换版或窗口变宽时重新取边界，路径消失时不猜测新控件。"""
+    node = root
+    for part in target.path[1:]:
+        node = next((w for key, w in _children(node) if key == part), None)
+        if node is None:
+            return QRect()
+    return _bounds(root, node, target.cell)
+
+
+def native_target(root, p):
+    node = root.childAt(p) or root
+    owner = node
+    while owner is not root:
+        if isinstance(owner, (QAbstractButton, QComboBox, QTextEdit, QPlainTextEdit)):
+            node = owner
+            break
+        owner = owner.parentWidget()
+    cell = None
+    if isinstance(node, QAbstractButton):
+        caption = " ".join(node.text().split())[:48]
+        name = f"按钮 · {caption}" if caption else "按钮"
+    elif isinstance(node, (QLineEdit, QTextEdit, QPlainTextEdit)):
+        name = "输入框"
+    elif isinstance(node, QComboBox):
+        name = "选择框"
+    elif isinstance(node, QLabel):
+        name = "标签"
+    elif node is not root and isinstance(view := node.parentWidget(), QAbstractItemView) and node is view.viewport():
+        index = view.indexAt(node.mapFrom(root, p))
+        name = "列表"
+        if index.isValid() and index.parent() == view.rootIndex():
+            node = view
+            cell = (index.row(), index.column())
+            name = f"第 {cell[0] + 1} 行 · 第 {cell[1] + 1} 列"
+    else:
+        name = "容器" if node is not root else "预览区域"
+    rect = _bounds(root, node, cell)
+    parts = []
+    while node is not root:
+        parent = node.parentWidget()
+        parts.append(next(k for k, w in _children(parent) if w is node))
+        node = parent
+    return Target(name, rect, p, root.size(), (type(root).__name__, *reversed(parts)), cell=cell)
+
+
+# DOM 的 CSS 像素和 Qt 逻辑像素可能不同。双向传递归一化坐标，不读输入值或整段页面文本。
+_PICK = r"""
+(([x,y]) => {
+  let n = document.elementFromPoint(x*innerWidth,y*innerHeight);
+  if (!n) return null;
+  n = n.closest('button,a,input,textarea,select,[role=button],[role=checkbox]') || n;
+  const r=n.getBoundingClientRect(), tag=n.localName;
+  let kind = ({button:'按钮',a:'链接',input:'输入框',textarea:'输入框',select:'选择框',
+               img:'图片',canvas:'画布',svg:'图形'})[tag] || tag;
+  if (n.getAttribute('role')==='button') kind='按钮';
+  if (kind==='按钮' && tag!=='input' && !n.closest('[contenteditable]') &&
+      !n.querySelector('input,textarea,select,[contenteditable]')) {
+    const label=(n.textContent||'').trim().replace(/\s+/g,' ').slice(0,48);
+    if (label) kind+=' · '+label;
+  }
+  const parts=[];
+  for (let e=n; e; e=e.parentElement) {
+    if (e.id && /^[a-zA-Z_][\w-]*$/.test(e.id) && document.querySelectorAll('#'+e.id).length===1) {
+      parts.unshift(e.localName+'#'+e.id); break;
+    }
+    let i=1;
+    for (let s=e.previousElementSibling;s;s=s.previousElementSibling) if (s.localName===e.localName) ++i;
+    parts.unshift(e.localName+':nth-of-type('+i+')');
+  }
+  return [kind,parts.join(' > '),r.left/innerWidth,r.top/innerHeight,r.width/innerWidth,r.height/innerHeight];
+})
+"""
+_RECTS = """(paths => paths.map(path => {
+  const n=document.querySelector(path);
+  if (!n) return null;
+  const r=n.getBoundingClientRect();
+  return [r.left/innerWidth,r.top/innerHeight,r.width/innerWidth,r.height/innerHeight];
+}))"""
+
+
+def web_view(root):
+    web = getattr(root, "view", None)
+    if isinstance(web, QWidget) and (web is root or root.isAncestorOf(web)) and callable(getattr(web, "page", None)):
+        return web
+    return None
+
+
+def _web_rect(web, root, values):
+    try:
+        x, y, w, h = values
+        rect = QRect(round(web.width() * x), round(web.height() * y), round(web.width() * w), round(web.height() * h))
+        return rect.intersected(web.rect()).translated(web.mapTo(root, QPoint()))
+    except ValueError, TypeError, OverflowError:
+        return QRect()
+
+
+def pick(root, p, callback):
+    web = web_view(root)
+    if web is None:
+        callback(native_target(root, p))
+        return
+    local = web.mapFrom(root, p)
+    if not web.rect().contains(local):
+        callback(native_target(root, p))
+        return
+    xy = [local.x() / max(1, web.width()), local.y() / max(1, web.height())]
+
+    def found(result):
+        if sip.isdeleted(web) or sip.isdeleted(root):
+            return
+        if isinstance(result, list) and len(result) == 6 and all(isinstance(s, str) for s in result[:2]):
+            rect = _web_rect(web, root, result[2:])
+            if rect.isValid() and result[1]:
+                callback(Target(result[0][:70], rect, p, root.size(), selector=result[1]))
+                return
+        callback(Target("位置", QRect(p, p), p, root.size()))
+
+    web.page().runJavaScript(_PICK + "(" + json.dumps(xy) + ")", found)
+
+
+def web_bounds(root, selectors, callback):
+    web = web_view(root)
+    if web is not None:
+
+        def found(results):
+            if sip.isdeleted(web) or sip.isdeleted(root):
+                return
+            if isinstance(results, list) and len(results) == len(selectors):
+                callback([_web_rect(web, root, r) for r in results])
+
+        web.page().runJavaScript(_RECTS + "(" + json.dumps(selectors) + ")", found)

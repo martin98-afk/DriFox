@@ -2,10 +2,12 @@
 
 import pytest
 from PyQt5 import sip
-from PyQt5.QtCore import Qt, pyqtSignal
-from PyQt5.QtWidgets import QPlainTextEdit
+from PyQt5.QtCore import QEvent, QPoint, QPointF, Qt, pyqtSignal
+from PyQt5.QtGui import QMouseEvent
+from PyQt5.QtWidgets import QApplication, QPlainTextEdit, QWidget
 
 from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+from app.widgets.cards.card_dock_handle import CardDockHandle
 from tests.ui.test_history_first_paint import _make_messages, _reset_to_empty_session, _seed_history
 
 pytestmark = pytest.mark.ui
@@ -128,14 +130,15 @@ def test_completion_new_session_and_disposal(ui_app, qtbot):
         _reset_to_empty_session(window)
 
 
+def _send_drag(grip, kind, pos):
+    button = Qt.NoButton if kind == QEvent.MouseMove else Qt.LeftButton
+    buttons = Qt.NoButton if kind == QEvent.MouseButtonRelease else Qt.LeftButton
+    event = QMouseEvent(kind, QPointF(grip.mapFromGlobal(pos)), QPointF(pos), button, buttons, Qt.NoModifier)
+    QApplication.sendEvent(grip, event)
+
+
 def test_completion_drag_keeps_edits_and_session_owner(ui_app, qtbot):
     """拖到全局停靠区仍属于原会话，切换后不会被另一份同名草稿覆盖。"""
-    from PyQt5.QtCore import QEvent, QPoint, QPointF
-    from PyQt5.QtGui import QMouseEvent
-    from PyQt5.QtWidgets import QApplication
-
-    from app.widgets.cards.card_dock_handle import CardDockHandle
-
     window, tm = ui_app["chat_window"], ui_app["tm"]
     qtbot.waitUntil(lambda: not window._initialization_in_progress, timeout=30000)
     owner, key = "test-dock-panel", "test-dock-panel:preview"
@@ -176,15 +179,7 @@ def test_completion_drag_keeps_edits_and_session_owner(ui_app, qtbot):
             (QEvent.Type.MouseMove, dest),
             (QEvent.Type.MouseButtonRelease, dest),
         ]:
-            event = QMouseEvent(
-                kind,
-                QPointF(grip.mapFromGlobal(at)),
-                QPointF(at),
-                Qt.MouseButton.LeftButton,
-                Qt.MouseButton.LeftButton,
-                Qt.KeyboardModifier.NoModifier,
-            )
-            QApplication.sendEvent(grip, event)
+            _send_drag(grip, kind, at)
         qtbot.waitUntil(lambda: tm._left_card_container.isAncestorOf(first) and first.isVisible())
         assert registry.get_floating_card_widget(key, window) is first
         assert window._completion_container._plugin_id is None
@@ -224,11 +219,6 @@ def test_completion_drag_keeps_edits_and_session_owner(ui_app, qtbot):
 
 def test_regular_plugin_drag_to_composer_and_back(ui_app, qtbot, ui_capture):
     """普通插件从工作台移到输入框上方，切回会话和再次换位都复用已打开的实例。"""
-    from PyQt5.QtCore import QEvent, QPointF
-    from PyQt5.QtGui import QMouseEvent
-    from PyQt5.QtWidgets import QApplication
-
-    from app.widgets.cards.card_dock_handle import CardDockHandle
     from app.widgets.cards.card_manager import GLOBAL_WINDOW_ID
 
     window, tm = ui_app["chat_window"], ui_app["tm"]
@@ -242,12 +232,6 @@ def test_regular_plugin_drag_to_composer_and_back(ui_app, qtbot, ui_capture):
         tm._bind_session(sid)
         qtbot.waitUntil(lambda: window._displayed_session_id == sid and not window._loading_session, timeout=10000)
 
-    def send(kind, pos):
-        event = QMouseEvent(
-            kind, QPointF(grip.mapFromGlobal(pos)), QPointF(pos), Qt.LeftButton, Qt.LeftButton, Qt.NoModifier
-        )
-        QApplication.sendEvent(grip, event)
-
     try:
         switch(a)
         reg.reveal_floating_card(key, window)
@@ -257,15 +241,15 @@ def test_regular_plugin_drag_to_composer_and_back(ui_app, qtbot, ui_capture):
         grip = widget.findChild(CardDockHandle)
         assert grip is not None
         qtbot.wait(350)
-        send(QEvent.MouseButtonPress, grip.mapToGlobal(grip.rect().center()))
-        send(QEvent.MouseMove, tm.mapToGlobal(tm.rect().center()))
+        _send_drag(grip, QEvent.MouseButtonPress, grip.mapToGlobal(grip.rect().center()))
+        _send_drag(grip, QEvent.MouseMove, tm.mapToGlobal(tm.rect().center()))
         assert not grip._thumbnail.geometry().contains(grip._preview._areas["completion"].center())
         ui_capture(tm, "plugin-drag-overview")
         target = tm.mapToGlobal(grip._preview._areas["completion"].center())
-        send(QEvent.MouseMove, target)
+        _send_drag(grip, QEvent.MouseMove, target)
         assert grip._preview.target == "completion"
         ui_capture(tm, "plugin-drag-completion")
-        send(QEvent.MouseButtonRelease, target)
+        _send_drag(grip, QEvent.MouseButtonRelease, target)
         qtbot.waitUntil(
             lambda: widget.isVisible() and widget.height() > 0 and window._completion_container.isAncestorOf(widget)
         )
@@ -298,12 +282,6 @@ def test_regular_plugin_drag_to_composer_and_back(ui_app, qtbot, ui_capture):
 
 def test_entry_to_composer_without_size_hint(ui_app, qtbot):
     """首页从插件入口直接拖入没有自然高度的页面，放下前不创建，放下后抓手仍可用。"""
-    from PyQt5.QtCore import QEvent, QPoint, QPointF
-    from PyQt5.QtGui import QMouseEvent
-    from PyQt5.QtWidgets import QApplication, QWidget
-
-    from app.widgets.cards.card_dock_handle import CardDockHandle
-
     window, tm = ui_app["chat_window"], ui_app["tm"]
     qtbot.waitUntil(lambda: not window._initialization_in_progress, timeout=30000)
     window._create_new_session()
@@ -316,10 +294,7 @@ def test_entry_to_composer_without_size_hint(ui_app, qtbot):
         preview = tm._plugin_entry_drag._preview
         assert reg.get_floating_card_widget(key) is None
         pos = preview._areas["completion"].center()
-        event = QMouseEvent(
-            QEvent.MouseButtonRelease, QPointF(pos), QPointF(tm.mapToGlobal(pos)), Qt.LeftButton, Qt.NoButton, Qt.NoModifier
-        )
-        QApplication.sendEvent(tm, event)
+        _send_drag(tm, QEvent.MouseButtonRelease, tm.mapToGlobal(pos))
         qtbot.waitUntil(lambda: reg.get_floating_card_widget(key) is not None)
         widget = reg.get_floating_card_widget(key)
         qtbot.wait(350)
@@ -338,3 +313,43 @@ def test_entry_to_composer_without_size_hint(ui_app, qtbot):
     finally:
         reg.unload_plugin(owner)
         _reset_to_empty_session(window)
+
+
+def test_window_can_return_from_composer_without_closing(ui_app, qtbot, ui_capture):
+
+    window, tm = ui_app["chat_window"], ui_app["tm"]
+    qtbot.waitUntil(lambda: not window._initialization_in_progress, timeout=30000)
+    reg = UIPluginRegistry.get_instance()
+    owner, key = "test-drag-window", "draft-window"
+    reg.register_window(owner, key, QPlainTextEdit, title="草稿编辑器")
+
+    try:
+        shell = reg.open_window(key)
+        editor = shell._content
+        editor.setPlainText("会议记录\n\n确认方案后整理本轮修改，保留原始草稿。")
+        grip = editor.findChild(CardDockHandle)
+        for target in ("completion", "window"):
+            qtbot.waitUntil(grip.isVisible)
+            _send_drag(grip, QEvent.MouseButtonPress, grip.mapToGlobal(grip.rect().center()))
+            _send_drag(grip, QEvent.MouseMove, tm.mapToGlobal(tm.rect().center()))
+            if target == "window":
+                _send_drag(grip, QEvent.MouseMove, tm.mapToGlobal(grip._preview._areas["left"].center()))
+                assert grip._preview.target == "left"
+                assert grip._preview._areas["left"].contains(grip._thumbnail.geometry().center())
+                ui_capture(tm, "plugin-drag-sidebar")
+            point = tm.mapToGlobal(grip._preview._areas[target].center())
+            _send_drag(grip, QEvent.MouseMove, point)
+            assert grip._preview.target == target
+            if target == "window":
+                assert grip._preview._areas["window"].bottom() < grip._thumbnail.y() < 80
+                ui_capture(tm, "plugin-drag-window")
+            _send_drag(grip, QEvent.MouseButtonRelease, point)
+            if target == "completion":
+                qtbot.waitUntil(lambda: window._completion_container.isAncestorOf(editor) and editor.isVisible())
+                qtbot.wait(300)
+                assert shell.isHidden()
+        qtbot.waitUntil(lambda: shell.isVisible() and editor.window() is shell)
+        assert editor.toPlainText().startswith("会议记录")
+        assert window._completion_container._plugin_id is None
+    finally:
+        reg.unload_plugin(owner)

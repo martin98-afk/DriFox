@@ -653,6 +653,7 @@ class WorkbenchPanel(QWidget):
         tab_id = f"{_START_TAB_PREFIX}{self._start_seq}"
         page = WorkbenchStartPage(self._stack)
         page.pluginRequested.connect(self._on_start_page_plugin_requested)
+        page.pluginDragRequested.connect(self._on_start_page_plugin_drag_requested)
         page.webSearchRequested.connect(self._on_start_page_web_search)
         page.prefsChanged.connect(self._on_start_page_prefs_changed)
         page.prefsResetRequested.connect(self._on_start_page_prefs_reset)
@@ -890,6 +891,12 @@ class WorkbenchPanel(QWidget):
             except Exception as e:  # noqa: BLE001
                 logger.warning(f"[WorkbenchPanel] 打开右侧卡片失败 ({entry_id}): {e}")
 
+    def _on_start_page_plugin_drag_requested(self, kind: str, entry_id: str, point) -> None:
+        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+        registry = UIPluginRegistry.get_instance()
+        registry.begin_entry_drag(self.window(), kind, entry_id, point)
+
     def _on_start_page_web_search(self, query: str) -> None:
         """开始页的「在浏览器中搜索」：走内置浏览器命令；不可用回退系统浏览器"""
         query = (query or "").strip()
@@ -1024,11 +1031,10 @@ class WorkbenchPanel(QWidget):
             return False
 
         cur_id = self.current_tab_id()
-        if cur_id is not None and cur_id in self._start_tabs:
+        if activate and cur_id in self._start_tabs:
             idx = self._replace_start_tab(cur_id, page_id, widget)
             self._rebuild_tab_bar()
-            if activate:
-                self._activate_content_tab(idx)
+            self._activate_content_tab(idx)
         else:
             self._append_tab(page_id, widget, opener=cur_id if activate else None)
             self._rebuild_tab_bar()

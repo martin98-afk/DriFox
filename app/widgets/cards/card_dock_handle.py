@@ -52,9 +52,10 @@ class PluginEntryHold(QObject):
 class _DockPreview(QWidget):
     """落点绘制和命中共用同一组矩形，不接管底下控件的鼠标事件。"""
 
+    _buttons = {"destroy", "modify", "window"}
     _labels = {
         "left": "左侧栏",
-        "right": "右侧工作台",
+        "right": "工作台",
         "full": "聊天区",
         "bottom": "底部停靠",
         "completion": "输入框上方",
@@ -75,7 +76,7 @@ class _DockPreview(QWidget):
         # 只在起拖时算一次提示文字的避让区域，供缩略卡随指针移动时使用。
         self.label_region = QRegion()
         for rect in self._areas.values():
-            label = QRect(0, 0, min(rect.width(), 144), 48)
+            label = QRect(0, 0, min(rect.width(), 120), 40)
             label.moveCenter(rect.center())
             self.label_region |= QRegion(label)
         self._lift = 0
@@ -83,18 +84,19 @@ class _DockPreview(QWidget):
         self._feedback.setDuration(Animations.PRESS_MS)
         self._feedback.setEasingCurve(Animations.EASE_HOVER)
         self._feedback.setStartValue(0)
-        self._feedback.setEndValue(4)
+        self._feedback.setEndValue(2)
         self._feedback.valueChanged.connect(self._set_lift)
         self.show()
         self.raise_()
 
     def _zones(self):
         w, h = self.width(), self.height()
-        side = w * 22 // 100
+        # 常规窗口左右各占 27%，窄窗给中间的关闭、独立窗口按钮预留位置。
+        side = max(w // 4, min(w * 27 // 100, (w - 240) // 2))
         center = w - 2 * side
         # 操作只命中按钮周围。上下预留独立空间，远离按钮松手即可取消。
         action_h = min(48, h // 8)
-        action_w = min(156, center)
+        action_w = min(108, max(1, (center - 16) // 3)) if self._home == "window" else min(108, center)
         x = (w - action_w) // 2
         zones = {}
         if self._allow_modify:
@@ -105,19 +107,17 @@ class _DockPreview(QWidget):
         # 中栏沿实际界面从上到下排列。输入框上方是通用位置，和插件来源无关。
         split = h * 2 // 3
         composer_y = split - min(112, h // 7)
-        bottom_y = split
-        if self._home == "window":
-            window_h = min(76, h // 9)
-            zones["window"] = QRect(side, split, center, window_h)
-            bottom_y += window_h
         end = h - action_h if self._allow_modify else h
+        if self._home == "window":
+            # 关闭仍在正中，右侧留出取消间隙，再放回到独立窗口的小按钮。
+            zones["window"] = QRect(x + action_w + 8, 0, action_w, action_h)
         zones.update(
             destroy=QRect(x, 0, action_w, action_h),
             left=QRect(0, 0, side, h),
             right=QRect(w - side, 0, side, h),
             full=QRect(side, action_h, center, composer_y - action_h),
             completion=QRect(side, composer_y, center, split - composer_y),
-            bottom=QRect(side, bottom_y, center, end - bottom_y),
+            bottom=QRect(side, split, center, end - split),
         )
         return zones
 
@@ -139,7 +139,7 @@ class _DockPreview(QWidget):
             self.target = target
             self._feedback.stop()
             self._lift = 0
-            if target and target not in ("destroy", "modify") and Animations.motion_enabled():
+            if target and target not in self._buttons and Animations.motion_enabled():
                 self._feedback.start()
             self.update(dirty)
         return target
@@ -147,57 +147,55 @@ class _DockPreview(QWidget):
     def paintEvent(self, a0):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.fillRect(self.rect(), QColor(10, 18, 33, 118))
+        # 深浅主题统一使用半透明深色遮罩，只有命中的落点显示主题色描边。
+        painter.fillRect(self.rect(), QColor(9, 17, 31, 82))
         font = self.font()
-        font.setPixelSize(13 if self.width() < 720 else 14)
-        font.setBold(True)
+        font.setPixelSize(13)
+        font.setWeight(font.Medium)
         painter.setFont(font)
         metrics = painter.fontMetrics()
         for name, zone in self._areas.items():
             if a0 is not None and not a0.region().intersects(zone):
                 continue
             active = self.target == name
-            action = name in ("destroy", "modify")
+            action = name in self._buttons
             tone = Colors.ERROR if name == "destroy" else Colors.TEXT_ACCENT
-            if not action:
-                edge = QColor(tone) if active else QColor(255, 255, 255, 120)
-                tint = QColor(tone) if active else QColor(255, 255, 255)
-                tint.setAlpha(55 if active else 18)
+            if active and not action:
+                edge = QColor(tone)
+                edge.setAlpha(150)
+                tint = QColor(tone)
+                tint.setAlpha(22 if name == "full" else 36)
                 painter.setBrush(tint)
-                painter.setPen(QPen(edge, 2 if active else 1))
-                painter.drawRoundedRect(zone.adjusted(5, 5, -5, -5), 14, 14)
+                painter.setPen(QPen(edge, 1.5))
+                painter.drawRoundedRect(zone.adjusted(6, 6, -6, -6), 12, 12)
 
             label = self._labels[name]
-            space = zone.width() - 68
-            if active:
-                prompt = ("松开" if action else "松开移到") + label
-                if metrics.horizontalAdvance(prompt) <= space:
-                    label = prompt
-            with_icon = action or metrics.horizontalAdvance(label) <= space
-            padding = 54 if with_icon else 20
-            label = metrics.elidedText(label, Qt.TextElideMode.ElideRight, max(0, zone.width() - padding - 12))
-            width = zone.width() - 10 if action else metrics.horizontalAdvance(label) + padding
-            height = min(38, zone.height() - (10 if action else 14))
-            chip = QRect(0, 0, width, height)
-            lift = self._lift if active and not action else 0
-            chip.moveCenter(zone.center() - QPoint(0, lift))
-            edge = QColor(255, 255, 255, 80)
-            ink = QColor(245, 248, 255)
-            if name == "destroy":
-                ink = QColor("#ff9898")
-                edge = QColor(255, 137, 137, 150)
+            if active and name in ("destroy", "modify"):
+                label = "松开" + label
+            with_icon = metrics.horizontalAdvance(label) + 54 <= zone.width()
+            padding = 46 if with_icon else 14
+            label = metrics.elidedText(label, Qt.TextElideMode.ElideRight, max(0, zone.width() - padding - 6))
+            width = zone.width() - 8 if action else metrics.horizontalAdvance(label) + padding
+            if name in ("left", "right"):
+                width = min(zone.width() - 16, 110)
+            chip = QRect(0, 0, width, min(32, zone.height() - 8))
+            chip.moveCenter(zone.center() - QPoint(0, self._lift if active else 0))
+            ink = QColor("#ff9898" if name == "destroy" else "#f2f6ff")
+            edge = QColor(ink)
+            edge.setAlpha(110 if name == "destroy" else 68)
+            surface = QColor(20, 30, 48, 240)
             if active:
                 ink = QColor(readable_text_on(tone))
-                edge = QColor(255, 255, 255, 190)
+                edge = surface = QColor(tone)
             painter.setPen(QPen(edge, 1))
-            painter.setBrush(QColor(tone) if active else QColor(20, 30, 48, 246))
-            painter.drawRoundedRect(chip, 11, 11)
+            painter.setBrush(surface)
+            painter.drawRoundedRect(chip, 10, 10)
             if with_icon:
-                icon = QRect(0, 0, 19, 14)
-                icon.moveCenter(chip.center() - QPoint((metrics.horizontalAdvance(label) + 9) // 2, 0))
+                icon = QRect(0, 0, 17, 13)
+                icon.moveCenter(chip.center() - QPoint((metrics.horizontalAdvance(label) + 7) // 2, 0))
                 self._draw_icon(painter, name, icon, ink)
             painter.setPen(ink)
-            painter.drawText(chip.adjusted(28 if with_icon else 0, 0, 0, 0), Qt.AlignmentFlag.AlignCenter, label)
+            painter.drawText(chip.adjusted(24 if with_icon else 0, 0, 0, 0), Qt.AlignmentFlag.AlignCenter, label)
 
     @classmethod
     def _draw_icon(cls, painter, name, icon, ink):
@@ -301,6 +299,10 @@ class _DragCard(QWidget):
             region = QRegion(0, 0, card.width(), min(card.height(), int(height / scale) + 1))
             QWidget.render(card, p, QPoint(), region)
             p.restore()
+            # 一次性降低正文快照的不透明度，保留标题栏对比度。落位动画沿用同一张图。
+            p.setCompositionMode(QPainter.CompositionMode_DestinationIn)
+            p.fillRect(QRect(12, 38, width, height), QColor(0, 0, 0, 153))
+            p.setCompositionMode(QPainter.CompositionMode_SourceOver)
         p.fillRect(QRect(12, 8, width, 30), QColor(23, 33, 52))
         p.setBrush(QColor(Colors.TEXT_ACCENT))
         for x in (24, 28, 32):
@@ -320,19 +322,22 @@ class _DragCard(QWidget):
         pos = self._host.mapFromGlobal(global_pos)
         w, h = self._host.width(), self._host.height()
         x = max(0, min(pos.x() - self.width() // 2, w - self.width()))
-        above = target in ("completion", "window", "bottom", "modify") or pos.y() + self.height() + 18 > h
-        y = pos.y() - self.height() - 20 if above else pos.y() + 14
+        above = target in ("completion", "bottom", "modify") or pos.y() + self.height() + 20 > h
+        y = pos.y() - self.height() - 20 if above else pos.y() + 20
+        if target in ("destroy", "window"):
+            y = max(y, 48)
         y = max(0, min(y, h - self.height()))
         # 拖过聊天区时，缩略图可能刚好挡住输入框落点。优先让到相邻两列的提示之间。
-        if labels is not None and labels.intersects(self.rect().translated(x, y)):
+        surface = self.rect().adjusted(10, 6, -10, -14)
+        if labels is not None and labels.intersects(surface.translated(x, y)):
             center = (w - self.width()) // 2
-            offset = min(w // 5, center)
+            offset = min(center, surface.width() // 2 + 66)
             # 在窗口中线附近沿用上一侧，防止水平微动让预览左右来回跳。
             dx = pos.x() - w // 2
             right = self.x() >= center if abs(dx) < 40 and self.isVisible() else dx >= 0
-            side = center + (offset if right else -offset)
-            if not labels.intersects(self.rect().translated(side, y)):
-                x = side
+            x = center + (offset if right else -offset)
+            if labels.intersects(surface.translated(x, y)):
+                y = max(0, h // 2 - self.height() - 16)
         self.move(x, y)
         if self.isHidden():
             self.show()
@@ -374,14 +379,16 @@ class _DragCard(QWidget):
             elapsed = self._animation.currentTime()
             fade = max(0.0, (elapsed - Animations.ENTER_MS) / Animations.PRESS_MS)
             scale = 1 - fade * 0.12
-            p.setOpacity(1 - fade)
+            opacity = 1 - fade
         else:
             scale = 0.88 + self._progress * 0.12
-            p.setOpacity(0.72 + self._progress * 0.28)
+            opacity = 0.72 + self._progress * 0.28
         p.translate(self.width() * (1 - scale) / 2, self.height() * (1 - scale) / 2)
         p.scale(scale, scale)
+        p.setOpacity(0.8 * opacity)
         p.drawPixmap(0, 0, self._snapshot)
-        # 贴近边缘时缩略卡可能覆盖落点提示，标题行也保留当前方位。
+        p.setOpacity(opacity)
+        # 缩略窗正文约 48% 不透明，标题文字和方位始终可读。
         font = self.font()
         font.setPixelSize(12)
         font.setBold(True)
@@ -429,7 +436,9 @@ class PluginEntryDrag(QObject):
                 self.cancel()
             event.accept()
             return True
-        if (obj is self._host and kind in (QEvent.Hide, QEvent.Resize, QEvent.WindowDeactivate)) or kind == QEvent.ApplicationDeactivate:
+        if (
+            obj is self._host and kind in (QEvent.Hide, QEvent.Resize, QEvent.WindowDeactivate)
+        ) or kind == QEvent.ApplicationDeactivate:
             self.cancel()
         elif kind == QEvent.MouseMove:
             if event.buttons() & Qt.LeftButton:

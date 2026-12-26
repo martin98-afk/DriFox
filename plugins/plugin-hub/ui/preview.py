@@ -9,12 +9,13 @@ from uuid import uuid4
 
 from PyQt5.QtCore import QFileSystemWatcher, Qt, QTimer
 from PyQt5.QtGui import QColor, QPalette
-from PyQt5.QtWidgets import QHBoxLayout, QLabel, QMenu, QPlainTextEdit, QPushButton, QVBoxLayout, QWidget
+from PyQt5.QtWidgets import QHBoxLayout, QLabel, QPlainTextEdit, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 
 from app.plugins.sdk import theme_manager
 
 from .feedback import FeedbackBar
 from .studio import PLACEMENTS
+from .trial_icons import icon
 
 
 class PreviewTrack:
@@ -340,19 +341,35 @@ class TrialPanel(QWidget):
         self.top = QWidget(self)
         self.top.setObjectName("trialTop")
         row = QHBoxLayout(self.top)
-        row.setContentsMargins(6, 6, 6, 6)
-        self.back = QPushButton("返回", self)
+        row.setContentsMargins(0, 0, 0, 7)
+        row.setSpacing(4)
+        self.back = QPushButton()
+        self.back.setFixedSize(28, 30)
+        self.name = _label()
+        self.name.setWordWrap(False)
+        self.name.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.name.setObjectName("trialName")
+        self.name.hide()
         self.title = _label()
-        self.retry = QPushButton("重载", self)
+        self.title.setWordWrap(False)
+        self.retry = QPushButton("重载")
         row.addWidget(self.back)
-        row.addWidget(self.title, 1)
-        self.more = QPushButton("•••", self)
-        self.more.setToolTip("重载、喜欢和更多调整")
-        self.more.clicked.connect(self.open_actions)
+        row.addWidget(self.name, 1)
+        row.addWidget(self.title)
+        row.addStretch(0)
         row.addWidget(self.retry)
-        row.addWidget(self.more)
+        self.toolbar = QWidget()
+        actions = QHBoxLayout(self.toolbar)
+        actions.setContentsMargins(0, 0, 0, 0)
+        actions.setSpacing(1)
+        self.reload = QPushButton()
+        self.like = QPushButton()
+        self.adjust = QPushButton()
+        for button in (self.reload, self.like, self.adjust):
+            button.setFixedSize(28, 30)
+            actions.addWidget(button)
+        row.addWidget(self.toolbar)
         self.top_row = row
-        self.title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._layout.addWidget(self.top)
         self.choice_panel = QWidget(self)
         group = QVBoxLayout(self.choice_panel)
@@ -379,7 +396,6 @@ class TrialPanel(QWidget):
         self._layout.addWidget(self.feedback)
         self.controls = QHBoxLayout()
         self.edit = QPushButton("更多调整", self)
-        self.like = QPushButton("☆ 喜欢", self)
         self.install = QPushButton("安装", self)
         self.top_row.addWidget(self.install)
         self.edit.hide()
@@ -387,6 +403,8 @@ class TrialPanel(QWidget):
         self.retry.hide()
         self.controls.addWidget(self.edit, 1)
         self._layout.addLayout(self.controls)
+        self.reload.clicked.connect(self.retry.click)
+        self.adjust.clicked.connect(self.revise)
         self.back.clicked.connect(self.leave)
         self.retry.clicked.connect(lambda: self.load(self.track))
         self.edit.clicked.connect(self.revise)
@@ -396,17 +414,31 @@ class TrialPanel(QWidget):
         self.refresh_style()
         self.hide()
 
-    def open_actions(self):
-        menu = QMenu(self)
-        menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-        for button in (self.retry, self.like, self.edit):
-            if button is self.like and self.track and self.track.session.installed:
-                continue
-            action = menu.addAction(button.text())
-            if action is not None:
-                action.setEnabled(button.isEnabled())
-                action.triggered.connect(lambda _checked=False, target=button: target.click())
-        menu.popup(self.more.mapToGlobal(self.more.rect().bottomLeft()))
+    def _heading(self):
+        title = self.name.toolTip()
+        self.name.setVisible(bool(title))
+        self.title.setVisible(not title or self.width() >= 324)
+        self.top_row.setStretch(3, 0 if title else 1)
+        self.name.setText(self.name.fontMetrics().elidedText(title, Qt.TextElideMode.ElideRight, self.name.width()))
+
+    def resizeEvent(self, a0):  # noqa: N802
+        super().resizeEvent(a0)
+        self._heading()
+
+    def _favorite_icon(self):
+        chosen = bool(
+            self.track
+            and self.track.session.liked
+            and not self.track.live
+            and self.track.session.liked == len(self.track.session.revisions)
+        )
+        icon(
+            self.like,
+            "star",
+            "已选为喜欢的版本" if chosen else "喜欢这个版本",
+            "#efa826" if chosen else self.muted,
+            filled=chosen,
+        )
 
     def refresh_style(self):
         dark = not theme_manager.is_light_theme()
@@ -416,14 +448,19 @@ class TrialPanel(QWidget):
         pal.setColor(QPalette.ColorRole.Window, QColor("#20222a" if dark else "#f8f9fb"))
         self.setPalette(pal)
         self.setAutoFillBackground(True)
-        self.feedback.style_bar(text, accent)
+        self.muted = "#b4bfd4" if dark else "#596984"
+        self.feedback.style_bar(text, accent, dark)
+        icon(self.back, "back", "返回", text, 19)
+        icon(self.reload, "reload", "重载预览", self.muted)
+        icon(self.adjust, "adjust", "更多调整", self.muted)
+        self._favorite_icon()
         self.top.setStyleSheet(
-            "QWidget#trialTop {background: qlineargradient(x1:0,y1:0,x2:1,y2:1,"
-            "stop:0 #3556a3,stop:1 #162746); border-radius:12px;}"
-            "QLabel {color:#ffffff; background:transparent; font-weight:600; font-size:14px;}"
-            "QPushButton {color:#ffffff; background:rgba(255,255,255,28); border:none;"
-            "border-radius:8px; padding:6px 9px; font-size:13px;}"
-            "QPushButton:hover, QPushButton:focus {background:rgba(255,255,255,55);}"
+            "QWidget#trialTop {background:transparent; border-bottom:1px solid rgba(123,143,174,48);}"
+            f"QLabel {{color:{self.muted}; background:transparent;font-size:12px;padding:0 4px;}}"
+            f"QLabel#trialName {{color:{text};font-weight:600;font-size:15px;padding:0;}}"
+            f"QPushButton {{color:{text}; background:transparent;border:none;"
+            "border-radius:8px; padding:4px; font-size:13px;}"
+            "QPushButton:hover, QPushButton:focus {background:rgba(117,145,192,34);}"
         )
         self.choice_panel.setStyleSheet(
             f"QLabel {{color:{text};font-size:14px;font-weight:600;}}"
@@ -435,7 +472,7 @@ class TrialPanel(QWidget):
         self.notice.setStyleSheet(
             f"color:{text}; background:transparent; padding:2px; border-radius:10px; font-size:13px;"
         )
-        for button in (self.edit, self.like, self.install):
+        for button in (self.edit, self.install):
             fg, bg = ("#fff", "#295ed5") if button is self.install else (text, "rgba(120,140,175,24)")
             button.setStyleSheet(
                 f"QPushButton {{color:{fg}; background:{bg}; border:1px solid transparent;"
@@ -445,8 +482,8 @@ class TrialPanel(QWidget):
             )
         if not self.reviewing:
             self.install.setStyleSheet(
-                "QPushButton{color:#204889;background:white;border-radius:8px;font-size:13px;font-weight:600;padding:6px 10px;}"
-                "QPushButton:hover{background:#e2edff;} QPushButton:disabled{background:rgba(255,255,255,60);color:white;}"
+                "QPushButton{color:white;background:#2563eb;border-radius:9px;font-size:13px;font-weight:600;padding:6px 13px;}"
+                "QPushButton:hover{background:#1b51c7;} QPushButton:disabled{background:rgba(74,129,244,106);color:white;}"
             )
         if self.error and self.content and self.track and self.track.failed:
             self.content.setStyleSheet(
@@ -472,7 +509,9 @@ class TrialPanel(QWidget):
         super().hideEvent(a0)
 
     def reset(self):
-        self.feedback.clear()
+        self.feedback.toggle(False)
+        self.name.setToolTip("")
+        self._heading()
         self._watch.stop()
         if self.reviewing:
             self.cancel_review()
@@ -589,13 +628,12 @@ class TrialPanel(QWidget):
         self.reviewing = False
         self.retry.setText("重载")
         self.retry.hide()
-        self.more.show()
+        self.toolbar.hide()
         self.edit.hide()
         self.notice.hide()
         self.edit.setText("更多调整")
         self.install.setText("安装" if track.session.baseline is None else "更新")
         self.install.setDisabled(True)
-        self.like.setText("☆ 喜欢")
         self.like.setDisabled(True)
         self.install.show()
         self.like.hide()
@@ -669,7 +707,7 @@ class TrialPanel(QWidget):
         self.title.setText("正在制作")
         self.install.hide()
         self.like.hide()
-        self.more.hide()
+        self.toolbar.hide()
         self.edit.show()
         self.retry.show()
         self.edit.setText("让 AI 继续")
@@ -764,17 +802,22 @@ class TrialPanel(QWidget):
         track.report()
         track.title = revision.title
         track.placement = PLACEMENTS.get(revision.placement, track.placement)
-        self.title.setText("实时预览" if track.live else f"试用 · 第 {len(track.session.revisions)} 版")
+        self.title.setText("实时预览" if track.live else f"第 {len(track.session.revisions)} 版")
+        self.toolbar.show()
+        self.name.setToolTip(track.alias or track.title)
+        self.like.setVisible(not track.session.installed)
+        self._favorite_icon()
+        self._heading()
+        QTimer.singleShot(0, self._heading)
         self.show_hint()
         self.install.setEnabled(True)
         self.like.setEnabled(True)
         if not track.live and track.session.liked == len(track.session.revisions):
-            self.like.setText("★ 已选")
             self.like.setDisabled(True)
         if track.session.installed:
             self.choice_panel.hide()
             self.install.setText("立即打开")
-            self.title.setText("★★★  已安装")
+            self.title.setText("已安装")
         track.save()
 
     def render_choices(self):
@@ -833,7 +876,7 @@ class TrialPanel(QWidget):
         self.title.setText("加载失败")
         self.like.hide()
         self.install.hide()
-        self.more.hide()
+        self.toolbar.hide()
         self.edit.show()
         self.retry.show()
         self.edit.setText("让 AI 修复")
@@ -854,9 +897,9 @@ class TrialPanel(QWidget):
         self.track.live = False
         self.track.session.liked = len(self.track.session.revisions)
         self.track.save()
-        self.like.setText("★ 已选")
+        self._favorite_icon()
         self.like.setDisabled(True)
-        self.title.setText("★★★  已选中")
+        self.title.setText(f"第 {len(self.track.session.revisions)} 版")
 
     def send_feedback(self, text, annotation=""):
         if not self.track or self.track is not self.hub._track or self.reviewing:
@@ -902,7 +945,7 @@ class TrialPanel(QWidget):
         if not self.reviewing:
             self.reviewing = True
             self.feedback.hide()
-            self.feedback.clear()
+            self.feedback.toggle(False)
             self.choice_panel.hide()
             action = "更新" if session.baseline is not None else "安装"
             self.notice.setText(
@@ -913,7 +956,7 @@ class TrialPanel(QWidget):
             )
             self.notice.setToolTip("、".join(revision.capabilities))
             self.notice.show()
-            self.more.hide()
+            self.toolbar.hide()
             self.edit.show()
             self.controls.addWidget(self.install, 1)
             self.install.setStyleSheet(
@@ -936,7 +979,9 @@ class TrialPanel(QWidget):
             return
         self.choice_panel.hide()
         self.feedback.hide()
-        self.title.setText("★★★  已安装")
+        self.feedback.clear()
+        self.like.hide()
+        self.title.setText("已安装")
         can_open = revision.placement in PLACEMENTS or revision.placement == "top"
         self.install.setText("立即打开" if can_open else "已安装")
         self.install.setEnabled(can_open)
@@ -954,10 +999,10 @@ class TrialPanel(QWidget):
         self.top_row.addWidget(self.install)
         self.install.show()
         self.refresh_style()
-        self.more.show()
+        self.toolbar.show()
         self.edit.hide()
         self.feedback.setVisible(not self.track.session.installed)
         self.show_hint()
         self.edit.setText("更多调整")
         self.install.setText("安装" if self.track.session.baseline is None else "更新")
-        self.like.hide()
+        self.like.setVisible(not self.track.session.installed)

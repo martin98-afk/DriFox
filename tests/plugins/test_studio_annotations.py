@@ -1,0 +1,207 @@
+"""灵感位批量标注使用实际的试用页、控件树和 Servo DOM。"""
+
+import json
+from pathlib import Path
+import subprocess
+import sys
+from unittest.mock import Mock
+
+from PyQt5.QtCore import QEvent, QPoint, QPointF, Qt
+from PyQt5.QtGui import QMouseEvent
+from PyQt5.QtWidgets import QApplication
+import pytest
+
+from app.plugins.capabilities.providers import ui_core
+from app.widgets.servo_view import servo_host_path
+from tests.plugins.test_plugin_hub import hub, studio  # noqa: F401
+from tools.eol_guard import write_text_keep_eol as write
+
+pytestmark = pytest.mark.skipif(servo_host_path() is None, reason="需要本地 Servo 宿主")
+LEFT = Qt.MouseButton.LeftButton
+
+
+def _notes(page, qtbot):
+    assert page.rpc_create("试做笔记")["ok"]
+    track = page._track
+    write(
+        track.session.work / "first.py",
+        """# {"name":"demo-notes","title":"随手记","position":"right"}
+from PyQt5.QtWidgets import QWidget,QPushButton,QLineEdit,QVBoxLayout
+class PluginPage(QWidget):
+    def __init__(self,parent=None):
+        super().__init__(parent)
+        self.clicked=0
+        box=QVBoxLayout(self)
+        self.edit=QLineEdit("保密123")
+        self.edit.setObjectName("search")
+        box.addWidget(self.edit)
+        self.buttons=[]
+        for i in range(4):
+            card=QWidget()
+            card.setObjectName("note")
+            row=QVBoxLayout(card)
+            button=QPushButton("复制")
+            button.clicked.connect(self.copied)
+            row.addWidget(button)
+            self.buttons.append(button)
+            box.addWidget(card)
+    def copied(self):
+        self.clicked+=1
+# play
+""",
+    )
+    page._check_previews()
+    page.rpc_trial(track.folder.name)
+    qtbot.waitUntil(page.trial.feedback.isVisible)
+    return page.trial
+
+
+def _move(marker, point):
+    QApplication.sendEvent(
+        marker,
+        QMouseEvent(
+            QEvent.Type.MouseMove,
+            QPointF(point),
+            Qt.MouseButton.NoButton,
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+        ),
+    )
+
+
+def test_select_same_caption_and_send_complete_batch(studio, qtbot, monkeypatch):
+    sender = Mock()
+    monkeypatch.setattr(ui_core, "_send_studio", sender)
+    panel = _notes(studio.page, qtbot)
+    bar, card = panel.feedback, panel.widget
+    bar.pin.click()
+    marker = bar.overlay
+
+    def pos(w):
+        return w.mapTo(card, w.rect().center())
+
+    _move(marker, pos(card.buttons[1]))
+    assert marker.hover.rect.center() == pos(card.buttons[1]) and "复制" in marker.hover.name
+    qtbot.mouseClick(marker, LEFT, pos=pos(card.buttons[1]))
+    assert marker.editor.isVisible() and marker.editor.input.hasFocus()
+    marker.editor.input.setText("改成图标" + "，保留快捷键" * 55)
+    qtbot.mouseClick(marker, LEFT, pos=pos(card.buttons[3]))
+    assert marker.editor.input.text() == ""
+    marker.editor.input.setText("隐藏这个")
+    qtbot.keyClick(marker.editor.input, Qt.Key.Key_Return)
+    assert marker.editor.isHidden() and len(marker.badges()) == 2
+    qtbot.mouseClick(marker, LEFT, pos=marker.badges()[1])
+    assert marker.editor.input.text() == "隐藏这个"
+    marker.editor.input.setText("移到右边")
+    marker.editor.save.click()
+    qtbot.mouseClick(marker, LEFT, pos=pos(card.edit))
+    marker.editor.input.setText("增加清空按钮" + "！" * 120)
+    assert card.clicked == 0 and "保密123" not in bar.annotation
+    assert len(bar.annotation) > 650
+    bar.send.click()
+    sender.assert_called_once()
+    _, _, prompt, _, context, feedback, interrupted = sender.call_args.args
+    assert "改成图标" in prompt
+    for payload in (context, feedback):
+        assert "增加清空按钮" in payload and "！" * 120 in payload and "保密123" not in payload
+        paired = [json.loads(row) for row in payload.splitlines() if row.startswith('{"编号"')]
+        assert [row["编号"] for row in paired] == [1, 2, 3]
+        assert paired[0]["用户意见"].startswith("改成图标") and "QWidget#note[2]" in paired[0]["元素定位"]
+        assert paired[1]["用户意见"] == "移到右边" and "QWidget#note[4]" in paired[1]["元素定位"]
+        assert "QLineEdit#search" in paired[2]["元素定位"]
+    assert not bar.notes and bar.overlay is None
+    interrupted("服务中断")
+    assert len(bar.notes) == 3 and not bar.input.text() and bar.send.isEnabled()
+    bar.pin.click()
+    qtbot.mouseClick(bar.overlay, LEFT, pos=bar.overlay.badges()[0])
+    assert bar.overlay.editor.input.text().startswith("改成图标")
+
+
+def test_review_reload_cancel_and_delete_annotations(studio, qtbot):
+    panel = _notes(studio.page, qtbot)
+    bar, card = panel.feedback, panel.widget
+    bar.pin.click()
+    marker = bar.overlay
+    qtbot.mousePress(marker, LEFT, pos=QPoint(24, 30))
+    qtbot.mouseRelease(marker, LEFT, pos=QPoint(108, 105))
+    marker.editor.input.setText("缩小留白")
+    marker.editor.save.click()
+    qtbot.mouseClick(marker, LEFT, pos=card.buttons[2].mapTo(card, card.buttons[2].rect().center()))
+    marker.editor.input.setText("文字对齐")
+    bar.input.setText("统一颜色")
+    panel.install.click()
+    assert bar.overlay is None and panel.reviewing
+    panel.edit.click()
+    panel.reload.click()
+    qtbot.waitUntil(lambda: panel.widget is not card and bar.isVisible())
+    assert len(bar.notes) == 2 and "框选区域" in bar.annotation and bar.input.text() == "统一颜色"
+    bar.pin.click()
+    marker = bar.overlay
+    qtbot.waitUntil(lambda: marker.bounds(bar.notes[1].target).isValid())
+    qtbot.mouseClick(marker, LEFT, pos=marker.badges()[0])
+    marker.editor.delete.click()
+    assert len(marker.badges()) == 1
+    qtbot.mouseClick(marker, LEFT, pos=marker.badges()[0])
+    marker.editor.input.setText("放弃本次编辑")
+    qtbot.keyClick(marker.editor.input, Qt.Key.Key_Escape)
+    assert marker.editor.isHidden() and bar.notes[0].text == "文字对齐"
+    qtbot.keyClick(marker, Qt.Key.Key_Escape)
+    assert bar.overlay is None and len(bar.notes) == 1
+    panel.widget.buttons[2].click()
+    assert panel.widget.clicked == 1
+
+
+def test_select_real_web_control_and_input(studio, qtbot):
+    page = studio.page
+    scripts = Path(__file__).resolve().parents[2] / "plugins/system-skills/skills/ui-plugin-creator/scripts"
+    assert page.rpc_create("网页控件")["ok"]
+    root = page._track.session.work / "pick-web"
+    for script, args in (
+        ("scaffold_ui.py", ["--title", "网页", "--ui", "web", "--position", "right"]),
+        ("preview_ui.py", ["--stage"]),
+    ):
+        subprocess.run([sys.executable, str(scripts / script), str(root), *args], check=True, timeout=30)
+    panel = page.trial
+    bar = panel.feedback
+    qtbot.waitUntil(bar.isVisible, timeout=10000)
+    widget = panel.widget
+    web = widget.view
+
+    def js(source):
+        results = []
+        web.page().runJavaScript(source, results.append)
+        qtbot.waitUntil(lambda: bool(results))
+        return results[0]
+
+    js("""(()=>{const root=document.querySelector('#root');
+    root.innerHTML='<div id="actions"><button>复制</button><button><span>复制</span></button></div><input id="pass" type="password">';
+    root.querySelector('input').value='secret123';
+    window.clicked=0;
+    root.addEventListener('click',()=>++window.clicked);
+    })()""")
+
+    def pos(selector):
+        x, y = js(
+            "(()=>{const r=document.querySelector('"
+            + selector
+            + "').getBoundingClientRect();return [(r.x+r.width/2)/innerWidth,(r.y+r.height/2)/innerHeight]})()"
+        )
+        return web.mapTo(widget, QPoint(round(web.width() * x), round(web.height() * y)))
+
+    bar.pin.click()
+    marker = bar.overlay
+    point = pos("#actions span")
+    _move(marker, point)
+    qtbot.waitUntil(lambda: marker.hover is not None)
+    assert marker.hover.selector == "div#actions > button:nth-of-type(2)"
+    assert marker.hover.rect.contains(point)
+    qtbot.mouseClick(marker, LEFT, pos=point)
+    qtbot.waitUntil(marker.editor.isVisible)
+    marker.editor.input.setText("改图标")
+    qtbot.keyClick(marker.editor.input, Qt.Key.Key_Return)
+    qtbot.mouseClick(marker, LEFT, pos=pos("#pass"))
+    qtbot.waitUntil(marker.editor.isVisible)
+    marker.editor.input.setText("加显示开关")
+    assert "input#pass" in bar.annotation and "secret123" not in bar.annotation
+    assert "改图标" in bar.annotation and "加显示开关" in bar.annotation
+    assert js("window.clicked") == 0

@@ -18,7 +18,8 @@ from typing import Any, Dict, List, Tuple
 
 from loguru import logger
 from PyQt5.QtCore import QObject, Qt, QTimer, QUrl, pyqtSignal, pyqtSlot
-from PyQt5.QtWidgets import QSizePolicy, QVBoxLayout, QWidget
+from PyQt5.QtGui import QCursor
+from PyQt5.QtWidgets import QApplication, QSizePolicy, QVBoxLayout, QWidget
 
 from app.widgets.web_drag_sort import STYLE as DRAG_SORT_STYLE, SCRIPT as DRAG_SORT_SCRIPT
 
@@ -667,9 +668,44 @@ _START_JS = r"""
       if (popRequested) hidePop();
     });
 
-    $('grid').addEventListener('click', function (ev) {
+    var grid = $('grid');
+    var press = null, holdTimer = 0, dragged = null;
+    function cancelHold() {
+      clearTimeout(holdTimer);
+      holdTimer = 0;
+      press = null;
+    }
+    function beginDrag() {
+      var start = press;
+      cancelHold();
+      if (!start || !grid.contains(start.button)) return;
+      dragged = start.button;
+      send({ type: 'drag', key: start.button.getAttribute('data-key') });
+    }
+    grid.addEventListener('mousedown', function (ev) {
+      if (ev.button !== 0) return;
+      cancelHold();
+      dragged = null;
       var btn = ev.target.closest ? ev.target.closest('.pcard') : null;
       if (!btn) return;
+      press = {button: btn, x: ev.clientX, y: ev.clientY};
+      holdTimer = setTimeout(beginDrag, 400);
+    });
+    document.addEventListener('mousemove', function (ev) {
+      if (!press) return;
+      if (!(ev.buttons & 1)) cancelHold();
+      else if (Math.abs(ev.clientX - press.x) + Math.abs(ev.clientY - press.y) > 8) beginDrag();
+    });
+    document.addEventListener('mouseup', cancelHold);
+    window.addEventListener('blur', cancelHold);
+    grid.addEventListener('wheel', cancelHold);
+    grid.addEventListener('dragstart', function (ev) {
+      ev.preventDefault();
+      beginDrag();
+    });
+    grid.addEventListener('click', function (ev) {
+      var btn = ev.target.closest ? ev.target.closest('.pcard') : null;
+      if (!btn || (ev.detail !== 0 && btn === dragged)) return;
       var e = findEntry(btn.getAttribute('data-key'));
       if (e) openEntry(e);
     });
@@ -802,6 +838,7 @@ class WorkbenchStartPage(QWidget):
     """右侧工作台开始页（WebView 渲染）。
 
     信号：
+        pluginDragRequested(kind, id, point)：按住插件卡后起拖
         pluginRequested(kind, id)：点击插件卡片或搜索选中的插件
         webSearchRequested(query)：网页搜索词或用户选中的历史网址
         prefsChanged(order, hidden)：管理视图改动排序/隐藏
@@ -809,6 +846,7 @@ class WorkbenchStartPage(QWidget):
     """
 
     pluginRequested = pyqtSignal(str, str)
+    pluginDragRequested = pyqtSignal(str, str, object)
     webSearchRequested = pyqtSignal(str)
     prefsChanged = pyqtSignal(list, list)
     prefsResetRequested = pyqtSignal()
@@ -1017,6 +1055,14 @@ class WorkbenchStartPage(QWidget):
         if not isinstance(data, dict):
             return
         kind = data.get("type")
+        if kind == "drag":
+            if not self.isVisible() or not QApplication.mouseButtons() & Qt.LeftButton:
+                return
+            key = data.get("key")
+            entry = next((e for e in self._entries if e["key"] == key and not e.get("hidden")), None)
+            if entry is not None:
+                self.pluginDragRequested.emit(entry["kind"], entry["id"], QCursor.pos())
+            return
         if kind == "open":
             entry_kind = str(data.get("kind") or "")
             entry_id = str(data.get("id") or "")

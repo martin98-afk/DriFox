@@ -327,8 +327,8 @@ class TestTeamLeaderFirst:
         assert _drawer_agents(panel, "teamL") == ["leader", "build", "plan"]
 
 
-class TestUIPluginRowPositionMenu:
-    """UIPluginRow 右键插入方位菜单"""
+class TestUIPluginRow:
+    """侧栏插件行与插件扩展菜单的交互。"""
 
     def test_clicking_plugin_title_activates_row(self, panel, qtbot):
         row = UIPluginRow("测试插件", None, panel, plugin_name="test", card_id="card_x")
@@ -343,35 +343,21 @@ class TestUIPluginRowPositionMenu:
 
         assert received == [True]
 
-    def test_context_menu_policy(self, panel):
-        """右键策略为 CustomContextMenu（右键不吞事件、走 customContextMenuRequested）"""
+    def test_plugin_row_does_not_open_or_forward_context_menu(self, panel):
+        from PyQt5.QtCore import QPoint
+        from PyQt5.QtGui import QContextMenuEvent
+        from PyQt5.QtWidgets import QApplication
+
         row = UIPluginRow("测试插件", None, panel, plugin_name="test", card_id="card_x")
-        assert row.contextMenuPolicy() == Qt.CustomContextMenu
+        point = QPoint(5, 5)
+        with patch.object(panel, "contextMenuEvent") as panel_menu:
+            assert row.contextMenuPolicy() == Qt.PreventContextMenu
+            QApplication.sendEvent(row, QContextMenuEvent(QContextMenuEvent.Mouse, point, row.mapToGlobal(point)))
+            panel_menu.assert_not_called()
 
-    def test_position_menu_actions_and_signal(self, panel, qtbot):
-        """菜单项为下/左/右/替换（无「上」，与 full 行为重复），带图标，触发后发射 positionRequested"""
-        row = UIPluginRow("测试插件", None, panel, plugin_name="test", card_id="card_x")
-        received = []
-        row.positionRequested.connect(lambda cid, cont: received.append((cid, cont)))
 
-        menu = row._build_context_menu()
-        actions = menu.actions()
-        pos_actions = actions[:4]
-        assert [a.text() for a in pos_actions] == ["下", "左", "右", "替换"]
-        # 每项都带图标（黑=显示位置，白=空白）
-        assert all(not a.icon().isNull() for a in pos_actions)
-        # 第 5 项为分隔线，其后为「弹出」
-        assert actions[4].isSeparator()
-        assert actions[5].text() == "弹出"
-        # 触发「替换」→ full
-        pos_actions[3].trigger()
-        assert received == [("card_x", "full")]
-        # 触发「左」→ left
-        pos_actions[1].trigger()
-        assert received == [("card_x", "full"), ("card_x", "left")]
-
-    def test_refresh_ui_plugins_position_requested_connected(self, panel, qtbot):
-        """系统插件行与自定义插件弹窗均可调整浮动卡位置"""
+    def test_plugin_grid_context_menu_can_move_card(self, panel, qtbot):
+        """独立的插件扩展弹窗仍可用菜单调整浮动卡位置。"""
         cards = {
             "sys_card": MagicMock(title="系统卡", plugin_name="sys_plugin", metadata={}),
             "custom_card": MagicMock(title="自定义卡", plugin_name="custom_plugin", metadata={}),
@@ -406,8 +392,6 @@ class TestUIPluginRowPositionMenu:
             patch("app.plugins.managers.plugin_manager.PluginManager.get_instance", return_value=fake_pm),
         ):
             panel.refresh_ui_plugins()
-            # 真实 emit 信号 → 已连接的 handler → move_floating_card 被调用
-            panel._system_plugin_buttons[0].positionRequested.emit("sys_card", "top")
             with patch("app.widgets.tab_panel._PluginGridMenu") as menu:
                 menu.return_value.width.return_value = menu.return_value.height.return_value = 100
                 panel._show_custom_plugin_menu()
@@ -418,7 +402,6 @@ class TestUIPluginRowPositionMenu:
         assert len(panel._custom_plugin_entries) == 1
 
         assert fake_registry.move_floating_card.call_args_list == [
-            (("sys_card", "top"), {"main_widget": fake_win}),
             (("custom_card", "right"), {"main_widget": fake_win}),
         ]
 
@@ -521,11 +504,11 @@ class TestRefreshUIPluginsPoisonIsolation:
         real_init = UIPluginRow.__init__
 
         def poison_init(
-            self, title, icon=None, parent=None, plugin_name="", card_id="", enable_position_menu=True, kind="card"
+            self, title, icon=None, parent=None, plugin_name="", card_id="", kind="card"
         ):
             if card_id == "poison-card":
                 raise RuntimeError("poison row construction")
-            real_init(self, title, icon, parent, plugin_name, card_id, enable_position_menu, kind)
+            real_init(self, title, icon, parent, plugin_name, card_id, kind)
 
         with (
             patch("app.widgets.tab_panel.UIPluginRow.__init__", poison_init),
@@ -596,65 +579,6 @@ class TestPluginEntryGroupResolve:
         assert panel._custom_plugin_entries == []
 
 
-class TestUIPluginRowPinMenu:
-    """UIPluginRow 右键「固定到常驻区」菜单"""
-
-    def test_card_menu_pin_action(self, panel, isolated_app_state):
-        """card 菜单：方位×4 + 分隔 + 弹出 + 分隔 + 固定；动作经 exec_ 返回值路径触发"""
-        row = UIPluginRow("测试插件", None, panel, plugin_name="test_plugin", card_id="card_x")
-        received = []
-        row.pinToggled.connect(lambda name: received.append(name))
-
-        actions = row._build_context_menu().actions()
-        assert [a.text() for a in actions if not a.isSeparator()] == [
-            "下",
-            "左",
-            "右",
-            "替换",
-            "弹出",
-            "固定到常驻区",
-        ]
-        assert row._pin_action is not None
-        # 模拟菜单关闭后的分发（_show_context_menu 内部同路径）
-        row._activate_menu_action(row._pin_action)
-        assert received == ["test_plugin"]
-
-    def test_card_menu_pin_label_when_pinned(self, panel, isolated_app_state):
-        """已固定插件：菜单项文案切换为「取消固定」"""
-        isolated_app_state.set("pinned_plugins", ["test_plugin"])
-        row = UIPluginRow("测试插件", None, panel, plugin_name="test_plugin", card_id="card_x")
-        row._build_context_menu()
-        assert row._pin_action.text() == "取消固定"
-
-    def test_window_menu_pin_action(self, panel, isolated_app_state):
-        """window 菜单：弹出 + 分隔 + 固定（无方位段）"""
-        row = UIPluginRow(
-            "窗口",
-            None,
-            panel,
-            plugin_name="win_plugin",
-            card_id="win_x",
-            enable_position_menu=False,
-            kind="window",
-        )
-        labels = [a.text() for a in row._build_context_menu().actions() if not a.isSeparator()]
-        assert labels == ["弹出", "固定到常驻区"]
-
-    def test_sidebar_menu_pin_only(self, panel, isolated_app_state):
-        """sidebar 条目放开右键：菜单仅「固定到常驻区」（无方位/弹出）"""
-        row = UIPluginRow(
-            "侧栏项",
-            None,
-            panel,
-            plugin_name="side_plugin",
-            card_id="item_x",
-            enable_position_menu=False,
-            kind="sidebar",
-        )
-        assert row.contextMenuPolicy() == Qt.CustomContextMenu
-        labels = [a.text() for a in row._build_context_menu().actions()]
-        assert labels == ["固定到常驻区"]
-
 
 class TestTabItemTitleHoverScroll:
     """侧栏会话标题：超宽从右侧省略 + 悬停横向滚动播放全文"""
@@ -710,8 +634,8 @@ class TestPluginPinFlow:
             assert [r._card_id for r in panel._system_plugin_buttons] == ["custom_card"]
             assert panel._custom_plugin_entries == []
 
-            # 取消固定：行已重建，从新行再发
-            panel._system_plugin_buttons[0].pinToggled.emit("custom_plugin")
+            # 取消固定由插件管理入口分发，不再依赖常驻行的右键菜单。
+            panel._on_custom_plugin_context(("card", "custom_card", "自定义卡", "custom_plugin"), ("pin", "custom_plugin"))
             assert isolated_app_state.get("pinned_plugins") == []
             assert [entry[1] for entry in panel._custom_plugin_entries] == ["custom_card"]
 

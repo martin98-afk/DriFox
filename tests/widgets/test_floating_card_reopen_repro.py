@@ -793,10 +793,12 @@ def test_plugin_window_can_dock_and_return_to_original_shell(qtbot):
     qtbot.keyClick(grip, Qt.Key.Key_Right)
     qtbot.waitUntil(lambda: tm.workbench_panel.isAncestorOf(card) and card.isVisible())
     start = grip.mapToGlobal(grip.rect().center())
-    dest = tm.mapToGlobal(QPoint(tm.width() // 2, tm.height() * 2 // 3 + 30))
     _drag_event(grip, QEvent.Type.MouseButtonPress, start)
+    _drag_event(grip, QEvent.Type.MouseMove, _trash_point(tm))
+    assert grip._preview is not None and grip._preview.target == "destroy"
+    dest = tm.mapToGlobal(grip._preview._areas["window"].center())
     _drag_event(grip, QEvent.Type.MouseMove, dest)
-    assert grip._preview is not None and grip._preview.target == "window"
+    assert grip._preview.target == "window"
     _drag_event(grip, QEvent.Type.MouseButtonRelease, dest)
     qtbot.waitUntil(lambda: win.isVisible() and card.isVisible())
     assert card.window() is win and card.editor.text() == "窗口内容"
@@ -910,6 +912,49 @@ def test_sidebar_label_hold_moves_closed_plugin_in_main_window(qtbot, monkeypatc
     _drag_event(label, QEvent.Type.MouseButtonRelease, target)
     qtbot.waitUntil(lambda: reg.get_floating_cards()[cid].container == "bottom")
     assert reg.get_floating_card_widget(cid) is not None
+
+
+@pytest.mark.parametrize("kind", ["workbench", "card"])
+def test_start_page_hold_docks_unopened_plugin_without_replacing_start_tab(qtbot, kind):
+    from app.widgets.servo_view import servo_host_path
+
+    if servo_host_path() is None:
+        pytest.skip("需要本地 Servo 宿主")
+    cid = f"start-hold-{kind}"
+    tm, reg = _make_env("right", cid if kind == "card" else "unused", _EditorCard)
+    if kind == "workbench":
+        reg.register_workbench_tab("test-plugin", cid, "开始页长按", _EditorCard)
+    tm.set_workbench_visible(True, animate=False)
+    panel = tm.workbench_panel
+    start_id = panel.open_start_tab()
+    panel.set_current_tab_by_id(start_id)
+    page = panel._start_tabs[start_id]
+    page.set_entries(panel._start_page_entries())
+    qtbot.waitUntil(lambda: page._ready and not page._push_pending, timeout=10000)
+    positions = []
+    page._view.page().runJavaScript(
+        f"(() => {{const r = document.querySelector('[data-key=\"{kind}:{cid}\"]').getBoundingClientRect();"
+        "return [r.left + r.width / 2, r.top + r.height / 2]})()",
+        positions.append,
+    )
+    qtbot.waitUntil(lambda: bool(positions), timeout=3000)
+    assert positions[0] is not None
+    surface = page._view.focusProxy()
+    qtbot.mousePress(surface, Qt.LeftButton, pos=QPoint(*(round(v) for v in positions[0])))
+    try:
+        qtbot.waitUntil(lambda: getattr(tm, "_plugin_entry_drag", None) is not None, timeout=2200)
+        assert reg.get_floating_card_widget(cid) is None and panel.get_plugin_page(cid) is None
+        target = tm.mapToGlobal(QPoint(50, tm.height() // 2))
+        _drag_event(surface, QEvent.MouseMove, target)
+        _drag_event(surface, QEvent.MouseButtonRelease, target)
+        qtbot.waitUntil(lambda: any(
+            isinstance(widget, _EditorCard) and widget.isVisible()
+            for widget in tm._left_card_container.findChildren(_EditorCard)
+        ))
+        assert panel.current_tab_id() == start_id and panel._start_tabs[start_id] is page
+    finally:
+        qtbot.mouseRelease(surface, Qt.LeftButton)
+        tm.set_workbench_visible(False, animate=False)
 
 
 def test_servo_move_preserves_document_query_and_scroll(qtbot, monkeypatch):

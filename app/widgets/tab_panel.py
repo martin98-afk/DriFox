@@ -2301,9 +2301,6 @@ class UIPluginRow(_SidebarRow):
     """TabPanel 中的 UI 插件行，固定图标和文本的相对位置。"""
 
     clicked = pyqtSignal()
-    positionRequested = pyqtSignal(str, str)  # (card_id, container) 右键选择插入方位
-    popoutRequested = pyqtSignal(str)  # (key) 右键「弹出为独立窗口」
-    pinToggled = pyqtSignal(str)  # (plugin_name) 右键「固定到常驻区/取消固定」切换
 
     def __init__(
         self,
@@ -2312,7 +2309,6 @@ class UIPluginRow(_SidebarRow):
         parent=None,
         plugin_name: str = "",
         card_id: str = "",
-        enable_position_menu: bool = True,
         kind: str = "card",
     ):
         super().__init__(parent)
@@ -2324,11 +2320,8 @@ class UIPluginRow(_SidebarRow):
         # 翻转时重新 pixmap 化——构造期 set_icon 已把 pixmap 固化进 QLabel，
         # 不重取就会一直显示首帧主题颜色。
         self._icon_source = icon
-        self._card_id = card_id  # 存储卡片/窗口 ID，右键菜单定位用
-        self._enable_position_menu = enable_position_menu  # 独立 sidebar 项无卡片方位概念，禁用右键菜单
-        self._kind = kind  # "sidebar" | "card" | "window"（决定右键菜单构成）
-        self._pin_action = None  # 菜单固定项 QAction（构建于 _build_context_menu，exec_ 返回值分发用）
-        self._context_handlers = {}  # QAction → (动作, 参数)，菜单关闭后分发
+        self._card_id = card_id
+        self._kind = kind  # "sidebar" | "card" | "window"（徽标按入口种类和 ID 匹配）
         self._icon_label = QLabel(self)
         self._icon_label.setFixedSize(scale_icon_size(18), scale_icon_size(18))
         # tooltip 统一挂整行（见 _setup_ui / refresh_ui_plugins），图标不再单独挂：
@@ -2357,10 +2350,8 @@ class UIPluginRow(_SidebarRow):
         self.setCursor(Qt.PointingHandCursor)
         self.setObjectName("uiPluginRow")
         self.set_icon(icon)
-        # 右键菜单：card → 插入方位 + 弹出 + 固定；window → 弹出 + 固定；
-        # sidebar → 仅固定（无内容 widget 可弹）
-        self.setContextMenuPolicy(Qt.CustomContextMenu)
-        self.customContextMenuRequested.connect(self._show_context_menu)
+        # 不弹插件菜单，也不让事件冒泡到父级的会话菜单。
+        self.setContextMenuPolicy(Qt.PreventContextMenu)
         # 初始应用字体和颜色，避免在 refresh_style() 被调用前显示默认 Qt 字体
         from app.utils.utils import get_unified_font
 
@@ -2565,42 +2556,9 @@ class UIPluginRow(_SidebarRow):
     def keyPressEvent(self, event):
         if event.key() in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space):
             self.clicked.emit()
-        elif event.key() == Qt.Key_Menu or (event.key() == Qt.Key_F10 and event.modifiers() & Qt.ShiftModifier):
-            self._show_context_menu(self.rect().center())
         else:
             super().keyPressEvent(event)
 
-    def _build_context_menu(self) -> QMenu:
-        """右键菜单：card → 插入方位（下/左/右/替换，仅内存生效）+ 弹出独立窗口；
-        window → 弹出独立窗口。菜单构建抽到模块级 _build_plugin_context_menu，
-        与插件扩展弹窗网格共用同一套项与样式。"""
-        menu, self._context_handlers = _build_plugin_context_menu(
-            self, self._kind, self._card_id, self._plugin_name, self._dispatch_menu_action
-        )
-        self._pin_action = next(
-            (a for a, h in self._context_handlers.items() if h[0] == "pin"), None
-        )
-        return menu
-
-    def _dispatch_menu_action(self, handler):
-        """方位/弹出项：菜单 triggered 时立即分发（不重建触发源行）"""
-        name, value = handler
-        if name == "position":
-            self.positionRequested.emit(self._card_id, value)
-        elif name == "popout":
-            self.popoutRequested.emit(self._card_id)
-
-    def _show_context_menu(self, pos):
-        """显示右键菜单（方位/弹出仅内存生效；固定项写 app_state）"""
-        menu = self._build_context_menu()
-        self._activate_menu_action(menu.exec_(self.mapToGlobal(pos)))
-
-    def _activate_menu_action(self, action):
-        """菜单关闭后的分发：只处理固定项（会重建侧栏行，必须等菜单关闭）；
-        方位/弹出已由 triggered 同步分发，此处不重复。"""
-        handler = self._context_handlers.get(action) if action is not None else None
-        if handler is not None and handler[0] == "pin":
-            self.pinToggled.emit(handler[1])
 
 
 class TabPanel(QWidget):
@@ -2759,13 +2717,11 @@ class TabPanel(QWidget):
         self._custom_plugin_card.setVisible(False)
         layout.addWidget(self._custom_plugin_card)
 
-        # 直接复用系统插件行：字号/颜色/行高/缩进/紧凑态全部同构，
-        # 弹窗入口只挂 clicked（不注册 card_id，所以没有右键浮卡菜单）。
+        # 复用系统插件行的字号、颜色、行高、缩进和紧凑态。
         self._custom_plugin_row = UIPluginRow(
             "插件扩展",
             get_icon("插件扩展"),
             self._custom_plugin_card,
-            enable_position_menu=False,
             kind="sidebar",
         )
         self._custom_plugin_row.clicked.connect(self._on_custom_entry_clicked)
@@ -3181,17 +3137,11 @@ class TabPanel(QWidget):
             self._system_plugin_section,
             plugin_name=plugin_name,
             card_id=key,
-            enable_position_menu=kind == "card",
             kind=kind,
         )
         entry = (kind, key, title, plugin_name)
         row.enable_entry_drag(lambda point: self._start_plugin_entry_drag(entry, point))
         row.clicked.connect(lambda: self._activate_custom_plugin(entry))
-        if kind in ("card", "window"):
-            row.popoutRequested.connect(lambda: self._on_ui_plugin_popout_requested(key))
-        if kind == "card":
-            row.positionRequested.connect(self._on_ui_plugin_position_requested)
-        row.pinToggled.connect(self._on_ui_plugin_pin_toggled)
         install_hover_tooltip(row, title)
         row.set_compact(self._collapsed)
         return row

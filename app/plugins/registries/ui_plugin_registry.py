@@ -3844,9 +3844,17 @@ class UIPluginRegistry:
 
         from app.widgets.cards import card_dock_handle as dock
 
-        if not isinstance(host, QWidget) or kind not in ("card", "window", "sidebar"):
+        if not isinstance(host, QWidget) or kind not in ("card", "window", "sidebar", "workbench"):
             return False
-        catalog = {"card": self._floating_cards, "window": self._windows, "sidebar": self._sidebar_items}[kind]
+        panel = getattr(host, "workbench_panel", None)
+        if kind == "workbench" and panel is None:
+            return False
+        catalog = {
+            "card": self._floating_cards,
+            "window": self._windows,
+            "sidebar": self._sidebar_items,
+            "workbench": self._workbench_tabs,
+        }[kind]
         registered = catalog.get(key)
         if registered is None:
             return False
@@ -3854,7 +3862,7 @@ class UIPluginRegistry:
         if kind == "sidebar":
             card_id = registered.card_id
         card = self._floating_cards.get(card_id)
-        allow_move = kind == "window" or bool(
+        allow_move = kind in ("window", "workbench") or bool(
             card is not None and not card.session_bound and not (card.metadata or {}).get("launcher_command")
         )
         title = getattr(registered, "title", None) or getattr(registered, "label", None) or key
@@ -3867,7 +3875,29 @@ class UIPluginRegistry:
                 return
             if target == "modify":
                 current_card = self._floating_cards.get(card_id)
-                self.draft_plugin_edit(plugin, title, key, getattr(current_card, "container", ""), host=host)
+                position = "right" if kind == "workbench" else getattr(current_card, "container", "")
+                self.draft_plugin_edit(plugin, title, key, position, host=host)
+            elif kind == "workbench":
+                if target == "right":
+                    panel.open_plugin_page(key, activate=True)
+                    return
+                widget = self.docked_workbench_page(key)
+                if target == "destroy":
+                    if widget is not None:
+                        self.destroy_floating_card(self._dock_key(widget), main_widget=current_window)
+                    else:
+                        panel.close_plugin_page(key)
+                    return
+                if widget is not None:
+                    self.move_floating_card(self._dock_key(widget), target, main_widget=current_window)
+                    return
+                already_open = panel.get_plugin_page(key) is not None
+                if panel.open_plugin_page(key, activate=False):
+                    widget = panel.get_plugin_page(key)
+                    if widget is not None and not self._dock_plugin_widget(
+                        widget, self._dock_key(widget), target, "page", key, current_window
+                    ) and not already_open:
+                        panel.close_plugin_page(key, user=False)
             elif kind == "window":
                 if target == "destroy":
                     if key in self._open_windows:

@@ -1,209 +1,141 @@
-"""在实际预览上定位反馈。只取控件结构和按钮标签，不读取输入内容。"""
+"""预览底部的普通意见和多处标注共用一次发送。"""
 
 from __future__ import annotations
 
-from PyQt5.QtCore import QPoint, QRect, Qt
-from PyQt5.QtGui import QColor, QPainter, QPen, QResizeEvent
-from PyQt5.QtWidgets import QAbstractButton, QHBoxLayout, QLineEdit, QPushButton, QWidget
+import json
+
+from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLineEdit, QPushButton
+
+from .markers import Marker, Note
+from .trial_icons import icon
 
 
-class Marker(QWidget):
-    def __init__(self, bar, root):
-        super().__init__(root)
-        self.bar = bar
-        self.origin = None
-        self.bounds = QRect()
-        self.setMouseTracking(True)
-        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self.setCursor(Qt.CursorShape.CrossCursor)
-        root.installEventFilter(self)
-        self.setGeometry(root.rect())
-        self.show()
-        self.raise_()
-        self.setFocus()
-
-    def eventFilter(self, a0, a1):  # noqa: N802
-        obj, event = a0, a1
-        if isinstance(obj, QWidget) and isinstance(event, QResizeEvent):
-            self.setGeometry(obj.rect())
-            if not self.bounds.isNull() and event.oldSize().isValid():
-                old = event.oldSize()
-
-                def scale(p):
-                    return QPoint(
-                        round(p.x() * self.width() / max(1, old.width())),
-                        round(p.y() * self.height() / max(1, old.height())),
-                    )
-
-                self.bounds = QRect(scale(self.bounds.topLeft()), scale(self.bounds.bottomRight()))
-        return False
-
-    def keyPressEvent(self, a0):  # noqa: N802
-        if a0 is None:
-            return
-        event = a0
-        if event.key() == Qt.Key.Key_Escape:
-            self.bar.clear()
-        else:
-            super().keyPressEvent(event)
-
-    def mousePressEvent(self, a0):  # noqa: N802
-        if a0 is None:
-            return
-        event = a0
-        if event.button() == Qt.MouseButton.RightButton:
-            self.bar.clear()
-        elif event.button() == Qt.MouseButton.LeftButton:
-            self.origin = event.pos()
-
-    def mouseMoveEvent(self, a0):  # noqa: N802
-        if a0 is None:
-            return
-        event = a0
-        if self.origin is not None:
-            self.bounds = QRect(self.origin, event.pos()).normalized().intersected(self.rect())
-        else:
-            self.bounds = QRect(event.pos(), event.pos())
-        self.update()
-
-    def mouseReleaseEvent(self, a0):  # noqa: N802
-        if a0 is None:
-            return
-        event = a0
-        if self.origin is None or event.button() != Qt.MouseButton.LeftButton:
-            return
-        box = QRect(self.origin, event.pos()).normalized().intersected(self.rect())
-        self.origin = None
-        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        root = self.parentWidget()
-        if root is None:
-            return
-        p = box.center()
-        node = root.childAt(p) or root
-        label = node.text()[:48] if isinstance(node, QAbstractButton) else ""
-        name = " ".join(filter(None, [type(node).__name__, node.objectName()[:60], label]))
-        area = max(box.width(), box.height()) > 6
-        spot = f"({p.x()}, {p.y()})，距左 {p.x() / max(1, self.width()):.1%}，距顶 {p.y() / max(1, self.height()):.1%}"
-        if area:
-            spot += f"，区域 x,y,w,h={box.getRect()}"
-        self.bounds = box if area else QRect(p, p)
-        self.update()
-        rect = node.rect()
-        rect.moveTopLeft(node.mapTo(root, QPoint()))
-        description = (
-            f"预览标注（左上为原点，{self.width()}×{self.height()}）{spot}，控件 {name}，控件范围 {rect.getRect()}"
-        )
-        self.bar.locate(description, label)
-        # Web 插件补充点击处的标签及结构路径，不取表单值、innerText 或网页内容。
-        web = getattr(root, "view", None)
-        if isinstance(web, QWidget) and callable(getattr(web, "page", None)):
-            try:
-                local = web.mapFrom(root, p)
-                x, y = local.x() / max(1, web.width()), local.y() / max(1, web.height())
-
-                def located(path):
-                    if (
-                        isinstance(path, str)
-                        and path
-                        and self.bar.overlay is self
-                        and self.bar.annotation == description
-                    ):
-                        self.bar.annotation += "，页面元素 " + path[:180]
-
-                web.page().runJavaScript(
-                    f"(()=>{{let n=document.elementFromPoint(innerWidth*{x},innerHeight*{y});"
-                    "const parts=[];while(n&&parts.length<5){let i=1;for(let s=n.previousElementSibling;s;s=s.previousElementSibling)i++;"
-                    "parts.unshift(n.tagName.toLowerCase()+':nth-child('+i+')');n=n.parentElement;}return parts.join(' > ');})()",
-                    located,
-                )
-            except Exception:
-                pass
-
-    def paintEvent(self, a0):  # noqa: N802
-        if a0 is None:
-            return
-        pen = QPainter(self)
-        pen.setRenderHint(QPainter.RenderHint.Antialiasing)
-        if not self.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents):
-            pen.fillRect(self.rect(), QColor(42, 95, 223, 20))
-        if self.bounds.isValid():
-            pen.setBrush(QColor(246, 76, 45, 38))
-            pen.setPen(QPen(QColor("#ff532d"), 2))
-            if max(self.bounds.width(), self.bounds.height()) > 6:
-                pen.drawRoundedRect(self.bounds.adjusted(1, 1, -1, -1), 5, 5)
-            else:
-                p = self.bounds.center()
-                pen.drawEllipse(p, 12, 12)
-                pen.setBrush(QColor("#ff532d"))
-                pen.setPen(QPen(QColor("white"), 2))
-                pen.drawEllipse(p, 6, 6)
-        pen.end()
-
-
-class FeedbackBar(QWidget):
+class FeedbackBar(QFrame):
     def __init__(self, panel):
         super().__init__(panel)
+        self.setObjectName("feedback")
         self.panel = panel
-        self.annotation = ""
         self.overlay = None
+        self.notes: list[Note] = []
+        self.dark = False
         row = QHBoxLayout(self)
-        row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(5)
+        row.setContentsMargins(6, 6, 6, 6)
+        row.setSpacing(6)
         self.pin = QPushButton("标注")
         self.pin.setCheckable(True)
         self.pin.clicked.connect(self.toggle)
         self.input = QLineEdit()
+        self.input.setMinimumWidth(30)
         self.input.setMaxLength(2000)
+        self.input.setAccessibleName("整体修改意见")
         self.input.returnPressed.connect(self.submit)
-        self.send = QPushButton("发送")
+        self.input.textChanged.connect(self.sync)
+        self.send = QPushButton()
+        self.send.setObjectName("send")
         self.send.clicked.connect(self.submit)
-        self.send.setEnabled(False)
-        self.input.textChanged.connect(lambda value: self.send.setEnabled(bool(value.strip())))
+        self.send.setFixedSize(31, 31)
         row.addWidget(self.pin)
         row.addWidget(self.input, 1)
         row.addWidget(self.send)
-        self.clear()
+        self.sync()
         self.hide()
 
-    def style_bar(self, text, accent):
+    def style_bar(self, text, accent, dark):
+        self.dark = dark
+        bg, line = ("#292e39", "#454d60") if dark else ("#ffffff", "#d6dfea")
         self.setStyleSheet(
-            f"QLineEdit,QPushButton {{font-size:13px;border-radius:9px;padding:8px;color:{text};"
-            "background:rgba(110,139,220,16);border:1px solid rgba(110,139,220,60);}"
-            f"QPushButton:hover,QLineEdit:focus {{border-color:{accent};}}"
-            "QPushButton:checked {background:#ca4027;color:white;}"
+            f"QFrame#feedback {{background:{bg};border:1px solid {line};border-radius:14px;}}"
+            f"QLineEdit,QPushButton {{font-size:13px;border-radius:8px;color:{text};"
+            "background:transparent;border:0;padding:5px 2px;}"
+            f"QPushButton {{color:{accent};font-weight:500;padding:6px 8px;background:rgba(78,133,250,24);}}"
+            "QPushButton:hover,QPushButton:focus {background:rgba(78,133,250,45);}"
+            "QPushButton:checked {background:#2563eb;color:white;}"
+            "QPushButton#send {color:white;background:#2563eb;border-radius:10px;padding:0;}"
+            "QPushButton#send:hover {background:#174dcb;}"
+            "QPushButton#send:disabled {background:rgba(128,148,182,40);}"
         )
-        self.send.setStyleSheet(
-            "QPushButton:enabled{color:white;background:#295ed5;}QPushButton:disabled{color:#8593ad;}"
+        icon(self.send, "send", "发送修改意见 · 回车", "white", 18)
+        if self.overlay:
+            self.overlay.editor.style_editor(dark)
+        self._pin_icon()
+
+    def _pin_icon(self):
+        if self.overlay:
+            icon(self.pin, "check", "结束标注，保留意见并继续试用 · Esc", "white", 16)
+        else:
+            icon(self.pin, "mark", "点选元素，拖动框选，按住 Alt 指定位置", "#9abaff" if self.dark else "#265bca", 16)
+
+    def sync(self):
+        active = self.overlay
+        count = len(self.notes)
+        ready = bool(self.input.text().strip() or count)
+        if active and active.editing >= 0:
+            written = bool(active.editor.input.text().strip())
+            active.editor.save.setEnabled(written)
+            if not written and not self.notes[active.editing].text:
+                count -= 1
+                ready = bool(count or self.input.text().strip())
+        self.pin.setText("完成" if active else "标注")
+        self.send.setText(f"发送 {count}" if count else "")
+        self.send.setFixedWidth(76 if count else 31)
+        hint = "补充意见…" if count else "点选元素或框选" if active else "想怎么改？"
+        self.input.setPlaceholderText(hint)
+        self.send.setEnabled(ready and not (active and active.pending))
+        label = f"一起发送 {count} 处标注" if count else "发送修改意见 · 回车"
+        self.send.setToolTip(label)
+        self.send.setAccessibleName(label)
+
+    def snapshot(self):
+        notes = self.notes.copy()
+        layer = self.overlay
+        if layer and layer.editing >= 0:
+            i = layer.editing
+            note = notes[i]
+            notes[i] = Note(note.target, layer.editor.input.text().strip() or note.text)
+        return self.input.text(), notes
+
+    def restore(self, snapshot):
+        text, notes = snapshot
+        if self.input.text() or self.notes:
+            return
+        self.input.setText(text)
+        self.notes = notes.copy()
+        self.sync()
+
+    @property
+    def annotation(self):
+        _, notes = self.snapshot()
+        return "\n".join(
+            json.dumps({"编号": i, "用户意见": note.text, "元素定位": note.target.describe()}, ensure_ascii=False)
+            for i, note in enumerate(notes, 1)
         )
 
     def clear(self):
+        self.toggle(False)
+        self.notes.clear()
+        self.input.clear()
+        self.sync()
+
+    def toggle(self, active):
         if self.overlay is not None:
+            self.overlay.finish()
             self.overlay.hide()
             self.overlay.deleteLater()
             self.overlay = None
-        self.annotation = ""
-        self.pin.setChecked(False)
-        self.pin.setText("标注")
-        self.pin.setToolTip("点一下或拖框标注问题，Esc 取消")
-        self.input.setPlaceholderText("想改哪里？回车发送")
-
-    def toggle(self, active):
-        self.clear()
         if active and self.panel.widget is not None:
-            self.pin.setChecked(True)
-            self.pin.setText("取消")
-            self.input.setPlaceholderText("点一下或框选预览区域")
             self.overlay = Marker(self, self.panel.widget)
-
-    def locate(self, annotation, label):
-        self.annotation = annotation
-        self.pin.setText("标注 ×")
-        self.pin.setToolTip(annotation + "，点击移除")
-        self.input.setPlaceholderText(f"想怎么改「{label}」？" if label else "这里有什么问题？")
-        self.input.setFocus()
+        self.pin.setChecked(self.overlay is not None)
+        self._pin_icon()
+        self.sync()
 
     def submit(self):
-        value = self.input.text().strip()
-        if value and self.panel.send_feedback(value, self.annotation):
-            self.input.clear()
+        if not self.send.isEnabled():
+            return
+        value, notes = self.snapshot()
+        brief = value.strip()
+        if notes:
+            comments = "\n".join(f"{i}. {n.text}" for i, n in enumerate(notes, 1) if n.text)
+            summary = "\n".join(filter(None, (brief, comments)))
+            brief = summary if len(summary) <= 2000 else brief or f"按附带的 {len(notes)} 处标注修改。"
+        if brief and self.panel.send_feedback(brief, self.annotation):
             self.clear()
