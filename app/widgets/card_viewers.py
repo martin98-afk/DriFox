@@ -1597,6 +1597,7 @@ class CodeWebViewer(ServoView):
             rows = ((rows + quantum - 1) // quantum) * quantum
         if (
             self.__dict__.get("_reserve_rows") and not self._streaming
+            and not self.__dict__.get("_opening_exact")
             and not self.__dict__.get("_has_charts") and not self.__dict__.get("_exporting_image")
         ):
             # 可变高度的历史正文使用独立分配高度。每张最多预留 6 MiB，绝不截短真实页面。
@@ -1658,6 +1659,8 @@ class CodeWebViewer(ServoView):
                 cover = self.page().__dict__.get("_history_cover")
                 if cover is not None and cover.__dict__.get("_reserve_rows"):
                     self._reserve_rows = cover._reserve_rows
+                    if self._adaptive_rows and cover.__dict__.get("_opening_natural"):
+                        self._opening_exact = True
             self._quad_canvas = bool(event.get("quad_canvas") and self.__dict__.get("_quad_requested"))
             if not self._scene_replay:
                 self._dense_canvas = False
@@ -2288,6 +2291,7 @@ class CodeWebViewer(ServoView):
         self.__dict__.pop("_history_stamp", None)
         self.__dict__.pop("_history_frame_verified", None)
         self.__dict__.pop("_reserve_rows", None)
+        self.__dict__.pop("_opening_exact", None)
         # 归还时会删除分组类。取用时必须重装一次，之后同一页才可复用。
         self.__dict__.pop("_installed_mode", None)
         self._band_pending = None

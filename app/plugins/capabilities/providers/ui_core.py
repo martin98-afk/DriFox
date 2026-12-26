@@ -83,13 +83,12 @@ class _StreamSubscription(list[str]):
         self._dispose = None
 
     def close(self):
-        dispose, self._dispose = self._dispose, None
+        dispose = self._dispose
         if dispose is not None:
             dispose()
-        else:
-            self._disconnect()
 
     def _disconnect(self):
+        self._dispose = None
         connections, self._connections = self._connections, []
         for signal, slot in reversed(connections):
             try:

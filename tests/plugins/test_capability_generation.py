@@ -169,6 +169,9 @@ def test_alignment_preserves_existing_tool_generation_and_skips_ui_tools(bound, 
     old = table.get("first")
     assert old is not None
     pool = reg.build_pool(surface="tool", host=None, plugin=_NAME, declared={"session.read"})
+    helpers = root.parent / "ui-only" / "tools"
+    helpers.mkdir(parents=True)
+    write(helpers / "helper.py", "def helper(): return 42\n")
     table.register("dynamic", {}, danger="safe", source="plugin:ui-only")
     plugin(root.parent / "late", "later")
     monkeypatch.setattr(tools, "_load_module", track)
@@ -184,11 +187,15 @@ def test_alignment_preserves_existing_tool_generation_and_skips_ui_tools(bound, 
     watcher.unload_plugin("late")
 
 
-def test_failed_alignment_keeps_other_tools_and_defers_setup_until_publication(bound):
-    root, _, _, watcher, _ = bound
+def test_failed_alignment_keeps_other_tools_and_defers_setup_until_publication(bound, plugin_reload_host):
+    root, _, _, watcher, reg = bound
+    pm, _ = plugin_reload_host
     directory = root / "tools"
     directory.mkdir()
     source = directory / "entry.py"
+    created = []
+    reg.register("session.read", lambda _: created.append("setup") or "tool", surface="tool")
+    # 让正式发现机制解析清单，避免未授权时在 inject 前就失败。
     write(
         source,
         "from app.plugins.sdk import pool_for\n"
@@ -198,9 +205,14 @@ def test_failed_alignment_keeps_other_tools_and_defers_setup_until_publication(b
         "{'type':'object','properties':{}}}, impl=lambda:True, danger='safe')\n"
         "    raise ValueError('broken')\n",
     )
+    assert pm.rescan_plugin(_NAME)
     watcher.scan_now(force=False)
     assert not watcher._registry.get("partial")
     assert _NAME not in watcher._loaded
+    assert not created and not reg._effects
+    write(source, source.read_text().split("    raise ValueError")[0])
+    watcher.scan_now(force=False)
+    assert created == ["setup"] and watcher._registry.get("partial")
 
 
 @pytest.mark.parametrize("event", ["__manifest__", "skills", ("skills", "ui")])
@@ -227,3 +239,31 @@ def test_disappeared_ui_is_reported_once_and_its_injection_released(bound, event
     assert ui.lifecycle == ["ui", "stop"] and not reg._effects and not ui.is_loaded(_NAME)
     assert not svc._do_single_reload(_NAME, "skills")["ui"]
     assert ui.lifecycle == ["ui", "stop"]
+
+def test_ui_injection_runs_after_registration_and_skips_failed_candidates(bound):
+    root, svc, ui, _, reg = bound
+    (root / "ui").mkdir()
+    entry = root / "ui/__init__.py"
+    ui.events = []
+
+    def source(label):
+        return (
+            "from app.plugins.sdk import pool_for\n"
+            "def register_ui(registry):\n"
+            "    def start(values):\n"
+            f"        registry.events.append(('start-{label}', registry.is_loaded('{_NAME}')))\n"
+            f"        return lambda: registry.events.append('stop-{label}')\n"
+            "    pool_for().inject(['session.read'], start)\n"
+        )
+
+    write(entry, source("failed") + "    raise RuntimeError('reject')\n")
+    assert not svc._do_single_reload(_NAME, "ui")["ui"]
+    assert ui.events == [] and not reg._effects
+    write(entry, source("first"))
+    assert svc._do_single_reload(_NAME, "ui")["ui"]
+    assert ui.events == [("start-first", True)]
+    write(entry, source("failed") + "    raise RuntimeError('reject')\n")
+    assert not svc._do_single_reload(_NAME, "ui")["ui"]
+    assert ui.events == [("start-first", True), "stop-first", ("start-first", True)]
+    ui.unload_plugin(_NAME)
+    assert ui.events[-1] == "stop-first" and not reg._effects

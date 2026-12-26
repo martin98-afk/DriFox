@@ -14229,6 +14229,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     if card.__dict__.get("_history_cover") is None:
                         card.show_history_cover()
                     card._history_cover._reserve_rows = reserve
+                    card._history_cover._opening_natural = True
                     card._opening_cover = weakref.ref(card._history_cover)
                 if card.viewer is None and not card._layout_height_pinned and not card._streaming:
                     if height := _short_reply_height(visible_batches[offset], self.chat_scroll_area):
@@ -14742,7 +14743,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     for batch in self._message_batch[vp_start : vp_end + 1]
                 )
                 horizon = max(8, 2 * (8 - visible - 1))
-            indices = range(edge + ahead, edge + (horizon + 1) * ahead, ahead)
+            if (
+                ahead < 0 and 0 < edge <= horizon and low <= 0
+                and self.chat_container.__dict__.get("_adaptive_rows")
+            ):
+                # 贴到顶端后无法再通过调整滚动条抵消上方高度差，提前完成第一组的排版。
+                indices = range(0, edge)
+            else:
+                indices = range(edge + ahead, edge + (horizon + 1) * ahead, ahead)
         else:
             indices = range(vp_start, vp_end + 1)
         # 同一次输入的相邻问题和回复共用一次布局提交，槽位仍逐个按当前索引查找。

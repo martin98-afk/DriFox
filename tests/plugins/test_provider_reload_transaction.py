@@ -125,7 +125,18 @@ def test_reloading_unrelated_plugin_does_not_remove_similar_module_names(provide
     assert sys.modules[other.__name__] is other
 
 
-def test_cross_root_override_changes_only_one_name(plugin_reload_host, monkeypatch):
+def test_conflicting_rename_retains_both_owners(providers):
+    _, root, reg, watcher = providers
+    original = reg.get("alpha")
+    unrelated = ProviderDef("occupied")
+    assert reg.register(unrelated, source="plugin:other")
+    write_text_keep_eol(root / "providers/alpha.py", _source("occupied", "untrusted"))
+    assert not watcher.reload_plugin("probe")
+    assert reg.get("occupied") is unrelated and reg.get("alpha") is original
+
+
+@pytest.mark.parametrize("adopt", [True, False])
+def test_cross_root_override_changes_only_one_name(plugin_reload_host, monkeypatch, adopt):
     pm, svc = plugin_reload_host
     roots = [pm._SYSTEM_PLUGIN_DIR, pm._app_data_dir / "plugins"]
     reg = ProviderRegistry()
@@ -143,10 +154,23 @@ def test_cross_root_override_changes_only_one_name(plugin_reload_host, monkeypat
     try:
         assert svc._do_single_reload("lower", "providers")["providers"]
         other = reg.get("other")
+        if adopt:
+            watcher._root_tracker.clear()
+            watcher.adopt_existing_state()
         assert svc._do_single_reload("upper", "providers")["providers"]
         assert reg.get("shared").default_model == "upper" and reg.get("other") is other
+        write_text_keep_eol(roots[0] / "lower/providers/main.py", _source("shared", "new-lower"))
+        calls = []
+        load = loader._load_module
+
+        def track(*args, **kwargs):
+            calls.append(args[1].name)
+            return load(*args, **kwargs)
+
+        monkeypatch.setattr(loader, "_load_module", track)
         watcher.unload_plugin("upper")
-        assert reg.get("shared").default_model == "lower" and reg.get("other") is other
+        assert calls == ["main.py"]
+        assert reg.get("shared").default_model == "new-lower" and reg.get("other") is other
     finally:
         watcher.unload_plugin("upper")
         watcher.unload_plugin("lower")

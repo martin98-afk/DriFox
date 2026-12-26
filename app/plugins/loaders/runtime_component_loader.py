@@ -13,11 +13,13 @@ import importlib.util
 import sys
 import threading
 import time
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple
 
 from loguru import logger
 
+from app.plugins.capabilities.scope import PluginScope
 from app.plugins.loaders._roots import (
     _ROOT_KIND_PRIORITY,
     _ROOT_KIND_SYSTEM,
@@ -114,6 +116,13 @@ def _is_item_enabled(plugin_name: str, component: str, item_id: str) -> bool:
         return True
 
 
+class _Offer(NamedTuple):
+    plugin: str
+    kind: str
+    ids: frozenset[str]
+    module: str
+
+
 class _RegistryProxy:
     """注册代理 — 强制 source + 跨根覆盖规则（user > system，对齐 provider_loader）
 
@@ -144,7 +153,7 @@ class _RegistryProxy:
         # 本次 register 成功占据（含覆盖）的 item id 集——loader 用于精准卸载时
         # 释放 _occupied 条目（否则低等级根恢复扫描会被残留占用挡住）
         object.__setattr__(self, "_occupied_items", set())
-        object.__setattr__(self, "_offered_items", set())
+        object.__setattr__(self, "_offered_items", {})
 
     def __getattr__(self, name: str) -> Any:
         if (self._component, name) in {
@@ -154,7 +163,7 @@ class _RegistryProxy:
         return getattr(self._registry, name)
 
     def register(self, item, source: str = "") -> None:
-        item_id = getattr(item, "platform_id" if self._component == "gateways" else "id", None)
+        item_id = getattr(item, "id", None)
         # D10 细项级停用：单个实现被关掉时直接跳过注册（不占用 id 槽位，
         # 低优先级根的同类实现因此有机会补位）
         if item_id is not None and self._component:
@@ -162,7 +171,7 @@ class _RegistryProxy:
                 logger.debug(f"[RuntimeLoader] {item_id} 细项已停用，跳过注册")
                 return
         if item_id is not None:
-            self._offered_items.add(item_id)
+            self._offered_items.setdefault(item_id, item)
             with self._lock:
                 held = self._occupied.get(item_id)
                 if held is not None:
@@ -220,8 +229,36 @@ class RuntimeComponentLoader:
         self._scan_lock = threading.Lock()
         self._module_journal: Optional[dict] = None
         # 记录曾尝试注册的实现（含被高优先级根遮蔽者）。恢复时只执行确有空缺的文件。
-        self._offers: dict[Path, tuple[str, str, frozenset[str]]] = {}
+        self._offers: dict[Path, _Offer] = {}
         self._modules: dict[str, dict[str, Any]] = {}
+        self._scope_changes: dict[PluginScope, tuple[str, Any]] | None = None
+
+    @contextmanager
+    def _scope_session(self, cleanup: ExitStack):
+        """扫描锁内确定最终归属，锁外先逆序清理旧模块，再按注册顺序启动新依赖。"""
+        from app.plugins.capabilities.registry import CapabilityRegistry
+
+        changes = self._scope_changes = {}
+        try:
+            yield
+        finally:
+            self._scope_changes = None
+            retired = []
+            published = []
+            for scope, (key, module) in changes.items():
+                if self._modules.get(scope.plugin, {}).get(key) is not module:
+                    scope.closed = True
+                    retired.append(scope)
+                elif scope.pending_setups is not None:
+                    published.append(scope)
+            for scope in reversed(published):
+                cleanup.callback(CapabilityRegistry.get_instance()._start_published_effects, scope)
+            for scope in retired:
+                cleanup.callback(scope.close)
+
+    def _track_module(self, key: str, module) -> None:
+        if self._scope_changes is not None and module is not None:
+            self._scope_changes[module.__drifox_runtime_scope__] = (key, module)
 
     def scan_roots(self, roots: Optional[List[Path]] = None) -> Set[str]:
         """全量重扫（幂等，整体持锁）：先注销 loader 记录过的 plugin:* 来源，再按 root 顺序注册。
@@ -230,7 +267,7 @@ class RuntimeComponentLoader:
         """
         roots = roots if roots is not None else _plugin_roots()
         unregister = getattr(self._registry, self._unregister_attr)
-        with self._scan_lock:
+        with ExitStack() as cleanup, self._scan_lock, self._scope_session(cleanup):
             self._scan_roots_cache = list(roots)
             # 1) 清理上一次扫描记录过的 plugin:* 来源
             sources = set(self._sources)
@@ -290,11 +327,20 @@ class RuntimeComponentLoader:
         missing = removed.difference(self._occupied)
         if not rank or not missing:
             return
-        for path, (name, kind, ids) in tuple(self._offers.items()):
+        for path, (name, kind, ids, key) in tuple(self._offers.items()):
             if _ROOT_KIND_PRIORITY.get(kind, 0) >= rank or missing.isdisjoint(ids):
                 continue
             if path.is_file() and self._selected(path.parent.parent, name) and self._enabled(name):
-                self._load_module(path, name, kind)
+                current = self._modules.get(name, {}).get(key)
+                if current is None:
+                    self._load_module(path, name, kind)
+                else:
+                    # 同入口仍有生效的其他项，复用该次注册的对象，避免它们的能力随重新执行而失效。
+                    proxy = _RegistryProxy(self._registry, name, kind, self._occupied, self._lock, self._comp_dir)
+                    for item_id, item in current.__drifox_runtime_items__.items():
+                        if item_id in missing and getattr(item, "id", None) == item_id:
+                            proxy.register(item)
+                    self._occupied_by_source[f"plugin:{name}"].update(proxy._occupied_items)
                 missing.difference_update(self._occupied)
                 if not missing:
                     return
@@ -307,7 +353,7 @@ class RuntimeComponentLoader:
         released = {item for item in items if self._occupied.get(item) == kind}
         for item in released:
             self._occupied.pop(item, None)
-        for path, (name, origin, _) in tuple(self._offers.items()):
+        for path, (name, origin, _, _) in tuple(self._offers.items()):
             if name == plugin_name and origin == kind:
                 del self._offers[path]
         unregister = getattr(self._registry, self._unregister_attr)
@@ -322,7 +368,7 @@ class RuntimeComponentLoader:
         会波及 system 等无关插件。本方法只注销目标插件来源，并对更低等级根
         按上次记录的入口恢复被其覆盖的同名组件。
         """
-        with self._scan_lock:
+        with ExitStack() as cleanup, self._scan_lock, self._scope_session(cleanup):
             # 先捕获来源等级（_unload_source 会清除 _source_kind 记录）
             removed_rank = _ROOT_KIND_PRIORITY.get(self._source_kind.get(f"plugin:{plugin_name}", "system"), 0)
             removed_items = self._unload_source(plugin_name)
@@ -336,21 +382,31 @@ class RuntimeComponentLoader:
 
     def _purge_plugin_modules(self, plugin_name: str) -> int:
         """仅摘除本加载器登记且仍指向原对象的模块，卸载时不遍历整个解释器。"""
-        count = 0
-        for name, module in self._modules.pop(plugin_name, {}).items():
-            if sys.modules.get(name) is not module:
-                continue
-            if self._module_journal is not None:
-                self._module_journal.setdefault(name, module)
-            sys.modules.pop(name, None)
-            count += 1
-        return count
+        return sum(self._drop_module(name, module) for name, module in self._modules.pop(plugin_name, {}).items())
+
+    def _drop_module(self, key: str, module) -> bool:
+        self._track_module(key, module)
+        if sys.modules.get(key) is not module:
+            return False
+        if self._module_journal is not None:
+            self._module_journal.setdefault(key, module)
+        del sys.modules[key]
+        return True
+
+    def _retire_shadowed(self, offer: _Offer) -> None:
+        """完整被遮蔽的入口只保留路径与 ID，避免在后台持续拥有能力。"""
+        modules = self._modules.get(offer.plugin)
+        if not modules or offer.module not in modules or not offer.ids:
+            return
+        owned = self._occupied_by_source[f"plugin:{offer.plugin}"]
+        if not any(item in owned and self._occupied.get(item) == offer.kind for item in offer.ids):
+            self._drop_module(offer.module, modules.pop(offer.module))
 
     def reload_plugin(self, plugin_name: str) -> bool:
         """在私有注册表中执行整组 register，成功后在读者共用的锁内发布。"""
         if not plugin_name or Path(plugin_name).name != plugin_name or plugin_name in (".", "..") or "\\" in plugin_name:
             return False
-        with self._scan_lock:
+        with ExitStack() as cleanup, self._scan_lock, self._scope_session(cleanup):
             registry = self._registry
             fields = registry.reload_fields
             with registry._lock:
@@ -367,6 +423,7 @@ class RuntimeComponentLoader:
             staged._occupied = self._occupied.copy()
             staged._occupied_by_source = {s: ids.copy() for s, ids in self._occupied_by_source.items()}
             staged._module_journal = {}
+            staged._scope_changes = self._scope_changes
             staged._offers = self._offers.copy()
             staged._modules = {owner: entries.copy() for owner, entries in self._modules.items()}
             try:
@@ -476,7 +533,12 @@ class RuntimeComponentLoader:
             if spec is None or spec.loader is None:
                 return False
             mod = importlib.util.module_from_spec(spec)
+            scope = PluginScope(plugin_name)
+            if self._scope_changes is not None:
+                scope.pending_setups = {}
+            mod.__dict__["__drifox_runtime_scope__"] = scope
             mod.__dict__["__drifox_runtime_owner__"] = plugin_name
+            self._track_module(mod_name, mod)
             sys.modules[mod_name] = mod
             code = compile(compile_input, str(py), "exec")
             del compile_input
@@ -484,6 +546,8 @@ class RuntimeComponentLoader:
             register = getattr(mod, "register", None)
             if not callable(register):
                 logger.warning(f"[RuntimeLoader] {py} 缺少 register(registry)，跳过")
+                if sys.modules.get(mod_name) is mod:
+                    del sys.modules[mod_name]
                 return False
             proxy = _RegistryProxy(
                 self._registry, plugin_name, kind, self._occupied, self._lock, component=self._comp_dir
@@ -491,11 +555,20 @@ class RuntimeComponentLoader:
             register(proxy)
             # 注册成功（即使代理内部跳过）即记录 source，便于下次重扫清理
             with self._lock:
-                self._modules.setdefault(plugin_name, {})[mod_name] = mod
-                self._offers[py] = (plugin_name, kind, frozenset(proxy._offered_items))
+                modules = self._modules.setdefault(plugin_name, {})
+                self._track_module(mod_name, modules.get(mod_name))
+                modules[mod_name] = mod
+                offer = self._offers[py] = _Offer(plugin_name, kind, frozenset(proxy._offered_items), mod_name)
+                mod.__dict__["__drifox_runtime_items__"] = proxy._offered_items if len(offer.ids) > 1 else {}
                 self._sources.add(f"plugin:{plugin_name}")
                 self._occupied_by_source.setdefault(f"plugin:{plugin_name}", set()).update(proxy._occupied_items)
                 self._source_kind[f"plugin:{plugin_name}"] = kind
+                if not proxy._occupied_items:
+                    self._retire_shadowed(offer)
+                elif kind == _ROOT_KIND_USER:
+                    for other in self._offers.values():
+                        if other.kind != kind and not other.ids.isdisjoint(proxy._occupied_items):
+                            self._retire_shadowed(other)
             return True
         except Exception as e:
             logger.error(f"[RuntimeLoader] 加载 {py} 失败: {e}")

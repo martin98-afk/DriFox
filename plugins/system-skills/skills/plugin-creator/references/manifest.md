@@ -63,6 +63,8 @@ python tools/validate_plugins.py
 | `capabilities` | string[] | 无 | 能力池声明，见下节 |
 | `ptc_parallel` | bool | 未声明 | 宿主识别此清单字段，但当前加载器未自动继承。仅对可并行的安全工具显式传 `metadata={"ptc_parallel": True}`，以实际注册结果为准。 |
 | `module_prefixes` | string[] | 无（默认用目录名） | 热重载/卸载时要摘除的模块前缀。插件自己往 `sys.modules` 塞过与目录名不同名的一级包时才需声明 |
+| `reload_paths` | object | 无 | 把插件根下共享 Python 源码的相对路径映射到需重载的组件列表，例如 `{"shared": ["ui", "tools"]}`。按最长路径匹配，不能包含通配符、上级目录或覆盖标准组件路由 |
+| `independent_providers` | bool | false | 仅当各服务商入口互不依赖时开启。只改独立入口可保留其它服务商实例。清单、辅助文件或文件集合变化时完整重载本插件的服务商 |
 
 ### `components` 子字段
 
@@ -272,7 +274,7 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | `theme.read` | 主题 id/名称/配色/字体/字号 | ui |
 | `tool.read` / `tool.execute` | 工具元信息 / 执行任意工具 | ui, tool |
 | `tool.register` / `tool.unregister` | **运行时**注册/注销插件工具（`source` 强制 `plugin:<name>`、`danger` 必填；卸载/重载时宿主按 source 兜底清理） | ui, tool |
-| `tool.inject` | 向 LLM 注入工具（改变模型可见行为） | **ui** |
+| `tool.inject` | 为本插件登记或移除工具 schema 过滤器，owner 应与清单名相同 | ui / tool |
 | `file.open` | 打开本地文件：注册接管项（priority 链）或把路径交接管链，无人接管降级系统程序。`value_style=value` | ui |
 | `capability.manage` | 经用户授权管理常用工具、技能和钩子，高权限 | tool |
 | `ui.diff.review` | UI 线程取得准备函数，后台准备补丁，回 UI 线程展示。会话失效取消 | ui |
@@ -318,6 +320,10 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | `plugin.log` / `state.kv` | 带前缀的 logger / 窗口级 KV（**恒放行，无需声明**） | - |
 
 支持 `"tool.*"` 与 `"*"` 通配；`state.kv`、`plugin.log` 是 UNGATED，不声明也有。
+
+### 按依赖启停功能
+
+`caps = ctx["capabilities"]`。可通过 `caps.inject(["session.read", "session.lifecycle"], setup)` 在两项实现都可用时启动局部功能。`setup` 接收以能力 ID 为键的字典，可返回无参清理函数。实现被替换时先清理再启动。卸载、撤权或主动调用返回的停止函数后，旧订阅不会复活。UI 功能须在主线程登记。
 
 ### 取能力的两条路
 

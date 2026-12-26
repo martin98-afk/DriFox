@@ -1170,8 +1170,13 @@ class UIPluginRegistry:
         project = payload.get("project", "")
         workdir = payload.get("workdir", "")
         window_id = payload.get("window_id", "")
-        for instances in list(self._card_widget_instances.values()):
-            for widget in list(instances.values()):
+        for wid, instances in list(self._card_widget_instances.items()):
+            for cid, widget in list(instances.items()):
+                if getattr(self._floating_cards.get(cid), "container", None) == "completion":
+                    # 历史加载先切工作目录再发布会话绑定，别把新项目派给尚未摘下的上一张卡。
+                    mw = self._window_main_widgets.get(wid)
+                    if self._completion_scope.get(wid) != self._completion_session_id(mw):
+                        continue
                 try:
                     if not widget.isVisible():
                         continue
@@ -2123,6 +2128,13 @@ class UIPluginRegistry:
         # 联动命令：注册即获得「等价于点击该 tab」的命令（有回调时）
         self._register_command_for_titlebar_tab(info)
 
+    @staticmethod
+    def _completion_session_id(mw) -> str:
+        sid = getattr(mw, "_current_session_id", None)
+        if not sid and (manager := getattr(mw, "session_manager", None)) is not None:
+            sid = getattr(manager.get_current_session(), "session_id", None)
+        return str(sid or "")
+
     def _on_completion_session_bound(self, payload: dict) -> None:
         wid = payload.get("window_id")
         if wid in self._completion_scope:
@@ -2133,20 +2145,38 @@ class UIPluginRegistry:
     def _sync_completion_session(self, mw) -> None:
         """只把当前会话的插件补全卡接到输入框。/ 和 @ 仍由输入框管理。"""
         wid = getattr(mw, "_window_id", None)
-        if not wid:
-            return
-        sid = str(getattr(mw, "_current_session_id", "") or "")
         previous = self._completion_scope.get(wid)
+        if previous is None:
+            return
+        sid = self._completion_session_id(mw)
         if previous == sid:
             return
         self._completion_scope[wid] = sid
-        if previous is None:
+        self._park_completions(mw, previous)
+        cards = self._parked_completions.pop((wid, sid), {})
+        if not cards:
             return
 
+        from app.utils.theme_style import ensure_theme_fresh
         from app.widgets.cards.card_manager import ContainerType
 
-        manager, container = mw._card_manager, mw._completion_container
+        manager = mw._card_manager
+        for cid, (widget, opened) in cards.items():
+            if not self._widget_alive(widget):
+                continue
+            self._card_widget_instances[wid][cid] = widget
+            mw._completion_container.add_card(cid, widget)
+            manager.register_card(wid, ContainerType.COMPLETION, cid, widget, layer="completion")
+            if opened:
+                # 恢复时绕过首次打开的初始化逻辑，避免插件拿输入框原稿覆盖编辑中的内容。
+                self._dismiss_input_popups(mw, manager, wid)
+                manager.show_card(cid, wid, resume=True)
+                ensure_theme_fresh(widget)
+
+    def _park_completions(self, mw, sid: str) -> None:
+        wid = mw._window_id
         mounted = self._card_widget_instances[wid]
+        manager, container = mw._card_manager, mw._completion_container
         for cid, widget in list(mounted.items()):
             if getattr(self._floating_cards.get(cid), "container", None) != "completion":
                 continue
@@ -2157,25 +2187,12 @@ class UIPluginRegistry:
             if self._widget_alive(widget):
                 widget.hide()
                 container.remove_card(cid)
-                self._parked_completions.setdefault((wid, previous), {})[cid] = (widget, opened)
-
-        for cid, (widget, opened) in self._parked_completions.pop((wid, sid), {}).items():
-            if not self._widget_alive(widget):
-                continue
-            mounted[cid] = widget
-            container.add_card(cid, widget)
-            manager.register_card(wid, ContainerType.COMPLETION, cid, widget, layer="completion")
-            if opened:
-                # 恢复时绕过首次打开的初始化逻辑，避免插件拿输入框原稿覆盖编辑中的内容。
-                manager.show_card(cid, wid, resume=True)
-                from app.utils.theme_style import ensure_theme_fresh
-
-                ensure_theme_fresh(widget)
+                self._parked_completions.setdefault((wid, sid), {})[cid] = (widget, opened)
 
     def _discard_completions(self, *, session_id=None, window_id=None, card_id=None) -> None:
-        """按会话关闭、窗口关闭或插件卸载清理已摘下的卡，不触碰前台同名卡。"""
+        """会话关闭、窗口关闭或插件卸载时清理缓存，不触碰前台同名卡。"""
         for (wid, sid), cards in list(self._parked_completions.items()):
-            if window_id is not None and wid != window_id or session_id is not None and sid != session_id:
+            if (window_id is not None and wid != window_id) or (session_id is not None and sid != session_id):
                 continue
             for cid in list(cards):
                 if card_id is not None and cid != card_id:
@@ -3882,6 +3899,16 @@ class UIPluginRegistry:
             return False
         return True
 
+    @staticmethod
+    def _dismiss_input_popups(mw, card_manager, window_id):
+        """命令卡和提及卡还维护内部可见状态，单独隐藏控件不会重置它们。"""
+        for cid in ("command", "file_mention"):
+            if card_manager.is_card_visible(cid, window_id):
+                card_manager.hide_card(cid, window_id)
+            popup = getattr(mw, f"_{cid}_card", None)
+            if popup is not None and popup.is_card_visible:
+                popup.dismiss()
+
     def _show_floating_card(self, card_id: str, main_widget=None) -> None:
         """显示浮动卡片
 
@@ -3980,6 +4007,8 @@ class UIPluginRegistry:
             #   1. set_context_provider(provider) — 拉模型，卡片自行按需调用
             #   2. set_context(context)          — 推模型，向后兼容旧卡片
             #   3. widget._card_context           — 兜底属性
+            if container_type == ContainerType.COMPLETION:
+                self._completion_scope[window_id] = self._completion_session_id(mw)
             ctx_provider = self._make_context_provider(card_info, window_id)
             if hasattr(widget, "set_context_provider") and callable(widget.set_context_provider):
                 widget.set_context_provider(ctx_provider)
@@ -4007,7 +4036,10 @@ class UIPluginRegistry:
                     source = weakref.ref(widget)
 
                     def _close_completion(*_):
-                        if win_instances.get(card_id) is source() and card_manager.is_card_visible(card_id, window_id):
+                        current = self._card_widget_instances.get(window_id, {}).get(card_id)
+                        if current is None or current is not source():
+                            return
+                        if card_manager.is_card_visible(card_id, window_id):
                             card_manager.hide_card(card_id, window_id, from_widget=True)
 
                     widget.closed.connect(_close_completion)
@@ -4034,18 +4066,7 @@ class UIPluginRegistry:
             if container_type != ContainerType.COMPLETION and hasattr(mw, "register_system_card"):
                 mw.register_system_card(card_id)
 
-        # ── 显式关闭命令卡片和文件卡片 ──
-        # UI 插件卡片以 system_card 身份打开时，CardManager 的系统卡片分支
-        # 会通过 _hide_same_container_cards 或跨容器遍历隐藏它们，但由于
-        # CommandCard 没有 hide_card 方法，hide_card 仅调 setVisible(False)
-        # 而不清理内部 _visible 状态。此处直接调用 dismiss() 确保彻底关闭。
-        for pc in ("command", "file_mention"):
-            if card_manager.is_card_visible(pc, window_id):
-                card_manager.hide_card(pc, window_id)
-        if hasattr(mw, "_command_card") and mw._command_card.is_card_visible:
-            mw._command_card.dismiss()
-        if hasattr(mw, "_file_mention_card") and mw._file_mention_card.is_card_visible:
-            mw._file_mention_card.dismiss()
+        self._dismiss_input_popups(mw, card_manager, window_id)
 
         # toggle：显示/隐藏切换
         card_manager.toggle_card(card_id, window_id)
@@ -5701,8 +5722,8 @@ class UIPluginRegistry:
     ) -> Callable[[], Dict[str, Any]]:
         """创建一个上下文提供函数（闭包），供卡片按需拉取最新上下文
 
-        返回的无参函数每次调用都会通过 _build_card_context 重新构建上下文，
-        反映当前最新的 project_root / session_id / theme 等状态。
+        当前窗口的卡片每次调用时通过 _build_card_context 更新项目、会话和主题信息。
+        输入补全卡绑定到创建时的会话，切走后仅保留所属身份信息。
 
         作用域隔离：``scope``（session_id）/ ``window_id`` 用于查找对应作用域的
         专属 context_provider。
@@ -5711,12 +5732,12 @@ class UIPluginRegistry:
         在 showEvent / show_card 等时机自行调用 provider 获取最新上下文。
         """
 
-        if card_info.container == "completion":
-            sid = self._completion_scope.get(window_id, "")
+        if card_info.container == "completion" and window_id in self._completion_scope:
+            sid = self._completion_scope[window_id]
 
             def _completion_provider() -> Dict[str, Any]:
                 mw = self._window_main_widgets.get(window_id)
-                if mw is None or str(getattr(mw, "_current_session_id", "") or "") != sid:
+                if mw is None or self._completion_session_id(mw) != sid:
                     # 后台任务仍可识别所属会话，但不能从另一会话拉到输入框和项目。
                     return {
                         "plugin_name": card_info.plugin_name,
@@ -5763,14 +5784,12 @@ class UIPluginRegistry:
         scope = str(scope or "")
         if not scope:
             return
-        self._discard_completions(session_id=scope)
         for wid, sid in list(self._completion_scope.items()):
-            if sid != scope:
-                continue
-            mounted = self._card_widget_instances.get(wid, {})
-            for cid in list(mounted):
-                if getattr(self._floating_cards.get(cid), "container", None) == "completion":
-                    self._remove_widget_from_container(wid, cid, mounted.pop(cid))
+            if sid == scope:
+                mw = self._window_main_widgets.get(wid)
+                if self._widget_alive(mw):
+                    self._park_completions(mw, sid)
+        self._discard_completions(session_id=scope)
         self._tab_card_visibility.pop(scope, None)
         removed_cards = self._workbench_card_scopes.pop(scope, None) or set()
         for card_id in removed_cards:

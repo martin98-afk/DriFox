@@ -148,7 +148,10 @@ class SessionScene(QObject):
         super().__init__(body)
         self.owner = ref(chat)
         self.store = SceneStore()
-        self.cache = RowCache(self.store.users) if history_frames_enabled() else None
+        self.cache = (
+            RowCache(self.store.users, adaptive=body.__dict__.get("_adaptive_rows", False))
+            if history_frames_enabled() else None
+        )
         self.active = {}
         self.prepared = self.paints = self.hits = self.saved = 0
         self.idle = QTimer(self)
@@ -165,8 +168,12 @@ class SessionScene(QObject):
         body = self.parent()
         current = self.__dict__.get("_live_surface")
         viewer = current() if current else None
+        # 已发生会话回放且有历史卡占用表面时，才值得分开高频正文。
+        separate = os.getenv("DRIFOX_SEPARATE_STREAM")
+        if separate is None and body is not None and body.__dict__.get("_adaptive_rows") and self.hits:
+            separate = "1"
         if (
-            not history_frames_enabled() or os.getenv("DRIFOX_SEPARATE_STREAM") != "1"
+            not history_frames_enabled() or separate != "1"
             or body is None or not body.__dict__.get("_servo_paired_surface")
             or not body.__dict__.get("_session_replay") or not self.store.items
             or (viewer is not None and not sip.isdeleted(viewer))

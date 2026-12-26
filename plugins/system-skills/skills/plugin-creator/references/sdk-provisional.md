@@ -12,6 +12,8 @@
 - `CardWidget`
 - `CheckBox`
 - `CheckableMenu`
+- `ChoiceList`
+- `ChoiceSearch`
 - `ComboBox`
 - `ConfirmDialog`
 - `CustomTabButton`
@@ -52,6 +54,7 @@
 - `SpinBox`
 - `SquareAvatar`
 - `StatusDot`
+- `StreamingLineCounter`
 - `StrongBodyLabel`
 - `SwitchButton`
 - `TextEdit`
@@ -63,6 +66,7 @@
 - `WebView`
 - `WorkspaceSelector`
 - `add_tray_actions`
+- `build_model_http_client`
 - `build_openai_client`
 - `chat_completion_text`
 - `contribution_registry`

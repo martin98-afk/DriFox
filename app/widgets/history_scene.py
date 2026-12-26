@@ -4,7 +4,7 @@ from collections import OrderedDict
 from weakref import WeakValueDictionary, ref
 
 from PyQt5 import sip
-from PyQt5.QtCore import QPointF, QTimer
+from PyQt5.QtCore import QPointF, QRectF, QTimer
 from PyQt5.QtGui import QImage
 
 try:
@@ -45,13 +45,17 @@ _strips = WeakValueDictionary()
 class RowCache:
     """只在滚动期间保留共享行带的解码结果。借用的图像指针不得存入缓存。"""
 
-    def __init__(self, users, budget=2 * 1024 * 1024):
+    def __init__(self, users, budget=2 * 1024 * 1024, *, adaptive=False):
         self.users = users
+        self.adaptive = adaptive
+        self.images = {}
+        self.image_hits = self.bypasses = 0
         self.budget = budget
         self.rows = OrderedDict()
         self.used = self.peak = self.hits = self.misses = 0
 
     def clear(self):
+        self.images.clear()
         self.rows.clear()
         self.used = 0
 
@@ -64,11 +68,35 @@ class RowCache:
         self.misses += 1
         if owner is None and self.users[resource] > 1 and size <= self.budget:
             while self.used + size > self.budget:
-                self.used -= len(self.rows.popitem(last=False)[1])
+                old = next(iter(self.rows))
+                # 共享率与解码字节同时占优时保留热行。低频大行只借用一次，不挤走常用外框。
+                if self.adaptive and self.users[old] > self.users[resource] and len(self.rows[old]) <= size:
+                    self.bypasses += 1
+                    return owner, data
+                self.images.pop(old, None)
+                self.used -= len(self.rows.pop(old))
             self.rows[resource] = data
             self.used += size
             self.peak = max(self.used, self.peak)
         return owner, data
+
+    def draw(self, resource, painter, width, y, end, ratio, image_format):
+        # 相同压缩字节可对应不同宽高和颜色通道，只有解释方式也相同才共用 Qt 视图。
+        entry = self.images.get(resource)
+        geometry = (width, end - y, image_format)
+        # 对外部只读字节设置 DPR 会触发 Qt 分离并复制整条行带。以逻辑目标矩形映射回原物理像素。
+        rect = QRectF(0, y / ratio, width / ratio, (end - y) / ratio)
+        if entry is not None and entry[0] == geometry:
+            self.rows.move_to_end(resource)
+            self.hits += 1
+            self.image_hits += 1
+            painter.drawImage(rect, entry[1])
+            return
+        owner, data = self.read(resource, (end - y) * width * 4)
+        image = QImage(data, width, end - y, image_format)
+        if owner is None and resource in self.rows:
+            self.images[resource] = (geometry, image)
+        painter.drawImage(rect, image)
 
 
 class RasterScene:
@@ -133,6 +161,9 @@ class RasterScene:
             if y >= bottom:
                 break
             if end <= top:
+                continue
+            if cache is not None and cache.adaptive:
+                cache.draw(resource, painter, width, y, end, ratio, self.image_format)
                 continue
             if cache is not None:
                 owner, data = cache.read(resource, (end - y) * width * 4)

@@ -93,8 +93,12 @@ def test_team_bound_methods_and_storage_cannot_outlive_grant(env, monkeypatch):
     reg.invalidate_declared("one")
     sql = "delete from plugin_one_x"
     for action, args in [
-        (leave, ()), (team.leave_team, ()), (db.execute, (sql,)), (db.execute_immediate, (sql,)),
-        (db.execute_batch_immediate, ([(sql, ())],)), (db.query, ("select * from plugin_one_x",)),
+        (leave, ()),
+        (team.leave_team, ()),
+        (db.execute, (sql,)),
+        (db.execute_immediate, (sql,)),
+        (db.execute_batch_immediate, ([(sql, ())],)),
+        (db.query, ("select * from plugin_one_x",)),
     ]:
         with pytest.raises(CapabilityDenied) as err:
             action(*args)
@@ -130,8 +134,89 @@ def test_previous_filter_cleanup_does_not_remove_new_version_or_run_after_revoke
     assert tools.apply_schema_filters([]) == ["tool"]
     permissions.clear()
     reg.invalidate_declared("one")
+    assert not tools._schema_filters
     assert tools.apply_schema_filters([]) == []
     assert calls == ["tool"] and not tools._schema_filters
+
+
+def test_repeated_schema_filter_replacement_keeps_one_live_registration(env):
+    reg, tools = env
+    pool = reg.build_pool(plugin="one", surface="tool", host=None, declared={"tool.inject"})
+    for version in range(100):
+        pool["tool.inject"]()["register_schema_filter"]("one", lambda *_, v=version: [v])
+    assert tools.apply_schema_filters([]) == [99]
+    assert len(reg._effects["tool.inject", "tool"]) == len(pool._scope._callbacks) == 1
+    pool["tool.inject"]()["unregister_schema_filter"]("one")
+    assert not reg._effects and not pool._scope._callbacks and not tools._schema_filters
+
+
+def test_ui_filter_registered_via_sdk_is_released_with_ui(env, plugin_reload_host, monkeypatch):
+    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from tools.eol_guard import write_text_keep_eol as write
+
+    _, tools = env
+    pm, _ = plugin_reload_host
+    monkeypatch.setattr(resolve, "_resolve_host", lambda *_: None)
+    root = pm._SYSTEM_PLUGIN_DIR / "one"
+    manifest = root / ".drifox-plugin/plugin.json"
+    manifest.parent.mkdir(parents=True)
+    write(manifest, '{"name":"one","api_version":2,"capabilities":["tool.inject"]}')
+    entry = root / "ui/__init__.py"
+    entry.parent.mkdir()
+    write(
+        entry,
+        "from app.plugins.sdk import tool_registry_api\n"
+        "def register_ui(registry):\n"
+        "    api = tool_registry_api('inject')\n"
+        "    registry.saved = api['register_schema_filter']\n"
+        "    registry.saved('one', lambda rows, ctx: rows + [1])\n",
+    )
+    assert pm.rescan_plugin("one")
+    ui = UIPluginRegistry()
+    try:
+        assert ui.load_plugin("one", root)
+        assert tools.apply_schema_filters([]) == [1]
+    finally:
+        ui.unload_plugin("one")
+    assert not tools._schema_filters
+    with pytest.raises(CapabilityDenied):
+        ui.saved("one", lambda *_: [])
+
+
+def test_filter_only_tool_trial_failure_and_replacement_use_real_sdk(env, plugin_reload_host, monkeypatch):
+    from app.plugins.loaders.plugin_tool_loader import PluginToolWatcher
+    from tools.eol_guard import write_text_keep_eol as write
+
+    _, tools = env
+    pm, _ = plugin_reload_host
+    monkeypatch.setattr(resolve, "_resolve_host", lambda *_: None)
+    root = pm._SYSTEM_PLUGIN_DIR / "one"
+    manifest = root / ".drifox-plugin/plugin.json"
+    manifest.parent.mkdir(parents=True)
+    write(manifest, '{"name":"one","api_version":2,"capabilities":["tool.inject"]}')
+    source = root / "tools/filters.py"
+    source.parent.mkdir()
+    implementation = (
+        "from app.plugins.sdk import tool_registry_api\n"
+        "def register(registry):\n"
+        "    api = tool_registry_api('inject')\n"
+        "    api['register_schema_filter']('one', lambda rows, ctx: rows + [VERSION])\n"
+    )
+    write(source, implementation + "VERSION=1\n")
+    assert pm.rescan_plugin("one")
+    watcher = PluginToolWatcher(tools, roots=[root.parent])
+    try:
+        assert watcher.reload_plugin("one")
+        assert tools.apply_schema_filters([]) == [1]
+        write(source, implementation + "    raise ValueError('bad candidate')\n")
+        assert not watcher.reload_plugin("one")
+        assert tools.apply_schema_filters([]) == [1]
+        write(source, implementation + "VERSION=2\n")
+        assert watcher.reload_plugin("one")
+        assert tools.apply_schema_filters([]) == [2]
+    finally:
+        watcher.unload_plugin("one")
+    assert not tools._schema_filters
 
 
 def test_pauses_are_owned_by_instance_and_expire_on_cleanup_or_loss_of_access(env, monkeypatch):

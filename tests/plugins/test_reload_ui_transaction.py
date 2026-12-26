@@ -148,3 +148,52 @@ def test_ui_entry_cache_tracks_content_rechecks_grants_and_releases_code(loaded,
         assert registry.updates[-1] == 1 and len(parsed) == 2
     finally:
         sys.modules.pop("temporary_ui_probe", None)
+
+
+def test_ui_watcher_prepares_code_without_running_plugin_or_changing_annotations(loaded, monkeypatch):
+    import ast
+    from concurrent.futures import ThreadPoolExecutor
+
+    from app.plugins.loaders import tool_preflight
+
+    registry, root = loaded
+    entry = root / "ui/__init__.py"
+    source = ENTRY + "\ndef probe(x: int): pass\n#" + "x" * 4200
+    write_text_keep_eol(entry, source)
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        worker.submit(tool_preflight.prepare_changes, [(2, str(entry))], ui=True).result()
+    stamp = tool_preflight.version_of(entry.stat())
+    prepared = tool_preflight.peek(entry, stamp)
+    assert prepared is not None and prepared.code is not None
+    assert registry.updates == [1]
+    parse = ast.parse
+
+    def no_reparse(data, *args, **kwargs):
+        assert data != source
+        return parse(data, *args, **kwargs)
+
+    monkeypatch.setattr(ast, "parse", no_reparse)
+    assert registry.reload_plugin(NAME, root)
+    assert sys.modules[MODULE].__spec__.loader_state is prepared.code
+    assert sys.modules[MODULE].probe.__annotations__["x"] is int
+    assert tool_preflight.peek(entry, stamp) is None
+
+
+def test_prepared_ui_checks_live_permissions_and_discards_racing_edits(loaded):
+    from app.plugins.loaders import tool_preflight
+
+    registry, root = loaded
+    entry = root / "ui/__init__.py"
+    source = ENTRY.replace("append(version)", "append(12)") + "\n#" + "x" * 4200
+    write_text_keep_eol(entry, source)
+    events = [(2, str(entry))]
+    stamp = entry.stat()
+    tool_preflight.prepare_changes(events, ui=True)
+    write_text_keep_eol(entry, source.replace("append(12)", "append(34)"))
+    os.utime(entry, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    assert registry.reload_plugin(NAME, root) and registry.updates[-1] == 34
+    previous = sys.modules[MODULE]
+    write_text_keep_eol(entry, "import sys\nsys.modules['os'] = None\n" + source)
+    tool_preflight.prepare_changes(events, ui=True)
+    assert not registry.reload_plugin(NAME, root)
+    assert sys.modules[MODULE] is previous and registry.updates[-1] == 34

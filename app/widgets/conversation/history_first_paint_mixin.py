@@ -100,6 +100,9 @@ class HistoryFirstPaintMixin:
             if getattr(self, "_user_intentionally_away_from_bottom", False):
                 return
             self._scroll_to_bottom(sticky_ms=600)
+            watch = getattr(self.chat_container, "_servo_scroll_watch", None)
+            if watch is not None and self.chat_container.__dict__.get("_adaptive_rows"):
+                watch.close_opening(self._history_first_paint_gate())
         except (AttributeError, RuntimeError):
             pass
 

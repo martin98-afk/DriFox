@@ -154,6 +154,7 @@ class _ProviderRegistryProxy:
         self._root_kind = _root_kind(root)
         self._root_tracker = root_tracker if root_tracker is not None else {}
         self.registered_names: Set[str] = set()
+        self.offered_names: set[str] = set()
         self.rejected = False
         self.directory = root / plugin_name if root else None
 
@@ -181,19 +182,22 @@ class _ProviderRegistryProxy:
                 if _icons_light.is_dir():
                     provider.icon_dir_light = str(_icons_light)
 
-        # 同名覆盖判定（root_kind 优先级）
+        # 同名覆盖判定（root_kind 优先级）。被高优先级遮蔽的入口仍需记账，供卸载时恢复。
+        self.offered_names.add(name)
         src_root = self._root_tracker.get(name) if self._root is not None else None
         existing = self._registry.peek(name)
         is_cross_root = src_root is not None and src_root != self._root
         if is_cross_root:
             # 跨根：仅允许高等级覆盖低等级
             if existing is not None and not existing.source.startswith("plugin:"):
+                self.rejected = True
                 return False
             if _ROOT_KIND_PRIORITY.get(self._root_kind, 0) <= _ROOT_KIND_PRIORITY.get(_root_kind(src_root), 0):
                 return False
         else:
             # 同根/无 root/首次注册：已被其他插件占用时不覆盖
             if existing is not None and existing.source != f"plugin:{self._plugin_name}":
+                self.rejected = True
                 return False
 
         # 来源由加载器确定，忽略插件自报的 source。跨根覆盖只替换当前同名定义。
@@ -313,6 +317,7 @@ def _run_register(
                 registry.clear_source(f"plugin:{plugin_name}")
                 logger.warning(f"[ProviderLoader] 回滚部分注册服务商: {name} ({plugin_name})")
         raise
+    module.__drifox_provider_names__ = frozenset(proxy.offered_names)
     names = proxy.registered_names
     if names:
         logger.debug(f"[ProviderLoader] 插件 {plugin_name} 注册服务商: {sorted(names)}")
@@ -551,6 +556,16 @@ class ProviderWatcher:
             if not self._registry.provider_sources():
                 return
             self._last_py_files = self._py_files()
+            # warmup 在本 watcher 之前执行，目录被删后也必须知道此前生效的根。
+            origins = {
+                f"plugin:{name}": root
+                for root in self._roots
+                for kind, name, _ in self._last_py_files
+                if _root_kind(root) == kind
+            }
+            self._root_tracker = {
+                n: origins[p.source] for n, p in self._registry.snapshot().items() if p.source in origins
+            }
             self._scanned_once = True
             logger.debug("[ProviderWatcher] 已收编 warmup 注册现状，首扫走快路径对比")
 
@@ -594,22 +609,39 @@ class ProviderWatcher:
                 best_root = Path(r)
         return best_root
 
-    def _restore_lower_roots(self, removed_rank: int) -> None:
-        """跨根覆盖恢复：重扫比目标根更低等级的所有根（被覆盖方），补注册被覆盖服务商"""
-        for root in self._roots:
-            if _ROOT_KIND_PRIORITY.get(_root_kind(root), 0) >= removed_rank:
+    def _restore_lower_roots(self, removed_rank: int, names: set[str]) -> None:
+        """只重新校验和执行被覆盖的入口。旧模块仅提供索引，不能直接恢复过期定义。"""
+        if not names or removed_rank <= _ROOT_KIND_PRIORITY[_ROOT_KIND_SYSTEM]:
+            return
+        for key, module in sys.modules.copy().items():
+            if not key.startswith("_plugin_provider_"):
                 continue
-            load_providers(
-                registry=self._registry,
-                plugin_roots=[Path(root)],
-                root_tracker=self._root_tracker,
-            )
+            plugin = getattr(module, "__drifox_provider_owner__", None)
+            if not plugin or not names.intersection(getattr(module, "__drifox_provider_names__", ())):
+                continue
+            path = Path(module.__file__)
+            root = path.parent.parent.parent
+            if root not in self._roots or _ROOT_KIND_PRIORITY.get(_root_kind(root), 0) >= removed_rank:
+                continue
+            if not _is_plugin_enabled(plugin) or not _is_component_enabled(plugin) or _is_plugin_load_blocked(plugin):
+                continue
+            if (plugin, path) not in _iter_provider_modules(root, only=plugin):
+                continue
+            candidate = ProviderRegistry()
+            try:
+                _run_register(candidate, plugin, path, root, {}, strict=True)
+            except Exception:
+                sys.modules[key] = module
+                logger.exception("[ProviderLoader] 恢复被覆盖的服务商失败: {}", path)
+                continue
+            for name, item in candidate.snapshot().items():
+                if name in names and self._registry.register(item, source=f"plugin:{plugin}"):
+                    self._root_tracker[name] = root
 
     def unload_plugin(self, plugin_name: str) -> None:
         """精准卸载单个插件的服务商（删除/禁用路径），不波及他插件
 
-        与 scan_now 的区别：只注销目标插件来源的服务商，并对更低等级根重扫
-        一次恢复被其覆盖的同名服务商（跨根覆盖恢复），不触发全量重扫。
+        只注销目标来源，再恢复被其覆盖的同名服务商。
         """
         with self._scan_lock:
             self._indexes.pop(plugin_name, None)
@@ -624,8 +656,8 @@ class ProviderWatcher:
             # 摘除该插件的服务商模块引用（与 tool loader 对齐）：不清理则旧模块
             # 对象及其模块级单例在进程内滞留，重装时命中旧缓存。
             _purge_provider_modules(plugin_name)
-            # 跨根覆盖恢复：仅重扫比目标根更低等级的根（被覆盖方）
-            self._restore_lower_roots(removed_rank)
+            # 跨根覆盖恢复只检查曾声明过这些名字的入口。
+            self._restore_lower_roots(removed_rank, names)
 
     def reload_plugin(self, plugin_name: str) -> bool:
         """在独立表完成该插件全部模块的注册。失败时保留旧表、模块与来源记录。"""
@@ -686,7 +718,7 @@ class ProviderWatcher:
                     sys.modules.pop(key, None)
             # 仅在有名字腾出时才可能需要补回被覆盖的低等级根。
             if old_names - registered:
-                self._restore_lower_roots(rank)
+                self._restore_lower_roots(rank, old_names - registered)
             return True
 
     def start(self, poll_interval: float = 2.0) -> None:

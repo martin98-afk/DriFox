@@ -31,7 +31,9 @@ import sys
 import threading
 from contextlib import ExitStack
 from pathlib import Path
+from types import ModuleType
 from typing import Callable, Dict, List, Optional, Set, Tuple
+from weakref import ReferenceType, ref
 
 from loguru import logger
 
@@ -164,7 +166,7 @@ class _PluginRegistryProxy:
                 icon_dir_light = str(_icons_light)
         # 把 root_kind 注入 metadata（渲染层/卡片用：区分 system / user 来源）
         merged_metadata = dict(metadata or {})
-        merged_metadata.setdefault("_plugin_root_kind", self._root_kind)
+        merged_metadata["_plugin_root_kind"] = self._root_kind
         ok = self._registry.register(
             name,
             schema,
@@ -206,25 +208,9 @@ def _load_module(plugin_name: str, path: Path, root_kind: str = "", *, strict=Fa
     Windows 文件系统 mtime 精度低，快速写入后 exec 可能误复用旧 pyc
     （热重载内容不更新）——直接读文件编译最可靠。
     """
-    mod_name = f"_plugin_tool_{plugin_name}_{path.stem}"
-    sys.modules.pop(mod_name, None)
-    spec = importlib.util.spec_from_file_location(mod_name, path)
-    if spec is None or spec.loader is None:
-        if strict:
-            raise ImportError(str(path))
-        logger.warning(f"[PluginToolLoader] 无法加载 {path}")
-        return None
-    module = importlib.util.module_from_spec(spec)
-    # 修复：module_from_spec 的模块 dict 中 __builtins__ 可能异常（NoneType），
-    # 强制注入真实 builtins（exec 自定义命名空间的规范做法）。
-    module.__dict__["__builtins__"] = __builtins__
-    # 修复：exec 前注册到 sys.modules——dataclasses 等库在 _process_class 中
-    # 检查 `cls.__module__ in sys.modules`，未注册会导致装饰器异常。
-    sys.modules[mod_name] = module
     try:
         source = path.read_text(encoding="utf-8")
     except (OSError, SyntaxError, UnicodeError) as e:
-        sys.modules.pop(mod_name, None)
         if strict:
             raise
         logger.warning(f"[PluginToolLoader] 读取/编译失败 {path}: {e}")
@@ -236,7 +222,6 @@ def _load_module(plugin_name: str, path: Path, root_kind: str = "", *, strict=Fa
     # 文件名快速过滤（test_*/conftest）保留在调用侧（与原 _is_tool_entry_module 一致）。
     name = path.name
     if name.startswith("test_") or name.endswith("_test.py") or name == "conftest.py":
-        sys.modules.pop(mod_name, None)
         return None
     from app.plugins.loaders._ast_guard import guard_plugin_module_once
     from app.plugins.loaders.tool_preflight import take_code
@@ -258,13 +243,11 @@ def _load_module(plugin_name: str, path: Path, root_kind: str = "", *, strict=Fa
         plugin_dir=path.parent.parent,
     )
     if guard.syntax_error or guard.rejected_writes:
-        sys.modules.pop(mod_name, None)
         if strict:
             raise ImportError(f"工具模块校验未通过: {path}")
         # 拒载原因已由聚合门按行号输出 warning
         return None
     if not guard.has_register:
-        sys.modules.pop(mod_name, None)
         logger.debug(f"[PluginToolLoader] 跳过非工具入口文件（无 register 函数）: {path}")
         return None
     if guard.dangerous_imports:
@@ -284,16 +267,40 @@ def _load_module(plugin_name: str, path: Path, root_kind: str = "", *, strict=Fa
         code, _hit = _code_cache.get_code(source, str(path))
         _code_cache.schedule_flush()
     # 入口及延迟调用都绑定到这一代工具。试载线程拿到候选作用域，旧工具仍持有原作用域。
-    from weakref import ref
-
     from app.plugins.capabilities.registry import CapabilityRegistry
 
-    module.__dict__["__drifox_tool_owner__"] = plugin_name
-    module.__dict__["__drifox_tool_scope__"] = ref(CapabilityRegistry.get_instance().scope_for(plugin_name, "tool"))
+    scope = CapabilityRegistry.get_instance().scope_for(plugin_name, "tool")
+    # 验证和编译成功后才占用模块名。dataclass 要求 exec 前已能在 sys.modules 找到本模块。
+    with _module_lock:
+        base = f"_plugin_tool_{plugin_name}_{path.stem}"
+        mod_name = base
+        previous = sys.modules.get(mod_name)
+        owned = _owned_modules(plugin_name)
+        suffix = 0
+        while previous is not None and owned.get(mod_name) is not previous:
+            suffix += 1
+            mod_name = f"{base}@{len(plugin_name)}.{suffix}"
+            previous = sys.modules.get(mod_name)
+        spec = importlib.util.spec_from_file_location(mod_name, path)
+        if spec is None or spec.loader is None:
+            if strict:
+                raise ImportError(str(path))
+            logger.warning(f"[PluginToolLoader] 无法加载 {path}")
+            return None
+        module = importlib.util.module_from_spec(spec)
+        module.__dict__["__builtins__"] = __builtins__
+        module.__dict__["__drifox_tool_owner__"] = plugin_name
+        module.__dict__["__drifox_tool_scope__"] = ref(scope)
+        sys.modules[mod_name] = module
+        _module_refs.setdefault(plugin_name, {})[mod_name] = ref(module)
     try:
         exec(code, module.__dict__)
-    except Exception:
-        sys.modules.pop(mod_name, None)
+    except BaseException:
+        with _module_lock:
+            if sys.modules.get(mod_name) is module:
+                _forget_modules(plugin_name, {mod_name: module})
+                if previous is not None:
+                    _restore_modules(plugin_name, {mod_name: previous})
         raise
     return module
 
@@ -473,17 +480,47 @@ def load_plugin_tools(
     return loaded
 
 
-def _owned_modules(plugin_name):
-    prefix = f"_plugin_tool_{plugin_name}_"
-    return {key: module for key, module in sys.modules.copy().items()
-            if key.startswith(prefix) and getattr(module, "__drifox_tool_owner__", None) == plugin_name}
+# 冷启动与 watcher 共用精确索引，避免每个工具试载都复制解释器的整张模块表。
+_module_refs: dict[str, dict[str, ReferenceType[ModuleType]]] = {}
+_module_lock = threading.RLock()
+
+
+def _owned_modules(plugin_name: str) -> dict[str, ModuleType]:
+    with _module_lock:
+        return {
+            key: module
+            for key, weak in _module_refs.get(plugin_name, {}).items()
+            if (module := weak()) is not None and sys.modules.get(key) is module
+        }
+
+
+def _forget_modules(plugin_name: str, modules: dict[str, ModuleType]) -> int:
+    with _module_lock:
+        refs = _module_refs.get(plugin_name, {})
+        removed = 0
+        for key, module in modules.items():
+            if key in refs and refs[key]() is module:
+                del refs[key]
+                if sys.modules.get(key) is module:
+                    del sys.modules[key]
+                    removed += 1
+        if not refs:
+            _module_refs.pop(plugin_name, None)
+        return removed
+
+
+def _restore_modules(plugin_name: str, modules: dict[str, ModuleType]) -> None:
+    with _module_lock:
+        for key, module in modules.items():
+            if sys.modules.setdefault(key, module) is module:
+                _module_refs.setdefault(plugin_name, {})[key] = ref(module)
 
 
 def _purge_tool_modules(plugin_name: str) -> int:
-    owned = _owned_modules(plugin_name)
-    for key in owned:
-        sys.modules.pop(key, None)
-    return len(owned)
+    with _module_lock:
+        removed = _forget_modules(plugin_name, _owned_modules(plugin_name))
+        _module_refs.pop(plugin_name, None)
+        return removed
 
 
 def _dispose(entries, retained=()):
@@ -567,35 +604,50 @@ class PluginToolWatcher:
 
     def _align_enabled(self, cleanup: ExitStack) -> None:
         """启动对齐只处理来源差异。保留导入时已经注册的工具、能力池与过滤器。"""
-        # 不能按 source 前缀一刀切，纯 UI 插件也可能经 tool.register 动态注册工具。
+        from app.plugins.managers.plugin_manager import _has_tool_register
+
+        # 保持发现阶段的拓扑顺序。单文件插件也可能提供 register 入口。
         roots = {}
-        disk = {}
+        disk: dict[str, dict[str, Path]] = {}
         for root in map(Path, self._roots):
-            roots.setdefault(_root_kind(root), root)
-            for name, _ in _iter_tool_modules(root):
-                disk.setdefault(name, None)
+            kind = _root_kind(root)
+            roots.setdefault(kind, root)
+            for name, path in _iter_tool_modules(root):
+                if not name or Path(name).name != name or name in (".", ".."):
+                    continue
+                target = path.parent if path.parent.name == "tools" else path
+                disk.setdefault(name, {}).setdefault(kind, target)
         expected = {
-            name for name in disk
+            name
+            for name in disk
             if _is_plugin_enabled(name) and _is_component_enabled(name) and not _is_plugin_load_blocked(name)
         }
-        active = set()
+        active: dict[str, set[str]] = {}
         for entry in self._registry.list():
             if not isinstance(entry.source, str) or not entry.source.startswith("plugin:"):
                 continue
             owner = entry.source.removeprefix("plugin:")
             kind = entry.metadata.get("_plugin_root_kind")
-            if kind is None and entry.name not in self._loaded.get(owner, ()):
-                continue
-            active.add(owner)
+            # UI 通过 tool.register 动态注册的工具不由启动扫描管理。
+            if kind is None:
+                if entry.name not in self._loaded.get(owner, ()):
+                    continue
+                kind = _root_kind(self._root_tracker.get(entry.name))
+            active.setdefault(owner, set()).add(kind)
             self._loaded.setdefault(owner, set()).add(entry.name)
             if kind in roots:
                 self._root_tracker.setdefault(entry.name, roots[kind])
 
         for name in sorted(self._loaded.keys() - expected):
             self._unload_locked(name, cleanup)
-        # 保持发现阶段的拓扑顺序。每个新插件在独立临时表试载，失败不影响其余插件。
-        for name in disk:
-            if name in expected and name not in active:
+        for name, sources in disk.items():
+            if name not in expected or active.get(name) == sources.keys():
+                continue
+            if name in active:
+                # 插件发现后选中的根已改变，不能继续保留旧来源的权限和回调。
+                self._unload_locked(name, cleanup)
+            # 纯辅助脚本没有工具入口，不能用空的注册表替换 UI 动态工具。
+            if any(_has_tool_register(target) for target in sources.values()):
                 self._reload_locked(name, cleanup)
 
     def scan_now(self, force: bool = True) -> None:
@@ -797,14 +849,12 @@ class PluginToolWatcher:
                     previous = registry.replace_plugin_tools(plugin_name, before, incoming, filters.get(plugin_name))
             except Exception as exc:
                 _purge_tool_modules(plugin_name)
-                sys.modules.update(old_modules)
+                _restore_modules(plugin_name, old_modules)
                 cleanup.callback(_dispose, [reg for reg in staged.list() if reg.source == source], before.values())
                 logger.warning("[PluginToolLoader] 插件 {} 重载失败，保留旧注册（last-known-good）: {}", plugin_name, exc)
                 return False
 
-            for key in old_modules.keys() - modules.keys():
-                sys.modules.pop(key, None)
-            sys.modules.update(modules)
+            _forget_modules(plugin_name, {key: old_modules[key] for key in old_modules.keys() - modules.keys()})
             for key in owned - names:
                 self._root_tracker.pop(key, None)
             self._root_tracker.update({name: roots[name] for name in names})

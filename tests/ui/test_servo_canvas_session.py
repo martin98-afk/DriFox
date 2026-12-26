@@ -455,7 +455,9 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
         scroll["session_scene"] = [scene.saved, scene.hits, scene.paints, scene.store.used]
         if scene.cache is not None:
             cache = scene.cache
-            scroll["rows"] = dict(hits=cache.hits, misses=cache.misses, peak=cache.peak, retained=cache.used)
+            scroll["rows"] = dict(hits=cache.hits, misses=cache.misses, peak=cache.peak, retained=cache.used,
+                                  image_hits=cache.image_hits, bypasses=cache.bypasses)
+            assert not cache.images
             assert not cache.used and cache.peak <= cache.budget
         users = scene.store.users
         scroll["resources"] = dict(

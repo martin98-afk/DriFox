@@ -138,6 +138,13 @@ class _ScrollWatch(QObject):
                 elif member._decoded is not None:
                     member._release_decoded()
 
+    def close_opening(self, gate):
+        opening = self.__dict__.get("_opening")
+        if not opening or opening[0]() is not gate or opening[1] != gate.session_id or gate.is_waiting:
+            return
+        self._idle.stop()
+        self._settled()
+
     def _settled(self):
         # 首屏切换期间的安静间隔不代表用户停滚。避免在揭示前缩回画布、首轮输入再扩容。
         if opening := self.__dict__.pop("_opening", None):
@@ -159,6 +166,7 @@ class _ScrollWatch(QObject):
                 if view is not None and not sip.isdeleted(view):
                     if cleanup := view.__dict__.pop("_history_cleanup", None):
                         view.page().runJavaScript(cleanup)
+                    view.__dict__.pop("_opening_exact", None)
                     if view.__dict__.pop("_reserve_rows", None):
                         view._resize_page()
 
@@ -242,9 +250,12 @@ class CanvasVisibility(QObject):
                             # 仅在本次首屏使用。停滚或无输入时沿用原有归还路径。
                             rows, self._scroll._opening = initial
                             self._view()._reserve_rows = rows
+                            if self._view().__dict__.get("_adaptive_rows"):
+                                self._view()._opening_exact = True
                             self._scroll._mixed_rows = rows
                             self._scroll._checked_mix = True
                             self._scroll._idle.start(90)
+                        body._adaptive_rows = self._view().__dict__.get("_adaptive_rows", False)
                         body._servo_paired_surface = self._view().__dict__.get("_paired_surface", False)
                         body._scene_replay = self._view().__dict__.get("_scene_replay", False)
                         body._frame_budget = self._view().__dict__.get("_frame_budget", False)

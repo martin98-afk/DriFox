@@ -132,3 +132,50 @@ def test_invalid_target_cannot_load_outside_root(isolated):
     _entry(root.parent, "rt-outside", "unexpected")
     assert not loader.reload_plugin("../rt-outside")
     assert not reg.policies()
+
+
+def test_restoring_one_id_keeps_live_sibling_from_same_module(isolated):
+    _, _, (system, user), loader, reg = isolated
+    entry = _entry(system, "rt-multi", "shared")
+    write_text_keep_eol(entry, entry.read_text() + '    other = Item()\n    other.id = "neighbor"\n    registry.register(other)\n')
+    _entry(user, "rt-override", "shared", 2)
+    loader.scan_roots([system, user])
+    neighbor = reg.policies()["neighbor"]
+    module = sys.modules[neighbor.__module__]
+    assert reg.policies()["shared"].version == 2
+    loader.unload_plugin("rt-override")
+    assert reg.policies()["neighbor"] is neighbor
+    assert reg.policies()["shared"].version == 1
+    assert sys.modules[neighbor.__module__] is module
+    assert not module.__drifox_runtime_scope__.closed
+
+
+def test_replaced_module_loses_scope_until_restored(isolated):
+    _, _, (system, user), loader, reg = isolated
+    _entry(system, "rt-first", "shared")
+    loader.scan_roots([system, user])
+    original = sys.modules[reg.policies()["shared"].__module__]
+    path = _entry(user, "rt-user", "shared", 2)
+    write_text_keep_eol(path, path.read_text() + '    raise ValueError("oops")\n')
+    assert not loader.reload_plugin("rt-user")
+    assert not original.__drifox_runtime_scope__.closed
+    _entry(user, "rt-user", "shared", 3)
+    assert loader.reload_plugin("rt-user")
+    assert original.__drifox_runtime_scope__.closed
+    assert original.__name__ not in sys.modules
+    loader.unload_plugin("rt-user")
+    assert reg.policies()["shared"].version == 1
+    assert sys.modules[original.__name__] is not original
+
+
+def test_module_name_collision_preserves_both_owners(isolated):
+    _, _, (system, _), loader, reg = isolated
+    _entry(system, "rt-test", "one", filename="more_entry")
+    _entry(system, "rt-test_more", "two", filename="entry")
+    loader.scan_roots([system])
+    one, two = (sys.modules[reg.policies()[name].__module__] for name in ("one", "two"))
+    assert one is not two
+    assert loader.reload_plugin("rt-test")
+    assert sys.modules[two.__name__] is two and not two.__drifox_runtime_scope__.closed
+    loader.unload_plugin("rt-test_more")
+    assert one.__name__ in sys.modules

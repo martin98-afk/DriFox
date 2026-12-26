@@ -58,8 +58,12 @@ def _prepare(path: Path, *, ui: bool = False) -> None:
         tree = ast.parse(source, filename=str(path))
     except SyntaxError:
         item = _Prepared(
-            version_of(stamp), source, None, _ast_guard._SourceAnalysis([], False, [], True),
-            None, time.monotonic() + _MAX_AGE,
+            version_of(stamp),
+            source,
+            None,
+            _ast_guard._SourceAnalysis([], False, [], True),
+            None,
+            time.monotonic() + _MAX_AGE,
         )
     else:
         entry = any(

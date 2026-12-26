@@ -17,6 +17,10 @@ def main():
         "app/plugins/capabilities/catalog.py",
         "app/plugins/capabilities/pool.py",
         "app/plugins/capabilities/registry.py",
+        "app/plugins/capabilities/scope.py",
+        "app/plugins/capabilities/injection.py",
+        "app/plugins/capabilities/facets.py",
+        "app/utils/info_bar_guard.py",
     )
     sources = {path: (root / path).read_text(encoding="utf-8") for path in paths}
     # 只提取内嵌面板的登记和查询；其余 UI 注册表依赖桌面宿主。

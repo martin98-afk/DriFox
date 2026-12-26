@@ -8,7 +8,3 @@ def history_frames_enabled():
     if explicit is not None:
         return explicit == "1"
     return not os.getenv("DRIFOX_SERVO_HOST") or os.getenv("DRIFOX_STAGE18") == "1"
-
-
-def adaptive_canvas_enabled():
-    return history_frames_enabled() and os.getenv("DRIFOX_STAGE18") == "1"

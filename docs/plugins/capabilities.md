@@ -489,7 +489,23 @@ caps["stream.subscribe"]({
 })
 ```
 
-连接登记到能力注册表，插件卸载时由 `UIPluginRegistry.unload_plugin` → `release_plugin` 统一断开。**插件不需要自己 disconnect。**
+#### 流订阅的生命周期
+
+`stream.subscribe` 返回已连接的名称列表。调用列表的 `.close()` 可提前断开本次连接，重复调用安全。其他视图用同一个回调建立的连接保持有效。能力提供者被替换或移除、权限被撤销、插件卸载时，宿主也会清理连接。`stream.errors` 继续返回布尔值，连接遵循相同的回收规则。已经进入 Qt 队列的事件仍可能送达。
+
+需要在提供者重新上线后自动订阅时，可在 UI 主线程使用 `inject`。清单仍须声明 `stream.subscribe`。
+
+```python
+def bind_stream(ready):
+    connection = ready["stream.subscribe"]("stream_finished", on_finished)
+    return connection.close
+
+
+stop = caps.inject(["stream.subscribe"], bind_stream)
+# 视图提前关闭或改绑其他后端时调用 stop()
+```
+
+`inject` 等到该组能力全部可用时调用一次初始化函数。提供者下线时先调用清理函数，依赖重新就绪后再次初始化。撤权或卸载结束这次登记，重新授权后要从新实例的能力池重新登记。初始化和清理都应快速、同步地返回。实际用法见 `plugins/agent_trace/ui/trace_collector.py`。
 
 ### 插件管理 / 命令
 

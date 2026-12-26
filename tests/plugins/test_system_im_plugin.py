@@ -154,7 +154,7 @@ def test_register_ui_registers_service_and_settings_card(monkeypatch):
     assert get_window_services().get("im_gateway") is None
 
 
-def test_settings_card_refresh_reflects_service_status(monkeypatch):
+def test_settings_card_refresh_reflects_service_status(monkeypatch, qtbot):
     """卡片刷新：总开关随 running 同步，平台行数量与注册表一致。"""
     card_mod = _load_card_module()
     from app.plugins.contracts.gateway_platform import GatewayPlatformDef
@@ -184,7 +184,10 @@ def test_settings_card_refresh_reflects_service_status(monkeypatch):
 
         assert QApplication.instance() is not None
         card = card_mod.ImGatewaySettingsCard()
-        card._timer.stop()
+        qtbot.addWidget(card)
+        assert not card._timer.isActive()
+        card.show()
+        assert card._timer.isActive()
         # 设置页已改为原生 QWidget，实际布局应随平台数量收缩，不能提供可见的关闭按钮。
         from PyQt5.QtWidgets import QAbstractButton
 
@@ -208,7 +211,8 @@ def test_settings_card_refresh_reflects_service_status(monkeypatch):
         card._refresh()
         assert "feishu" not in card._rows
         assert card._rows["wecom"] is current and current.name_label.text() == "企微"
-        assert card.sizeHint().height() < before
+        qtbot.waitUntil(lambda: card.sizeHint().height() < before, timeout=1000)
         card.close()
+        assert not card._timer.isActive()
     finally:
         reg.unregister_source("test:im")

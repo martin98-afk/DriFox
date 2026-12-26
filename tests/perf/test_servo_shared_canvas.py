@@ -161,7 +161,7 @@ class _PeakSampler:
             self.thread.join()
 
 
-def test_history_scroll_and_stream(qtbot):
+def test_history_scroll_and_stream(qtbot, monkeypatch):
     count = int(os.environ["DRIFOX_CANVAS_CARDS"])
     assert count >= 8
     enabled = os.environ.get("DRIFOX_SERVO_SHARED_CANVAS", "1") != "0"
@@ -297,11 +297,30 @@ def test_history_scroll_and_stream(qtbot):
         memory = []
         gaps = []
         missing = 0
+        # 单独采样时从滚动输入前记到本步最后一次网页绘制返回。保持原等待和滚动序列不变。
+        paint_end = []
+        exposed = []
+        if os.getenv("DRIFOX_CANVAS_PAINT_CLOCK") == "1":
+            from app.widgets.card_viewers import CodeWebViewer
+
+            paint = CodeWebViewer.paintEvent
+
+            def stamp(viewer, event):
+                paint(viewer, event)
+                if viewer in observed:
+                    paint_end.append(time.perf_counter_ns())
+
+            observed = set(views)
+            monkeypatch.setattr(CodeWebViewer, "paintEvent", stamp)
         cpu = [cpu_ms(p) for p in (host, parent)]
         last = start = time.perf_counter()
         for step in [*range(1, 101), *range(99, -1, -1), *range(1, 101)]:
+            paint_end.clear()
+            before = time.perf_counter_ns()
             bar.setValue(round(bar.maximum() * step / 100))
             qtbot.wait(16)
+            if paint_end:
+                exposed.append((paint_end[-1] - before) / 1e6)
             now = time.perf_counter()
             gaps.append((now - last) * 1000)
             last = now
@@ -333,6 +352,9 @@ def test_history_scroll_and_stream(qtbot):
             "seconds": round(time.perf_counter() - start, 3),
             "tick_p95_ms": p95(gaps),
             "tick_max_ms": round(max(gaps), 2),
+            "painted_steps": len(exposed),
+            "last_paint_p95_ms": p95(exposed) if exposed else None,
+            "last_paint_median_ms": round(statistics.median(exposed), 3) if exposed else None,
             "missing_ticks": missing,
             "reused_frames": getattr(body._servo_scroll_watch, "reused_images", 0) if enabled else 0,
             "reused_bytes": getattr(body._servo_scroll_watch, "reused_bytes", 0) if enabled else 0,

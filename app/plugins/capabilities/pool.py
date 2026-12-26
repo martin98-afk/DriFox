@@ -134,6 +134,7 @@ class CapabilityPool(Mapping):
         legacy_providers: Optional[Mapping[str, Any]] = None,
         allowed: frozenset[str] | None = None,
         registry: Any = None,
+        scope: Any = None,
     ) -> None:
         self._plugin = plugin or ""
         self._surface = surface
@@ -145,7 +146,9 @@ class CapabilityPool(Mapping):
         self._legacy_providers = dict(legacy_providers or {}) if allowed is None or legacy_providers is None else legacy_providers
         self._allowed_set = frozenset(providers) | self._ungated if allowed is None else allowed
         self._registry = registry
-        self._scope = registry.scope_for(self._plugin, surface) if registry is not None and self._plugin else None
+        self._scope = scope
+        if scope is None and registry is not None and self._plugin:
+            self._scope = registry.scope_for(self._plugin, surface)
         self._grant = self._scope.grant if self._scope else None
         self._ceiling = None
         self._surface_version = registry._surface_versions.get(surface, 0) if registry is not None else 0

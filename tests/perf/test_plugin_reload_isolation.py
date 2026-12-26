@@ -22,9 +22,7 @@ def test_changed_child_with_large_entry(qapp, tmp_path):
     name = "large-entry"
     ui = tmp_path / "ui"
     ui.mkdir()
-    source = "from .child import version\n" + "".join(
-        f"def label{i}(v): return str(v + {i})\n" for i in range(500)
-    )
+    source = "from .child import version\n" + "".join(f"def label{i}(v): return str(v + {i})\n" for i in range(500))
     source += (
         "def register_ui(registry):\n"
         "    registry.register_input_button('large-entry', 'live', tooltip=label0(version))\n"
@@ -85,3 +83,72 @@ def test_many_slices(plugin_reload_host, monkeypatch):
         timings.append((perf_counter() - start) * 1000)
         assert sorted(seen) == sorted(p for p, _ in targets)
     _report("slices-96", timings[1:])
+
+
+@pytest.mark.perf
+def test_changed_large_ui_entry(plugin_reload_host, monkeypatch, qtbot):
+    """真实文件通知到新按钮可见，分开记录主线程分派和事件循环最大间隔。"""
+    pm, svc = plugin_reload_host
+    name = "large-ui"
+    root = pm._SYSTEM_PLUGIN_DIR / name
+    manifest = root / ".drifox-plugin/plugin.json"
+    manifest.parent.mkdir(parents=True)
+    write_text_keep_eol(manifest, '{"name":"large-ui","capabilities":[]}')
+    entry = root / "ui" / "__init__.py"
+    entry.parent.mkdir()
+    source = "".join(f"def label{i}(v): return str(v + {i})\n" for i in range(500))
+    source += (
+        "def register_ui(registry):\n    registry.register_input_button('large-ui','live',tooltip=label0(version))\n"
+    )
+    registry = UIPluginRegistry()
+    monkeypatch.setattr(UIPluginRegistry, "_instance", registry)
+    write_text_keep_eol(entry, source + "version = 0\n")
+    assert svc._do_single_reload(name, "ui")["ui"]
+    loop, timeout, pulse = QEventLoop(), QTimer(), QTimer()
+    costs, delays, gaps, ticks = [], [], [], []
+    reload_one = svc._do_single_reload
+
+    def timed(*args):
+        start = perf_counter()
+        result = reload_one(*args)
+        costs.append((perf_counter() - start) * 1000)
+        return result
+
+    monkeypatch.setattr(svc, "_do_single_reload", timed)
+    monkeypatch.setattr(svc, "emit_plugin_changed", lambda *args: loop.quit())
+    pulse.timeout.connect(lambda: ticks.append(perf_counter()))
+    timeout.setSingleShot(True)
+    timeout.timeout.connect(loop.quit)
+    svc._start_plugin_watcher()
+    svc._watcher_baseline_until = svc._suppress_watcher_until = 0
+    svc._watcher_suppress_refs = 0
+    try:
+        for _ in range(10):
+            write_text_keep_eol(entry, source + "version = 0\n")
+            qtbot.wait(300)
+            if costs:
+                break
+        assert costs
+        costs.clear()
+        pulse.start(2)
+        for version in range(1, 16):
+            start = perf_counter()
+            ticks[:] = [start]
+            write_text_keep_eol(entry, source + f"version = {version}\n")
+            timeout.start(5000)
+            loop.exec_()
+            ticks.append(perf_counter())
+            assert timeout.isActive()
+            timeout.stop()
+            assert [b.tooltip for b in registry.get_input_buttons()] == [str(version)]
+            delays.append((ticks[-1] - start) * 1000)
+            gaps.append(max(b - a for a, b in zip(ticks, ticks[1:])) * 1000)
+        assert len(costs) == len(delays)
+        _report("ui-dispatch", costs)
+        _report("ui-delivery", delays)
+        _report("ui-qt-gap", gaps)
+    finally:
+        timeout.stop()
+        pulse.stop()
+        svc._stop_plugin_watcher()
+        registry.unload_plugin(name)

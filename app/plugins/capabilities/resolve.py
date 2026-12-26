@@ -221,14 +221,36 @@ def _resolve_host(plugin: str, surface: str) -> Any:
 
 
 def _registry():
-    from app.plugins.capabilities.bootstrap import ensure_registered
     from app.plugins.capabilities.registry import CapabilityRegistry
 
     return CapabilityRegistry.get_instance()
 
 
+def _pool_for_caller(plugin: str, surface: str, namespace: dict, host: Any = None):
+    """以最初调用 SDK 的模块为准，转接接口也不能丢失运行时入口的作用域。"""
+    from app.plugins.capabilities.bootstrap import ensure_registered
+
+    reg = _registry()
+    ensure_registered(surface)
+    if host is None:
+        host = _resolve_host(plugin, surface)
+    scope = namespace.get("__drifox_runtime_scope__")
+    if scope is not None:
+        pool = reg.runtime_pool(scope, plugin, surface, host)
+    else:
+        pool = reg.build_pool(surface=surface, host=host, plugin=plugin)
+    # 解析宿主可能重入重载。不得把重载期间创建的新池交给旧回调。
+    _loaded_caller(namespace)
+    return pool
+
+
 def _loaded_caller(namespace: dict) -> tuple[str, str] | None:
     """优先识别加载器持有的对象。旧回调与新回调可能有完全相同的文件名和模块名。"""
+    runtime = namespace.get("__drifox_runtime_scope__")
+    if runtime is not None:
+        if runtime.closed:
+            raise PermissionError("运行时组件调用方已卸载")
+        return runtime.plugin, "ui"
     tool_scope = namespace.get("__drifox_tool_scope__")
     if tool_scope is not None:
         scope = tool_scope()
@@ -295,14 +317,7 @@ def caps_for(cap_id: str, plugin: str = "", surface: str = "") -> Any:
     """
     try:
         plugin, surface = _caller_target(plugin, surface)
-        reg = _registry()
-        from app.plugins.capabilities.bootstrap import ensure_registered
-
-        ensure_registered(surface)
-        host = _resolve_host(plugin, surface)
-        pool = reg.build_pool(surface=surface, host=host, plugin=plugin)
-        # 解析宿主可能重入重载。不得把重载期间创建的新池交给旧回调。
-        _loaded_caller(sys._getframe(1).f_globals)
+        pool = _pool_for_caller(plugin, surface, sys._getframe(1).f_globals)
         if cap_id not in pool:
             # 排障要点：原先只说「未授权或未注册」，两种根因（manifest 声明没生效 /
             # provider 未注册）在日志里无法区分，实测排查要多花一轮。这里带上
@@ -338,15 +353,7 @@ def pool_for(plugin: str = "", surface: str = "", host: Any = None) -> Optional[
     """
     try:
         plugin, surface = _caller_target(plugin, surface)
-        from app.plugins.capabilities.bootstrap import ensure_registered
-
-        reg = _registry()
-        ensure_registered(surface)
-        if host is None:
-            host = _resolve_host(plugin, surface)
-        pool = reg.build_pool(surface=surface, host=host, plugin=plugin)
-        _loaded_caller(sys._getframe(1).f_globals)
-        return pool
+        return _pool_for_caller(plugin, surface, sys._getframe(1).f_globals, host)
     except Exception as e:
         logger.debug(f"[pool_for] 建池失败 plugin={plugin}: {e}")
         return None

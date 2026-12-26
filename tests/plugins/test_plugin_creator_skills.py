@@ -77,6 +77,37 @@ def test_skill_checks(args):
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def test_offline_capabilities_can_bind_and_dispose_without_host(tmp_path):
+    """隔离 Python 搜索路径，仓库里缺失的打包文件不能由宿主代为补齐。"""
+    kit = PLUGIN / "assets/offline_testkit"
+    path = tmp_path / ".drifox-plugin/plugin.json"
+    path.parent.mkdir()
+    write_text_keep_eol(path, '{"name":"probe","api_version":2,"capabilities":["tool.inject"]}')
+    script = """
+import sys
+sys.path.insert(0, sys.argv[1])
+from plugin_testkit import make_context
+from PyQt5.QtWidgets import QApplication
+
+app = QApplication([])
+for surface in ("ui", "tool"):
+    actions = []
+    def setup(values):
+        values["tool.inject"]()["probe"]()
+        return lambda: actions.append("close")
+
+    ctx = make_context(".", surface=surface, values={"tool.inject": lambda: {"probe": lambda: actions.append("ok")}})
+    stop = ctx["capabilities"].inject(["tool.inject"], setup)
+    stop()
+    stop()
+    assert actions == ["ok", "close"]
+"""
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", script, str(kit)], cwd=tmp_path, capture_output=True, text=True, timeout=20
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def test_reference_contracts():
     from app.plugins import sdk
     from app.plugins.capabilities.catalog import CATALOG

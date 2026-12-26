@@ -133,7 +133,8 @@ def test_body_reuses_original_rows_and_partial_pixels(scene_data):
     assert target == expected
 
 
-def test_exact_border_and_transient_row_cache(scene_data, monkeypatch):
+@pytest.mark.parametrize("adaptive", [False, True])
+def test_exact_border_and_transient_row_cache(scene_data, monkeypatch, adaptive):
     from app.widgets.history_scene import RowCache
 
     monkeypatch.setenv("DRIFOX_STAGE17", "1")
@@ -145,6 +146,7 @@ def test_exact_border_and_transient_row_cache(scene_data, monkeypatch):
     item = data.capture()
     assert len(item.layers) == 5
     assert all(not area.intersects(item.rect) for area, _, _ in item.layers[:-1])
+    data.body._adaptive_rows = adaptive
     scene = SessionScene(data.chat)
     scene.remember(data.slot, item)
     other = HistorySpan(data.body)
@@ -161,7 +163,14 @@ def test_exact_border_and_transient_row_cache(scene_data, monkeypatch):
         painter.end()
         assert actual == expected
     assert scene.cache.hits and 0 < scene.cache.used <= scene.cache.budget
+    if adaptive:
+        assert scene.cache.image_hits
+        for resource, (_, image) in scene.cache.images.items():
+            raw = scene.cache.rows[resource]
+            other = QImage(raw, image.width(), image.height(), image.format())
+            assert int(other.constBits()) == int(image.constBits())
     scene.restore()
+    assert not scene.cache.images
     assert not scene.cache.rows and not scene.cache.used
     cache = RowCache(scene.store.users, budget=64)
     _, layer, width = item.layers[0]

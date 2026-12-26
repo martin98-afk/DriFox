@@ -86,15 +86,21 @@ def tool_registry_api(
     if registry is not None:
         return RegistryProxy(registry, kind)
 
-    from app.plugins.capabilities.resolve import _caller_target, caps_for
+    import sys
+
+    from app.plugins.capabilities.resolve import _caller_target, _pool_for_caller
 
     # 在 SDK 边界解析真实调用文件。等进入 caps_for 再取帧只会看见宿主的本文件，
     # 未传 globals() 的插件会误用内置权限，传入其它模块的 globals() 还会串用清单。
     try:
-        caller, _ = _caller_target("", "tool")
+        namespace = sys._getframe(1).f_globals
+        # UI 登记的过滤器随 UI 卸载。运行时组件有单独作用域，保留其工具查询接口。
+        surface = "ui" if kind == "inject" and "__drifox_webview_imports__" in namespace else "tool"
+        caller, _ = _caller_target("", surface)
+        pool = _pool_for_caller(caller or _caller_plugin(module_globals), surface, namespace)
+        api = pool[cap] if cap in pool else None
     except PermissionError:
         return None
-    api = caps_for(cap, plugin=caller or _caller_plugin(module_globals), surface="tool")
     return api() if api is not None else None
 
 

@@ -563,10 +563,11 @@ class CardManager:
         # 因为 L2 状态层刷新把栈顶单值抢走，此后每次 hide_card 都早退，
         # 表现为「点提交/忽略均无反应」，而答案其实已送达、正文照常输出）。
         # 记账只在确实属于本卡时交接出去，不动别的卡的占位。
+        if container_type == ContainerType.COMPLETION:
+            # 插件的 hide_card 可能同步发出 closed。先清可见记录，避免重入触发两次隐藏通知。
+            self._hand_over_stack_top(win_data, container_type, card_id, [])
         try:
-            if from_widget:
-                card_widget.setVisible(False)
-            elif hasattr(card_widget, "hide_card"):
+            if not from_widget and hasattr(card_widget, "hide_card"):
                 card_widget.hide_card()
             else:
                 card_widget.setVisible(False)
@@ -576,7 +577,7 @@ class CardManager:
 
         if container_type in DOCK_CONTAINER_TYPES:
             self._remove_from_dock(win_data, container_type, card_id)
-        else:
+        elif container_type != ContainerType.COMPLETION:
             self._hand_over_stack_top(win_data, container_type, card_id, [])
 
         # 如果隐藏的是系统卡片，检查是否还有系统卡片可见，没有则解除压制
@@ -730,6 +731,9 @@ class CardManager:
             if exempt_stackable and self._is_declared_stackable(card_id, window_id):
                 continue
             if win_data["visible_cards"].get(container_type) == card_id:
+                if container_type == ContainerType.COMPLETION:
+                    self.hide_card(card_id, window_id)
+                    continue
                 card_widget = win_data["cards"][container_type][card_id]
                 # 检查 widget 是否已被删除
                 if self._check_and_remove_deleted_card(window_id, card_id, container_type, card_widget):

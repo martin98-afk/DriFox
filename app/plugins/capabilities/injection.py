@@ -184,6 +184,8 @@ class BoundResource:
                 self._registry._effects.setdefault(self._key, {})[self] = None
 
     def refresh(self):
+        if self._check is None:
+            return
         try:
             self._check()
         except PermissionError:

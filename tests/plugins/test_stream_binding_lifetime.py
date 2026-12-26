@@ -102,6 +102,7 @@ def test_direct_subscriptions_end_with_their_own_binding(qapp, monkeypatch, even
     else:
         reg.register("stream.subscribe", lambda *_: None)
     assert backend.receivers(backend.stream_finished) == 0
+    assert bound._dispose is None
     bound.close()
     assert not reg._effects
     reg.clear()

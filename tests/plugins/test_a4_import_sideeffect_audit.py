@@ -129,7 +129,9 @@ def test_audit_covers_all_five_dangerous_roots():
         "import socket\n"
         "import subprocess\n"
         "import requests\n"
+        "import urllib.request\n"
         "import urllib.parse\n"
+        "from urllib.error import URLError\n"
         "import ctypes\n"
         "from subprocess import run\n"
         "import json\n"
@@ -142,7 +144,8 @@ def test_audit_covers_all_five_dangerous_roots():
     assert symbols.count("socket") == 1  # 函数内那次不命中
     assert "subprocess" in symbols
     assert "requests" in symbols
-    assert "urllib.parse" in symbols
+    assert "urllib.request" in symbols
+    assert "urllib.parse" not in symbols and "urllib.error" not in symbols
     assert "ctypes" in symbols
     assert "json" not in symbols
     assert audit_dangerous_imports("def broken(:\n") == []

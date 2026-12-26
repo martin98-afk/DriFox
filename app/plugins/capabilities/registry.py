@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager
 from threading import RLock, local
+from weakref import WeakSet
 from types import MappingProxyType
 from typing import Any, Dict, FrozenSet, List, Optional, Set, Tuple
 
@@ -53,6 +54,8 @@ class CapabilityRegistry:
         self._loading = _ToolTrialState()
         # 候选池只在试载线程解析，但撤权和卸载须能同时触达它们。
         self._tool_trials: set[PluginScope] = set()
+        # 各运行时入口的使用期由加载器管理，注册表只负责同步撤权和整插件释放。
+        self._runtime_scopes: WeakSet[PluginScope] = WeakSet()
         self._scopes: dict[tuple[str, str], PluginScope] = {}
         self._entries: Dict[Tuple[str, str], _Entry] = {}
         # 旧键具名变体：(legacy_key, surface) -> 有该旧键专属实现的 provider。
@@ -231,6 +234,7 @@ class CapabilityRegistry:
         with self._lock:
             plugins = {name for name, _ in self._scopes} | set(self._plugin_subs)
             plugins.update(scope.plugin for scope in self._tool_trials)
+            plugins.update(scope.plugin for scope in self._runtime_scopes)
         for plugin in plugins:
             self.release_plugin(plugin)
         with self._lock:
@@ -272,7 +276,15 @@ class CapabilityRegistry:
             decl = self.resolve_declared(plugin) if declared is _UNSET else declared
             return self._build_pool_locked(surface, host, plugin, decl, host is None and declared is not _UNSET)
 
-    def _build_pool_locked(self, surface, host, plugin, decl, reuse) -> CapabilityPool:
+    def runtime_pool(self, scope: PluginScope, plugin: str, surface: str, host: Any) -> CapabilityPool:
+        """运行时组件沿用清单和 provider，资源与该入口同寿，不能拿到 UI 或工具的常驻池。"""
+        with self._lock:
+            if scope.closed or not plugin or plugin != scope.plugin:
+                raise PermissionError("运行时组件已卸载或来源不符")
+            self._runtime_scopes.add(scope)
+            return self._build_pool_locked(surface, host, plugin, self.resolve_declared(plugin), False, scope)
+
+    def _build_pool_locked(self, surface, host, plugin, decl, reuse, scope=None) -> CapabilityPool:
         # host 无关的调用（tool/hook/context tier：host=None 且声明显式给出）
         # 走缓存：避免每次调用重建池导致审计日志刷屏。
         # 试载不得从常驻缓存拿到旧池，也不能提前把候选池暴露给并行中的工具。
@@ -285,7 +297,7 @@ class CapabilityRegistry:
         pool = CapabilityPool(
             plugin=plugin, surface=surface, host=host, registry=self,
             declared=sig[2], providers=spec.providers, ungated=spec.ungated,
-            legacy_providers=spec.legacy, allowed=spec.allowed,
+            legacy_providers=spec.legacy, allowed=spec.allowed, scope=scope,
         )
         if reuse:
             if len(self._hostless_pools) >= _CACHE_MAX:
@@ -397,7 +409,7 @@ class CapabilityRegistry:
         注册表版本戳（「重载插件」全量语义 / bootstrap 复位配套）。
         """
         with self._lock:
-            scopes = [*self._scopes.values(), *self._tool_trials]
+            scopes = [*self._scopes.values(), *self._tool_trials, *self._runtime_scopes]
             policies = {}
             for scope in scopes:
                 name = scope.plugin
@@ -449,6 +461,12 @@ class CapabilityRegistry:
         """按插件或指定 surface 撤销旧池，返回成功断开的 UI 订阅数。"""
         with self._lock:
             scopes = []
+            if surface is None:
+                for scope in tuple(self._runtime_scopes):
+                    if scope.plugin == plugin:
+                        self._runtime_scopes.discard(scope)
+                        scope.closed = True
+                        scopes.append(scope)
             if surface in (None, "tool"):
                 for trial in self._tool_trials:
                     if trial.plugin == plugin:

@@ -365,7 +365,7 @@ settings:update      PANEL          设置面板更新分区插件卡
 
 ### 输入框上方的补全浮层
 
-浮动卡注册时传入 `container="completion"`，即可和 `@`、`/` 共用输入框上方的位置。首页浮层对齐输入框，向上展开，普通聊天沿用输入区上方的布局。每个对话窗口独立创建控件，同一时间显示一个面板。示例用命令 `/my-plugin:workshop` 或输入区按钮打开编辑器。
+浮动卡注册时传入 `container="completion"`，即可和 `@`、`/` 共用输入框上方的位置。首页浮层对齐输入框，向上展开，普通聊天沿用输入区上方的布局。宿主按窗口、`session_id` 和卡片 ID 分别创建控件，同一时间显示一个面板。示例用命令 `/my-plugin:workshop` 或输入区按钮打开编辑器。
 
 ```python
 from PyQt5.QtCore import pyqtSignal
@@ -398,8 +398,10 @@ def register_ui(registry):
 
 - 使用带插件名前缀的唯一 ID。`command` 和 `file_mention` 由宿主保留。只需命令入口时可省去按钮注册。
 - `reveal_floating_card(key, window)` 可保持已打开的面板。用 `get_floating_card_widget(key, window)` 取回实例。关闭按钮发出 `closed`，输入框或面板内按 Esc 也可收起。卸载插件时宿主清理实例。
+- 切换会话时，宿主在内存中保留原面板和打开状态。切回时，先前打开的面板会重新显示，手动收起的面板仍保持收起。切换过程不调用插件的 `hide_card()` 和 `show_card()`，Qt 的 `hideEvent` 和 `showEvent` 仍会触发。会话关闭、删除、归档或窗口关闭时释放对应实例。
+- `get_floating_card_widget` 只返回当前会话的实例。后台回调应保留原面板的引用。切走后该面板的上下文提供器只返回原会话、窗口、插件和卡片的 ID，切回后再提供输入框和项目等上下文。
 - 卡片负责绘制表面。用 `sizeHint()` 声明理想高度，长内容放进可滚动控件。可选实现 `set_completion_budget(height)` 响应首页可用高度变化，离开首页时收到 `None`。
-- 后台任务返回时先更新原面板的预览。写回前核对会话和原草稿，避免覆盖用户后续编辑。
+- 后台任务返回时先更新原面板的预览。写回前重新取上下文，确认 `main_widget` 可用并核对原草稿，避免覆盖其他会话或用户后续编辑。
 
 ### 输入框共享抽屉
 

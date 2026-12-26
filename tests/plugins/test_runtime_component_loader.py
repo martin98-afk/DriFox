@@ -243,7 +243,7 @@ def test_module_registered_in_sys_modules(tmp_path, plugin_enabled):
     restore()
 
 
-def test_scan_lock_concurrent(tmp_path, plugin_enabled):
+def test_scan_lock_concurrent(tmp_path, plugin_enabled, monkeypatch):
     """两线程并发 scan_roots → 最终状态稳定，无重复 / 无遗漏。"""
     from app.plugins.loaders.runtime_component_loader import RuntimeComponentLoader
     from app.plugins.registries.loop_policy_registry import LoopPolicyRegistry
@@ -273,13 +273,15 @@ def test_scan_lock_concurrent(tmp_path, plugin_enabled):
         unregister_attr="unregister_source",
     )
 
-    # 代码级断言：_scan_lock 存在且是 Lock 实例，并在 scan_roots 中使用
-    import inspect
+    # 在实际模块加载时观测是否持锁，兼容由上下文管理器统一管理扫描与清理的实现。
+    held = []
+    load_module = loader._load_module
 
-    assert hasattr(loader, "_scan_lock"), "RuntimeComponentLoader 缺少 _scan_lock"
-    assert isinstance(loader._scan_lock, type(threading.Lock())), "_scan_lock 不是 Lock 实例"
-    src = inspect.getsource(loader.scan_roots)
-    assert "self._scan_lock" in src, "scan_roots 未使用 _scan_lock"
+    def observe(*args, **kwargs):
+        held.append(loader._scan_lock.locked())
+        return load_module(*args, **kwargs)
+
+    monkeypatch.setattr(loader, "_load_module", observe)
 
     # 行为级：两线程并发扫描 8 轮 → 最终 registry 只含一份 'minimal'
     barrier = threading.Barrier(2)
@@ -296,6 +298,7 @@ def test_scan_lock_concurrent(tmp_path, plugin_enabled):
     t1.join()
     t2.join()
 
+    assert held == [True] * 16 and not loader._scan_lock.locked()
     policies = reg.policies()
     assert "minimal" in policies
     assert len(policies) == 1, f"并发 scan 后注册表应仅一份，实际 {len(policies)} 条"
