@@ -1577,14 +1577,39 @@ def _session_send(host: Any):
 # ──────────────────── 界面 ────────────────────
 
 
-def _input_read(host: Any):
-    """读输入框文本与附件列表。"""
-
-    def read() -> dict:
+def _input_subscribe(host: Any, ctx: Any):
+    """只投递事件，内容仍由 input.read 获取；关闭或撤权时精确断开。"""
+    def subscribe(*, changed=None, completion=None):
         area = getattr(host, "input_area", None)
-        text = area.toPlainText() if area is not None else ""
-        attachments = list(getattr(host, "_attachments", None) or [])
-        return {"text": text, "attachments": attachments}
+        pairs = [("textChanged", changed)]
+        if callable(completion):
+            def on_completion(*_args):
+                completion()
+
+            pairs.extend((name, on_completion) for name in ("slashTriggered", "atTriggered", "slashShowHint"))
+        bound = _StreamSubscription()
+        bound.bind(area, [(k, cb) for k, cb in pairs if callable(cb) and hasattr(area, k)], ctx, "input.subscribe")
+        return bound
+
+    return subscribe
+
+
+def _input_read(host: Any):
+    """读输入框文本与附件列表。异步写回可用会话标识核对目标。"""
+
+    def read(*, with_scope: bool = False) -> dict:
+        area = getattr(host, "input_area", None)
+        state = {
+            "text": area.toPlainText() if area is not None else "",
+            "attachments": list(getattr(host, "_attachments", None) or []),
+        }
+        if with_scope:
+            state.update(
+                available=area is not None,
+                window_id=getattr(host, "_window_id", ""),
+                session_id=getattr(host, "_current_session_id", ""),
+            )
+        return state
 
     return read
 
@@ -1668,9 +1693,24 @@ def _input_write(host: Any):
                     pass
 
     def write(
-        text: str, append: bool = False, focus: bool = True, *, context_title: str = "", context_text: str = ""
+        text: str, append: bool = False, focus: bool = True, *, context_title: str = "", context_text: str = "",
+        preserve_mentions: bool = False, focus_only: bool = False,
     ) -> None:
-        """可选的文本引用独立显示在附件栏；只有用户的补充文字进入编辑器。"""
+        """保留提及时只写绑定输入框，不回落到其他对话。"""
+        if preserve_mentions or focus_only:
+            area = getattr(host, "input_area", None)
+            if area is None:
+                raise RuntimeError("输入框不可用")
+            if focus_only:
+                area.setFocus()
+                return
+            from app.plugins.capabilities.providers.input_edit import write_input
+
+            if context_text or not write_input(area, text, list(getattr(host, "_attachments", None) or []), append):
+                raise RuntimeError("写回输入框失败")
+            if focus:
+                area.setFocus()
+            return
         area = _resolve_area()
         if area is None:
             raise RuntimeError("输入框不可用")
@@ -1881,14 +1921,93 @@ def _file_open(host: Any, ctx: Any):
     }
 
 
-def _ui_card_show(host: Any):
-    """显示已注册的浮动卡（与 ui.card.hide 对称）。"""
+def _ui_clipboard_write(host: Any):
+    """仅写纯文本，无剪贴板读取权限。"""
+    def write(text: str) -> bool:
+        if not isinstance(text, str) or threading.current_thread() is not threading.main_thread():
+            return False
+        from PyQt5.QtWidgets import QApplication
 
-    def show(card_id: str) -> bool:
+        if QApplication.instance() is None:
+            return False
+        QApplication.clipboard().setText(text)
+        return True
+
+    return write
+
+
+def _ui_url_open(host: Any):
+    """只允许外部浏览器打开有效网页地址，不执行本地文件和其他协议。"""
+    def open_url(url: str) -> bool:
+        if not isinstance(url, str) or threading.current_thread() is not threading.main_thread():
+            return False
+        from PyQt5.QtCore import QUrl
+        from PyQt5.QtGui import QDesktopServices
+
+        target = QUrl(url, QUrl.StrictMode)
+        if not target.isValid() or target.scheme() not in ("https", "http") or not target.host():
+            return False
+        return QDesktopServices.openUrl(target)
+
+    return open_url
+
+
+def _ui_settings_open(host: Any, ctx: Any):
+    """跳转目标绑定调用插件，不能用 tab 参数传入其他插件或系统页面。"""
+    plugin = _plugin_name_of(ctx)
+
+    def open_page(tab: str = "", *, section: str = "") -> bool:
+        if not plugin or not isinstance(tab, str) or not isinstance(section, str):
+            return False
+        if threading.current_thread() is not threading.main_thread():
+            return False
+        from app.widgets.cards.global_card_controller import get_global_card_controller
+
+        controller = get_global_card_controller()
+        return controller is not None and controller.open_plugin_settings(
+            plugin, tab=tab, section=section, check_access=getattr(ctx, "check_access", None)
+        )
+
+    return open_page
+
+
+def _ui_settings_close(host: Any, ctx: Any):
+    plugin = _plugin_name_of(ctx)
+
+    def close_page() -> bool:
+        if not plugin or threading.current_thread() is not threading.main_thread():
+            return False
+        from app.widgets.cards.global_card_controller import get_global_card_controller
+
+        controller = get_global_card_controller()
+        return controller is not None and controller.close_plugin_settings(plugin)
+
+    return close_page
+
+
+def _ui_card_show(host: Any, ctx: Any):
+    """原单参调用保留开关语义。reveal 只展开自己的卡片，可在显示后传入业务数据。"""
+    plugin = _plugin_name_of(ctx)
+
+    def show(card_id: str, *, reveal: bool = False, payload: dict | None = None) -> bool:
         try:
             from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
 
-            UIPluginRegistry.get_instance()._show_floating_card(card_id, main_widget=host if host is not None else None)
+            registry = UIPluginRegistry.get_instance()
+            if not reveal:
+                if payload is not None:
+                    return False
+                registry.toggle_floating_card(card_id, main_widget=host)
+                return True
+            info = registry.get_floating_cards().get(card_id)
+            if info is None or not plugin or info.plugin_name != plugin:
+                return False
+            registry.reveal_floating_card(card_id, main_widget=host)
+            widget = registry.get_floating_card_widget(card_id, main_widget=host)
+            if widget is None:
+                return False
+            if payload is not None:
+                return widget.on_card_revealed(dict(payload)) is not False
             return True
         except Exception as e:
             logger.warning(f"[Capability] 显示浮动卡 {card_id} 失败: {e}")
@@ -2795,6 +2914,18 @@ def _storage_data_dir(host: Any):
 def _plugin_name_of(ctx: Any) -> str:
     return str(getattr(ctx, "plugin", "") or "")
 
+
+def _self_managed_keys(plugin_name: str) -> set[str]:
+    """配置键由当前插件的有效清单决定，不能由调用参数补充。"""
+    from app.plugins.managers.plugin_manager import PluginManager
+
+    info = PluginManager.get_instance().get_plugin(plugin_name)
+    keys = info.manifest.get("config_keys") if info is not None else None
+    if not isinstance(keys, list):
+        return set()
+    return {key for key in keys if isinstance(key, str) and key.strip()}
+
+
 def _plugin_config_read(host: Any, ctx: Any):
     """读本插件自己的配置（环境变量 → 存储值 → config_schema 默认）。"""
     plugin_name = _plugin_name_of(ctx)
@@ -2813,7 +2944,11 @@ def _plugin_config_read(host: Any, ctx: Any):
             if not values:
                 # schema 未注册（插件刚装/加载时序早于 PluginManager 注册）：
                 # 退回存储原始值，别让消费方把「读不到 schema」当成「用户没配置」
-                values = store.stored_values(plugin_name)
+                return store.stored_values(plugin_name)
+            missing_keys = _self_managed_keys(plugin_name) - values.keys()
+            if missing_keys:
+                raw = store.stored_values(plugin_name)
+                values.update({k: raw[k] for k in missing_keys if k in raw})
             return values
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[Capability] plugin.config.read 失败（{plugin_name}）: {e}")
@@ -2822,24 +2957,33 @@ def _plugin_config_read(host: Any, ctx: Any):
     return read
 
 def _plugin_config_write(host: Any, ctx: Any):
-    """写本插件自己的配置。只允许 config_schema 已声明字段（防写垃圾键）。"""
+    """仅合并写入自身 schema 字段和清单显式声明的自管键。批量写先校验全部键。"""
     plugin_name = _plugin_name_of(ctx)
 
-    def write(key: str, value: Any) -> bool:
-        if not plugin_name or not key:
+    missing = object()
+
+    def write(key: str | dict, value: Any = missing) -> bool:
+        if not plugin_name or not isinstance(key, (str, dict)) or not key:
+            return False
+        if isinstance(key, dict) != (value is missing):
+            return False
+        updates = dict(key) if isinstance(key, dict) else {key: value}
+        if not all(isinstance(k, str) and k for k in updates):
             return False
         try:
             from app.plugins.managers.plugin_config_store import PluginConfigStore
 
             store = PluginConfigStore()
-            if key not in store.effective_values(plugin_name):
-                logger.warning(f"[Capability] plugin.config.write 拒绝未声明字段 {plugin_name}.{key}")
+            unknown = updates.keys() - store.effective_values(plugin_name).keys()
+            if unknown and not unknown.issubset(_self_managed_keys(plugin_name)):
+                logger.warning(f"[Capability] plugin.config.write 拒绝未声明字段 {plugin_name}.{unknown}")
                 return False
-            if not store.set_values(plugin_name, {key: value}):
+            if not store.set_values(plugin_name, updates):
                 return False
             from app.core.infra.ui_event_bus import UIEventBus
 
-            UIEventBus.get_instance().publish("plugin.config.changed", plugin_name=plugin_name, key=key)
+            for field in updates:
+                UIEventBus.get_instance().publish("plugin.config.changed", plugin_name=plugin_name, key=field)
             return True
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[Capability] plugin.config.write 失败（{plugin_name}）: {e}")
@@ -3111,12 +3255,17 @@ def register(registry) -> None:
     reg.register("session.lifecycle", session_lifecycle, surface="ui", owner="core:ui")
     reg.register("session.send", _session_send, surface="ui", owner="core:ui")
     # 界面
+    reg.register("input.subscribe", _input_subscribe, surface="ui", owner="core:ui")
     reg.register("input.read", _input_read, surface="ui", owner="core:ui")
     reg.register("input.write", _input_write, surface="ui", owner="core:ui")
     reg.register("ui.notify", _ui_notify, surface="ui", owner="core:ui")
     reg.register("ui.widgets.edge_navigator", _ui_edge_navigator, surface="ui", owner="core:ui")
     reg.register("ui.diff.review", _ui_diff_review, surface="ui", owner="core:ui")
     reg.register("ui.dialog", _ui_dialog, surface="ui", owner="core:ui")
+    reg.register("ui.clipboard.write", _ui_clipboard_write, surface="ui", owner="core:ui")
+    reg.register("ui.url.open", _ui_url_open, surface="ui", owner="core:ui")
+    reg.register("ui.settings.open", _ui_settings_open, surface="ui", owner="core:ui")
+    reg.register("ui.settings.close", _ui_settings_close, surface="ui", owner="core:ui")
     reg.register("ui.card.show", _ui_card_show, surface="ui", owner="core:ui")
     reg.register("ui.card.hide", _ui_card_hide, surface="ui", owner="core:ui")
     reg.register("ui.artifacts.show", _ui_artifacts_show, surface="ui", owner="core:ui")

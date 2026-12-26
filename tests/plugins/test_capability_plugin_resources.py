@@ -3,7 +3,7 @@
 
 背景：这四条以前插件只能直连宿主内部模块（PluginConfigStore / SecretStore /
 httpx / threading），没有审计、卸载收不干净、各写一套。收口后各自的边界：
-- plugin.config 只允许写 config_schema 已声明字段
+- plugin.config 只允许写 config_schema 字段或 config_keys 自管键
 - secret 的 account 强制带 plugin:<name>: 前缀，跨插件不可读
 - net.http 只放行 http/https，响应体有上限
 - task.background 的 on_done/on_error 经 post_to_main 回主线程
@@ -57,6 +57,28 @@ def test_plugin_config_write_rejects_undeclared(store):
     assert store.writes == [("demo", {"mode": "slow"})]
     assert write("ghost", 1) is False
     assert len(store.writes) == 1
+
+
+def test_config_keys_are_scoped_and_batch_is_atomic(monkeypatch, store):
+    from app.plugins.managers.plugin_manager import PluginManager
+
+    info = SimpleNamespace(manifest={"config_keys": ["provider", "state"]})
+    monkeypatch.setattr(PluginManager, "get_plugin", lambda self, name: info if name == "demo" else None)
+    write = ui_core._plugin_config_write(None, CTX)
+    assert not write({"provider": "one", "unknown": 1})
+    assert not write({})
+    assert not write("mode")
+    assert not write({"mode": "slow"}, 1)
+    assert not ui_core._plugin_config_write(None, SimpleNamespace(plugin="other"))("state", {"id": 1})
+    assert not store.writes
+    values = {"provider": "one", "state": {"order": [1, 2]}, "mode": "fast"}
+    assert write(values)
+    assert store.writes == [("demo", values)]
+    read = ui_core._plugin_config_read(None, CTX)
+    assert read("state") == values["state"]
+    monkeypatch.setattr(store, "effective_values", lambda plugin: {"mode": "fast"})
+    monkeypatch.setattr(store, "stored_values", lambda plugin: {**values, "old": 1}, raising=False)
+    assert read() == values
 
 
 def test_plugin_config_write_without_plugin_name(monkeypatch):

@@ -439,3 +439,80 @@ def test_note_host_tolerates_signal_less_host(reg):
     fake = _fake_window()
     resolve.note_host("demo", fake)
     assert resolve._plugin_hosts.get("demo") is fake
+
+
+def test_active_pool_keeps_original_window_and_manifest(reg, monkeypatch):
+    from app.plugins.capabilities import resolve
+
+    _fake_pm(monkeypatch, ["input.read"])
+    bound, selected = _fake_window(), _fake_window(session_id="selected")
+    bound.input_area = SimpleNamespace(toPlainText=lambda: "旧窗口")
+    selected.input_area = SimpleNamespace(toPlainText=lambda: "当前窗口")
+    resolve.note_host("demo", bound)
+    monkeypatch.setattr(resolve, "active_main_widget", lambda: selected)
+    pool = resolve.pool_for("demo", "ui", active=True)
+    assert "input.write" not in pool
+    assert pool["input.read"](with_scope=True)["session_id"] == "selected"
+    monkeypatch.setattr(resolve, "active_main_widget", lambda: None)
+    assert pool["input.read"]() == {"text": "当前窗口", "attachments": []}
+    assert resolve.pool_for("demo", "ui", active=True) is None
+    assert resolve.pool_for("demo", "tool", active=True) is None
+    assert resolve.caps_for("input.read", "demo", "ui")()["text"] == "旧窗口"
+
+
+def test_input_subscription_released_with_ui_and_settings_link_revoked(reg, monkeypatch, qapp):
+    from PyQt5.QtCore import QObject, pyqtSignal
+
+    from app.plugins.capabilities import resolve
+
+    class Editor(QObject):
+        textChanged = pyqtSignal()
+        atTriggered = pyqtSignal(str)
+
+    _fake_pm(monkeypatch, ["input.subscribe", "ui.settings.open"])
+    editor = Editor()
+    pool = resolve.pool_for("demo", "ui", host=SimpleNamespace(input_area=editor))
+    assert "ui.settings.close" not in pool
+    assert "input.read" not in pool
+    jump = pool["ui.settings.open"]
+    assert not jump(None)
+    log = []
+    subscribe = pool["input.subscribe"]
+    sub = subscribe(changed=lambda: log.append("edit"), completion=lambda *args: log.append(("completion", args)))
+    editor.textChanged.emit()
+    editor.atTriggered.emit("a")
+    sub.close()
+    editor.textChanged.emit()
+    subscribe(changed=lambda: log.append("new"))
+    editor.textChanged.emit()
+    reg.release_plugin("demo", surface="ui")
+    editor.textChanged.emit()
+    assert log == ["edit", ("completion", ()), "new"]
+    with pytest.raises(PermissionError):
+        jump("editor")
+
+
+def test_ui_external_actions_limited_to_text_and_http(reg, monkeypatch, qapp):
+    from PyQt5.QtGui import QDesktopServices
+    from PyQt5.QtWidgets import QApplication
+
+    from app.plugins.capabilities import resolve
+
+    _fake_pm(monkeypatch, ["ui.clipboard.write", "ui.url.open"])
+    pool = resolve.pool_for("demo", "ui", host=_fake_window())
+    sent = []
+    monkeypatch.setattr(QApplication, "clipboard", lambda: SimpleNamespace(setText=sent.append))
+    monkeypatch.setattr(QDesktopServices, "openUrl", lambda url: sent.append(url.toString()) or True)
+    copy = pool["ui.clipboard.write"]
+    open_url = pool["ui.url.open"]
+    assert not copy(42)
+    assert copy("内容")
+    for value in ("file:///tmp/no", "custom:open", "https:", "http:abc", None):
+        assert not open_url(value)
+    assert open_url("https://example.org/#/q-1")
+    assert sent == ["内容", "https://example.org/#/q-1"]
+    reg.release_plugin("demo", surface="ui")
+    with pytest.raises(PermissionError):
+        copy("撤权后")
+    with pytest.raises(PermissionError):
+        open_url("https://example.org/")

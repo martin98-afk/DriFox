@@ -25,6 +25,7 @@ SPEC: Dict[str, tuple] = {
     "api_version": ((int,), 1),
     "dependencies": ((dict,), None),
     "config_schema": ((dict,), None),
+    "config_keys": ((list,), None),  # 自绘设置页的持久化键，不生成自动表单
     "module_prefixes": ((list,), None),
     "reload_paths": ((dict,), None),
     "independent_providers": ((bool,), None),

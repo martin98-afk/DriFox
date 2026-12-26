@@ -347,6 +347,39 @@ class GlobalCardController:
             self._settings_popup.raise_()
             self._settings_popup.activateWindow()
 
+    def open_plugin_settings(self, plugin: str, *, tab: str = "", section: str = "", check_access=None) -> bool:
+        """只接受插件内的页面名，独立页与插件详情互斥。拖动期间沿用设置卡的延迟队列。"""
+        if not plugin or ":" in plugin or ":" in tab or (tab and section):
+            return False
+        if section not in ("", "auto", "config", "perms", "about"):
+            return False
+        def resume():
+            try:
+                if check_access is not None:
+                    check_access()
+            except PermissionError:
+                return
+            self.open_plugin_settings(plugin, tab=tab, section=section, check_access=check_access)
+
+        if self._defer_settings_request(resume):
+            return True
+        self.ensure_settings_popup()
+        popup = self._settings_popup
+        if popup is None or not popup.select_plugin_settings(plugin, tab=tab, section=section):
+            return False
+        self.open_settings()
+        return self._card_manager.is_card_visible("settings", GLOBAL_WINDOW_ID)
+
+    def close_plugin_settings(self, plugin: str) -> bool:
+        """只允许关闭当前属于调用方的设置页，走设置卡原有的关闭链。"""
+        popup = self._settings_popup
+        if not plugin or popup is None or not popup.showing_plugin_settings(plugin):
+            return False
+        if not self._card_manager.is_card_visible("settings", GLOBAL_WINDOW_ID):
+            return False
+        popup.closed.emit()
+        return True
+
     def open_personal_settings(self):
         if self._defer_settings_request(self.open_personal_settings):
             return

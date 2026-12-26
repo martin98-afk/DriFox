@@ -865,3 +865,121 @@ def test_late_save_cannot_modify_a_reloaded_plugin(env, qapp, qtbot):
     page.refresh_entry_state(first)
     assert page._rows[0]._entry is not first
     assert page._rows[0]._entry.state == "missing"
+
+
+def test_plugin_link_reveals_late_row_and_selects_section(env, qapp, tmp_path):
+    """默认筛选/搜索冲突、长列表异步挂载、重复跳转与错误目标。"""
+    env._plugins.extend(_info(tmp_path, f"z{i:02}") for i in range(50))
+    page = page_mod.PluginSettingsPage()
+    page.resize(900, 410)
+    page.show()
+    try:
+        page.reload(force=True)
+        page._search.setText("不存在的筛选")
+        assert page.select_plugin("z49")
+        assert page.selected_plugin() == "z49"
+        assert not page._search.text()
+        assert page._detail.current_scroll() is page._detail._pages["about"]
+        _pump(qapp, times=40)
+        target = next(row for row in page._rows if row._entry.info.name == "z49")
+        assert not target.visibleRegion().isEmpty()
+        assert page.select_plugin("browser", "perms")
+        assert page._detail.current_scroll() is page._detail._pages["perms"]
+        assert not page.select_plugin("browser", "config")
+        assert not page.select_plugin("unknown")
+        assert page.selected_plugin() == "browser"
+        assert page.select_plugin("voice-reply", "config")
+        assert page._detail.current_scroll() is page._detail._pages["config"]
+        original = page._detail._form
+        assert original is not None
+        assert page.select_plugin("voice-reply", "about")
+        assert page._detail.current_scroll() is page._detail._pages["about"]
+        assert page.select_plugin("voice-reply")
+        assert page._detail._form is original
+        assert page._detail.current_scroll() is page._detail._pages["config"]
+    finally:
+        page.close()
+        page.deleteLater()
+
+
+def test_settings_capability_routes_bound_plugin(env, qapp, monkeypatch, tmp_path):
+    """同一插件有多个独立页，也能显式跳回设置列表的小页签。"""
+    from app.plugins.capabilities.bootstrap import ensure_registered
+    from app.plugins.capabilities.registry import CapabilityRegistry
+    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from app.widgets.cards import global_card_controller as controllers
+    from app.widgets.cards.card_container import TopCardContainer
+    from app.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+
+    registry = UIPluginRegistry()
+    monkeypatch.setattr(UIPluginRegistry, "_instance", registry)
+    monkeypatch.setattr(env, "get_plugin", lambda name: next((p for p in env._plugins if p.name == name), None), raising=False)
+    ensure_registered("ui")
+    caps = {"ui.settings.open", "ui.settings.close"}
+
+    def pool(name):
+        return CapabilityRegistry.get_instance().build_pool(surface="ui", host=None, plugin=name, declared=caps)
+
+    own, other = pool("voice-reply"), pool("browser")
+    shell = QWidget()
+    top = TopCardContainer()
+    top.setParent(shell)
+    controller = controllers.GlobalCardController(shell, top)
+    monkeypatch.setattr(controllers, "_controller", controller)
+    settings = LLMSettingsCard()
+    controller._settings_popup = settings
+    monkeypatch.setattr(controller, "open_settings", settings.show)
+    monkeypatch.setattr(controller._card_manager, "is_card_visible", lambda *args: settings.isVisible())
+    settings.closed.connect(settings.hide)
+    try:
+        settings.set_fullwindow_mode(True)
+        settings.resize(1050, 718)
+        settings._nav_search.setText("隐藏所有页")
+        registry.register_settings_tab("voice-reply", "first", "语音", QWidget, priority=5)
+        registry.register_settings_tab("voice-reply", "second", "偏好", QWidget, priority=10)
+        registry.register_settings_tab("browser", "private", "另一个插件", QWidget)
+        jump = own["ui.settings.open"]
+        assert jump()
+        assert settings._current_tab == "tab:voice-reply:second"
+        assert not settings._nav_search.text()
+        assert not settings._plugin_cards_built
+        assert jump(tab="first")
+        assert settings._current_tab == "tab:voice-reply:first"
+        first_key = "tab:voice-reply:first"
+        old = settings._plugin_tab_pages[first_key]
+
+        class ReloadedPage(QWidget):
+            pass
+
+        registry.register_settings_tab("voice-reply", "first", "语音新版", ReloadedPage, priority=6)
+        assert jump(tab="first")
+        assert settings._plugin_tab_pages[first_key] is not old
+        assert isinstance(settings._plugin_tab_pages[first_key], ReloadedPage)
+        assert not jump(tab="private")
+        assert not jump(tab="tab:browser:private")
+        assert not jump(tab="first", section="config")
+        assert not jump(section="unknown")
+        assert not other["ui.settings.close"]()
+        assert settings._current_tab == "tab:voice-reply:first"
+        assert jump(section="config")
+        assert settings._current_tab == "plugins"
+        page = settings.pluginSettingsPage
+        assert page.selected_plugin() == "voice-reply"
+        assert page._detail.current_scroll() is page._detail._pages["config"]
+        assert other["ui.settings.open"](section="perms")
+        assert page.selected_plugin() == "browser"
+        assert page._detail.current_scroll() is page._detail._pages["perms"]
+        assert not own["ui.settings.close"]()
+        assert other["ui.settings.close"]()
+        assert not settings.isVisible()
+        assert not other["ui.settings.close"]()
+        assert pool("git-panel")["ui.settings.open"]()
+        assert page.selected_plugin() == "git-panel"
+        assert page._detail.current_scroll() is page._detail._pages["config"]
+        assert not pool("missing")["ui.settings.open"]()
+        assert page.selected_plugin() == "git-panel"
+    finally:
+        settings.close()
+        settings.deleteLater()
+        shell.deleteLater()
+        _pump(qapp)

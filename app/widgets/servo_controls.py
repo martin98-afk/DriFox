@@ -21,6 +21,39 @@ from PyQt5.QtWidgets import (
 )
 
 
+def _apply_select_style(popup, choices, source):
+    """单选下拉框在宿主测量、定位前跟随参考控件。"""
+    from PyQt5 import sip
+
+    combo = source()
+    if combo is None or sip.isdeleted(combo) or not combo.styleSheet() or not choices.count():
+        return
+    # 父弹层完成初始化后再量新样式，否则 Qt 仍按旧字体和边框返回行高。
+    popup.ensurePolished()
+    popup.setAttribute(Qt.WA_TranslucentBackground)
+    popup.layout().setContentsMargins(0, 0, 0, 0)
+    popup.setStyleSheet(combo.styleSheet())
+    choices.setMouseTracking(True)
+    choices.setCursor(Qt.PointingHandCursor)
+    choices.setFont(combo.font())
+
+    # 在宿主根据弹层尺寸定位前，按新行高排整行，保留锚点宽度和屏幕边界。
+    screen = popup.screen()
+    limit = screen.availableGeometry().height() // 2 if screen else 400
+    frame = 2 * choices.frameWidth()
+    row_height = max(1, choices.sizeHintForRow(0))
+    rows = min(choices.count(), 9, max(1, (limit - frame) // row_height))
+    width = choices.sizeHintForColumn(0) + frame
+    if rows < choices.count():
+        width += choices.verticalScrollBar().sizeHint().width()
+    width = max(choices.minimumWidth(), min(choices.maximumWidth(), width))
+    choices.setFixedSize(width, row_height * rows + frame)
+    popup.setFixedSize(choices.size())
+    selected = choices.selectedItems()
+    if selected:
+        choices.setCurrentItem(selected[0])
+
+
 def page_dialog(parent, event):
     """返回对话框及读取确认值的函数。取消和导航失效由调用者处理。"""
     kind = event["kind"]
@@ -137,6 +170,9 @@ def page_dialog(parent, event):
             button_row.addWidget(cancel_button)
             button_row.addWidget(accept_button)
             layout.addLayout(button_row)
+        source = getattr(parent, "_select_style_source", None)
+        if popup and not event["multiple"] and source is not None:
+            _apply_select_style(dialog, choices, source)
         dialog.adjustSize()
         if popup:
             from PyQt5.QtCore import QPoint

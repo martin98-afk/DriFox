@@ -8,7 +8,10 @@ import pytest
 def test_catalog_size_and_ids():
     from app.plugins.capabilities import catalog
 
-    assert len(catalog.CATALOG) == 106
+    assert len(catalog.CATALOG) == 111
+    for name in ("ui.settings.open", "ui.settings.close", "input.subscribe", "ui.clipboard.write", "ui.url.open"):
+        assert catalog.CATALOG[name].surfaces == {"ui"}
+        assert catalog.CATALOG[name].value_style == "factory"
     assert catalog.CATALOG["task.compute"].surfaces == {"ui", "tool"}
     assert catalog.CATALOG["plugin.trial"].surfaces == {"ui"}
     assert catalog.CATALOG["session.lifecycle"].surfaces == {"ui"}

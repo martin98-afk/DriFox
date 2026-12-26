@@ -4367,37 +4367,26 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 加载所有已启用的 UI 插件（慢插件会让出事件循环，完成后回调继续）
         self._load_all_ui_plugins(on_done=_after_plugins_loaded)
 
+    def _plugin_input_button_context(self, info):
+        """工具栏左右键与命令入口使用同一份按插件裁剪的能力池。"""
+        from app.plugins.registries.ui_plugin_registry import callback_context
+
+        context = callback_context(info.plugin_name, self, {"button_id": info.button_id})
+        if not context["session_id"]:
+            context["session_id"] = getattr(self, "_current_session_id", "") or ""
+        return context
+
     def _on_plugin_input_button_clicked(self, info):
-        """输入区插件按钮点击：组上下文（window_id + button_id）派发 info.on_click"""
         try:
-            if info.on_click is None:
-                return
-            context = {
-                "button_id": info.button_id,
-                "plugin_name": info.plugin_name,
-                "window_id": getattr(self, "_window_id", None),
-                "session_id": getattr(self, "_current_session_id", "") or "",
-                "main_widget": self,
-                "services": self._build_ui_services(),
-            }
-            info.on_click(context)
+            if info.on_click is not None:
+                info.on_click(self._plugin_input_button_context(info))
         except Exception as e:
             logger.error(f"[MainWidget] 输入区插件按钮 {info.button_id} 回调失败：{e}")
 
     def _on_plugin_input_button_right_clicked(self, info):
-        """输入区插件按钮右键：组同款上下文派发 info.on_right_click（未注册则忽略）"""
         try:
-            if getattr(info, "on_right_click", None) is None:
-                return
-            context = {
-                "button_id": info.button_id,
-                "plugin_name": info.plugin_name,
-                "window_id": getattr(self, "_window_id", None),
-                "session_id": getattr(self, "_current_session_id", "") or "",
-                "main_widget": self,
-                "services": self._build_ui_services(),
-            }
-            info.on_right_click(context)
+            if getattr(info, "on_right_click", None) is not None:
+                info.on_right_click(self._plugin_input_button_context(info))
         except Exception as e:
             logger.error(f"[MainWidget] 输入区插件按钮 {info.button_id} 右键回调失败：{e}")
 

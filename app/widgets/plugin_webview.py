@@ -172,6 +172,7 @@ class WebView(QWidget):
         self._owner_factory = owner_factory
         self._pool_idle_since = 0.0
         self._history = WebHistory(self)
+        self._select_style_source = None
         self._view = self._create_view(False)
         self._page = WebPage(self)
         self._layout_check = QTimer(self)
@@ -238,6 +239,7 @@ class WebView(QWidget):
         )
         if not remote:
             install_web_title_bar(view)
+        view._select_style_source = self._select_style_source
         view.setPageZoom(self._zoom)
         view.setUserContent(*self._user_content[remote])
         view.controlWheel.connect(self._on_zoom_gesture)
@@ -353,6 +355,13 @@ class WebView(QWidget):
     def page(self):
         return self._page
 
+    def setSelectPopupStyle(self, combo) -> None:
+        """单选菜单沿用指定 SDK ComboBox 的字体与样式；传 None 恢复默认。"""
+        from weakref import ref
+
+        self._select_style_source = ref(combo) if combo is not None else None
+        self._view._select_style_source = self._select_style_source
+
     def reset_for_reuse(self):
         """归还插件池前清空页面状态。
 
@@ -361,6 +370,7 @@ class WebView(QWidget):
         避免串到下一个页面。视图类型（local/remote）保持不变，同类型复用
         无需重建进程。
         """
+        self.setSelectPopupStyle(None)
         self._page.disconnect_document()
         self._inspectors = 0
         self._accessibility_active = False

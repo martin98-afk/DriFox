@@ -5153,6 +5153,37 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
 
 
 
+    def select_plugin_settings(self, plugin: str, *, tab: str, section: str) -> bool:
+        """先校验并准备目标，再切页。未指定入口时优先选择本插件优先级最高的独立页。"""
+        self._sync_plugin_tabs()
+        targets = {info.tab_id: key for key, info in self._plugin_tab_infos.items() if info.plugin_name == plugin}
+        if tab or (targets and not section):
+            if tab and tab not in targets:
+                return False
+            key = targets[tab] if tab else max(targets.values(), key=lambda k: self._plugin_tab_infos[k].priority)
+            self._ensure_page_ready(key)
+            if key not in self._plugin_tab_pages:
+                return False
+        else:
+            key = "plugins"
+            if key in self._page_ready:
+                self.rebuild_plugin_cards()
+            else:
+                self._ensure_page_ready(key)
+            page = self.pluginSettingsPage
+            if page is None or not page.select_plugin(plugin, section or "auto"):
+                return False
+        if self._nav_buttons[key].isHidden():
+            self._nav_search.clear()
+        self._set_active_page(key)
+        return self._current_tab == key
+
+    def showing_plugin_settings(self, plugin: str) -> bool:
+        if self._current_tab == "plugins":
+            return self.pluginSettingsPage is not None and self.pluginSettingsPage.selected_plugin() == plugin
+        info = self._plugin_tab_infos.get(self._current_tab)
+        return info is not None and info.plugin_name == plugin
+
     def _ensure_plugins_page(self):
         """插件设置页容器懒建（幂等）：首次进插件页时才建列表及筛选控件
 
@@ -5885,7 +5916,8 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
 
         # ── 移除消失的 tab ──
         removed_current = False
-        for key in [k for k in infos if k not in desired]:
+        # 热重载可能保留相同的 key，但原页面已属于旧的能力作用域。
+        for key in [k for k in infos if desired.get(k) != infos[k]]:
             infos.pop(key, None)
             self._plugin_tab_pages.pop(key, None)
             self._page_ready.discard(key)
@@ -5958,8 +5990,12 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             return
         widget = info.widget_class(parent=self)
         self._plugin_tab_pages[tab_key] = widget
-        layout.addWidget(widget)
-        layout.addStretch(1)
+        # 编辑器等自行管理滚动的页面可占满高度，普通表单仍贴顶。
+        if info.metadata.get("fill_height"):
+            layout.addWidget(widget, 1)
+        else:
+            layout.addWidget(widget)
+            layout.addStretch(1)
 
     def _ensure_page_ready(self, tab_id: str):
         """分页首次进入时的一次性准备：把「只有这页才需要的重活」从打开设置挪走

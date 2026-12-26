@@ -449,6 +449,12 @@ handle["close"]()
 |---|---|---|
 | `input.read` | medium | 输入框文本与附件列表 |
 | `input.write` | medium | 写入输入框文本 |
+| `input.subscribe` | medium | 订阅当前输入框的编辑和补全事件 |
+
+- `read()` 保留 `text` 和 `attachments`。`read(with_scope=True)` 额外返回 `available`、`window_id` 和 `session_id`，异步写回前应重新读取，核对原会话和草稿。
+- `write(text, append=False, focus=True, preserve_mentions=True)` 把替换或追加合并为一次可撤销操作，保留原始附件引用。`write("", focus_only=True)` 只恢复焦点。两种写法都只操作绑定的输入框，缺失时抛出 `RuntimeError`。原有的普通写入行为保持不变。
+- `sub = pool["input.subscribe"](changed=on_edit, completion=on_hint)` 的两个回调都不带参数。内容由单独的 `input.read` 获取。面板隐藏时调用 `sub.close()`，卸载或撤权时宿主也会解绑。
+- 工具栏按钮的左右键回调都能从 `ctx["capabilities"]` 取当前窗口的授权能力。没有上下文的 UI 命令可用 SDK `pool_for(plugin=PLUGIN_NAME, surface="ui", active=True)` 在调用时绑定当前对话窗口。没有可用窗口时返回 `None`。此选项不能与显式 `host` 同用。
 
 ### 智能体
 
@@ -623,7 +629,11 @@ UI 和工具入口共享同一插件的额度，多个插件按轮次调度。�
 | ID | level | 说明 |
 |---|---|---|
 | `ui.notify` | low | 弹 InfoBar 通知 |
-| `ui.card.show` | low | 显示浮动卡 |
+| `ui.card.show` | low | 切换浮动卡，可指定只展开自己的卡 |
+| `ui.settings.open` | low | 打开本插件独立设置页或插件详情页签 |
+| `ui.settings.close` | low | 关闭正在显示本插件的设置页 |
+| `ui.clipboard.write` | medium | 在 UI 线程写入剪贴板纯文本，无读取接口 |
+| `ui.url.open` | medium | 在 UI 线程通过系统浏览器打开有效的 HTTP 或 HTTPS 地址 |
 | `ui.card.hide` | low | 隐藏浮动卡 |
 | `ui.artifacts.show` | medium | 向消息卡片成果栏推送成果条目（image/video/html/text/file 五类分控件；`show(items, target="latest", call_id="")`，返回投递条目数；多次调用按 `path` 累积不覆盖；`ToolResult.artifacts` 字段是工具插件的免声明通道，随消息落库可在重开会话后恢复） |
 | `ui.exclusive` | medium | 独占 UI 模式 |
@@ -632,6 +642,26 @@ UI 和工具入口共享同一插件的额度，多个插件按轮次调度。�
 | `ui.dialog` | low | 文件 / 目录选择、确认框、单行输入（跟随主题） |
 | `ui.events` | low | 订阅 / 发布 UI 事件总线（主题切换 / 欢迎页刷新 / 全局对话报错 `conversation_error` 等） |
 
+
+**打开插件自己的设置**
+
+在清单中声明 `ui.settings.open`。返回浮动卡时如需关闭设置，再声明 `ui.settings.close` 和 `ui.card.show`。下面是互相独立的调用示例。
+
+```python
+jump = ctx["capabilities"]["ui.settings.open"]
+jump(tab="workshop")      # register_settings_tab 注册的局部 ID
+jump(section="config")    # 插件设置 → 本插件 → 配置
+jump(section="perms")     # 权限
+jump(section="about")     # 关于
+jump(section="auto")      # 优先配置，其次权限，最后关于
+jump()                    # 优先独立页中优先级最高的一页，否则同 auto
+```
+
+没有回调上下文时从 `app.plugins.sdk` 导入 `caps_for`，用 `caps_for("ui.settings.open", plugin=PLUGIN_NAME, surface="ui")` 获取同一能力。调用前检查它是否可调用。插件身份由能力池绑定。`tab` 和 `section` 只能选一个，不能传宿主内部路由、其他插件名或系统页面。不存在的目标、不可用的宿主和非 UI 线程调用会返回 `False`。首次创建设置页遇到窗口拖动时，`True` 表示请求已排队，宿主恢复时会复查授权。重复打开保持页面可见。`pool["ui.settings.close"]()` 仅在本插件的设置页正显示时生效。
+
+`pool["ui.card.show"](card_id)` 保持原来的开关行为。`pool["ui.card.show"](card_id, reveal=True, payload={"angle_id": angle_id})` 只展开调用方的卡，传入字典时调用页面的 `on_card_revealed(payload)`。返回成功后再关闭设置，避免跳转失败丢失当前位置。
+
+独立页注册时传 `metadata={"fill_height": True}` 可占满可用高度。普通表单仍贴顶。使用 SDK `refresh_field_styles(widget)` 更新字段样式，`WebView.setSelectPopupStyle(combo)` 让单选菜单沿用指定组合框，传 `None` 恢复默认。
 
 **复用历史消息刻度**
 
@@ -755,7 +785,7 @@ stop = caps.inject(["stream.subscribe"], bind_stream)
 | `plugin.read` | low | 已安装插件列表 / 元数据 |
 | `plugin.entries` | low | 侧栏插件条目快照（已按常驻区 / 插件扩展弹窗分组，含 `pinned` 标记和卡片当前方位 `container`）、按条目激活、卡片方位迁移（仅 `card` 类）、`popout(kind, key)` 弹出卡片或前置独立窗口（`card` / `window`，成功返回 `True`）、读插件主题图标、固定标记读写。分组口径与主程序侧栏同源，插件不得自行重算 `is_system`。接管内置入口：在 `register_sidebar_item` 的 `metadata["replaces_builtin_entry"]="custom_plugins"` 即可替换写死的「插件扩展」行（位置与样式仍由宿主维护，条目不进常驻/自定义分组） |
 | `plugin.config.read` | low | 读本插件自己的配置（env → 存储值 → `config_schema` 默认） |
-| `plugin.config.write` | medium | 写本插件自己的配置（仅 `config_schema` 已声明字段） |
+| `plugin.config.write` | medium | 写本插件 `config_schema` 字段或 `config_keys` 声明的自管键 |
 | `plugin.deps` | low | 查询本插件依赖安装状态（缺失清单 / 环境问题；安装仍由市场流程负责） |
 | `plugin.control` | **high** | 按插件名重载组件、在主线程卸载 UI、停止网关及配对暂停和恢复文件监听 |
 | `plugin.enable` | **high** | 启用 / 禁用其他插件：写启停配置 → 主线程全组件补载或清理 → `plugin_changed` 广播 → 刷新侧栏。返回 `{ok, name, enabled, reason}`，`reason` 区分 `missing` / `self`（拒绝对自身禁用）/ `protected`（核心插件不可禁用）/ `no_change` / `timeout` / `unavailable` / `error`（`detail` 带原始消息） |
@@ -765,6 +795,8 @@ stop = caps.inject(["stream.subscribe"], bind_stream)
 | `team.read` | low | 团队成员 / 角色 / 运行状态（只读门面，写操作不可见） |
 | `team.send` | medium | 向团队成员派发任务邮件（写对方邮箱） |
 | `team.session` | **high** | 团队历史会话恢复 / 归档 / 进入成员会话（跨窗口开标签页） |
+
+自绘设置页可在清单顶层声明 `"config_keys": ["provider", "state"]`。这些键不生成自动配置卡。`write(key, value)` 与 `write({"provider": "one", "state": {}})` 都会先校验全部键，再合并保存一次，成功后逐键发布 `plugin.config.changed`。`read(key, default)` 读取单项，`read()` 可同时读取表单生效值和已保存的自管键。读写仍需分别声明对应的配置能力。
 
 `caps["plugin.control"]()` 的 `suppress_watcher(duration=180.0)` 接受有限的非负秒数。安装流程应在 `finally` 里配对调用 `resume_watcher()`。每次恢复只释放当前插件实例的一次暂停，不能结束其它插件的安装或宿主配置同步。实例释放时宿主清理其持有的暂停，监听器也会检查超时和撤权。
 

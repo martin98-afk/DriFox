@@ -88,6 +88,15 @@ class PluginEntry:
     def has_config(self) -> bool:
         return self.has_schema or bool(self.custom_cards)
 
+    @property
+    def sections(self) -> list[str]:
+        routes = []
+        if self.has_config:
+            routes.append("config")
+        if self.info.manifest.get("capabilities"):
+            routes.append("perms")
+        return [*routes, "about"]
+
     def matches(self, keyword: str) -> bool:
         if not keyword:
             return True
@@ -465,10 +474,7 @@ class _PluginDetailView(QWidget):
         self._set_page("config", self._build_config_page(entry))
         self._set_page("perms", self._build_perms_page(entry))
         self._set_page("about", self._build_about_page(entry))
-        self._rebuild_segments(
-            has_config=entry.has_config,
-            has_perms=bool(entry.info.manifest.get("capabilities")),
-        )
+        self._rebuild_segments(entry.sections)
         _apply_font(self)
         _paint_theme_colors(self)
 
@@ -491,20 +497,7 @@ class _PluginDetailView(QWidget):
         else:
             self._icon.clear()
 
-    def _rebuild_segments(self, has_config: bool, has_perms: bool) -> None:
-        """按插件实际能力重建页签
-
-        - 有 config_schema / 自定义设置卡 → 配置
-        - manifest 声明了 capabilities → 权限
-        - 关于始终存在
-        一个插件既没配置也没权限时只显示「关于」，不留空页签。
-        """
-        routes = []
-        if has_config:
-            routes.append("config")
-        if has_perms:
-            routes.append("perms")
-        routes.append("about")
+    def _rebuild_segments(self, routes: list[str]) -> None:
         if list(self._seg.items) != routes:
             self._seg.clear()
             for key, text in (("config", "配置"), ("perms", "权限"), ("about", "关于")):
@@ -752,6 +745,7 @@ class PluginSettingsPage(QWidget):
         self._keyword = ""
         self._filter = "configured"
         self._current: Optional[str] = None
+        self._reveal_name = None
         # 类型筛选（组件能力维度）：None=全部类型，否则为组件键（tools/skills…）
         self._type_keys: List[Optional[str]] = [None]
         self._type_filter: Optional[str] = None
@@ -1070,6 +1064,8 @@ class PluginSettingsPage(QWidget):
             pending = next(self._pending_rows, None)
             if pending is None:
                 self._row_timer.stop()
+                if self._reveal_name:
+                    QTimer.singleShot(0, self._reveal_selected_row)
                 return
             index, entry = pending
             row = _PluginListRow(entry, self._list_area.widget())
@@ -1175,6 +1171,41 @@ class PluginSettingsPage(QWidget):
         self._size_sidebar()
 
     # ── 选中与详情 ────────────────────────────────────────
+
+    def selected_plugin(self) -> Optional[str]:
+        return self._current
+
+    def select_plugin(self, name: str, section: str = "auto") -> bool:
+        """按稳定插件名定位；仅在过滤条件挡住目标时清空筛选。"""
+        entry = next((e for e in self._entries if e.info.name == name), None)
+        if entry is None:
+            return False
+        routes = entry.sections
+        target = routes[0] if section == "auto" else section
+        if target not in routes:
+            return False
+
+        if self._search_timer.isActive():
+            self._apply_filter()
+        if name not in self._visible_names:
+            self._reset_filters()
+        self._select(name)
+        self._detail._seg.setCurrentItem(target)
+        self._detail._on_segment_changed(target)
+        self._reveal_name = name
+        # 行由定时器分批挂载，末批完成后可得到真实滚动范围。
+        if not self._row_timer.isActive():
+            QTimer.singleShot(0, self._reveal_selected_row)
+        return True
+
+    def _reveal_selected_row(self) -> None:
+        name, self._reveal_name = self._reveal_name, None
+        if not name or name != self._current:
+            return
+        row = next((r for r in self._rows if r._entry.info.name == name), None)
+        if row is not None:
+            self._list_layout.activate()
+            self._list_area.ensureWidgetVisible(row, 0, 4)
 
     def _navigate(self, name: str, key: int) -> None:
         rows = [row for row in self._rows if not row.isHidden() and row.isEnabled()]

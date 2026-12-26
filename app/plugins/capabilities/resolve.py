@@ -354,13 +354,19 @@ def caps_for(cap_id: str, plugin: str = "", surface: str = "") -> Any:
         return None
 
 
-def pool_for(plugin: str = "", surface: str = "", host: Any = None) -> Optional[Any]:
+def pool_for(plugin: str = "", surface: str = "", host: Any = None, *, active: bool = False) -> Optional[Any]:
     """取整个能力池视图（需要多个能力 / 要判 ``in`` 时用这个）。
 
-    host 显式传入时优先用它；否则按插件名解析（见 :func:`caps_for`）。
+    无上下文的 UI 命令可用 active=True 绑定当前窗口。默认按插件名解析（见 :func:`caps_for`）。
     """
     try:
         plugin, surface = _caller_target(plugin, surface)
+        if active:
+            if host is not None or surface != "ui":
+                return None
+            host = active_main_widget()
+            if host is None:
+                return None
         return _pool_for_caller(plugin, surface, sys._getframe(1).f_globals, host)
     except Exception as e:
         logger.debug(f"[pool_for] 建池失败 plugin={plugin}: {e}")
