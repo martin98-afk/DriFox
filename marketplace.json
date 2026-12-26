@@ -419,7 +419,7 @@
         },
         {
             "name": "system-commands",
-            "description": "DriFox 内置斜杠命令：/new /compact /team /theme /debug /release 等",
+            "description": "DriFox 内置斜杠命令：/new /clear /new-window /branch /settings /history /team /release 等",
             "version": "1.0.0",
             "author": "DriFoxx Team",
             "license": "GPL-3.0-or-later",
@@ -1287,7 +1287,6 @@
                 "ref": "master"
             },
             "components": {
-                "commands": true,
                 "ui": true,
                 "tools": true
             },

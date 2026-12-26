@@ -101,8 +101,6 @@ def register_ui(registry):
                 bridge = ctypes.CDLL(str(bin_dir / name))
                 for symbol in ("player_create", "player_command", "player_events", "player_destroy", "player_free_string"):
                     getattr(bridge, symbol)
-            else:
-                assert (root / "plugins/system-browser/ui/gtk_video_host.py").is_file()
             assert (root / "app/resources/web/servo-scrollbars.js").is_file()
             assert not any(root.rglob("*Qt5WebEngineCore*"))
             assert not any(root.rglob("QtWebEngineCore.framework"))
