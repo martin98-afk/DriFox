@@ -2038,6 +2038,20 @@ def _command_reload(host: Any):
     return api
 
 
+def _plugin_trial(host: Any, ctx: Any):
+    """仅由插件扩展持有，不能从被试用的页面请求安装。"""
+    def create(plugin: str = ""):
+        from app.plugins.ui_trial import UITrial
+
+        if ctx.plugin != "plugin-hub":
+            raise PermissionError("只有插件扩展可创建试制区")
+        if ctx.check_access:
+            ctx.check_access()
+        return UITrial(plugin)
+
+    return create
+
+
 def _plugin_control(host: Any, ctx: Any = None):
     """插件启停 / 重载控制（含 watcher 抑制）。"""
     scope = getattr(ctx, "scope", None)
@@ -3182,6 +3196,7 @@ def register(registry) -> None:
     reg.register("command.reload", _command_reload, surface="ui", owner="core:ui")
     reg.register("plugin.read", _plugin_read, surface="ui", owner="core:ui")
     reg.register("plugin.entries", _plugin_entries, surface="ui", owner="core:ui")
+    reg.register("plugin.trial", _plugin_trial, surface="ui", owner="core:ui")
     reg.register("plugin.control", _plugin_control, surface="ui", owner="core:ui")
     # B 项双通道拆除：启停补载/补卸载收口能力池（插件侧禁直接 import 主程序包）
     reg.register("plugin.reload_components", plugin_host.reload_components, surface="ui", owner="core:plugin_host")

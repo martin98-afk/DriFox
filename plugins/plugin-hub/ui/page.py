@@ -6,12 +6,14 @@ from __future__ import annotations
 import base64
 import mimetypes
 from pathlib import Path
+from contextlib import suppress
 
-from PyQt5.QtCore import QEvent, Qt, pyqtSignal
+from PyQt5.QtCore import QEvent, QFileSystemWatcher, Qt, pyqtSignal
 from PyQt5.QtWidgets import QApplication, QWidget
 
 from app.plugins.sdk import EV_PLUGIN_ENTRIES_CHANGED, EV_THEME_CHANGED, caps_for
 
+from .preview import PreviewTrack, TrialPanel
 from .studio import PLACEMENTS, editable_entries, make_request
 from .webui import WebUIPage
 
@@ -34,7 +36,12 @@ class PluginHubPage(WebUIPage):
         self._events = None
         self._watching = False
         self._studio_draft = None
+        self._track: PreviewTrack | None = None
         super().__init__(parent)
+        self.trial = TrialPanel(self)
+        self._layout.addWidget(self.trial, 1)
+        self._watcher = QFileSystemWatcher(self)
+        self._watcher.directoryChanged.connect(self._check_previews)
         self._subscribe_events()
 
     def _create_view(self) -> None:
@@ -43,6 +50,8 @@ class PluginHubPage(WebUIPage):
         view = self.view
         if view is None:
             return
+        if hasattr(self, "trial") and not self.trial.isHidden():
+            view.hide()
         target = view.focusProxy() or view
         target.setContextMenuPolicy(Qt.ContextMenuPolicy.PreventContextMenu)
         target.installEventFilter(self)
@@ -80,6 +89,10 @@ class PluginHubPage(WebUIPage):
             if app is not None:
                 app.removeEventFilter(self)
             self.run_js("window.dismissHubInteraction && window.dismissHubInteraction()")
+
+    def showEvent(self, event):  # noqa: N802
+        super().showEvent(event)
+        self._check_previews()
 
     def hideEvent(self, event):  # noqa: N802
         self._dismiss_interaction()
@@ -142,12 +155,72 @@ class PluginHubPage(WebUIPage):
                     "icon": self._icon_data(entry, api),
                 }
             )
-        return {"entries": rows, "count": len(rows), "targets": self._targets(api)}
+        targets = self._targets(api)
+        return {
+            "entries": rows,
+            "count": len(rows),
+            "targets": targets,
+            "track": self._track.status() if self._track else None,
+        }
+
+    def _watch_track(self, track: PreviewTrack | None) -> None:
+        if track is not self._track:
+            self.trial.reset()
+            if self._track:
+                self.destroyed.disconnect(self._track.session.close)
+            if track:
+                self.destroyed.connect(track.session.close)
+        self._track = track
+        old = self._watcher.directories()
+        if old:
+            self._watcher.removePaths(old)
+        if track:
+            # 只监听当前任务目录。没有监听权限时，重新展开卡片也会检查。
+            with suppress(OSError):
+                track.folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+                self._watcher.addPath(str(track.folder))
+
+    def _check_previews(self) -> None:
+        track = self._track
+        if not track:
+            return
+        changed = track.scan()
+        if self.isVisible():
+            # 隐藏期间文件通知可能已经消费。重新显示时只替换尚未试过的版本。
+            if self.trial.track is track and not self.trial.isHidden() and track.loaded_signal != track.signal:
+                self.trial.load(track, announced=True)
+                changed = True
+            if changed:
+                self.refresh()
+        elif changed:
+            # 静默更新时不抢焦点，也不唤醒挂起的 WebView。
+            with suppress(Exception):
+                notify = caps_for("ui.notify", plugin=_PLUGIN, surface="ui")
+                if callable(notify):
+                    notify("试制版已送达", "打开「插件扩展」里的灵感位试用。")
+
+    def rpc_trial(self, track_id: str, announced: bool = False) -> dict:
+        track = self._track
+        if not track or track_id != track.folder.name or not self.isVisible():
+            return {"ok": False}
+        if self.trial.track is track and track.loaded_signal == track.signal:
+            if self.view:
+                self.view.hide()
+            self.trial.show()
+        else:
+            self.trial.load(track, announced=announced)
+        return {"ok": True}
+
+    def rpc_dismiss_track(self) -> dict:
+        self._watch_track(None)
+        self.refresh()
+        return {"ok": True}
 
     def _targets(self, api: dict) -> list[dict]:
         try:
             factory = caps_for("plugin.read", plugin=_PLUGIN, surface="ui")
-            return editable_entries(api, factory()) if callable(factory) else []
+            reader = factory() if callable(factory) else None
+            return editable_entries(api, reader) if isinstance(reader, dict) else []
         except Exception:
             return []
 
@@ -165,6 +238,7 @@ class PluginHubPage(WebUIPage):
 
     def refresh_style(self) -> None:
         super().refresh_style()
+        self.trial.refresh_style()
         self.refresh()
 
     def _subscribe_events(self) -> None:
@@ -230,14 +304,39 @@ class PluginHubPage(WebUIPage):
         self.refresh()
         return {"ok": result is not False}
 
-    def rpc_draft(self, brief: str = "", position: str = "", plugin: str = "", active: bool = True) -> None:
+    def rpc_draft(
+        self,
+        brief: str = "",
+        position: str = "",
+        plugin: str = "",
+        active: bool = True,
+        together: bool = True,
+        revising: bool = False,
+    ) -> None:
         # 隐藏 8 秒后 Web 文档会销毁，未交给输入框的需求仅留在本卡内存中。
         if position in (*PLACEMENTS, "keep") and isinstance(brief, str) and isinstance(plugin, str):
             self._studio_draft = {
-                "brief": brief[:2000], "position": position, "plugin": plugin, "active": bool(active)
+                "brief": brief[:2000],
+                "position": position,
+                "plugin": plugin,
+                "active": bool(active),
+                "revising": bool(revising),
+                "together": bool(together),
             }
 
-    def rpc_create(self, brief: str | None = None, position: str = "", plugin: str = "") -> dict:
+    def rpc_create(
+        self,
+        brief: str | None = None,
+        position: str = "",
+        plugin: str = "",
+        together: bool = True,
+        revising: bool = False,
+    ) -> dict:
+        track = None
+        if brief is not None and (not isinstance(brief, str) or not 1 <= len(brief.strip()) <= 2000):
+            return {"ok": False, "error": "请用 1 到 2000 个字描述想做的功能。"}
+        if brief is not None and position not in PLACEMENTS and not (position == "keep" and (plugin or revising)):
+            return {"ok": False, "error": "请选择可用的显示位置。"}
         if brief is None:  # 通用插件仍可直接从原入口开始。
             prompt, title, context = _CREATE_PROMPT, "", ""
         else:
@@ -247,21 +346,54 @@ class PluginHubPage(WebUIPage):
                 if target is None:
                     return {"ok": False, "error": "这个插件已不在可修改列表中，请重新选择。"}
             try:
-                prompt, title, context = make_request(brief, position, target)
-            except ValueError as exc:
+                if revising:
+                    track = self._track
+                    if not track:
+                        return {"ok": False, "error": "制作记录已移除，请重新开始。"}
+                else:
+                    create = caps_for("plugin.trial", plugin=_PLUGIN, surface="ui")
+                    if not callable(create):
+                        return {"ok": False, "error": "当前宿主未提供试制区，请检查插件权限。"}
+                    track = PreviewTrack(create(plugin))
+                session = track.session
+                prompt, title, context = make_request(brief, position, target, together, session.work, revising)
+                if session.liked:
+                    folder = session.revisions[session.liked - 1]
+                    context += f"\n我喜欢第 {session.liked} 版。只读参考 {folder} 的外观，在工作副本中继续修改。"
+                if revising and self.trial.error:
+                    context += "\n修复以下加载错误，只修改 work 下的源文件。\n" + self.trial.error
+            except (OSError, ValueError, RuntimeError) as exc:
                 return {"ok": False, "error": str(exc)}
+        was_visible = self.isVisible()
         try:
             writer = caps_for("input.write", plugin=_PLUGIN, surface="ui")
             if not callable(writer):
                 raise RuntimeError("输入框不可用")
             if context:
                 writer(prompt, context_title=title, context_text=context, focus=True)
-                self._studio_draft = None
             else:
                 writer(prompt, append=True, focus=True)
         except Exception:
             return {"ok": False, "error": "暂时无法写入输入框，请打开一个对话再试。"}
-        return self.rpc_close()
+        if track is None:
+            return self.rpc_close()
+        self._studio_draft = None
+        track.brief = brief.strip()[:160] if brief else ""
+        track.placement = PLACEMENTS.get(position, "保持原位")
+        track.together = together
+        if revising:
+            self.trial.reset()
+            track.error = ""
+        self._watch_track(track)
+        if not together:
+            return self.rpc_close()
+        # 全屏制作页让出聊天区时，停到左侧继续共创。普通停靠、工作台和弹窗保持原位。
+        api = self._api()
+        if was_visible and not self.isVisible():
+            move = api.get("move")
+            if callable(move):
+                move("card", _CARD_ID, "left")
+        return {"ok": True, "track": track.status()}
 
     def rpc_close(self) -> dict:
         self.closed.emit()

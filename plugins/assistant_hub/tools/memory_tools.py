@@ -212,6 +212,12 @@ def _review_args(mgr, tool_ctx):
     return {"review_session": str((tool_ctx or {}).get("session_id") or "")}
 
 
+def _notice(mgr, aid, wd, scope, ref=""):
+    if not hasattr(mgr, "memory_read_notice"):
+        return ""
+    return mgr.memory_read_notice(aid, wd, scope, ref)
+
+
 def _read_impl(tool_ctx, **kw) -> ToolResult:
     mgr = _get_manager()
     if mgr is None:
@@ -224,6 +230,8 @@ def _read_impl(tool_ctx, **kw) -> ToolResult:
     wd = _workdir(tool_ctx)
 
     try:
+        if scope == "quality":
+            return ToolResult(True, content=mgr.memory_quality(aid, wd))
         if scope == "ontology":
             return ToolResult(True, content=mgr.memory_ontology(aid, wd))
         if scope == "recall" or (not scope and kw.get("search")):
@@ -232,7 +240,14 @@ def _read_impl(tool_ctx, **kw) -> ToolResult:
                 return ToolResult(False, error="recall 请提供 search，使用主题、错误标识或关键词")
             if not mgr.get(aid).memory_enabled:
                 return _paused()
-            hits = mgr.recall_memory(aid, wd, query, limit=_to_int(kw.get("limit"), 6))
+            hits = mgr.recall_memory(
+                aid,
+                wd,
+                query,
+                limit=_to_int(kw.get("limit"), 6),
+                track_id=str((tool_ctx or {}).get("session_id") or ""),
+                version=str(kw.get("version") or ""),
+            )
             if not hits:
                 return ToolResult(True, content="未命中相关记忆，可换用项目术语或错误标识检索。")
             return ToolResult(True, content="相关记忆（按相关性，daily 仅代表当时状态，p 为页码）\n" + hits)
@@ -284,11 +299,22 @@ def _read_impl(tool_ctx, **kw) -> ToolResult:
         if scope == "global":
             entry_id = str(kw.get("id") or "").strip()
             if entry_id:
-                item = mgr.memory_state(aid)["entries"].get(entry_id)
+                stamp = ""
+                if hasattr(mgr, "read_versioned_entry"):
+                    item, stamp = mgr.read_versioned_entry(aid, entry_id)
+                else:
+                    item = mgr.memory_state(aid)["entries"].get(entry_id)
                 if not item or item["state"] != "active":
                     return ToolResult(False, error=f"条目 {entry_id} 不存在或已停用")
                 entry = item["active"]
-                return ToolResult(True, content=f"## {entry.get('section') or '未分区'}\n- [{entry_id}] {entry['text']}")
+                body = f"## {entry.get('section') or '未分区'}\n- [{entry_id}] {entry['text']}"
+                if stamp:
+                    sid = str((tool_ctx or {}).get("session_id") or "")
+                    mgr._core_recall().read_base(mgr, aid, wd, sid, scope, stamp)
+                    body += (
+                        f"\n纠正用 mode=correct, id={entry_id}, base=last_read，content 只写单行正文。\n(base: {stamp})"
+                    )
+                return ToolResult(True, content=_notice(mgr, aid, wd, scope, entry_id) + body)
             lim = mgr.memory_max_chars(aid)["global"]
             if hasattr(mgr, "read_versioned_global"):
                 text, fp, used = mgr.read_versioned_global(aid)
@@ -296,11 +322,16 @@ def _read_impl(tool_ctx, **kw) -> ToolResult:
                 text = mgr.read_global_memory(aid).strip()
                 used = int(mgr.memory_usage_chars(aid)["global"])
                 fp = mgr.memory_fingerprint(aid, "global")
+            if hasattr(mgr, "_core_recall"):
+                mgr._core_recall().read_base(mgr, aid, wd, str((tool_ctx or {}).get("session_id") or ""), scope, fp)
             text = _memory_page(text, kw.get("page"), lim * 2)
-            budget = f"（上限 {lim}，已用 {used}，剩 {max(0, lim - used)} 字；已用含标题、条目 id 和换行）"
+            budget = f"（纠正单条用 mode=correct，base 填 last_read。上限 {lim}，已用 {used}，剩 {max(0, lim - used)} 字；已用含标题、条目 id 和换行）"
             if used > lim:
                 budget += "\n**ACTION REQUIRED**：全局记忆已超上限，先合并去重或按 id 删过时条目再写。"
-            return ToolResult(True, content=((text or "（全局记忆为空）") + f"\n{budget}\n(base: {fp})"))
+            return ToolResult(
+                True,
+                content=(_notice(mgr, aid, wd, scope) + (text or "（全局记忆为空）") + f"\n{budget}\n(base: {fp})"),
+            )
         if scope == "project":
             if not wd:
                 return ToolResult(True, content="当前没有设置工作目录，无法读取项目记忆。")
@@ -310,8 +341,12 @@ def _read_impl(tool_ctx, **kw) -> ToolResult:
             else:
                 text = mgr.read_project_memory(aid, wd).strip()
                 fp = mgr.memory_fingerprint(aid, "project", wd)
+            if hasattr(mgr, "_core_recall"):
+                mgr._core_recall().read_base(mgr, aid, wd, str((tool_ctx or {}).get("session_id") or ""), scope, fp)
             text = _memory_page(text, kw.get("page"), lim)
-            return ToolResult(True, content=((text or "（项目记忆为空）") + f"\n(base: {fp})"))
+            return ToolResult(
+                True, content=(_notice(mgr, aid, wd, scope) + (text or "（项目记忆为空）") + f"\n(base: {fp})")
+            )
         if scope == "daily":
             if not wd:
                 return ToolResult(True, content="当前没有设置工作目录，无法读取项目日志。")
@@ -472,9 +507,29 @@ def _write_impl(tool_ctx, **kw) -> ToolResult:
     is_mark = scope == "daily" and bool(kw.get("mark_distilled"))
     # 与公开 schema 一致。旧调用携带 base 或 dry_run 时仍为整篇替换。
     default_mode = "replace" if kw.get("base") or kw.get("dry_run") or kw.get("consolidate") else "append"
+    if scope == "project" and kw.get("concept") is not None:
+        default_mode = "append"
     mode = str(kw.get("mode") or default_mode).strip().lower()
     if kw.get("dry_run") and (scope != "global" or mode != "replace"):
         return ToolResult(False, error="dry_run 只支持 global replace，本次未写入")
+    if mode in ("correct", "bind", "unbind", "append") and kw.get("base") == "last_read":
+        sid = str((tool_ctx or {}).get("session_id") or "")
+        kw["base"] = mgr._core_recall().read_base(mgr, aid, _workdir(tool_ctx), sid, scope)
+        if not kw["base"]:
+            return ToolResult(False, error=f"本轮尚未读取该层版本，请先 memory_read(scope={scope})")
+    if mode in ("correct", "feedback"):
+        wd, ref = _workdir(tool_ctx), str(kw.get("id") or "")
+        try:
+            if mode == "correct":
+                msg = mgr.correct_memory(
+                    aid, wd, scope, ref, str(kw.get("base") or ""), content, str(kw.get("value") or "")
+                )
+            else:
+                sid = str((tool_ctx or {}).get("session_id") or "")
+                msg = mgr._core_feedback().report(mgr, aid, wd, sid, scope, ref, str(kw.get("outcome") or ""))
+            return ToolResult(True, content=msg)
+        except (ValueError, OSError, TypeError, KeyError) as exc:
+            return ToolResult(False, error=f"记忆操作失败：{exc}")
     if mode in ("bind", "unbind"):
         concept = kw.get("concept") if mode == "bind" else None
         if mode == "bind" and not isinstance(concept, dict):
@@ -488,6 +543,10 @@ def _write_impl(tool_ctx, **kw) -> ToolResult:
             return ToolResult(True, content=msg)
         except (ValueError, TypeError, OSError, KeyError) as exc:
             return ToolResult(False, error=f"本体绑定失败：{exc}")
+    if kw.get("concept") is not None and (
+        scope != "project" or mode != "append" or not isinstance(kw["concept"], dict)
+    ):
+        return ToolResult(False, error="concept 仅适用于 bind 或单条 project append")
     if mode == "patch" and (scope != "project" or not kw.get("before") or not kw.get("base")):
         return ToolResult(False, error="项目 patch 需要 before 原文及上次读到的 base")
     if scope == "daily" and kw.get("mode") and mode != "append":
@@ -528,6 +587,13 @@ def _write_impl(tool_ctx, **kw) -> ToolResult:
             section = str(kw.get("section") or "").strip()
             if "\n" in section or "\r" in section:
                 return ToolResult(False, error="分区名只能占一行")
+            if mode == "append" and kw.get("concept") is not None:
+                msg = mgr.append_bound_memory(aid, wd, content, section, kw["concept"], str(kw.get("base") or ""))
+                return ToolResult(True, content=msg)
+            if mode in ("update", "patch") and hasattr(mgr, "adapt_memory_edit"):
+                msg = mgr.adapt_memory_edit(aid, wd, scope, mode, kw)
+                if msg:
+                    return ToolResult(True, content=msg)
             if scope == "global" and mode in ("update", "merge", "plan"):
                 if mode == "update":
                     r = mgr.update_memory_entry(
@@ -624,6 +690,11 @@ def _write_impl(tool_ctx, **kw) -> ToolResult:
                 if r.get("duplicate"):
                     return ToolResult(True, content=f"{label}记忆已有相同内容{ref}，未重复写入。")
                 where = f"「{section}」分区" if section else ""
+                if scope == "project" and hasattr(mgr, "_core_recall"):
+                    rows = mgr._core_recall().project_records(mgr.read_project_memory(aid, wd).strip())
+                    refs = [row.ref for row in rows if row.text == content.removeprefix("- ")]
+                    if len(refs) == 1:
+                        ref = f" [{refs[0]}]（仅写入正文，若取代旧日志请读 project 后用 bind 和 concept.supersedes）"
                 note = ""
                 if len(content) > _ENTRY_HINT_CHARS:
                     note = (
@@ -823,9 +894,10 @@ _READ_SCHEMA = {
             "properties": {
                 "scope": {
                     "type": "string",
-                    "description": "recall/global/project/daily/sections/ontology（查看实体与证据）",
+                    "description": "recall/global/project/daily/sections/ontology（实体关系）/quality（记忆质量和冲突）",
                 },
                 "id": {"type": "string", "description": "global 条目全文"},
+                "version": {"type": "string", "description": "recall 明确指定适用版本，例如 v2.1"},
                 "date": {
                     "type": "string",
                     "description": "daily 日期 YYYY-MM-DD，与日期范围互斥；缺省列近期",
@@ -868,7 +940,7 @@ _WRITE_SCHEMA = {
     "function": {
         "name": "memory_write",
         "description": (
-            "写长期记忆，每行一条结论，不记过程。daily=追加跨会话有用的定案、坑与修法、基线或明确要求，同任务只记最终结果一次；遇蒸馏提示先整理打标。project=仅记 AGENTS.md 未覆盖的项目经验。global=仅存用户明确的跨项目规则或通用经验，禁存密钥；超限先清旧条目。"
+            "项目追加可同时传 concept 绑定本体，取代旧日志需 concept.supersedes。写长期记忆，每行一条结论，不记过程。daily=追加跨会话有用的定案、坑与修法、基线或明确要求，同任务只记最终结果一次；遇蒸馏提示先整理打标。project=仅记 AGENTS.md 未覆盖的项目经验。global=仅存用户明确的跨项目规则或通用经验，禁存密钥；超限先清旧条目。"
         ),
         "parameters": {
             "type": "object",
@@ -885,21 +957,48 @@ _WRITE_SCHEMA = {
                     "type": "string",
                     "description": (
                         "project/global：append（默认）或 replace；project 可用 patch 修改一处；global 另有 "
-                        "update/delete（软删）/merge/plan。global/project 用 bind 或 unbind 管理实体，需 id 和 base"
+                        "update/delete（软删）/merge/plan。global/project 用 bind 或 unbind 管理实体，需 id 和 base。"
+                        "用户明确纠正时用 correct，需 id、base=last_read、content（纯正文，无标题、ID 或列表符）。反馈本轮召回用 feedback，需 id、outcome"
                     ),
                 },
+                "outcome": {
+                    "type": "string",
+                    "enum": ["used", "failed", "irrelevant"],
+                    "description": "实际采用、使用失败或误召回，模型不能自报验证成功",
+                },
+                "value": {"type": "string", "description": "correct 所更正的属性值，必须在新正文中"},
                 "concept": {
                     "type": "object",
-                    "description": "bind 以明确事实绑定实体。evidence 和 supersedes 仅项目可用，引用日期#当日序号。",
+                    "description": "project append 可同时绑定实体，已有条目用 bind。evidence 和 supersedes 仅项目可用，引用日期#当日序号。",
                     "properties": {
                         "name": {"type": "string"},
                         "kind": {
                             "type": "string",
                             "enum": ["component", "tool", "decision", "constraint", "preference"],
                         },
-                        "aliases": {"type": "array", "items": {"type": "string"}},
-                        "evidence": {"type": "array", "items": {"type": "string"}},
-                        "supersedes": {"type": "array", "items": {"type": "string"}},
+                        "valid_from": {"type": "string", "description": "生效首日 YYYY-MM-DD"},
+                        "valid_until": {"type": "string", "description": "生效末日 YYYY-MM-DD"},
+                        "version": {"type": "string", "description": "仅适用指定版本"},
+                        "subject": {"type": "string", "description": "需检测冲突的属性名，配合 value"},
+                        "value": {"type": "string", "description": "该属性在正文中的取值"},
+                        "cause": {"type": "string", "description": "原因实体名称，同一范围"},
+                        "fix": {"type": "string", "description": "修复实体名称，同一范围"},
+                        "verify": {"type": "string", "description": "验证实体名称，同一范围"},
+                        "aliases": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "可选，只有不同称呼时才传",
+                        },
+                        "evidence": {
+                            "type": "array",
+                            "description": "支持结论的执行日志，只填 YYYY-MM-DD#1 这样的标识，无则省略",
+                            "items": {"type": "string", "pattern": r"^\d{4}-\d{2}-\d{2}#[1-9]\d{0,7}$"},
+                        },
+                        "supersedes": {
+                            "type": "array",
+                            "description": "已被推翻的旧日志，只填 YYYY-MM-DD#1 这样的标识，无则省略",
+                            "items": {"type": "string", "pattern": r"^\d{4}-\d{2}-\d{2}#[1-9]\d{0,7}$"},
+                        },
                     },
                     "required": ["name", "kind"],
                 },
@@ -918,7 +1017,7 @@ _WRITE_SCHEMA = {
                 },
                 "base": {
                     "type": "string",
-                    "description": "project/global 替换必传上次的 base",
+                    "description": "替换传上次的 base。correct/bind/unbind 先读当前层，base 可直接填 last_read",
                 },
                 "consolidate": {
                     "type": "boolean",
@@ -938,7 +1037,7 @@ _WRITE_SCHEMA = {
                 },
                 "id": {
                     "type": "string",
-                    "description": "全局条目 ID，项目 bind/unbind 用召回返回的 L行号",
+                    "description": "全局 ID，项目 L行号，日志反馈 YYYY-MM-DD#序号",
                 },
                 "ids": {
                     "type": "array",

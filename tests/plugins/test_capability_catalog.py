@@ -8,7 +8,8 @@ import pytest
 def test_catalog_size_and_ids():
     from app.plugins.capabilities import catalog
 
-    assert len(catalog.CATALOG) == 104
+    assert len(catalog.CATALOG) == 105
+    assert catalog.CATALOG["plugin.trial"].surfaces == {"ui"}
     assert catalog.CATALOG["session.lifecycle"].surfaces == {"ui"}
     assert catalog.CATALOG["session.handoff"].surfaces == {"tool"}
     for cid, spec in catalog.CATALOG.items():
@@ -50,6 +51,7 @@ def test_high_level_set_is_stable():
         "mcp.call",
         "sync.register",
         "plugin.control",
+        "plugin.trial",
         "plugin.enable",
         "host.raw",
         "process.start",

@@ -14,8 +14,8 @@
 
 增量路径：``SessionRepository.save`` 成功后调 ``record_session_usage``，重算该会话
 贡献并与快照做差，只写差值；``delete`` 成功后调 ``record_session_deleted`` 回退。
-首次使用（打开个人信息页）时 ``ensure_backfilled`` 全量回填一次；回填期间发生的
-保存/删除记入待处理集合，回填结束后补差。
+首次读取或升版时全量回填，重启后首个写入恢复增量统计。SQLite 在会话事务中
+登记发生变化的 ID，统计页读取时补齐退出、并发保存或异常打断的更新。
 """
 
 from __future__ import annotations
@@ -28,7 +28,7 @@ from typing import Any, Dict, List, Optional
 from loguru import logger
 
 _DEFAULT_DAYS = 368  # 53 周 × 7 天 - 3，与热力图列对齐
-_BACKFILL_VERSION = "2"  # 2: 缓存三列 + 模型输入/输出拆分（旧值 "1" 触发重算）
+_BACKFILL_VERSION = "3"  # 修正旧版重启前后漏记，单列记录未上报缓存明细的输入
 
 _sync_lock = threading.Lock()  # 串行化回填 / 增量写入 / 待处理补差
 _pending_lock = threading.Lock()
@@ -36,17 +36,19 @@ _pending_sids: set = set()
 _backfilled = False
 _backfilling = False
 _tables_ready = False
+_resume_checked = False
 
 _TABLE_DDL = (
     "CREATE TABLE IF NOT EXISTS token_usage_daily ("
     "day TEXT PRIMARY KEY, input INTEGER NOT NULL DEFAULT 0, output INTEGER NOT NULL DEFAULT 0, "
     "cache_read INTEGER NOT NULL DEFAULT 0, cache_write INTEGER NOT NULL DEFAULT 0, "
-    "uncached_input INTEGER NOT NULL DEFAULT 0)",
+    "uncached_input INTEGER NOT NULL DEFAULT 0, unknown_input INTEGER NOT NULL DEFAULT 0)",
     "CREATE TABLE IF NOT EXISTS token_usage_daily_models ("
     "day TEXT NOT NULL, model TEXT NOT NULL, total INTEGER NOT NULL DEFAULT 0, "
     "input INTEGER NOT NULL DEFAULT 0, output INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (day, model))",
     "CREATE TABLE IF NOT EXISTS token_usage_sessions ("
     "session_id TEXT PRIMARY KEY, contrib TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS token_usage_dirty (session_id TEXT PRIMARY KEY, stamp BLOB NOT NULL)",
     "CREATE TABLE IF NOT EXISTS token_usage_meta (key TEXT PRIMARY KEY, value TEXT)",
 )
 # 旧库已有表：CREATE TABLE IF NOT EXISTS 不会补列，逐列 ALTER 迁移
@@ -55,6 +57,7 @@ _TABLE_COLUMN_MIGRATIONS = {
         ("cache_read", "cache_read INTEGER NOT NULL DEFAULT 0"),
         ("cache_write", "cache_write INTEGER NOT NULL DEFAULT 0"),
         ("uncached_input", "uncached_input INTEGER NOT NULL DEFAULT 0"),
+        ("unknown_input", "unknown_input INTEGER NOT NULL DEFAULT 0"),
     ),
     "token_usage_daily_models": (
         ("input", "input INTEGER NOT NULL DEFAULT 0"),
@@ -124,10 +127,17 @@ def _usage_cache_parts(usage: Dict[str, Any], inp: int) -> tuple:
     return read, write, plain
 
 
+def _cache_totals(usage: dict, inp: int) -> tuple[int, int, int, int]:
+    # 旧记录没有上报标记，沿用原有解释，不从零值猜测供应商是否支持缓存。
+    if usage.get("cache_reported") is False:
+        return 0, 0, 0, inp
+    return (*_usage_cache_parts(usage, inp), 0)
+
+
 def _contribution(messages) -> Dict[str, Any]:
     """单个会话的消息列表 → 贡献快照。
 
-    ``{"days": {day: [in, out]}, "cache": {day: [read, write, plain]},
+    ``{"days": {day: [in, out]}, "cache": {day: [read, write, plain, unknown]},
     "models": {day: {model: [in, out]}}}``。
     """
     days: Dict[str, list] = {}
@@ -153,11 +163,9 @@ def _contribution(messages) -> Dict[str, Any]:
         slot = days.setdefault(day_iso, [0, 0])
         slot[0] += inp
         slot[1] += out
-        read, write, plain = _usage_cache_parts(usage, inp)
-        cslot = cache.setdefault(day_iso, [0, 0, 0])
-        cslot[0] += read
-        cslot[1] += write
-        cslot[2] += plain
+        cslot = cache.setdefault(day_iso, [0, 0, 0, 0])
+        for i, count in enumerate(_cache_totals(usage, inp)):
+            cslot[i] += count
         model = str(msg.get("model_name") or "").strip() or "未知模型"
         by_model = models.setdefault(day_iso, {})
         mslot = by_model.setdefault(model, [0, 0])
@@ -192,19 +200,39 @@ def _ensure_tables(db) -> bool:
             if not ok:
                 logger.debug(f"[TokenUsage] 迁移列失败 {table}.{name}: {err}")
                 return False
+    # 更新消息与登记 ID 同事务。用版本戳保护读取期间再次保存的会话。
+    ok, columns = db.execute_sql("PRAGMA table_info(sessions)")
+    if not ok:
+        return False
+    if {"session_id", "messages"} <= {r["name"] for r in columns}:
+        for name, event, ref in (
+            ("insert", "INSERT", "NEW"),
+            ("update", "UPDATE OF messages", "NEW"),
+            ("delete", "DELETE", "OLD"),
+        ):
+            changed = "WHEN OLD.messages IS NOT NEW.messages" if name == "update" else ""
+            ok, error = db.execute_sql(
+                f"CREATE TRIGGER IF NOT EXISTS token_usage_{name} AFTER {event} ON sessions {changed} BEGIN "
+                f"INSERT INTO token_usage_dirty VALUES({ref}.session_id, randomblob(16)) "
+                "ON CONFLICT(session_id) DO UPDATE SET stamp=excluded.stamp; END"
+            )
+            if not ok:
+                logger.warning(f"[TokenUsage] 登记会话变更失败: {error}")
+                return False
     _tables_ready = True
     return True
 
 
 def _load_contrib(db, sid: str) -> Optional[Dict[str, Any]]:
     ok, rows = db.execute_sql("SELECT contrib FROM token_usage_sessions WHERE session_id = ?", (sid,))
-    if not ok or not rows:
+    if not ok:
+        raise RuntimeError(rows)
+    if not rows:
         return None
-    try:
-        data = json.loads(rows[0].get("contrib") or "{}")
-    except Exception:
-        return None
-    return data if isinstance(data, dict) else None
+    data = json.loads(rows[0]["contrib"])
+    if not isinstance(data, dict):
+        raise ValueError("无效的会话用量快照")
+    return data
 
 
 def _model_pair(value) -> tuple:
@@ -237,16 +265,18 @@ def _delta_statements(old: Dict[str, Any], new: Dict[str, Any]) -> List[tuple]:
         dr = int(nc[0] or 0) - int(oc[0] or 0)
         dw = int(nc[1] or 0) - int(oc[1] or 0)
         dp = int(nc[2] or 0) - int(oc[2] or 0)
-        if di or do or dr or dw or dp:
+        du = (nc[3] if len(nc) > 3 else 0) - (oc[3] if len(oc) > 3 else 0)
+        if di or do or dr or dw or dp or du:
             stmts.append(
                 (
-                    "INSERT INTO token_usage_daily(day, input, output, cache_read, cache_write, uncached_input) "
-                    "VALUES(?, ?, ?, ?, ?, ?) "
+                    "INSERT INTO token_usage_daily(day, input, output, cache_read, cache_write, uncached_input, "
+                    "unknown_input) VALUES(?, ?, ?, ?, ?, ?, ?) "
                     "ON CONFLICT(day) DO UPDATE SET input = input + excluded.input, "
                     "output = output + excluded.output, cache_read = cache_read + excluded.cache_read, "
                     "cache_write = cache_write + excluded.cache_write, "
-                    "uncached_input = uncached_input + excluded.uncached_input",
-                    (day, di, do, dr, dw, dp),
+                    "uncached_input = uncached_input + excluded.uncached_input, "
+                    "unknown_input = unknown_input + excluded.unknown_input",
+                    (day, di, do, dr, dw, dp, du),
                 )
             )
     old_models = old.get("models") or {}
@@ -272,234 +302,168 @@ def _delta_statements(old: Dict[str, Any], new: Dict[str, Any]) -> List[tuple]:
     return stmts
 
 
-def _apply_session_locked(db, sid: str, new: Dict[str, Any]) -> None:
-    old = _load_contrib(db, sid) or {}
+def _commit(db, statements: list[tuple]) -> None:
+    if statements:
+        ok, error = db.execute_sql_batch_immediate(statements)
+        if not ok:
+            raise RuntimeError(error)
+
+
+def _session_delta(sid: str, old: dict, new: dict) -> list[tuple]:
+    if not new.get("days"):
+        new = {}
     if old == new:
-        return
+        return []
     stmts = _delta_statements(old, new)
-    stmts.append(
-        (
+    if new:
+        stmts.append((
             "INSERT INTO token_usage_sessions(session_id, contrib) VALUES(?, ?) "
             "ON CONFLICT(session_id) DO UPDATE SET contrib = excluded.contrib",
             (sid, _dump_contrib(new)),
-        )
-    )
-    db.execute_sql_batch_immediate(stmts)
+        ))
+    else:
+        stmts.append(("DELETE FROM token_usage_sessions WHERE session_id = ?", (sid,)))
+    return stmts
 
 
-def _delete_session_locked(db, sid: str) -> None:
-    old = _load_contrib(db, sid)
-    if old is None:
-        return
-    stmts = _delta_statements(old, {})
-    stmts.append(("DELETE FROM token_usage_sessions WHERE session_id = ?", (sid,)))
-    db.execute_sql_batch_immediate(stmts)
+def _read_contribution(engine, sid: str) -> dict:
+    messages = engine.get_full_messages(sid)
+    if not isinstance(messages, list):
+        raise RuntimeError("会话用量读取失败")
+    return _contribution(messages)
 
 
-def _reconcile_locked(db, sid: str) -> None:
-    """按库内最新消息重算该会话贡献（回填期间积压的保存/删除补差）。"""
-    engine = _get_engine()
-    if engine is None:
+def _drain_pending_locked(db) -> None:
+    ok, rows = db.execute_sql("SELECT session_id, stamp FROM token_usage_dirty")
+    if not ok:
+        raise RuntimeError(rows)
+    dirty = {row["session_id"]: row["stamp"] for row in rows}
+    with _pending_lock:
+        batch = _pending_sids.union(dirty)
+        _pending_sids.clear()
+    if not batch:
         return
     try:
-        messages = engine.get_full_messages(sid)
-    except Exception:
-        return
-    if not isinstance(messages, list):
-        return
-    if not messages:
-        _delete_session_locked(db, sid)
-    else:
-        _apply_session_locked(db, sid, _contribution(messages))
-
-
-def _drain_pending_locked() -> None:
-    db = _get_db()
-    if db is None:
-        return
-    while True:
-        with _pending_lock:
-            if not _pending_sids:
-                return
-            batch = list(_pending_sids)
-            _pending_sids.clear()
+        engine = _get_engine()
+        stmts = []
         for sid in batch:
-            try:
-                _reconcile_locked(db, sid)
-            except Exception as exc:  # noqa: BLE001 - 单会话补差失败不拖垮其余
-                logger.debug(f"[TokenUsage] 补差失败 {sid[:8]}: {exc}")
+            old = _load_contrib(db, sid) or {}
+            stmts.extend(_session_delta(sid, old, _read_contribution(engine, sid)))
+            if sid in dirty:
+                stmts.append(("DELETE FROM token_usage_dirty WHERE session_id=? AND stamp=?", (sid, dirty[sid])))
+        _commit(db, stmts)
+    except Exception:
+        with _pending_lock:
+            _pending_sids.update(batch)
+        raise
 
 
 def _iter_all_sessions(engine):
-    """分页遍历全部会话轻量行（回填用）。"""
-    page = 200
+    """先固定 ID，防止按更新时间分页时保存操作让会话跨页重复。"""
     offset = 0
+    page = 200
+    seen = set()
     while True:
-        try:
-            rows = engine.get_sessions_lightweight(limit=page, offset=offset)
-        except Exception:
-            return
-        if not rows:
-            return
+        rows = engine.get_sessions_lightweight(limit=page, offset=offset)
+        if not isinstance(rows, (list, tuple)):
+            raise RuntimeError("会话列表暂不可用")
         for row in rows:
-            if isinstance(row, dict):
-                yield row
+            sid = row.get("session_id")
+            if not sid or sid in seen:
+                raise RuntimeError("回填时会话列表已变动，请重试")
+            seen.add(sid)
+            yield sid
         if len(rows) < page:
             return
         offset += page
 
 
 def _backfill_locked(db) -> None:
-    """首次 / 升版全量回填：清空统计表，按库内全部会话重建。"""
-    global _backfilling
-    _backfilling = True
-    try:
-        db.execute_sql_batch_immediate(
-            [
-                ("DELETE FROM token_usage_daily", ()),
-                ("DELETE FROM token_usage_daily_models", ()),
-                ("DELETE FROM token_usage_sessions", ()),
-            ]
-        )
-        daily: Dict[str, list] = {}
-        cache: Dict[str, list] = {}
-        models: Dict[str, Dict[str, list]] = {}
-        session_rows: List[tuple] = []
-        engine = _get_engine()
-        if engine is not None:
-            for light in _iter_all_sessions(engine):
-                sid = str(light.get("session_id") or "")
-                if not sid:
-                    continue
-                try:
-                    messages = engine.get_full_messages(sid)
-                except Exception:
-                    continue
-                if not isinstance(messages, list):
-                    continue
-                contrib = _contribution(messages)
-                if not contrib["days"]:
-                    continue
-                session_rows.append((sid, _dump_contrib(contrib)))
-                for day, pair in contrib["days"].items():
-                    slot = daily.setdefault(day, [0, 0])
-                    slot[0] += pair[0]
-                    slot[1] += pair[1]
-                for day, triple in contrib["cache"].items():
-                    cslot = cache.setdefault(day, [0, 0, 0])
-                    cslot[0] += triple[0]
-                    cslot[1] += triple[1]
-                    cslot[2] += triple[2]
-                for day, by_model in contrib["models"].items():
-                    target = models.setdefault(day, {})
-                    for model, pair in by_model.items():
-                        mslot = target.setdefault(model, [0, 0])
-                        mslot[0] += pair[0]
-                        mslot[1] += pair[1]
-        stmts: List[tuple] = []
-        for day in set(daily) | set(cache):
-            pair = daily.get(day) or [0, 0]
-            triple = cache.get(day) or [0, 0, 0]
-            stmts.append(
-                (
-                    "INSERT INTO token_usage_daily(day, input, output, cache_read, cache_write, uncached_input) "
-                    "VALUES(?, ?, ?, ?, ?, ?)",
-                    (day, pair[0], pair[1], triple[0], triple[1], triple[2]),
-                )
-            )
-        for day, by_model in models.items():
-            for model, pair in by_model.items():
-                stmts.append(
-                    (
-                        "INSERT INTO token_usage_daily_models(day, model, total, input, output) "
-                        "VALUES(?, ?, ?, ?, ?)",
-                        (day, model, pair[0] + pair[1], pair[0], pair[1]),
-                    )
-                )
-        for sid, blob in session_rows:
-            stmts.append(("INSERT INTO token_usage_sessions(session_id, contrib) VALUES(?, ?)", (sid, blob)))
-        stmts.append(
-            (
-                "INSERT INTO token_usage_meta(key, value) VALUES('backfilled', ?) "
-                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                (_BACKFILL_VERSION,),
-            )
-        )
-        db.execute_sql_batch_immediate(stmts)
-    finally:
-        _backfilling = False
+    """读取完成后一次性提交统计与版本号。失败保留旧统计，下次读取重试。"""
+    engine = _get_engine()
+    if engine is None:
+        raise RuntimeError("会话存储未就绪")
+    stmts = [
+        ("DELETE FROM token_usage_daily", ()),
+        ("DELETE FROM token_usage_daily_models", ()),
+        ("DELETE FROM token_usage_sessions", ()),
+    ]
+    for sid in list(_iter_all_sessions(engine)):
+        stmts.extend(_session_delta(sid, {}, _read_contribution(engine, sid)))
+    stmts.append((
+        "INSERT INTO token_usage_meta(key, value) VALUES('backfilled', ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (_BACKFILL_VERSION,),
+    ))
+    _commit(db, stmts)
+
+
+def _current_version(db) -> bool:
+    ok, rows = db.execute_sql("SELECT value FROM token_usage_meta WHERE key = 'backfilled'")
+    return bool(ok and rows and rows[0].get("value") == _BACKFILL_VERSION)
 
 
 def ensure_backfilled() -> bool:
-    """确保统计表已建立并完成首次回填；返回是否可用。"""
-    global _backfilled
-    if _backfilled:
-        return True
+    """首次读取全量回填，后续只核对待补差会话。"""
+    global _backfilled, _backfilling
     db = _get_db()
     if db is None:
         return False
     with _sync_lock:
-        if _backfilled:
-            return True
-        if not _ensure_tables(db):
-            return False
-        ok, rows = db.execute_sql("SELECT value FROM token_usage_meta WHERE key = 'backfilled'")
-        if ok and rows and str(rows[0].get("value") or "") == _BACKFILL_VERSION:
-            _backfilled = True
-            return True
         try:
-            _backfill_locked(db)
-        except Exception as exc:  # noqa: BLE001 - 回填失败下次再试
+            if not _ensure_tables(db):
+                return False
+            if not _backfilled and not _current_version(db):
+                _backfilling = True
+                _backfill_locked(db)
+            _backfilled = True
+            _drain_pending_locked(db)
+            return True
+        except Exception as exc:
             logger.warning(f"[TokenUsage] 回填失败: {exc}")
             return False
-        _backfilled = True
-        _drain_pending_locked()
-        return True
+        finally:
+            _backfilling = False
 
 
-def record_session_usage(session_id: str, messages) -> None:
-    """会话保存成功后的增量入口（SessionRepository.save 调用）。"""
+def _record_change(session_id: str, messages) -> None:
+    """重启后首次保存只读版本号，禁止在会话保存线程触发全量扫描或建表。"""
+    global _backfilled, _resume_checked
     sid = str(session_id or "")
     if not sid:
         return
-    if not _backfilled:
-        if _backfilling:
-            with _pending_lock:
-                _pending_sids.add(sid)
-        return
-    if not _sync_lock.acquire(blocking=False):
+    if _backfilling or not _sync_lock.acquire(blocking=False):
         with _pending_lock:
             _pending_sids.add(sid)
         return
     try:
+        if not _backfilled and _resume_checked:
+            return
         db = _get_db()
-        if db is not None:
-            _apply_session_locked(db, sid, _contribution(messages))
-        _drain_pending_locked()
-    except Exception as exc:  # noqa: BLE001 - 统计失败不影响会话保存
+        if db is None:
+            return
+        if not _backfilled:
+            _backfilled = _current_version(db)
+            _resume_checked = True
+            if not _backfilled:
+                return
+        old = _load_contrib(db, sid) or {}
+        new = _contribution(messages) if messages else {}
+        _commit(db, _session_delta(sid, old, new))
+    except Exception as exc:
+        with _pending_lock:
+            _pending_sids.add(sid)
         logger.debug(f"[TokenUsage] 增量更新失败 {sid[:8]}: {exc}")
     finally:
         _sync_lock.release()
 
 
+def record_session_usage(session_id: str, messages) -> None:
+    _record_change(session_id, messages)
+
+
 def record_session_deleted(session_id: str) -> None:
-    """会话删除成功后的回退入口（SessionRepository.delete 调用）。"""
-    sid = str(session_id or "")
-    if not sid or not _backfilled:
-        return
-    if not _sync_lock.acquire(blocking=False):
-        with _pending_lock:
-            _pending_sids.add(sid)
-        return
-    try:
-        db = _get_db()
-        if db is not None:
-            _delete_session_locked(db, sid)
-        _drain_pending_locked()
-    except Exception as exc:  # noqa: BLE001
-        logger.debug(f"[TokenUsage] 删除回退失败 {sid[:8]}: {exc}")
-    finally:
-        _sync_lock.release()
+    _record_change(session_id, None)
 
 
 def load_daily_usage(today: Optional[_dt.date] = None, days: int = _DEFAULT_DAYS) -> Dict[str, Any]:
@@ -518,7 +482,7 @@ def load_daily_usage(today: Optional[_dt.date] = None, days: int = _DEFAULT_DAYS
         # 无 SQLite 存储（JSON 回退）时退回全量扫描
         return collect_daily_usage(today=today, days=days)
     ok, rows = db.execute_sql(
-        "SELECT day, input, output, cache_read, cache_write, uncached_input FROM token_usage_daily "
+        "SELECT day, input, output, cache_read, cache_write, uncached_input, unknown_input FROM token_usage_daily "
         "WHERE day >= ? AND day <= ?",
         (result["start"], result["end"]),
     )
@@ -531,6 +495,8 @@ def load_daily_usage(today: Optional[_dt.date] = None, days: int = _DEFAULT_DAYS
             result["cache"]["read"] += int(row.get("cache_read") or 0)
             result["cache"]["write"] += int(row.get("cache_write") or 0)
             result["cache"]["uncached"] += int(row.get("uncached_input") or 0)
+            if unknown := row.get("unknown_input"):
+                result["cache"]["unknown"] = result["cache"].get("unknown", 0) + int(unknown)
     ok, rows = db.execute_sql(
         "SELECT model, SUM(total) AS total, SUM(input) AS input, SUM(output) AS output "
         "FROM token_usage_daily_models "
@@ -598,7 +564,7 @@ def collect_daily_usage(today: Optional[_dt.date] = None, days: int = _DEFAULT_D
 
     daily: Dict[str, list] = {}
     models: Dict[str, list] = {}
-    cache = [0, 0, 0]
+    cache = [0, 0, 0, 0]
     start_iso = start.isoformat()
     end_iso = today.isoformat()
     for light in _iter_sessions(engine, start_iso):
@@ -633,10 +599,8 @@ def collect_daily_usage(today: Optional[_dt.date] = None, days: int = _DEFAULT_D
             slot = daily.setdefault(day_iso, [0, 0])
             slot[0] += inp
             slot[1] += out
-            read, write, plain = _usage_cache_parts(usage, inp)
-            cache[0] += read
-            cache[1] += write
-            cache[2] += plain
+            for i, count in enumerate(_cache_totals(usage, inp)):
+                cache[i] += count
             model = str(msg.get("model_name") or "").strip() or "未知模型"
             mslot = models.setdefault(model, [0, 0])
             mslot[0] += inp
@@ -648,15 +612,18 @@ def collect_daily_usage(today: Optional[_dt.date] = None, days: int = _DEFAULT_D
         for name, pair in sorted(models.items(), key=lambda kv: (-(kv[1][0] + kv[1][1]), kv[0]))[:5]
     ]
     result["cache"] = {"read": cache[0], "write": cache[1], "uncached": cache[2]}
+    if cache[3]:
+        result["cache"]["unknown"] = cache[3]
     return result
 
 
 def clear_cache() -> None:
     """重置进程内状态（测试用）：回填标记、待处理集合与建表标记。"""
-    global _backfilled, _backfilling, _tables_ready
+    global _backfilled, _backfilling, _tables_ready, _resume_checked
     with _sync_lock:
         _backfilled = False
         _backfilling = False
         _tables_ready = False
+        _resume_checked = False
         with _pending_lock:
             _pending_sids.clear()

@@ -76,6 +76,7 @@
 - `install_fast_wheel`
 - `isDarkTheme`
 - `is_light_theme`
+- `local_sentence_vectors`
 - `on_theme_changed`
 - `opaque_surface_color`
 - `parse_color`

@@ -45,6 +45,7 @@ docs/plugins/*
 !docs/plugins/ui-workspace.md
 !docs/plugins/mcp-oauth.md
 !docs/plugins/capabilities.md
+!docs/plugins/assistant-memory.md
 !docs/plugins/plugin-reload.md
 !docs/plugins/coding-tools.md
 !docs/plugins/capability-learning-benchmark.md

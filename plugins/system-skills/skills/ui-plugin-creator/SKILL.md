@@ -23,6 +23,11 @@ allowed-tools: Read, Glob, Grep, Write, Edit, Bash(python:*), question
 | 改 app/ 主程序内的 widget | drifox-dev |
 | 写 skill 本身 | skill-creator |
 
+## 从「插件扩展」进入制作
+
+收到制作引用先读 `references/create-and-preview.md`。沿用用户需求和位置。「一起做」让用户选一个影响操作的方向，按选择实现，生成初版预览后邀用户试玩并决定下一步。「交给 AI」直接制作。保留用户指定的视觉版本。
+新卡片或窗口用本技能 `scripts/scaffold_ui.py` 生成原生或 Web 起点，替换示例后运行 `scripts/preview_ui.py <试制插件目录> --stage`，让灵感位直接加载真实控件。试制期间只改引用指定的 work 目录。已有插件已由宿主复制，禁止修改正式版本。只有用户在灵感位确认才能安装。
+
 ## 1. 原生界面与迁移规则
 
 - **禁止使用 QFW（QFluentWidgets）及其变体**。禁止直接、延迟或动态导入，禁止通过依赖、内嵌包、兼容层或回退引入。维护旧插件时移除旧依赖、私有控件补丁和残留资源，保留功能、布局、快捷键及交互。

@@ -140,6 +140,12 @@ class WebUIPage(QWidget):
             + "<style>" + kit_css.STYLE + "\n" + self._page_style() + "</style></head><body>"
             + '<main id="root"></main>'
             + '<script src="qrc:///qtwebchannel/qwebchannel.js"></script>'
+            # Servo 会在前面插入 WebChannel 脚本。按实际脚本起始行换算到 view.js。
+            + "<script>((offset)=>{window.addEventListener('error',e=>{"
+            + "window.__trialLoadError=[e.message,e.lineno-offset];});"
+            + "window.addEventListener('unhandledrejection',e=>{"
+            + "window.__trialLoadError=[String(e.reason)];});})"
+            + f"((new Error()).lineNumber+{kit_js.SCRIPT.count(chr(10))});</script>"
             + "<script>" + kit_js.SCRIPT + "\n" + self._page_script() + "</script>"
             + "</body></html>"
         )

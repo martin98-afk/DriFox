@@ -1037,7 +1037,7 @@ def read_versioned(path: Path) -> tuple[str, str]:
         return text.strip(), fp
 
 
-def append_memory_file(path: Path, text: str, section: str = "", *, limit: int = 0) -> Dict:
+def append_memory_file(path: Path, text: str, section: str = "", *, limit: int = 0, base: str = "") -> Dict:
     """向 MEMORY.md 追加一块内容（不碰已有行；高频「记一条」的低风险通道）。
 
     section 非空时插入到对应 "## 分区" 块末尾（块不存在则在文件末尾新建该块），
@@ -1056,6 +1056,8 @@ def append_memory_file(path: Path, text: str, section: str = "", *, limit: int =
                 newline = stream.newlines
         except FileNotFoundError:
             old, newline = "", None
+        if base and memory_fingerprint(path) != base:
+            return {"ok": False, "error": "项目版本已变化"}
         block = section_block_text(old, section) if section else old
         if "\n" + body + "\n" in "\n" + block.strip() + "\n":
             return {"ok": True, "chars": len(old.strip()), "duplicate": True}
@@ -1201,6 +1203,7 @@ def append_daily(
 def clear_memory(aid_dir: Path, workdir: str | Path = "") -> None:
     """清除该助手的全部记忆：全局 MEMORY.md + 项目记忆目录（含 MEMORY.md 与日志）。"""
     (Path(aid_dir) / "ontology.json").unlink(missing_ok=True)
+    (Path(aid_dir) / "feedback.json").unlink(missing_ok=True)
     g = global_memory_path(aid_dir)
     with _lock_for(g):
         try:
@@ -1214,6 +1217,7 @@ def clear_memory(aid_dir: Path, workdir: str | Path = "") -> None:
     if not d.exists():
         return
     (d / "ontology.json").unlink(missing_ok=True)
+    (d / "feedback.json").unlink(missing_ok=True)
     for f in d.glob("*.md"):
         lock = _lock_for(f)
         with lock:
@@ -1419,9 +1423,10 @@ def migrate_project_memory(aid_dir: Path, old_workdir: str, new_workdir: str) ->
         moved.append(f.name)
     if not moved:
         return {"ok": False, "error": "no_source"}
-    ontology = src_dir / "ontology.json"
-    if ontology.is_file() and not (dst_dir / ontology.name).exists():
-        _atomic_write(dst_dir / ontology.name, ontology.read_text(encoding="utf-8"))
-        moved.append(ontology.name)
+    for filename in ("ontology.json", "feedback.json"):
+        ontology = src_dir / filename
+        if ontology.is_file() and not (dst_dir / ontology.name).exists():
+            _atomic_write(dst_dir / ontology.name, ontology.read_text(encoding="utf-8"))
+            moved.append(ontology.name)
     touch_workdir(aid_dir, new_workdir)
     return {"ok": True, "moved": moved}

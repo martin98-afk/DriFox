@@ -525,6 +525,8 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
         encoder = watch.__dict__.get("encoder")
         scroll["row_jobs"] = watch.row_jobs
         scroll["row_hits"] = watch.row_hits + (encoder.hits if encoder else 0)
+        if os.getenv("DRIFOX_HISTORY_PRECOMPRESS") != "1":
+            assert scroll["row_jobs"] == scroll["row_hits"] == 0
     before_creation = usage()
     creation_start = time.perf_counter()
     card = chat._append_assistant_message()

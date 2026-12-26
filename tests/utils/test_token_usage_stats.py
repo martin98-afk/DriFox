@@ -342,3 +342,73 @@ def test_old_schema_migrates_and_rebackfills(monkeypatch):
         "SELECT cache_read, cache_write, uncached_input FROM token_usage_daily WHERE day = '2026-12-20'"
     )
     assert ok and rows and rows[0]["uncached_input"] == 1200
+
+
+def test_restart_updates_and_deletes_before_first_page_open(monkeypatch):
+    sessions = _sample_sessions()
+    db, _ = _setup(monkeypatch, sessions)
+    today = date(2026, 12, 23)
+    assert token_usage_stats.load_daily_usage(today)["days"]["2026-12-23"] == [800, 200]
+    token_usage_stats.clear_cache()
+    sessions[0][1].append({
+        "role": "assistant", "timestamp": "2026-12-23 13:15:00",
+        "token_usage": {"input": 1000, "output": 55, "cache_read": 999, "input_includes_cache": True},
+    })
+    token_usage_stats.record_session_usage("s1", sessions[0][1])
+    token_usage_stats.clear_cache()  # 两次启动之间从未打开统计页
+    actual = token_usage_stats.load_daily_usage(today)
+    assert actual["days"]["2026-12-23"] == [1800, 255]
+    assert actual["cache"]["read"] == 999
+    token_usage_stats.clear_cache()
+    sessions.pop(0)
+    token_usage_stats.record_session_deleted("s1")
+    assert token_usage_stats.load_daily_usage(today)["days"] == {}
+
+
+def test_backfill_is_atomic_and_retries_after_failure(monkeypatch):
+    db, engine = _setup(monkeypatch, _sample_sessions())
+    assert token_usage_stats.ensure_backfilled()
+    db.execute_sql("UPDATE token_usage_meta SET value='2'")
+    db.execute_sql("UPDATE token_usage_daily SET input=123 WHERE day='2026-12-20'")
+    token_usage_stats.clear_cache()
+    with monkeypatch.context() as patch:
+        patch.setattr(engine, "get_sessions_lightweight", lambda **kw: None)
+        assert not token_usage_stats.ensure_backfilled()
+    with monkeypatch.context() as patch:
+        patch.setattr(db, "execute_sql_batch_immediate", lambda statements: (False, "write failed"))
+        assert not token_usage_stats.ensure_backfilled()
+    assert db.execute_sql("SELECT input FROM token_usage_daily WHERE day='2026-12-20'")[1][0]["input"] == 123
+    assert token_usage_stats.load_daily_usage(date(2026, 12, 23))["days"]["2026-12-20"] == [1200, 300]
+
+
+def test_unreported_read_does_not_count_as_a_miss(monkeypatch):
+    sessions = _sample_sessions()
+    _setup(monkeypatch, sessions)
+    sessions[0][1].append({
+        "role": "assistant", "timestamp": "2026-12-23 13:15:00",
+        "token_usage": {"input": 1000, "output": 55, "cache_read": 0, "cache_reported": False,
+                        "input_includes_cache": True},
+    })
+    today = date(2026, 12, 23)
+    for read in (token_usage_stats.load_daily_usage, token_usage_stats.collect_daily_usage):
+        out = read(today)
+        assert out["days"]["2026-12-23"] == [1800, 255]
+        assert out["cache"] == {"read": 0, "write": 0, "uncached": 2050, "unknown": 1000}
+    token_usage_stats.record_session_usage("s1", sessions[0][1][:-1])
+    assert not token_usage_stats.load_daily_usage(today)["cache"].get("unknown")
+
+
+def test_sqlite_reconciles_missed_callbacks_after_restart(monkeypatch):
+    sessions = _sample_sessions()
+    db, engine = _setup(monkeypatch, sessions)
+    db.execute_sql("CREATE TABLE sessions (session_id TEXT PRIMARY KEY, messages BLOB)")
+    db.execute_sql("INSERT INTO sessions VALUES('s1', 'df-log-v1:1')")
+    today = date(2026, 12, 23)
+    assert token_usage_stats.load_daily_usage(today)["days"]["2026-12-23"] == [800, 200]
+    token_usage_stats.clear_cache()
+    sessions[0][1].pop(3)
+    db.execute_sql("UPDATE sessions SET messages='df-log-v1:2' WHERE session_id='s1'")
+    assert "2026-12-23" not in token_usage_stats.load_daily_usage(today)["days"]
+    db.execute_sql("DELETE FROM sessions WHERE session_id='s1'")
+    sessions.pop(0)
+    assert not token_usage_stats.load_daily_usage(today)["days"]

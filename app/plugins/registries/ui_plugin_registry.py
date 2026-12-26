@@ -3837,10 +3837,116 @@ class UIPluginRegistry:
             else:
                 self._dock_plugin_widget(current, key, side, origin, source_id)
 
+        def destroy() -> None:
+            current = source()
+            if current is None:
+                return
+            self.destroy_bound_card(current, origin, source_id, window_id=window_id)
+
         home = origin if origin in ("completion", "window") else ""
         handle = CardDockHandle(widget, home=home, title=title)
         handle.moveRequested.connect(move)
+        handle.destroyRequested.connect(destroy)
         return handle
+
+    def destroy_bound_card(self, widget: Any, origin: str, source_id: str, *, window_id: str = "") -> bool:
+        """销毁 bind_plugin_handle 绑定的页面/窗口/卡片实例（拖动到垃圾桶或 Delete）。
+
+        Returns:
+            True 表示已销毁或已交由关闭确认处理；插件 on_close 否决时返回 False。
+        """
+        key = source_id if origin == "tab" else self._dock_key(widget)
+        info = self._floating_cards.get(key)
+        if isinstance(info, _DockedPlugin):
+            return self._destroy_docked_plugin(key, info)
+        owner = self._window_main_widgets.get(window_id) if window_id else None
+        if origin == "tab":
+            return bool(self._on_plugin_tab_close_requested(source_id))
+        if origin == "page":
+            panel = self._workbench_panel()
+            if panel is None:
+                return False
+            try:
+                if panel.get_plugin_page(source_id) is not widget:
+                    return False
+            except Exception:
+                return False
+            closer = getattr(panel, "close_plugin_page", None)
+            return bool(closer(source_id, user=True)) if callable(closer) else False
+        if origin == "window":
+            win = self._open_windows.get(source_id)
+            if win is None or getattr(win, "_content", None) is not widget:
+                return False
+            return self.close_window(source_id)
+        if origin == "workspace":
+            return self._destroy_workspace_page(source_id)
+        if origin == "completion":
+            return self.destroy_floating_card(source_id, main_widget=owner)
+        return False
+
+    def destroy_floating_card(self, card_id: str, main_widget=None) -> bool:
+        """关闭插件卡片并销毁控件实例（下次打开重新创建）。
+
+        拖到换位落点的垃圾桶或抓手按 Delete 时使用，给没有关闭按钮的插件
+        一条关闭途径。动态插件页签的 on_close 返回 False 时取消。
+        """
+        info = self._floating_cards.get(card_id)
+        if info is None:
+            return False
+        if getattr(info, "container", None) == "completion":
+            key = self._completion_key(card_id, main_widget)
+            if key != card_id:
+                card_id = key
+                info = self._floating_cards.get(card_id)
+                if info is None:
+                    return False
+        if isinstance(info, _DockedPlugin):
+            return self._destroy_docked_plugin(card_id, info)
+        return self._destroy_floating_card_instance(card_id, main_widget)
+
+    def _destroy_docked_plugin(self, key: str, info: _DockedPlugin) -> bool:
+        """销毁已拖出的页面/页签/窗口实例，不保留缓存。"""
+        if info.origin in ("tab", "page"):
+            return bool(self.close_docked_workbench_tab(key))
+        if info.origin == "window":
+            return self.close_window(info.source_id)
+        if info.origin == "workspace" and self._destroy_workspace_page(info.source_id):
+            self._discard_docked_page(key)
+            return True
+        self._discard_docked_page(key)
+        return True
+
+    def _destroy_workspace_page(self, page_id: str) -> bool:
+        host = self._resolve_global_host()
+        pages = getattr(host, "_workspace_page_host", None)
+        destroy = getattr(pages, "destroy_page", None)
+        return bool(destroy(page_id)) if callable(destroy) else False
+
+    def _destroy_floating_card_instance(self, card_id: str, main_widget=None) -> bool:
+        """关闭并销毁浮动卡片缓存实例（保留注册，下次打开重建）。"""
+        if card_id not in self._floating_cards:
+            return False
+        if card_id in self._workbench_card_tabs:
+            self._close_workbench_card_tab(card_id)
+        for window_id, instances in list(self._card_widget_instances.items()):
+            widget = instances.pop(card_id, None)
+            if widget is None:
+                continue
+            mw = self._window_main_widgets.get(window_id) or main_widget
+            if mw is not None:
+                self._unmount_card(mw, window_id, card_id, widget)
+            if self._widget_alive(widget):
+                try:
+                    widget.hide()
+                    widget.setParent(None)
+                    widget.deleteLater()
+                except Exception:
+                    pass
+        for groups in (self._tab_card_visibility, self._workbench_card_scopes):
+            for cards in groups.values():
+                cards.discard(card_id)
+        self._card_tab_titles.pop(card_id, None)
+        return True
 
     def _dock_plugin_widget(self, widget, key, side, origin, source_id, mw=None) -> bool:
         """摘下原页面并交给主窗口的卡片容器。保留原实例、作用域和信号。"""
@@ -4171,8 +4277,12 @@ class UIPluginRegistry:
             def _move(side: str) -> None:
                 self.move_floating_card(card_id, side, self._window_main_widgets.get(window_id))
 
+            def _destroy() -> None:
+                self.destroy_floating_card(card_id, self._window_main_widgets.get(window_id))
+
             handle = CardDockHandle(widget, title=info.title)
             handle.moveRequested.connect(_move)
+            handle.destroyRequested.connect(_destroy)
 
         if hasattr(widget, "closed"):
             source = weakref.ref(widget)

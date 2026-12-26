@@ -44,6 +44,10 @@ def _ensure_manager_module():
     if spec is None or spec.loader is None:
         return None
     module = importlib.util.module_from_spec(spec)
+    # 显式指定的助手目录也属于会话边界，热重载不能悄悄切回默认用户数据。
+    previous = getattr(getattr(mod, "AssistantManager", None), "_instance", None)
+    if previous is not None and getattr(previous, "_explicit_root", False):
+        setattr(module, "_inherited_data_root", str(previous.root.resolve()))
     sys.modules[_MANAGER_MODULE_NAME] = module
     try:
         spec.loader.exec_module(module)
@@ -202,6 +206,14 @@ def on_stop(event: str, context: Dict[str, Any]) -> str:
         aid = _resolve_aid(mgr, context or {})
         if sid and aid:
             mgr.record_session_aid(sid, aid)
+            if hasattr(mgr, "finish_memory_turn"):
+                mgr.finish_memory_turn(
+                    aid,
+                    str(context.get("project_root") or ""),
+                    sid,
+                    str(context.get("last_assistant_message") or ""),
+                    str(context.get("reason") or "completed"),
+                )
     except Exception as e:
         logger.debug(f"[assistant_hub.hooks] Stop 归属记录失败: {e}")
     return ""

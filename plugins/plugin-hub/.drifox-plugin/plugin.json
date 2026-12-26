@@ -21,9 +21,11 @@
     "capabilities": [
         "ui.icons",
         "ui.events",
+        "ui.notify",
         "ui.card.hide",
         "plugin.entries",
         "plugin.read",
+        "plugin.trial",
         "input.write"
     ]
 }

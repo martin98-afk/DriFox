@@ -157,6 +157,7 @@ def test_example_in_host(tmp_path, example, qapp, monkeypatch):
         registered = _run_register(registry, name, root / "tools/example_tool.py", tmp_path, {})
         assert registered == {"example_text_stats"}
         tool = registry.get("example_text_stats")
+        assert tool and tool.impl
         result = tool.impl(text="甲\n乙")
         assert result.success and result.content == "字符数 3，行数 2"
         block = {"type": "tool_result", "name": tool.name, "success": True, "result": result.content}
@@ -167,7 +168,8 @@ def test_example_in_host(tmp_path, example, qapp, monkeypatch):
 
         gateway = GatewayPlatformRegistry()
         runpy.run_path(str(root / "gateways/example_gateway.py"))["register"](gateway)
-        assert not gateway.get("example").is_enabled()
+        registered_gateway = gateway.get("example")
+        assert registered_gateway and not registered_gateway.is_enabled()
     else:
         ui = UIPluginRegistry()
         try:
@@ -178,7 +180,9 @@ def test_example_in_host(tmp_path, example, qapp, monkeypatch):
                 widget = ui.get_titlebar_lists()[0].widget_factory(None, {})
                 widget.deleteLater()
             elif example.name == "plugin-window":
-                widget = ui.get_window_info(f"{name}:tool").widget_class()
+                window = ui.get_window_info(f"{name}:tool")
+                assert window is not None
+                widget = window.widget_class()
                 widget.refresh_theme()
                 widget.deleteLater()
             else:
@@ -237,7 +241,7 @@ def test_native_card_templates(qapp, qtbot):
     assert not alias.isExpand
     host.close()
     host.deleteLater()
-    qapp.sendPostedEvents(host, QEvent.DeferredDelete)
+    qapp.sendPostedEvents(host, QEvent.Type.DeferredDelete)
 
 
 def test_startup_sample_renders_offscreen(qapp):
@@ -251,8 +255,9 @@ def test_startup_sample_renders_offscreen(qapp):
     assert 1 <= duration <= 6000 and all(1 <= dim <= 1024 for dim in scope["SIZE"])
     frames = []
     for ms in (0, duration // 2, duration):
-        frame = QImage(*scope["SIZE"], QImage.Format_ARGB32_Premultiplied)
-        frame.fill(Qt.transparent)
+        width, height = scope["SIZE"]
+        frame = QImage(width, height, QImage.Format.Format_ARGB32_Premultiplied)
+        frame.fill(Qt.GlobalColor.transparent)
         painter = QPainter(frame)
         try:
             scope["paint"](painter, ms)
@@ -261,3 +266,85 @@ def test_startup_sample_renders_offscreen(qapp):
         frames.append(frame)
     assert frames[0] == frames[-1]
     assert frames[0] != frames[1]
+
+
+@pytest.mark.parametrize("position", ["left", "right", "bottom", "full", "completion", "window"])
+@pytest.mark.parametrize("mode", ["native", "web"])
+def test_scaffold_registers_at_requested_location(qapp, tmp_path, position, mode):
+    from app.plugins.managers.plugin_manager import PluginManager
+    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+    name = f"note-{mode}-{position}"
+    root = tmp_path / name
+    title = """随手记 "试试" <b> '"""
+    result = _run(UI / "scripts/scaffold_ui.py", root, "--title", title, "--ui", mode, "--position", position)
+    assert result.returncode == 0, result.stderr
+    check = _run(UI / "scripts/preview_ui.py", root, "--check-only")
+    assert check.returncode == 0 and "静态检查" in check.stdout, check.stderr
+    info = PluginManager.get_instance()._scan_one_plugin_dir(root, "user", activate=False)
+    assert info and not info.load_blocked and not info.manifest_warnings
+    assert info.manifest["capabilities"] == []
+    registry = UIPluginRegistry()
+    try:
+        assert registry.load_plugin(name, root)
+        if position == "window":
+            entry = registry.get_window_info(name)
+        else:
+            entry = registry.get_floating_cards()[name]
+            assert entry.container == position
+        assert entry is not None
+        assert entry.plugin_name == name and entry.title == title
+    finally:
+        registry.unload_plugin(name)
+
+
+def test_scaffold_protects_existing_code_and_checker_never_executes(tmp_path):
+    script = UI / "scripts/scaffold_ui.py"
+    args = ["--title", "我的插件", "--position", "left"]
+    for name in ("system-test", "Bad Name", "command"):
+        assert _run(script, tmp_path / name, *args).returncode != 0
+        assert not (tmp_path / name).exists()
+    root = tmp_path / "example-custom"
+    assert _run(script, root, *args).returncode == 0
+    source = root / "ui/__init__.py"
+    code = "TITLE = 'test'\nraise RuntimeError('不能执行')\n\ndef register_ui(registry):\n    pass\n"
+    write_text_keep_eol(source, code)
+    assert _run(script, root, *args).returncode != 0
+    assert source.read_text(encoding="utf-8") == code
+    preview = UI / "scripts/preview_ui.py"
+    assert _run(preview, root, "--check-only").returncode == 0
+    assert _run(preview, root, "--out", root / "ui").returncode != 0
+    write_text_keep_eol(source, "from . import bad_import\n")
+    result = _run(preview, root, "--check-only")
+    assert result.returncode != 0 and "bad_import" in result.stderr
+
+
+@pytest.mark.parametrize(("mode", "position"), [("native", "completion"), ("web", "window")])
+def test_preview_cli_real_render_and_revision_history(tmp_path, mode, position):
+    from PyQt5.QtGui import QImage
+
+    from app.widgets.servo_view import servo_host_path
+
+    if mode == "web" and servo_host_path() is None:
+        pytest.skip("需要本地 Servo 宿主")
+    root = tmp_path / "example-ui"
+    out = tmp_path / "images"
+    result = _run(UI / "scripts/scaffold_ui.py", root, "--title", "灵感", "--ui", mode, "--position", position)
+    assert result.returncode == 0, result.stderr
+    for _ in range(2):
+        result = _run(UI / "scripts/preview_ui.py", root, "--out", out)
+        assert result.returncode == 0, result.stderr
+    versions = sorted(out.glob("rev-*"))
+    assert len(versions) == 2
+    for folder in versions:
+        assert json.loads((folder / "preview.json").read_bytes()) == {
+            "plugin": root.name,
+            "position": position,
+            "key": root.name,
+            "title": "灵感",
+        }
+        for size, w in (("wide", 760), ("narrow", 300)):
+            image = QImage(str(folder / f"{size}.png"))
+            assert image.width() == w
+            assert image.height() == (220 if position == "completion" else 480)
+            assert len({image.pixel(x, y) for x in range(0, 100, 2) for y in range(0, 80, 2)}) > 5

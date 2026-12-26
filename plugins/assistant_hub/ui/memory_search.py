@@ -10,7 +10,8 @@ from PyQt5.QtWidgets import QHBoxLayout, QLineEdit, QListWidget, QPlainTextEdit
 
 from app.plugins.sdk import Colors, install_fast_wheel
 
-from .overlays import OverlayBase, _dialog_btn, _label
+from .memory_graph import MemoryGraphDialog, RowPainter, _add_item, _button, _label
+from .overlays import OverlayBase
 from .sections import _input_style
 from .snapshot_dialog import _panel_qss
 
@@ -32,10 +33,10 @@ class MemorySearchDialog(OverlayBase):
         self._query.setClearButtonEnabled(True)
         self._query.setMaxLength(512)
         self._query.setPlaceholderText("输入约定、错误信息或代码标识符")
-        self._query.setFixedHeight(32)
+        self._query.setFixedHeight(36)
         self._query.returnPressed.connect(self._search)
         self._query.textChanged.connect(self._reset)
-        self._submit = _dialog_btn("搜索", primary=True)
+        self._submit = _button("搜索", primary=True)
         self._submit.setAutoDefault(False)
         self._submit.clicked.connect(self._search)
         top = QHBoxLayout()
@@ -48,21 +49,27 @@ class MemorySearchDialog(OverlayBase):
         self._results = QListWidget(self.widget)
         self._results.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._results.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self._results.setItemDelegate(RowPainter(self._results))
+        self._results.setMouseTracking(True)
         self._results.currentRowChanged.connect(self._preview)
         self._detail = QPlainTextEdit(self.widget)
         self._detail.setReadOnly(True)
         self._detail.setPlaceholderText("选中一条结果查看原文和来源")
-        for panel, stretch in ((self._results, 3), (self._detail, 2)):
+        for panel, stretch in ((self._results, 4), (self._detail, 3)):
             panel.setStyleSheet(
                 _panel_qss()
-                + f"QListWidget::item:selected {{color: {Colors.TEXT_ACCENT}; background: {Colors.HOVER_BG};}}"
+                + "QListWidget { padding: 5px; background:transparent; } QPlainTextEdit {font-size:14px; padding:10px;}"
             )
             panel.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
             install_fast_wheel(panel)
             self._v.addWidget(panel, stretch)
         bottom = QHBoxLayout()
+        self._graph = _button("知识图谱与反馈")
+        self._graph.setAutoDefault(False)
+        self._graph.clicked.connect(self._open_graph)
+        bottom.addWidget(self._graph)
         bottom.addStretch()
-        close = _dialog_btn("关闭")
+        close = _button("关闭")
         close.setAutoDefault(False)
         close.clicked.connect(self.accept)
         bottom.addWidget(close)
@@ -70,6 +77,11 @@ class MemorySearchDialog(OverlayBase):
         cast(pyqtBoundSignal, self._finished).connect(self._show_results)
         self._reset()
         self._query.setFocus()
+
+    def _open_graph(self):
+        MemoryGraphDialog(self._manager, self._aid, self._wd, self.window()).exec_()
+        if self._query.text().strip():
+            self._search()
 
     def _reset(self):
         self._results.clear()
@@ -116,7 +128,9 @@ class MemorySearchDialog(OverlayBase):
             preview = " ".join(row.text.split())
             if row.note:
                 source = row.note
-            self._results.addItem("  ·  ".join(filter(None, (_LABELS[row.scope], source, preview))))
+            if row.scope == "project":
+                source = f"{row.ref}  {source}".strip()
+            _add_item(self._results, preview, "  ·  ".join(filter(None, (_LABELS[row.scope], source))))
         self._results.setCurrentRow(0)
 
     def _preview(self, index):
@@ -127,5 +141,7 @@ class MemorySearchDialog(OverlayBase):
                 ref = re.sub(r"#(\d+) p\d+", r"第 \1 条", ref)
             elif row.scope == "project":
                 ref = f"第 {ref[1:]} 行"
-            source = "  ·  ".join(filter(None, (_LABELS[row.scope], ref, row.title, row.note)))
+            source = "  ·  ".join(filter(None, (_LABELS[row.scope], ref, row.title)))
+            if row.note:
+                source += "\n" + row.note
             self._detail.setPlainText(f"{source}\n\n{row.text}")

@@ -295,6 +295,13 @@ def test_host_registry_to_hook_message(tmp_path, monkeypatch):
     assert "绝对路径" in session.messages[-1]["content"]
     assert session.messages[-1]["_hook_event"] == "PreUserMessage"
     assert worker._execute_python() == ("", True)
+    stop_groups = json.loads(hooks_file.read_text(encoding="utf-8"))["hooks"]["Stop"]
+    stop_hook = next(h for group in stop_groups for h in group["hooks"] if h["function"].endswith(":on_stop"))
+    worker.hook = Hook(type="python", function=stop_hook["function"], config_file=str(hooks_file))
+    worker.event_name = "Stop"
+    worker.context = dict(context, reason="completed", last_assistant_message="采用了绝对路径")
+    assert worker._execute_python() == ("", True)
+    assert "召回 1" in read.impl(ctx, scope="quality").content
 
 
 def test_review_complete_current_pages_before_archiving(memory):
@@ -442,6 +449,7 @@ def test_ontology_alias_evidence_supersession_and_archival(memory):
     assert "关系失效" not in read(ctx, scope="ontology").content
     hits = read(ctx, scope="recall", search="供应商下拉框").content
     assert "DeferredTaskQueue" in hits and "L2 的依据" in hits and "磁盘文件" in hits
+    assert "供应商下拉框 是 模型选择器 的别名" in hits
     assert "配置丢失" not in hits
     history = read(ctx, scope="recall", search="配置丢失").content
     assert "已被 L2 取代" in history and "DeferredTaskQueue" in history
@@ -499,3 +507,431 @@ def test_global_ontology_cannot_link_project_evidence(memory):
     assert "文件描述符" not in mgr.recall_memory(aid, "", "nebulacli_extra")
     mgr.delete_memory_entry_by_id(aid, eid)
     assert "文件描述符" not in mgr.recall_memory(aid, "", "nebulacli")
+
+
+def _bind(memory, line, name, **options):
+    mgr, aid, ctx = memory
+    return mgr.bind_memory_concept(
+        aid, ctx["workdir"], "project", f"L{line}", base(ctx, "project"), dict(kind="decision", name=name, **options)
+    )
+
+
+def stop(ctx, answer, reason="completed"):
+    inject_assistant.on_stop("Stop", dict(pre_context(ctx, ""), last_assistant_message=answer, reason=reason))
+
+
+def test_feedback_observed_vs_verified_rejection_and_session_boundaries(memory):
+    mgr, aid, ctx = memory
+    wd = ctx["workdir"]
+    mgr.write_project_memory(aid, wd, "银杏专线=R-6539")
+    _bind(memory, 1, "银杏专线", subject="路由", value="R-6539")
+    args = dict(scope="project", mode="feedback", id="L1", outcome="used")
+    assert not memory_tools._write_impl(ctx, **args).success
+    start(ctx)
+    ask(ctx, "怎样分派到银杏专线？不持久化这段话")
+    for wrong in (dict(ctx, workdir=wd + "2"), dict(ctx, session_id="s2")):
+        assert not memory_tools._write_impl(wrong, **args).success
+    assert not memory_tools._write_impl(ctx, **dict(args, outcome="verified")).success
+    stop(ctx, "JOB1@R-6539")
+    stop(ctx, "重复 Stop 不得重记")
+    info = mgr.memory_inspection(aid, wd)
+    assert len(info["events"]) == 1
+    event = info["events"][0]
+    assert event["status"] == "observed" and "已验证 0" in info["quality"]
+    mgr.review_memory_use(aid, wd, event["id"], "verified")
+    assert "有效复用 1/1" in mgr.memory_quality(aid, wd)
+    assert not mgr.memory_inspection(aid, wd + "2")["events"]
+    on_disk = mgr._core_feedback()._path(mgr, aid, wd).read_text(encoding="utf-8")
+    assert all(raw not in on_disk for raw in ("不持久化", "JOB1", "R-6539", ctx["session_id"]))
+    assert not memory_tools._write_impl(ctx, **args).success
+    ask(ctx, "银杏专线还是 R-6539 吗")
+    stop(ctx, "R-6539")
+    assert mgr.memory_inspection(aid, wd)["events"][0]["status"] == "recalled"
+    ask(ctx, "银杏专线")
+    assert memory_tools._write_impl(ctx, **args).success
+    stop(ctx, "部分回答", reason="error")
+    assert len(mgr.memory_inspection(aid, wd)["events"]) == 2
+
+
+def test_manual_feedback_dedup_rank_and_clear(memory):
+    mgr, aid, ctx = memory
+    wd = ctx["workdir"]
+    mgr.write_project_memory(aid, wd, "星盘测试使用 A 方案\n星盘测试使用 B 方案")
+    for _ in range(2):
+        assert memory_tools._read_impl(ctx, scope="recall", search="星盘测试").success
+    for ref, kind in [("L1", "irrelevant"), ("L2", "used")]:
+        result = memory_tools._write_impl(ctx, scope="project", mode="feedback", id=ref, outcome=kind)
+        assert result.success, result.error
+    stop(ctx, "已完成")
+    info = mgr.memory_inspection(aid, wd)
+    assert len(info["events"]) == 2 and "已标误召回 1/2" in info["quality"]
+    event = next(e for e in info["events"] if e["ref"] == "L2")
+    mgr.review_memory_use(aid, wd, event["id"], "verified", source="test")
+    assert mgr.search_memory_records(aid, wd, "星盘测试")[0].ref == "L2"
+    assert "已验证 1" in memory_tools._read_impl(ctx, scope="quality").content
+    ask(ctx, "星盘测试")
+    mgr.clear_all_memory(aid, wd)
+    stop(ctx, "完成")
+    assert not mgr.memory_inspection(aid, wd)["events"]
+
+
+@pytest.mark.parametrize("mode", ["correct", "patch", "update"])
+def test_correct_preserves_aliases_invalidates_evidence_and_resets_weight(memory, mode):
+    mgr, aid, ctx = memory
+    scope = "global" if mode == "update" else "project"
+    wd = ctx["workdir"]
+    old = "银杏专线=R-2345"
+    new = "银杏专线=R-5789"
+    if scope == "global":
+        ref = mgr.append_memory_entry(aid, "工具与环境", old)["id"]
+        links = {}
+    else:
+        mgr.write_project_memory(aid, wd, "- " + old)
+        mgr.append_daily(aid, wd, "原始诊断", "2023-01-02")
+        mgr.append_daily(aid, wd, "曾经成立", "2023-01-02")
+        ref = "L1"
+        links = dict(evidence=["2023-01-02#2"], supersedes=["2023-01-02#1"])
+    mgr.bind_memory_concept(
+        aid,
+        wd,
+        scope,
+        ref,
+        base(ctx, scope),
+        dict(name="银杏专线", kind="decision", aliases=["北山通道"], subject="路由", value="R-2345", **links),
+    )
+    assert old in start(ctx)
+    assert old in ask(ctx, "北山通道")
+    stop(ctx, "R-2345")
+    event = mgr.memory_inspection(aid, wd)["events"][0]
+    mgr.review_memory_use(aid, wd, event["id"], "verified")
+    args = dict(scope=scope, mode=mode, id=ref, content=new, base=base(ctx, scope))
+    if mode == "patch":
+        args.update(before="R-2345", content="R-5789")
+    result = memory_tools._write_impl(ctx, **args)
+    assert result.success, result.error
+    assert not memory_tools._write_impl(ctx, **dict(args, content="银杏专线=R-3333")).success
+    assert new in ask(ctx, "北山通道")
+    info = mgr.memory_inspection(aid, wd)
+    corrected = info["events"][0]
+    assert corrected["status"] == "rejected" and corrected["key"] == event["key"]
+    assert corrected["replacement"] not in mgr._core_feedback().weights(mgr, aid, wd)
+    node = next(iter(info["nodes"].values()))
+    assert not node["evidence"] and node["value"] == "R-5789"
+    if scope == "project":
+        assert "2023-01-02#1" in node["supersedes"]
+    fresh = dict(ctx, session_id="fresh")
+    snapshot = start(fresh)
+    assert new in snapshot and old not in snapshot
+    assert new in ask(fresh, "北山通道")
+
+
+def test_temporal_version_and_conflict_apply_to_all_injections(memory):
+    mgr, aid, ctx = memory
+    wd = ctx["workdir"]
+    mgr.write_project_memory(aid, wd, "源端口=1111\n源端口=2222\n源端口=3333\n源端口=4444\n源端口=5555")
+    _bind(memory, 1, "旧端口", valid_until="2001-01-01")
+    _bind(memory, 2, "待迁移", valid_from="2999-01-01")
+    _bind(memory, 3, "指定端口", version="v2.1")
+    snapshot = start(ctx)
+    assert "冲突" in snapshot and all(str(i) * 4 not in snapshot for i in range(1, 6))
+    result = ask(ctx, "源端口现在是多少")
+    assert "冲突" in result and "4444" not in result and "5555" not in result
+    assert "3333" in ask(ctx, "源端口 v2.1 当前是多少")
+    result = memory_tools._read_impl(ctx, scope="recall", search="源端口", version="v2.1").content
+    assert "3333" in result and "4444" not in result and "1111" not in result
+    assert "已过期" in mgr.recall_memory(aid, wd, "历史源端口")
+    assert "冲突 2 条" in mgr.memory_quality(aid, wd)
+    raw = memory_tools._read_impl(ctx, scope="project").content
+    assert "L1 已过期" in raw and "L2 尚未生效" in raw and "L4 冲突" in raw
+    assert "2222" not in mgr.recall_memory(aid, wd, "源端口")
+    for opts in (
+        dict(valid_from="bad"),
+        dict(valid_until="2025-02-29"),
+        dict(valid_from="2024-01-01", valid_until="2023-01-01"),
+        dict(subject="源端口"),
+        dict(value="not found", subject="源端口"),
+        dict(fix="不存在的实体"),
+    ):
+        with pytest.raises(ValueError):
+            _bind(memory, 1, "错误节点", **opts)
+
+
+def test_scoped_conflicts_override_and_reopen(memory):
+    mgr, aid, ctx = memory
+    wd = ctx["workdir"]
+    mgr.append_memory_entry(aid, "工具与环境", "缓存策略=ALPHA")
+    mgr.write_project_memory(aid, wd, "缓存策略=BETA")
+    assert "ALPHA" not in start(ctx)
+    assert "ALPHA" not in mgr.recall_memory(aid, wd, "缓存策略")
+    assert "ALPHA" in start(dict(ctx, workdir=""))
+    _bind(memory, 1, "特殊缓存", valid_until="2020-01-01")
+    assert "BETA" not in start(ctx) and "ALPHA" in start(ctx)
+
+
+def test_causal_three_hops_rename_cycle_and_stale_graph(memory):
+    mgr, aid, ctx = memory
+    wd = ctx["workdir"]
+    mgr.write_project_memory(aid, wd, "窗口出现异常\n队列为空\n增加调度\n重开窗口核对")
+    _bind(memory, 4, "复测动作")
+    _bind(memory, 3, "处理方法", verify="复测动作")
+    _bind(memory, 2, "故障原因", fix="处理方法")
+    _bind(memory, 1, "入口故障", cause="故障原因")
+    _bind(memory, 4, "复测动作", cause="入口故障")
+    result = mgr.recall_memory(aid, wd, "入口故障")
+    assert result.count("窗口出现异常") == 1
+    assert "原因 → 修复 → 验证" in result and "重开窗口核对" in result
+    old = mgr.memory_inspection(aid, wd)
+    _bind(memory, 2, "真实原因", fix="处理方法")
+    with pytest.raises(ValueError, match="本体已更新"):
+        mgr.bind_memory_concept(
+            aid, wd, "project", "L1", base(ctx, "project"), None, expected=old["revisions"]["project"]
+        )
+    assert "重开窗口核对" in mgr.recall_memory(aid, wd, "入口故障")
+    mgr.bind_memory_concept(aid, wd, "project", "L2", base(ctx, "project"), None)
+    assert "重开窗口核对" not in mgr.recall_memory(aid, wd, "入口故障")
+
+
+def test_log_feedback_and_corrupted_index_fallback(memory):
+    mgr, aid, ctx = memory
+    wd = ctx["workdir"]
+    mgr.append_daily(aid, wd, "银杏演练=R-2111", "2024-05-01")
+    assert "R-2111" in ask(ctx, "银杏演练")
+    args = dict(scope="daily", id="2024-05-01#1", mode="feedback", outcome="failed")
+    assert memory_tools._write_impl(ctx, **args).success
+    stop(ctx, "执行失败")
+    assert "失败 1" in mgr.memory_quality(aid, wd)
+    path = mgr._core_feedback()._path(mgr, aid, wd)
+    path.write_bytes(b"bad")
+    assert "R-2111" in ask(dict(ctx, session_id="s3"), "银杏演练")
+    stop(dict(ctx, session_id="s3"), "完成")
+    assert path.read_bytes() == b"bad"
+    assert not memory_tools._read_impl(ctx, scope="quality").success
+
+
+def test_dense_degrades_without_local_encoder(memory, monkeypatch):
+    mgr, aid, ctx = memory
+    wd = ctx["workdir"]
+    mgr.write_project_memory(aid, wd, "账号登录失败\n显示器黑屏\n车辆无法启动")
+    semantic = mgr._core_semantic()
+    monkeypatch.delenv("DRIFOX_MEMORY_ENCODER", raising=False)
+    assert not mgr.recall_memory(aid, wd, "帐户登不进去")
+    monkeypatch.setenv("DRIFOX_MEMORY_ENCODER", wd + "/absent")
+    assert "显示器" in mgr.recall_memory(aid, wd, "显示器黑屏")
+    assert not semantic.scores("missing", [], False)
+
+
+def test_local_dense_optional_live_encoder(memory):
+    mgr, aid, ctx = memory
+    wd = ctx["workdir"]
+    if not mgr._core_semantic().configured():
+        pytest.skip("设 DRIFOX_MEMORY_ENCODER 指向 BGE small zh v1.5 的 ONNX 目录后测试真实句向量")
+    mgr.write_project_memory(aid, wd, "账号登录失败\n显示器黑屏\n车辆无法启动")
+    for query, answer in (
+        ("帐户登不进去", "账号登录失败"),
+        ("屏幕一片漆黑", "显示器黑屏"),
+        ("汽车打不着火", "车辆无法启动"),
+    ):
+        assert answer in mgr.recall_memory(aid, wd, query)
+    assert "账号登录失败" in ask(ctx, "帐户登不进去")
+    assert not mgr.recall_memory(aid, wd, "汇率查询")
+    mgr.write_project_memory(aid, wd, "账号已注销")
+    assert "账号登录失败" not in mgr.recall_memory(aid, wd, "帐户登不进去")
+
+
+def test_last_read_is_single_turn_session_and_project_scoped(memory):
+    mgr, aid, ctx = memory
+    wd = ctx["workdir"]
+    mgr.write_project_memory(aid, wd, "- 环境代号=violet")
+    args = dict(scope="project", mode="correct", id="L1", base="last_read", content="- 环境代号=gold")
+    write = memory_tools._write_impl
+    assert not write(ctx, **args).success
+    base(ctx, "project")
+    assert not write(dict(ctx, session_id="s2"), **args).success
+    assert not write(dict(ctx, workdir=wd + "2"), **args).success
+    ask(ctx, "开启新轮次")
+    assert not write(ctx, **args).success
+    base(ctx, "project")
+    mgr.write_project_memory(aid, wd, "- 环境代号=green")
+    assert not write(ctx, **args).success
+    assert "green" in mgr.read_project_memory(aid, wd)
+    base(ctx, "project")
+    assert write(ctx, **args).success
+    assert mgr.read_project_memory(aid, wd).strip() == "- 环境代号=gold"
+
+
+def test_rejection_does_not_change_bound_identity_on_failed_write(memory):
+    mgr, aid, ctx = memory
+    wd = ctx["workdir"]
+    mgr.write_project_memory(aid, wd, "路由代号=R123")
+    _bind(memory, 1, "路由代号", aliases=["分配路径"], subject="路由", value="R123")
+    mgr.get(aid).project_memory_max_chars = 30
+    result = memory_tools._write_impl(
+        ctx, scope="project", mode="correct", base=base(ctx, "project"), id="L1", content="路由代号=" + "Z" * 70
+    )
+    assert not result.success
+    assert "R123" in mgr.recall_memory(aid, wd, "分配路径")
+    assert not mgr.memory_inspection(aid, wd)["events"]
+
+
+def test_bound_append_requires_real_evidence_and_respects_budget(memory):
+    mgr, aid, ctx = memory
+    wd = ctx["workdir"]
+    mgr.append_daily(aid, wd, "银杏策略=old", "2024-01-02", summary="昨日判断")
+    concept = dict(name="银杏策略", kind="decision", supersedes=["2024-01-02#1"])
+    args = dict(scope="project", mode="append", section="策略", content="银杏策略=new", concept=concept)
+    write = memory_tools._write_impl
+    assert not write(ctx, **dict(args, concept=dict(concept, supersedes=["2024-01-02#2"]))).success
+    assert not mgr.read_project_memory(aid, wd)
+    mgr.get(aid).project_memory_max_chars = 32
+    assert not write(ctx, **dict(args, content="银杏策略=" + "X" * 60)).success
+    assert not mgr.read_project_memory(aid, wd)
+    assert not mgr._core_ontology()._path(mgr, aid, wd, "project").exists()
+    concept.update(aliases=["银杏策略"], supersedes=["daily 2024-01-02 #1"])
+    assert write(ctx, **args).success
+    assert "取代 2024-01-02#1" in mgr.memory_ontology(aid, wd)
+    current = ask(ctx, "之前银杏策略")
+    assert "=new" in current and "=old" not in current
+    assert "=old" in mgr.read_daily(aid, wd, "2024-01-02")
+
+
+def test_read_by_id_correction_with_list_marker(memory):
+    mgr, aid, ctx = memory
+    ref = mgr.append_memory_entry(aid, "工具与环境", "全局工具=ABCD")["id"]
+    read = memory_tools._read_impl(ctx, scope="global", id=ref)
+    assert "base: " in read.content
+    result = memory_tools._write_impl(
+        ctx, scope="global", mode="correct", base="last_read", id=ref, content=f"- [{ref}] 全局工具=DEFG"
+    )
+    assert result.success, result.error
+    assert mgr.memory_state(aid)["entries"][ref]["active"]["text"] == "全局工具=DEFG"
+
+
+def test_expired_decision_cannot_silently_fall_back_to_old_log(memory):
+    mgr, aid, ctx = memory
+    wd = ctx["workdir"]
+    mgr.append_daily(aid, wd, "自动下发策略=old")
+    mgr.write_project_memory(aid, wd, "自动下发策略=stale")
+    _bind(memory, 1, "自动下发策略", valid_until="2020-01-01")
+    start(ctx)
+    assert not ask(ctx, "自动下发策略是什么")
+    assert "old" in ask(ctx, "历史自动下发策略")
+
+
+def test_feedback_is_bounded_and_stale_scope_is_ignored(memory):
+    mgr, aid, ctx = memory
+    wd = ctx["workdir"]
+    feedback = mgr._core_feedback()
+    mgr.write_project_memory(aid, wd, "文件编码=UTF-8")
+    ask(ctx, "文件编码")
+    mgr.get(aid).memory_enabled = False
+    stop(ctx, "UTF-8")
+    assert not feedback.history(mgr, aid, wd)
+    mgr.get(aid).memory_enabled = True
+    ask(ctx, "文件编码")
+    stop(ctx, "UTF-8")
+    item = feedback.history(mgr, aid, wd)[0]
+    feedback._commit(mgr, aid, wd, [dict(item, id=str(n)) for n in range(600)])
+    saved = feedback.history(mgr, aid, wd)
+    assert len(saved) == 512 and saved[0]["id"] == "88"
+    assert mgr._core_recall().log_by_ref(mgr._core_store(), wd, aid, "bad#1") is None
+
+
+def test_model_replay_fails_closed_before_request_on_hot_reload(tmp_path, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    from tools import verify_assistant_memory as live
+
+    monkeypatch.delitem(sys.modules, "assistant_hub_manager", raising=False)
+    monkeypatch.setattr(live.httpx, "post", lambda *a, **kw: pytest.fail("不得发送网络请求"))
+    with live.isolated_root() as root:
+        runner = live.Replay(root, "offline")
+        assert runner.mgr._default_root() == root / "data" / "assistant_hub"
+        with monkeypatch.context() as change:
+            change.setattr(runner.hooks, "on_session_start", lambda *a: "非本轮快照")
+            with pytest.raises(RuntimeError, match="快照与合成数据不一致"):
+                runner.turn("blind", "测试")
+        with monkeypatch.context() as change:
+            change.setenv("DRIFOX_DATA_DIR", str(tmp_path))
+            with pytest.raises(RuntimeError, match="数据目录未隔离"):
+                runner.turn("blind", "测试")
+        with monkeypatch.context() as change:
+            change.setitem(sys.modules, "assistant_hub_manager", SimpleNamespace())
+            with pytest.raises(RuntimeError, match="热重载"):
+                runner.complete("test", [], [])
+        runner.module_stamp -= 1
+        with pytest.raises(RuntimeError, match="热重载"):
+            runner.turn("blind", "测试")
+        assert runner.requests == 0
+
+
+def test_replay_real_registry_offline_roundtrip_and_module_switch(monkeypatch):
+    """不访问网络，模拟提供商的工具调用格式。核对回放使用的钩子和工具确实共享临时目录。"""
+    import sys
+    from types import SimpleNamespace
+    from tools import verify_assistant_memory as live
+
+    monkeypatch.delitem(sys.modules, "assistant_hub_manager", raising=False)
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://example.invalid")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "synthetic-only")
+    replies = iter(
+        [
+            [{"type": "tool_use", "id": "a", "name": "memory_read", "input": {"scope": "project"}}],
+            [
+                {
+                    "type": "tool_use",
+                    "id": "b",
+                    "name": "memory_write",
+                    "input": {
+                        "scope": "project",
+                        "mode": "correct",
+                        "base": "last_read",
+                        "id": "L1",
+                        "content": "银杏通道=R-2111",
+                    },
+                }
+            ],
+            [{"type": "text", "text": "已更正"}],
+            [{"type": "text", "text": "JOB-31@R-2111"}],
+        ]
+    )
+    sent = []
+
+    def offline(url, *, json, **kwargs):
+        assert url.startswith("https://example.invalid/")
+        sent.append(str(json))
+        return SimpleNamespace(
+            is_success=True, status_code=200, json=lambda: dict(model="offline", content=next(replies))
+        )
+
+    monkeypatch.setattr(live.httpx, "post", offline)
+    with live.isolated_root() as root:
+        runner = live.Replay(root, "offline")
+        runner.mgr.write_project_memory(runner.aid, runner.wd, "银杏通道=R-9999")
+        runner.turn("correction", "更正银杏通道为 R-2111", correcting=True)
+        runner.reload()
+        runner.verify("job", "新工单 JOB-31 使用银杏通道", "JOB-31@R-2111", "project", forbidden="R-9999", bare=True)
+        assert len(sent) == 4 and "R-9999" not in sent[-1] and "R-2111" in sent[-1]
+        assert "已验证 1" in runner.mgr.memory_quality(runner.aid, runner.wd)
+        with monkeypatch.context() as change:
+            change.setattr(runner.module.AssistantManager, "_instance", None)
+            with pytest.raises(RuntimeError, match="助手已被切换"):
+                runner.complete("never", [], [])
+        assert len(sent) == 4
+
+
+def test_manager_hot_reload_preserves_explicit_root(tmp_path, monkeypatch):
+    import sys
+
+    monkeypatch.delitem(sys.modules, "assistant_hub_manager", raising=False)
+    monkeypatch.setenv("DRIFOX_DATA_DIR", str(tmp_path / "default"))
+    first = inject_assistant._ensure_manager_module()
+    root = tmp_path / "isolated"
+    mgr = first.AssistantManager.get_instance(root_dir=str(root))
+    mgr.append_memory_entry(mgr.active_id(), "工具与环境", "仅见隔离目录")
+    first._source_mtime = -1
+    refreshed = inject_assistant._ensure_manager_module()
+    assert refreshed is not first
+    fresh = refreshed.AssistantManager.get_instance()
+    assert fresh.root == root
+    assert "仅见隔离目录" in fresh.memory_snapshot_block(fresh.active_id())
+    assert not (tmp_path / "default" / "assistant_hub").exists()

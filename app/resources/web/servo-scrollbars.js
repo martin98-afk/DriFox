@@ -102,7 +102,7 @@
             thickness,
             inset: Math.min(config.inset, Math.max(0, (thickness - 2) / 2))
         });
-        bar.offset = Math.max(0, Math.min(bar.travel, bar.travel * pos / range));
+        followPosition(bar, pos);
         applyStyle(rail.style, bar.railStyle, {
             display: "block", left: (vertical ? box.right - thickness : box.left) + "px",
             top: (vertical ? box.top : box.bottom - thickness) + "px",
@@ -110,7 +110,7 @@
             background: config.track, borderRadius: config.radius + "px", opacity: String(config.opacity)
         });
         applyStyle(thumb.style, bar.thumbStyle, {
-            left: (vertical ? bar.inset : bar.offset) + "px", top: (vertical ? bar.offset : bar.inset) + "px",
+            left: (vertical ? bar.inset : 0) + "px", top: (vertical ? 0 : bar.inset) + "px",
             width: (vertical ? thickness - bar.inset * 2 : size) + "px",
             height: (vertical ? size : thickness - bar.inset * 2) + "px",
             background: config.thumb,
@@ -128,12 +128,16 @@
         applyStyle(bar.rail.style, bar.railStyle, {display: "none"});
     }
 
-    // 按已知偏移直接挪 thumb，不读任何布局属性。滚动中不调用：Servo 里读
-    // scrollTop/尺寸都会强制同步重排整页（约 16~27ms），把滚动帧拖成 40ms+。
+    function followPosition(bar, position) {
+        moveThumb(bar, Math.max(0, Math.min(bar.travel, bar.travel * position / bar.range)));
+    }
+
+    // 轨道几何不随每个滚轮事件变化。拖动和内容滚动共用相同的位移。
     function moveThumb(bar, offset) {
         if (offset === bar.offset) return;
         bar.offset = offset;
-        applyStyle(bar.thumb.style, bar.thumbStyle, {[bar.vertical ? "top" : "left"]: offset + "px"});
+        const axis = bar.vertical ? "Y" : "X";
+        applyStyle(bar.thumb.style, bar.thumbStyle, {transform: "translate" + axis + "(" + offset + "px)"});
     }
 
     function axes(element, page) {
@@ -176,9 +180,7 @@
 
     function flush() {
         scheduled = false;
-        // 滚动/拖拽期间不做任何布局读取：virtual 列表滚动时行增删持续触发
-        // MutationObserver，滚动中的刷新（含读尺寸/位置）都会强制同步重排。
-        // 停手后由 scrollIdleTimer 重新 schedule，布局已提交再全量刷新一次。
+        // 虚拟列表滚动时会频繁增删行。等手势结束再测轨道尺寸和祖先裁剪。
         if (dragging || scrollIdleTimer) return;
         if (!layoutDirty) return;
         layoutDirty = false;
@@ -188,13 +190,22 @@
 
     function schedule() {
         layoutDirty = true;
-        if (scheduled) return;
+        if (scheduled || scrollIdleTimer || dragging) return;
         scheduled = true;
         requestAnimationFrame(flush);
     }
 
-    function onScroll() {
-        if (dragging) return;   // 拖拽时 thumb 由指针位置直接推动
+    function onScroll(event) {
+        if (dragging) return;
+        // 在捕获阶段读取真实位置，避免页面自己的滚动监听器更新虚拟列表后再测量。
+        // 仅处理本次滚动的可见轴，先读完两轴再写样式。禁止用滚轮增量猜测位置。
+        const page = event.target === document || event.target === window;
+        const target = page ? document.scrollingElement : event.target;
+        const [vertical, horizontal] = page ? pageBars : innerBars;
+        const y = vertical.visible && vertical.target === target ? target.scrollTop : null;
+        const x = horizontal.visible && horizontal.target === target ? target.scrollLeft : null;
+        if (y !== null) followPosition(vertical, y);
+        if (x !== null) followPosition(horizontal, x);
         window.clearTimeout(scrollIdleTimer);
         scrollIdleTimer = window.setTimeout(() => {
             scrollIdleTimer = 0;
@@ -232,9 +243,8 @@
 
     document.addEventListener("mouseover", e => selectTarget(e.target), true);
     document.addEventListener("focusin", e => selectTarget(e.target), true);
-    document.addEventListener("scroll", onScroll, true);
+    window.addEventListener("scroll", onScroll, true);
     document.addEventListener("drifox-scrollbar-refresh", schedule);
-    window.addEventListener("scroll", onScroll);
     window.addEventListener("resize", schedule);
     window.addEventListener("mousemove", event => {
         if (!dragging) return;

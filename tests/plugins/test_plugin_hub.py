@@ -278,3 +278,243 @@ def test_search_shortcut_and_enter_skip_composition(hub, qtbot):
     qtbot.keyClick(view, Qt.Key.Key_Return)
     qtbot.waitUntil(hub.page.isHidden)
     hub.reg.toggle_floating_card.assert_called_once_with("same")
+
+
+@pytest.fixture
+def studio(hub, monkeypatch, tmp_path, qtbot):
+    page_module = import_module("plugins.plugin-hub.ui.page")
+    from app.plugins import ui_trial as preview
+    from app.plugins.managers.plugin_manager import PluginManager
+    from tools.eol_guard import write_text_keep_eol
+
+    root = tmp_path / "plugins/test-card"
+    (root / "ui").mkdir(parents=True)
+    write_text_keep_eol(root / "ui/__init__.py", "# 原插件")
+    info = SimpleNamespace(plugin_type="user", path=root, overridden_by="")
+    monkeypatch.setitem(PluginManager.get_instance()._plugins, "test-card", info)
+    monkeypatch.setattr(preview, "get_app_data_dir", lambda: tmp_path)
+    hub.writer = Mock()
+    hub.user_plugins = {"test-card"}
+
+    def capability(name, **_):
+        if name == "plugin.entries":
+            return lambda: hub.api
+        if name == "plugin.read":
+            return lambda: {"get": lambda s: SimpleNamespace(is_system=s not in hub.user_plugins)}
+        if name == "plugin.trial":
+            return preview.UITrial
+        if name == "input.write":
+            return hub.writer
+        return None
+
+    monkeypatch.setattr(page_module, "caps_for", capability)
+    hub.page.window().resize(485, 710)
+    hub.page.refresh()
+    qtbot.waitUntil(lambda: hub.js("entries.some(t => t.editable)") is True)
+    return hub
+
+
+def test_studio_sample_preserves_position_and_mode_across_suspension(studio, qtbot):
+    page, js = studio.page, studio.js
+    studio.point(".hub-create", Qt.MouseButton.LeftButton)
+    qtbot.waitUntil(lambda: js("!studio.panel.hidden"))
+    assert js("document.querySelector('.studio-footer button').disabled")
+    studio.point(".studio-examples button:last-child", Qt.MouseButton.LeftButton)
+    studio.point(".studio-mode button:last-child", Qt.MouseButton.LeftButton)
+    qtbot.waitUntil(lambda: page._studio_draft.get("together") is False)
+    assert page._studio_draft["position"] == "completion"
+    assert js("document.querySelectorAll('.studio-choices button').length") == 6
+    assert js("document.querySelector('.studio-diagram').dataset.dock") == "completion"
+    studio.writer.assert_not_called()
+    page.hide()
+    page._suspend_view()
+    page.show_card()
+    qtbot.waitUntil(lambda: page._ready)
+    qtbot.waitUntil(lambda: js("!studio.panel.hidden"))
+    assert "润色" in js("document.getElementById('studio-brief').value")
+    assert js("document.querySelector('.studio-mode button:last-child').getAttribute('aria-pressed')") == "true"
+    studio.point(".studio-footer button", Qt.MouseButton.LeftButton)
+    qtbot.waitUntil(page.isHidden)
+    studio.writer.assert_called_once()
+    request = studio.writer.call_args
+    assert request.args[0].startswith("/plugin-creator") and "润色" in request.args[0]
+    assert "直接制作" in request.kwargs["context_text"]
+    assert 'container="completion"' in request.kwargs["context_text"]
+    assert str(page._track.folder) in request.kwargs["context_text"]
+    assert page._studio_draft is None
+    page.show_card()
+    qtbot.waitUntil(lambda: js("studio.panel.hidden && !document.querySelector('.track').hidden"))
+    assert js("document.querySelectorAll('.track-stars .lit').length") == 1
+
+
+def test_studio_edit_menu_and_revalidation(studio, qtbot):
+    page, js = studio.page, studio.js
+    assert page.rpc_entries()["targets"] == [{"plugin": "test-card", "title": "A 卡片"}]
+    studio.point(".hub-open", Qt.MouseButton.RightButton)
+    qtbot.waitUntil(lambda: js("document.querySelector('.menu li:last-child')?.textContent") == "让 AI 修改")
+    studio.point(".menu li:last-child", Qt.MouseButton.LeftButton)
+    qtbot.waitUntil(lambda: js("!studio.panel.hidden"))
+    assert js("document.querySelector('.studio-diagram').hidden")
+    js("document.querySelector('#studio-brief').value = '保留筛选'; studio.open(''); studio.open('test-card')")
+    assert js("document.querySelector('#studio-brief').value") == "保留筛选"
+    studio.user_plugins.clear()
+    assert not page.rpc_create("重新设计", "keep", "test-card")["ok"]
+    assert not page.rpc_create("新插件", "keep")["ok"]
+    assert not page.rpc_create("  ", "left")["ok"]
+    assert not page.rpc_create("新插件", "not-a-position")["ok"]
+    assert page.isVisible()
+    studio.writer.assert_not_called()
+    studio.user_plugins.add("test-card")
+    studio.writer.side_effect = RuntimeError("未打开聊天")
+    assert not page.rpc_create("保留筛选", "keep", "test-card")["ok"]
+    assert page.isVisible()
+    studio.writer.side_effect = None
+    assert page.rpc_create("保留筛选", "keep", "test-card")["ok"]
+    request = studio.writer.call_args
+    assert "/ui-plugin-creator 修改 test-card 的试制副本" in request.args[0]
+    assert "保留当前入口" in request.kwargs["context_text"]
+    assert "question" in request.kwargs["context_text"]
+
+
+def test_inline_trial_failure_retry_and_edit_in_place(studio, qtbot):
+    from tools.eol_guard import write_text_keep_eol as write
+
+    page = studio.page
+    result = page.rpc_create("做一个便签", "left")
+    assert result["ok"]
+    track = page._track
+    root = track.session.work / "draft-ui"
+    (root / ".drifox-plugin").mkdir(parents=True)
+    (root / "ui").mkdir()
+    manifest = {"name": root.name, "version": "0.1.0", "components": {"ui": True}, "api_version": 2, "capabilities": []}
+    write(root / ".drifox-plugin/plugin.json", json.dumps(manifest))
+    path = root / "ui/__init__.py"
+    write(path, "def register_ui(registry):\n    raise ValueError('登记失败')\n")
+    assert page.rpc_trial(track.folder.name)["ok"]
+    assert page.trial.isVisible() and not page.trial.install.isVisible()
+    assert "登记失败" in page.trial.error and "第 2 行" in page.trial.error
+    assert "ui/__init__.py" in page.trial.content.toPlainText()
+    write(
+        path,
+        """from PyQt5.QtWidgets import QLineEdit
+
+def register_ui(registry):
+    registry.register_floating_card("draft-ui", "quick", QLineEdit, "left")
+""",
+    )
+    page.trial.retry.click()
+    assert not page.trial.error, page.trial.error
+    widget = page.trial.widget
+    widget.setText("试用输入")
+    assert widget.text() == "试用输入"
+    assert studio.reg.get_floating_cards().get("quick") is None
+    page.trial.like.click()
+    page.trial.edit.click()
+    qtbot.waitUntil(lambda: studio.js("!studio.panel.hidden"))
+    assert page.rpc_create("改一下", "keep", revising=True)["ok"]
+    assert "我喜欢第 1 版" in studio.writer.call_args.kwargs["context_text"]
+    assert str(track.session.work) in studio.writer.call_args.kwargs["context_text"]
+    assert page._track is track
+    assert page.rpc_dismiss_track()["ok"] and not page._watcher.directories()
+
+
+def test_studio_generic_creation_still_works(studio):
+    assert studio.page.rpc_create()["ok"]
+    assert studio.writer.call_args.args[0].startswith("/plugin-creator")
+    assert studio.writer.call_args.kwargs == {"append": True, "focus": True}
+    assert studio.page._track is None
+
+
+def test_studio_keeps_inspiration_open_and_large_text_subtitles_on_one_line(studio, qtbot):
+    items = [
+        {
+            "plugin_name": f"test-{i}",
+            "key": str(i),
+            "kind": "card",
+            "title": f"宽栏测试 {i}",
+            "container": "full" if i % 2 else "completion",
+        }
+        for i in range(18)
+    ]
+    studio.api.update(grouped=lambda: {"custom": items}, icon_path=None)
+    studio.page.setFixedWidth(428)
+    studio.page.refresh()
+    js = studio.js
+    js("document.body.style.fontSize = '20px'")
+    qtbot.waitUntil(lambda: js("document.querySelectorAll('.hub-open').length") == 18)
+    studio.point(".hub-create", Qt.MouseButton.LeftButton)
+    qtbot.waitUntil(lambda: js("!studio.panel.hidden"))
+    js("document.querySelector('.studio-examples button').click()")
+    studio.point(".studio-footer button", Qt.MouseButton.LeftButton)
+    qtbot.waitUntil(lambda: js("!!document.querySelector('.track.waiting.open')"))
+    assert studio.page.isVisible()
+    assert "随手记" in js("document.querySelector('.track-idea').textContent")
+    assert js("document.querySelector('.hub-body').offsetHeight") == 0
+    studio.point(".track-banner", Qt.MouseButton.LeftButton)
+    for width in (428, 401, 552, 300):
+        studio.page.setFixedWidth(width)
+        qtbot.waitUntil(lambda: js("window.innerWidth") == width)
+        qtbot.waitUntil(lambda: js("document.querySelector('.hub-place').offsetWidth") > 0)
+        assert js("""Array.from(document.querySelectorAll('.hub-place')).every(node => {
+            const rect = node.getBoundingClientRect();
+            const parent = node.closest('.hub-card').getBoundingClientRect();
+            const title = node.previousElementSibling.getBoundingClientRect();
+            return rect.bottom <= parent.bottom && title.bottom <= rect.top &&
+                node.scrollHeight <= node.clientHeight && node.scrollWidth <= node.clientWidth;
+        })""")
+
+
+def test_web_studio_on_stage_renders_live_editor_and_reports_script_failure(studio, qtbot):
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    from tools.eol_guard import write_text_keep_eol as write
+
+    page = studio.page
+    scripts = Path(__file__).resolve().parents[2] / "plugins/system-skills/skills/ui-plugin-creator/scripts"
+    studio.js("document.querySelector('.hub-create').click()")
+    studio.js("document.querySelector('.studio-examples button').click()")
+    studio.js("document.querySelector('.studio-footer button').click()")
+    qtbot.waitUntil(lambda: studio.js("!!document.querySelector('.track.open')"))
+    root = page._track.session.work / "draft-web"
+
+    def run(script, *args):
+        subprocess.run([sys.executable, str(scripts / script), str(root), *args], check=True, timeout=30)
+
+    run("scaffold_ui.py", "--title", "真实界面", "--ui", "web", "--position", "right")
+    run("preview_ui.py", "--stage")
+    trial = page.trial
+    qtbot.waitUntil(lambda: trial.isVisible() and (trial.install.isEnabled() or bool(trial.error)), timeout=10000)
+    assert not trial.error, trial.error
+    widget = trial.widget
+    widget.run_js("""(() => {
+        const node = document.querySelector('textarea');
+        node.value = '我在试用';
+        node.dispatchEvent(new Event('input'));
+    })()""")
+    qtbot.waitUntil(lambda: widget._draft == "我在试用")
+    widget.run_js("document.querySelector('button').click()")
+    qtbot.waitUntil(lambda: widget._draft == "")
+    assert "draft-web" not in studio.reg.get_floating_cards()
+    jsfile = root / "ui/view.js"
+    original = jsfile.read_text()
+    write(jsfile, "\n\nthrow new Error('稿件载入失败');\n")
+    run("preview_ui.py", "--stage")
+    qtbot.waitUntil(lambda: bool(trial.error), timeout=10000)
+    assert "view.js · 第 3 行" in trial.error and "稿件载入失败" in trial.error
+    assert not trial.install.isVisible()
+    assert len(page._track.session.revisions) == 1 and page._track.session.ready is None
+    write(jsfile, original)
+    source = root / "ui/page.py"
+    original_page = source.read_text()
+    write(source, original_page.replace('self.emit("state",', 'raise ValueError("初始化失败")  # '))
+    trial.retry.click()
+    qtbot.waitUntil(lambda: bool(trial.error), timeout=10000)
+    assert "ui/page.py" in trial.error and "初始化失败" in trial.error
+    assert not trial.install.isVisible() and page._track.session.ready is None
+    write(source, original_page)
+    trial.retry.click()
+    qtbot.waitUntil(lambda: trial.install.isEnabled(), timeout=10000)
+    assert trial.widget and not trial.error
+    assert len(page._track.session.revisions) == 2

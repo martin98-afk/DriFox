@@ -472,6 +472,9 @@ def test_light_card_budget(qtbot):
     area.setWidget(body)
     area.show()
     cards, samples, threads = [], [], []
+    trace = None
+    if os.getenv("DRIFOX_CANVAS_BUDGET_TRACE") == "1":
+        trace = []
     enabled = os.environ.get("DRIFOX_SERVO_SHARED_CANVAS", "1") != "0"
     try:
         for i in range(13):
@@ -493,11 +496,36 @@ def test_light_card_budget(qtbot):
             assert min(sample) > 0
             samples.append(sample)
             threads.append(psutil.Process(pid).num_threads())
+            if trace is not None:
+                # 在本次采样之后查询。额外的事件循环会影响下一次测量，诊断组单独报告。
+                replies = []
+                view.requestDebugStats(replies.append)
+                qtbot.waitUntil(lambda: bool(replies), timeout=3000)
+                data = replies[0]
+                slots = [slot for slot in data["views"] if slot["shared_canvas"]]
+                sizes = {slot["surface_owner"]: slot["canvas_size"] for slot in slots}
+                trace.append(dict(
+                    page=i + 1,
+                    groups=data.get("canvas_count"),
+                    surfaces=data.get("surface_count"),
+                    sizes=sorted(sizes.values()),
+                    paused=sum(slot["paused"] for slot in slots),
+                    mapped_bytes=sum(slot["frame_buffer_bytes"] for slot in slots),
+                    scratch_bytes=data.get("canvas_scratch_bytes"),
+                    allocator_idle=data.get("allocator_idle"),
+                ))
         # 进程物理内存是净增量，保留回收产生的负数。预算按十进制 MB。
         delta = [
             [round((b - a) * 1048576 / 1e6, 3) for a, b in zip(old, new)] for old, new in zip(samples, samples[1:])
         ]
-        print("BUDGET_RESULT", json.dumps(dict(shared=enabled, metric=MEMORY_METRIC, delta_mb=delta, threads=threads)), flush=True)
+        # 预算为两个进程的合计净增量。超限只报告，不牺牲原图或清空页面。
+        report = dict(shared=enabled, metric=MEMORY_METRIC, delta_mb=delta, threads=threads)
+        report["over_budget"] = [
+            [page, total] for page, pair in enumerate(delta, 2) if (total := round(sum(pair), 3)) > 10
+        ]
+        if trace is not None:
+            report["trace"] = trace
+        print("BUDGET_RESULT", json.dumps(report), flush=True)
     finally:
         for c in cards:
             c.cleanup()

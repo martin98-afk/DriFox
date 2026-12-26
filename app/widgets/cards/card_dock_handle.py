@@ -20,6 +20,7 @@ class _DockPreview(QWidget):
         "bottom": "下方",
         "completion": "输入框上方",
         "window": "独立窗口",
+        "destroy": "关闭",
     }
 
     def __init__(self, window, home=""):
@@ -42,7 +43,11 @@ class _DockPreview(QWidget):
     def _zones(self):
         w, h = self.width(), self.height()
         side, split = w // 4, h * 2 // 3
+        # 垃圾桶在页面正中心顶部，先于聊天区参与命中和绘制，避免被整块落点吞掉。
+        trash_w = min(188, max(128, w // 6))
+        trash_h = min(80, max(56, h // 6))
         zones = {
+            "destroy": QRect((w - trash_w) // 2, 12, trash_w, trash_h),
             "left": QRect(0, 0, side, h),
             "right": QRect(w - side, 0, side, h),
             "full": QRect(side, 0, w - 2 * side, split),
@@ -64,8 +69,7 @@ class _DockPreview(QWidget):
 
     def point_at(self, global_pos: QPoint) -> str:
         pos = self.mapFromGlobal(global_pos)
-        if self.target and self._areas[self.target].contains(pos):
-            return self.target
+        # 按 _areas 顺序取最高优先级落点：垃圾桶嵌在聊天区里，不能被当前目标粘住。
         target = next((name for name, rect in self._areas.items() if rect.contains(pos)), "")
         if target != self.target:
             # 立即命中，只有旧/新落点重绘。动画只更新提示块，不重刷整窗 Web 内容。
@@ -90,42 +94,85 @@ class _DockPreview(QWidget):
         font.setBold(True)
         painter.setFont(font)
         accent = QColor(Colors.TEXT_ACCENT)
-        for name, zone in self._areas.items():
+        danger = QColor(Colors.ERROR)
+        # 垃圾桶最后画，盖住聊天区落点压过来的描边。
+        names = [name for name in self._areas if name != "destroy"]
+        if "destroy" in self._areas:
+            names.append("destroy")
+        for name in names:
+            zone = self._areas[name]
             if a0 is not None and not a0.region().intersects(zone):
                 continue
             active = self.target == name
-            tint = QColor(accent if active else Qt.GlobalColor.white)
-            tint.setAlpha(48 if active else 12)
+            if name == "destroy":
+                tone = danger
+                edge = QColor(danger)
+                edge.setAlpha(255 if active else 170)
+                tint = QColor(danger)
+                tint.setAlpha(56 if active else 22)
+            else:
+                tone = accent
+                edge = accent if active else QColor(255, 255, 255, 105)
+                tint = QColor(accent if active else Qt.GlobalColor.white)
+                tint.setAlpha(48 if active else 12)
             painter.setBrush(tint)
-            painter.setPen(QPen(accent if active else QColor(255, 255, 255, 105), 2 if active else 1))
+            painter.setPen(QPen(edge, 2 if active else 1))
             painter.drawRoundedRect(zone.adjusted(6, 6, -6, -6), 16, 16)
 
             label = self._labels[name]
-            if active and zone.width() > 176:
-                label = "松开移到" + label
+            if active:
+                if name == "destroy":
+                    if zone.width() > 120:
+                        label = "松开关闭"
+                elif zone.width() > 176:
+                    label = "松开移到" + label
             width = painter.fontMetrics().horizontalAdvance(label) + 60
             chip = QRect(0, 0, width, 38)
             chip.moveCenter(zone.center() - QPoint(0, self._lift if active else 0))
-            painter.setPen(QPen(accent if active else QColor(255, 255, 255, 55), 1))
+            chip_edge = QColor(tone)
+            if name == "destroy":
+                if not active:
+                    chip_edge.setAlpha(170)
+            elif not active:
+                chip_edge = QColor(255, 255, 255, 55)
+            painter.setPen(QPen(chip_edge, 1))
             painter.setBrush(QColor(21, 29, 44, 244))
             painter.drawRoundedRect(chip, 12, 12)
-            # 方位示意图，亮起的区域即将接收卡片。
             icon = QRect(chip.x() + 14, chip.y() + 12, 19, 14)
-            painter.setPen(QPen(QColor(215, 226, 242), 1))
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawRoundedRect(icon, 2, 2)
-            cell = icon.adjusted(2, 2, -2, -2)
-            if name == "left":
-                cell.setWidth(5)
-            elif name == "right":
-                cell.setLeft(cell.right() - 4)
-            elif name in ("bottom", "completion"):
-                cell.setTop(cell.bottom() - 3)
-            painter.fillRect(cell, accent if active else QColor(215, 226, 242))
-            painter.setPen(Qt.GlobalColor.white)
+            ink = QColor(danger) if name == "destroy" else QColor(215, 226, 242)
+            if name == "destroy":
+                self._draw_trash_icon(painter, icon, ink)
+            else:
+                # 方位示意图，亮起的区域即将接收卡片。
+                painter.setPen(QPen(ink, 1))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawRoundedRect(icon, 2, 2)
+                cell = icon.adjusted(2, 2, -2, -2)
+                if name == "left":
+                    cell.setWidth(5)
+                elif name == "right":
+                    cell.setLeft(cell.right() - 4)
+                elif name in ("bottom", "completion"):
+                    cell.setTop(cell.bottom() - 3)
+                painter.fillRect(cell, tone if active else ink)
+            painter.setPen(danger if name == "destroy" else Qt.GlobalColor.white)
             painter.drawText(
                 chip.adjusted(42, 0, 0, 0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, label
             )
+
+    @staticmethod
+    def _draw_trash_icon(painter, icon: QRect, color: QColor):
+        """垃圾桶图标：盖沿 + 提手 + 桶身两道竖线。"""
+        painter.setPen(QPen(color, 1))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        mid = icon.center().x()
+        top = icon.top()
+        painter.drawLine(mid - 4, top, mid + 4, top)
+        painter.drawLine(icon.left() + 1, top + 3, icon.right() - 1, top + 3)
+        body = QRect(icon.left() + 4, top + 5, icon.width() - 8, icon.height() - 5)
+        painter.drawRoundedRect(body, 1, 1)
+        for x in (body.left() + 3, body.right() - 3):
+            painter.drawLine(x, body.top() + 3, x, body.bottom() - 2)
 
 
 class _DragCard(QWidget):
@@ -261,7 +308,12 @@ class _DragCard(QWidget):
         badge_width = metrics.horizontalAdvance(target) + 16
         badge = QRect(self.width() - 21 - badge_width, 13, badge_width, 20)
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(64, 106, 210) if self._target else QColor(120, 129, 144))
+        if self._target == "destroy":
+            p.setBrush(QColor(Colors.ERROR))
+        elif self._target:
+            p.setBrush(QColor(64, 106, 210))
+        else:
+            p.setBrush(QColor(120, 129, 144))
         p.drawRoundedRect(badge, 7, 7)
         p.setPen(Qt.GlobalColor.white)
         p.drawText(badge, Qt.AlignmentFlag.AlignCenter, target)
@@ -274,6 +326,7 @@ class CardDockHandle(QWidget):
     """只占卡片顶边的一小段，不劫持 Web 文本拖选、滚动或工作台标签排序。"""
 
     moveRequested = pyqtSignal(str)
+    destroyRequested = pyqtSignal()
 
     def __init__(self, card: QWidget, *, home: str = "", title: str = ""):
         # 主窗在 ChildAdded 时决定是否接管顶行拖动，必须在挂到父级前声明。
@@ -295,7 +348,9 @@ class CardDockHandle(QWidget):
         self.setCursor(Qt.CursorShape.OpenHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.setAccessibleName("移动插件")
-        self.setToolTip("拖动切换位置，按 Esc 取消\n方向键可移到左侧、右侧、下方，↑ 移到聊天区")
+        self.setToolTip(
+            "拖动切换位置，按 Esc 取消\n方向键可移到左侧、右侧、下方，↑ 移到聊天区\nDelete 关闭当前页面（销毁实例）"
+        )
         if home:
             self.setToolTip(self.toolTip() + "\n按 Home 返回" + _DockPreview._labels[home])
         # 控件保留 Tab 次序。收起时既不绘制，也不占用下层的鼠标热区。
@@ -402,6 +457,12 @@ class CardDockHandle(QWidget):
         if a0 is None:
             return
         event = a0
+        if event.modifiers() == Qt.KeyboardModifier.NoModifier and event.key() in (
+            Qt.Key.Key_Delete,
+            Qt.Key.Key_Backspace,
+        ):
+            self.destroyRequested.emit()
+            return
         targets: dict[int, str] = {
             Qt.Key.Key_Left: "left",
             Qt.Key.Key_Right: "right",
@@ -461,7 +522,9 @@ class CardDockHandle(QWidget):
         if event.button() == Qt.MouseButton.LeftButton:
             target = self._preview.point_at(event.globalPos()) if self._preview else ""
             self._cancel()
-            if target:
+            if target == "destroy":
+                self.destroyRequested.emit()
+            elif target:
                 self.moveRequested.emit(target)
 
     def hideEvent(self, a0):

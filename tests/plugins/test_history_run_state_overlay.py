@@ -215,12 +215,13 @@ def test_recent_section_default_limit_and_expand_more():
 
 def test_row_motion_only_on_fold_toggle():
     """高度展开/收起动画只给用户折叠/展开动作：expanding 行从 0 高展开、data-folding 行收到 0
-    （限非虚拟列表）；普通新增行（新会话等）仍只做透明度入场，避免高度 0→行高 过渡
-    期间状态 patch 重建行把高度反复打回 0（新会话行「折叠展开才刷出来」）。
+    （限非虚拟列表）；新增行（新会话等）不做透明度淡入（Servo 下 CSS 动画停在起始帧会让
+    新行标题持续发灰），只做高度展开。
     高度过渡期间回退 Web 静态点，结束后重报坐标。"""
     ui_dir = Path(__file__).resolve().parents[2] / "plugins" / "history-manager" / "ui"
     css = (ui_dir / "view.css").read_text(encoding="utf-8")
-    assert "animation: tree-row-reveal" in css
+    assert "tree-row-reveal" not in css
+    assert "list-item.entering" not in css
     assert "#root .tree-body:not(.list-virtual) .list-item.expanding" in css
     assert "animation: tree-row-expand" in css
     assert ".list-item[data-folding]" in css and "height: var(--fold-height)" in css
@@ -230,7 +231,8 @@ def test_row_motion_only_on_fold_toggle():
     assert "beginRunStateAnimate" in js
     assert "run-state-animating" in js
     assert "run-state-scrolling" in js
-    assert "!!item.entering === !!prev.entering" in js
+    assert "entering" not in js
+    assert "expanding: true" in js
     assert "folds.size || shown.some(item => item.expanding)" in js
     assert "folds.get(key)?.value" in js and "requestAnimationFrame(stepFolds)" in js
     assert "item.expanding ? ' expanding' : ''" in js

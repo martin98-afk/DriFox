@@ -82,6 +82,7 @@ const positions = [
 function placement(tile) {
     if (tile.kind === 'window') return '独立窗口';
     if (tile.kind !== 'card') return '侧栏操作';
+    if (tile.container === 'full') return '聊天区';
     if (tile.container === 'top') return '上方';
     if (tile.container === 'completion') return '输入框上方';
     return positions.find(([key]) => key === tile.container)?.[1] || '选择位置';
@@ -174,13 +175,7 @@ function appendActions(card, open, tile) {
 }
 
 // 创作入口的折纸狐狸与星轨。图案完全内联，插件名称等外部内容只走 textContent。
-function createTile() {
-    const card = el('button', 'hub-card hub-create');
-    card.type = 'button';
-    card.title = '让 AI 帮你创建一个插件';
-    // Servo 的 :hover 在子层有时直接跳到末帧，显式切换 class 才能看到完整过渡。
-    card.onmouseover = () => card.classList.add('leap');
-    card.onmouseout = () => card.classList.remove('leap');
+function foxArt() {
     const art = el('span', 'hub-art');
     art.setAttribute('aria-hidden', 'true');
     art.innerHTML = `<svg viewBox="0 0 154 64" width="154" height="64" fill="none">
@@ -215,6 +210,16 @@ function createTile() {
             <circle cx="114" cy="24.5" r="1.55" fill="#211e34"/>
         </svg>
     </span>`;
+    return art;
+}
+function createTile() {
+    const card = el('button', 'hub-card hub-create');
+    card.type = 'button';
+    card.title = '让 AI 帮你创建一个插件';
+    // Servo 的 :hover 在子层有时直接跳到末帧，显式切换 class 才能看到完整过渡。
+    card.onmouseover = () => card.classList.add('leap');
+    card.onmouseout = () => card.classList.remove('leap');
+    const art = foxArt();
     const plus = el('span', 'hub-create-icon');
     plus.append(icon('plus', 18, '#ffffff'));
     card.append(art, plus, el('span', 'hub-title', '创建插件'));
@@ -249,7 +254,11 @@ function renderTile(tile) {
     if (tile.pinned) name.append(el('span', 'hub-pin', '固定'));
     label.append(name);
     const place = placement(tile);
-    if (place) label.append(el('span', 'hub-place', place));
+    if (place) {
+        const subtitle = el('span', 'hub-place', place);
+        subtitle.title = place;
+        label.append(subtitle);
+    }
     open.append(image, label);
     card.append(open);
     appendActions(card, open, tile);
@@ -258,7 +267,7 @@ function renderTile(tile) {
 
 // 搜索框回车直达首个命中，避开输入法确认候选词的回车。
 document.addEventListener('keydown', event => {
-    if (!studio.panel.hidden || openMenu || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+    if (!studio.panel.hidden || !document.querySelector('.track-detail').hidden || openMenu || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
     if (event.ctrlKey || event.metaKey || event.altKey) return;
     if (event.key === '/' && event.target !== search.input) {
         event.preventDefault();
@@ -284,6 +293,86 @@ window.addEventListener('resize', () => {
     if (columns !== next) { columns = next; render(); }
 });
 body.addEventListener('scroll', () => closeMenu(false), true);
+
+// 灵感位只展示制作进度。真正的插件由宿主挂在相邻 Qt 容器里，保留原生输入与焦点。
+function makeGallery() {
+    const track = el('section', 'track');
+    track.hidden = true;
+    root.insertBefore(track, body);
+    const banner = el('button', 'track-banner');
+    banner.type = 'button';
+    const stars = el('span', 'track-stars');
+    stars.setAttribute('aria-hidden', 'true');
+    for (let i = 0; i < 3; i++) stars.append(el('i', '', '★'));
+    const status = el('span', 'grow');
+    status.setAttribute('aria-live', 'polite');
+    banner.append(stars, status, foxArt(), icon('chevron', 14, '#fff'));
+    const details = el('div', 'track-detail');
+    details.hidden = true;
+    const waiting = el('div', 'track-waiting');
+    const card = el('div', 'track-idea');
+    const dock = el('span', 'track-dock');
+    const idea = el('strong');
+    card.append(dock, idea);
+    const path = el('div', 'track-path');
+    for (const [title,detail] of [
+        ['灵感就位', '需求已放入输入框，确认后发送。'],
+        ['上手试试', 'AI 提交后直接加载。仅试用可信代码。'],
+        ['确认安装', '满意后再安装，试用不会替换正式版本。'],
+    ]) {
+        const step = el('div');
+        step.append(el('strong','',title),el('span','',detail));
+        path.append(step);
+    }
+    waiting.append(card, path);
+    const trial = kit.button('试用当前代码', {variant:'primary', onClick:() => launch(false)});
+    const dismiss = kit.button('移除这条制作记录', {size:'sm',variant:'ghost',title:'保留试制工作区',
+        onClick:() => call('dismiss_track')});
+    details.append(waiting, trial, dismiss);
+    track.append(banner, details);
+    let data, launched;
+    function launch(announced) {
+        launched = data.signal;
+        call('trial',{track_id:data.id,announced});
+    }
+    function toggle(open) {
+        details.hidden = !open;
+        track.classList.toggle('open', open);
+        banner.setAttribute('aria-expanded', String(open));
+        if (open && data.signal && data.signal !== launched) launch(true);
+        if (!open) scheduleFit(grid);
+    }
+    banner.onclick = () => toggle(details.hidden);
+    search.input.addEventListener('focus', () => { if (!details.hidden) toggle(false); });
+    track.onkeydown = e => {
+        if (e.key === 'Escape') { toggle(false); banner.focus(); }
+    };
+    return (event, expand = false) => {
+        const changed = data?.id !== event?.id;
+        data = event;
+        track.hidden = !data;
+        if (changed) {
+            launched = '';
+            toggle(false);
+        }
+        if (!data) return;
+        track.classList.toggle('waiting', !data.version);
+        const level = data.installed || data.liked ? 3 : data.version ? 2 : 1;
+        for (let i = 0; i < 3; i++) stars.children[i].classList.toggle('lit', i < level);
+        status.textContent = data.installed ? data.plugin + ' · 已安装' :
+            data.version ? data.plugin + ' · 第 ' + data.version + ' 版' :
+            data.signal ? '试制版已送达' : '灵感已就位';
+        idea.textContent = data.brief;
+        dock.textContent = data.placement;
+        path.hidden = !!data.version;
+        trial.querySelector('span').textContent = data.version ? '返回试用' : '试用当前代码';
+        banner.title = status.textContent;
+        banner.setAttribute('aria-label', status.textContent + '，已点亮 ' + level + ' 颗星，查看制作记录');
+        if (expand || (changed && data.together)) toggle(true);
+        else if (!details.hidden && data.signal && data.signal !== launched && studio.panel.hidden) launch(true);
+    };
+}
+const updateGallery = makeGallery();
 
 // 制作页和插件列表共用同一个 Web 文档，切回时保留搜索词和滚动位置。
 function makeStudio() {
@@ -322,7 +411,7 @@ function makeStudio() {
     const diagramLabel = el('div','studio-legend');
     const reset = kit.button('保持原位', {size:'sm', variant:'ghost', onClick:() => select('keep')});
     const row = el('div','studio-row');
-    row.append(el('strong','','显示位置'), reset);
+    row.append(el('strong','','默认位置'), el('span','studio-hint','布局示意'),reset);
     const choices = el('div', 'studio-choices');
     choices.setAttribute('role','group');
     choices.setAttribute('aria-label','显示位置');
@@ -342,28 +431,51 @@ function makeStudio() {
         ['window', ['独立窗口', '在主窗口外单独使用']],
     ]);
     let position = 'right', plugin = '', saving = false, draftTimer = 0;
-    let targets = [];
-    function state() { return {brief:brief.value, position, plugin}; }
+    let targets = [], together = true, revising = false;
+    const drafts = new Map();
+    const mode = el('div', 'studio-mode');
+    mode.setAttribute('role','group');
+    mode.setAttribute('aria-label','制作方式');
+    const modeHint = el('span', 'studio-hint');
+    function changeMode(value) {
+        together = value;
+        update();
+        persist();
+    }
+    const play = kit.button('一起做', {size:'sm', onClick:() => changeMode(true)});
+    const auto = kit.button('交给 AI', {size:'sm', onClick:() => changeMode(false)});
+    mode.append(play, auto);
+    function state() { return {brief:brief.value, position, plugin, together, revising}; }
     function persist() {
         clearTimeout(draftTimer);
         if (!saving) drifox.rpc('draft', {...state(), active:!panel.hidden}).catch(toastError);
     }
+    function updateBrief() {
+        const missing = plugin && !targets.some(item => item.plugin === plugin);
+        submitBtn.disabled = saving || !brief.value.trim() || !!missing;
+        error.textContent = missing ? '插件已卸载，请换一个。' : '';
+        const custom = !!brief.value.trim() && !sampleData.some(row => row[1] === brief.value);
+        for (const btn of examples.children) btn.disabled = custom;
+    }
     function update() {
         const item = targets.find(item => item.plugin === plugin);
-        caption.textContent = plugin ? '修改 UI 插件' : '创建 UI 插件';
-        label.textContent = plugin ? '想改进什么？' : '想做个什么插件？';
-        target.hidden = !plugin && !targets.length;
+        const editing = plugin || revising;
+        caption.textContent = editing ? '修改 UI 插件' : '创建 UI 插件';
+        label.textContent = editing ? '想改进什么？' : '想做个什么插件？';
+        target.hidden = revising || (!plugin && !targets.length);
         target.querySelector('span').textContent = plugin ? (item?.title || plugin) + ' · 换一个' : '修改已有插件';
-        brief.placeholder = plugin ? '描述想改的地方和需要保留的行为…' : '描述你想实现的功能，或试试下方灵感…';
-        examples.hidden = !!plugin;
-        reset.hidden = !plugin;
+        brief.placeholder = editing ? '描述想改的地方和需要保留的行为…' : '描述你想实现的功能，或试试下方灵感…';
+        examples.hidden = !!editing;
+        reset.hidden = !editing;
         reset.classList.toggle('on', position === 'keep');
         diagram.hidden = position === 'keep';
         diagram.dataset.dock = position;
         diagramLabel.textContent = desc.get(position)?.[1] || '保持插件原有的入口和位置';
         for (const btn of choices.children) btn.setAttribute('aria-pressed',String(btn.dataset.dock === position));
-        submitBtn.disabled = saving || !brief.value.trim() || (!!plugin && !item);
-        error.textContent = plugin && !item ? '插件已卸载，请换一个。' : '';
+        play.setAttribute('aria-pressed',String(together));
+        auto.setAttribute('aria-pressed',String(!together));
+        modeHint.textContent = together ? '你选方向，AI 做初版，再由你来试玩。' : 'AI 直接制作，完成后在灵感位试用。';
+        updateBrief();
     }
     function select(value) {
         position = value;
@@ -376,15 +488,29 @@ function makeStudio() {
         if (plugin) actions.unshift({label:'新建插件', icon:'plus', action:() => open('')}, '-');
         kit.menu(rect.left, rect.bottom + 3, actions, target);
     }
+    function revise(repair = false) {
+        drafts.set(plugin, state());
+        revising = true;
+        plugin = '';
+        position = 'keep';
+        brief.value = repair ? '修复这次加载错误，保留其余功能。' : '';
+        together = true;
+        open();
+    }
     function open(value, focus = true) {
-        if (value !== undefined && value !== plugin) {
+        if (value !== undefined && (value !== plugin || revising)) {
+            revising = false;
+            drafts.set(plugin, state());
             plugin = value;
-            position = plugin ? 'keep' : 'right';
-            brief.value = '';
+            const cached = drafts.get(plugin);
+            position = cached?.position || (plugin ? 'keep' : 'right');
+            brief.value = cached?.brief || '';
+            together = cached?.together ?? together;
         }
         head.hidden = body.hidden = true;
         panel.hidden = false;
         update();
+        scroller.scrollTop = 0;
         if (focus) brief.focus();
         persist();
     }
@@ -392,7 +518,7 @@ function makeStudio() {
         panel.hidden = true;
         head.hidden = body.hidden = false;
         persist();
-        grid.querySelector('.hub-create')?.focus();
+        if (!saving) grid.querySelector('.hub-create')?.focus();
     }
     async function submit(generic) {
         if (saving || (!generic && submitBtn.disabled)) return;
@@ -404,11 +530,14 @@ function makeStudio() {
             const result = await drifox.rpc('create', generic ? {} : state());
             if (!result.ok) throw new Error(result.error || '写入失败，请重试。');
             if (!generic) {
+                if (!revising) drafts.delete(plugin);
+                revising = false;
                 plugin = '';
-                position = 'right';
-                brief.value = '';
+                position = drafts.get('')?.position || 'right';
+                brief.value = drafts.get('')?.brief || '';
             }
             leave();
+            if (result.track) updateGallery(result.track, true);
         } catch (e) {
             error.textContent = e.message || String(e);
         } finally {
@@ -419,10 +548,6 @@ function makeStudio() {
     }
     for (const [name,text,side] of sampleData) {
         examples.append(kit.button(name, {size:'sm', title:text, onClick:() => {
-            if (brief.value.trim() && !sampleData.some(row => row[1] === brief.value)) {
-                brief.focus();
-                return;
-            }
             brief.value = text;
             select(side);
             brief.focus();
@@ -435,7 +560,7 @@ function makeStudio() {
         choices.append(btn);
     }
     brief.oninput = () => {
-        update();
+        updateBrief();
         clearTimeout(draftTimer);
         draftTimer = setTimeout(persist, 160);
     };
@@ -445,23 +570,26 @@ function makeStudio() {
         if (e.key === 'Escape') { e.preventDefault(); leave(); }
         if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); submit(false); }
     };
-    idea.append(target, label, brief, examples);
+    idea.append(target, label, brief, examples, mode, modeHint);
     layout.append(row, diagram, diagramLabel, choices);
     form.append(idea, layout);
     scroller.append(form);
     panel.append(bar, scroller, footer);
     root.append(panel);
     drifox.on('studio-draft', draft => {
+        revising = !!draft.revising;
+        together = draft.together !== false;
         plugin = draft.plugin;
         position = draft.position;
         brief.value = draft.brief;
         if (draft.active) open(undefined, false);
     });
-    return {panel, open, setTargets(items) { targets = items; if (!panel.hidden) update(); }};
+    return {panel, open, revise, setTargets(items) { targets = items; if (!panel.hidden) update(); }};
 }
 const studio = makeStudio();
 
 drifox.on('entries', data => {
+    updateGallery(data.track);
     const targets = data.targets || [];
     studio.setTargets(targets);
     const editable = new Set(targets.map(item => item.plugin));

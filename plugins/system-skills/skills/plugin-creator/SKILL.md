@@ -17,7 +17,8 @@ allowed-tools: Read, Glob, Grep, Write, Edit, Bash(python:*), question
 - **禁止使用 QFW（QFluentWidgets）及其变体**。禁止直接或动态导入、声明依赖、内嵌副本、兼容层和回退。迁移旧插件时一并移除这些路径，保留原交互。原生 UI 用 PyQt5 和 `app.plugins.sdk`，网页用 SDK `WebView`（Servo）。
 - 新插件用 `api_version: 2` 并声明最少能力。宿主状态走能力池，不直连 backend、窗口内部信号、私有模块或全局单例。先看 references/manifest.md 和 references/sdk-api.md，原生控件等临时接口查 references/sdk-provisional.md。
 - 业务状态归属会话，跨线程操作先保留目标。定时任务、交接、后台会话与历史定位读 references/session-lifecycle.md。
-- 新建完整 UI 插件先完成骨架与声明，再按 ui-plugin-creator 选载体。已有插件只改界面可直接使用该技能。
+- 新建 UI 插件或收到「插件扩展」的制作引用，先读 ui-plugin-creator 的 `ui-plugin-creator/references/create-and-preview.md`。沿用所选位置。「一起做」用 question 让用户决定一个关键体验，展示真实初版后请用户试玩并反馈。「交给 AI」直接制作，已有明确答案不重复问。
+- 收到试制工作区路径后，全程只在该 work 目录下制作和检查 UI 插件。新建用 ui-plugin-creator 的 scripts/scaffold_ui.py，已有插件只改工作副本。每版用 scripts/preview_ui.py <插件目录> --stage 通知灵感位直接加载。由用户在灵感位确认安装，禁止直接写正式插件目录、启用、重载或代为点击确认。
 
 ## 1. 触发与第一动作
 

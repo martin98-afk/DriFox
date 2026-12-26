@@ -28,10 +28,12 @@ import sys
 from pathlib import Path
 
 
-def top_level_names(tree: ast.Module) -> set[str]:
+def top_level_names(tree: ast.Module, *, exclude: ast.ImportFrom | None = None) -> set[str]:
     """模块顶层可见名字：定义、赋值、导入（含再导出）、带注解赋值。"""
     names: set[str] = set()
     for node in tree.body:
+        if node is exclude:
+            continue
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             names.add(node.name)
         elif isinstance(node, ast.Assign):
@@ -134,12 +136,14 @@ def check(plugin_dir: Path) -> list[str]:
                     f"相对模块不存在: from {'.' * node.level}{node.module or ''} import ..."
                 )
                 continue
+            # 包入口里的 from . import x 不能靠这条 import 自己证明 x 已存在。
+            available = top_level_names(tree, exclude=node) if target == path else exports[target]
             for alias in node.names:
                 if alias.name == "*":
                     continue
                 if not mod and module_file(base, (alias.name,)) in exports:
                     continue
-                if alias.name not in exports[target]:
+                if alias.name not in available:
                     problems.append(
                         f"{path.relative_to(plugin_dir).as_posix()}:{node.lineno} "
                         f"from {'.' * node.level}{node.module or ''} import {alias.name} "

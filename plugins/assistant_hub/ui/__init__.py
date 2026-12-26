@@ -58,6 +58,10 @@ def _ensure_shared_manager_module() -> None:
         logger.error("[assistant_hub] 无法创建 shared manager spec")
         return
     module = importlib.util.module_from_spec(spec)
+    # 显式指定的助手目录也属于会话边界，热重载不能悄悄切回默认用户数据。
+    previous = getattr(getattr(mod, "AssistantManager", None), "_instance", None)
+    if previous is not None and getattr(previous, "_explicit_root", False):
+        setattr(module, "_inherited_data_root", str(previous.root.resolve()))
     sys.modules[_SHARED_MANAGER_MODULE] = module
     try:
         spec.loader.exec_module(module)

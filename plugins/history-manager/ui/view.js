@@ -886,18 +886,17 @@ function draw() {
     for (const it of list.items) prevByKey.set(rowKey(it), it);
     const reused = rows.map(item => {
         const prev = prevByKey.get(rowKey(item));
-        return prev && prev.entering == null && sameTreeItem(prev, item) ? prev : item;
+        return prev && sameTreeItem(prev, item) ? prev : item;
     });
-    // 展开/新增行做入场：已有行原地不动；切页签/筛选/搜索或首屏不播。
-    // 高度展开只给用户折叠/展开动作（expandMotion），普通新增只做透明度淡入。
+    // 高度展开只给用户折叠/展开动作（expandMotion）；新增会话行不做透明度淡入：
+    // Servo 下 CSS 透明度进入动画逐帧整幅重绘，且停在起始帧时新行标题会持续发灰。
     const context = [state.tab, searching, query, statusFilter, state.filter, prefs.layout].join('\u0001');
     const animateEnter = state.motion && prevByKey.size > 0 && context === drawContext;
     drawContext = context;
     const expanding = expandMotion;
     expandMotion = false;
-    const shown = animateEnter
-        ? reused.map(item => (item.entering != null || folds.size || prevByKey.has(rowKey(item))
-            ? item : (expanding ? {...item, entering: true, expanding: true} : {...item, entering: true})))
+    const shown = animateEnter && expanding
+        ? reused.map(item => (folds.size || prevByKey.has(rowKey(item)) ? item : {...item, expanding: true}))
         : reused;
     list.update(shown, height);
     if (folds.size || movingRows.length) syncFoldRows();
@@ -1211,10 +1210,7 @@ function renderRow(node, item) {
             return;
         }
     }
-    // entering 状态一致（都在进入态或都不是）时走增量更新：状态 patch 不重建正在
-    // 淡入的行（重建会重播动画），只在 entering 翻转时全量重绘换 class。
     if (prev && node._parts &&
-        !!item.entering === !!prev.entering &&
         prev.kind === item.kind && rowShape(prev) === rowShape(item) && updateRow(node, item)) {
         return;
     }
@@ -1228,7 +1224,7 @@ function renderRow(node, item) {
     delete node.dataset.project;
     delete node.dataset.pinId;
     node.className = 'list-item ' + (node.classList.contains('virtual') ? 'virtual ' : '') + item.kind +
-        (item.entering ? ' entering' : '') + (item.expanding ? ' expanding' : '') +
+        (item.expanding ? ' expanding' : '') +
         (item.zone === 'search' && rowKey(item) === activeKey ? ' key-active' : '');
     if (item.kind === 'label') {
         if (item.section) {

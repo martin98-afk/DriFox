@@ -297,6 +297,7 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | `window.active` `window.current` `window.host` | 活跃窗口 / 窗口语义快照 / 宿主顶层窗口 | ui |
 | `window.list` `window.events` `window.workbench` | 窗口 id 集 / tab 切换事件 / 右侧工作台页（`open_tab/close_tab/update_tab` 只管理本插件动态页签） | ui |
 | `window.focus_main` | 恢复主程序窗口并请求前台焦点 | ui |
+| `plugin.trial` | 插件扩展专用的 UI 试制与确认安装 | ui |
 | `plugin.read` / `plugin.control` | 已安装插件列表 / 重载启停其他插件 | ui |
 | `plugin.entries` | 侧栏分组、激活、方位与固定状态 | ui |
 | `plugin.enable` | 启停其他插件并刷新界面，高权限，拒绝禁用自身 | ui |

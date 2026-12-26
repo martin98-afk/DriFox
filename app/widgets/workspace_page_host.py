@@ -250,6 +250,26 @@ class WorkspacePageHost:
         except RuntimeError:
             pass
 
+    def destroy_page(self, page_id: str) -> bool:
+        """销毁已加载的页面实例（下次打开重建）；未加载时返回 False。"""
+        destroyed = False
+        for key in [k for k in self._parked if k[0] == page_id]:
+            self._discard_widget(self._parked.pop(key)[1])
+            destroyed = True
+        pair = self._loaded.get(page_id)
+        if pair is not None:
+            widget = pair[1]
+            self._team_views = {k: v for k, v in self._team_views.items() if v[0] != page_id}
+            if self._tab_window is not None:
+                try:
+                    if self._tab_window._content_area.currentWidget() is widget:
+                        self._tab_window._show_conversation_view()
+                except Exception:
+                    pass
+            self._destroy_page(page_id)
+            destroyed = True
+        return destroyed
+
     def refresh_theme(self) -> None:
         """保留页面创建时的会话上下文，仅更新外观字段和已加载的控件。"""
         if not (self._loaded or self._parked) or self._tab_window is None:

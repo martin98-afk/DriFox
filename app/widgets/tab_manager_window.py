@@ -1381,6 +1381,38 @@ def _session_is_team_context(view, session) -> bool:
     return bool(getattr(view, "_team_agent_name", "") or getattr(view, "_team_run_id", ""))
 
 
+class _BottomSlotDivider(QWidget):
+    """下插槽分割线补绘层：按 handle 的 y 在 chat_frame 全宽画 2px 线。
+
+    分割线本体画在 chatVsplitter 的 handle 顶边，但 splitter 位于 chat_frame
+    布局边距内，左右两侧各缺一截；本控件直接挂 chat_frame 并按 handle 位置
+    铺满全宽，颜色（含 hover 强调色）跟随 handle 的 splitterHot 属性。
+    """
+
+    _hot_source = None
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WA_NoSystemBackground, True)
+        self.hide()
+
+    def paintEvent(self, event):  # noqa: N802 (Qt 命名)
+        from PyQt5.QtGui import QPainter
+        from app.utils.design_tokens import Colors, _rgba_to_qcolor
+
+        hot = False
+        handle = self._hot_source
+        if handle is not None:
+            try:
+                hot = bool(handle.property("splitterHot"))
+            except RuntimeError:
+                self._hot_source = None
+        color = Colors.BORDER_ACCENT if hot else Colors.BORDER
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), _rgba_to_qcolor(color))
+
+
 class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
     """Tab 管理器宿主窗口（单例）"""
 
@@ -2940,6 +2972,24 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         """ThemeManager 统一刷新入口（dispatch_refresh 调用）"""
         self._on_theme_changed()
 
+    def _sync_bottom_slot_divider(self, *_args):
+        """同步下插槽全宽分割线：跟随 handle 的 y 与显隐，宽度铺满 chat_frame。"""
+        div = getattr(self, "_bottom_slot_divider", None)
+        handle = getattr(self, "_bottom_slot_handle", None)
+        frame = getattr(self, "_chat_frame", None)
+        if div is None or handle is None or frame is None:
+            return
+        try:
+            if not handle.isVisible() or handle.height() <= 0:
+                div.hide()
+                return
+            y = handle.mapTo(frame, QPoint(0, 0)).y() + 2
+            div.setGeometry(0, y, frame.width(), 2)
+            div.show()
+            div.raise_()
+        except RuntimeError:
+            return
+
     def _reapply_splitter_handle_styles(self):
         """把 splitter handle 样式下沉到 QSplitterHandle 自身
 
@@ -3038,6 +3088,11 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         # splitter 一并生效（无需逐个注册）
         if getattr(self, "_splitter_corners", None) is None:
             self._splitter_corners = SplitterCornerController(self)
+        # 主题切换/布局变化后同步下插槽补绘线（颜色由 paintEvent 实时取色）
+        self._sync_bottom_slot_divider()
+        div = getattr(self, "_bottom_slot_divider", None)
+        if div is not None:
+            div.update()
 
     def _apply_theme_stylesheet(self):
         """应用主题样式表
@@ -3940,6 +3995,14 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self._chat_vsplitter.setHandleWidth(6)
         # 折叠依赖轴向 max=0 约束而非用户拖拽收起，禁止拖拽塌陷
         self._chat_vsplitter.setChildrenCollapsible(False)
+        # 下插槽分割线补绘：handle 位于 chat_frame 布局边距内，两侧会留白，
+        # 由覆盖 chat_frame 全宽的补绘层补齐（跟随 handle y / hover 色）。
+        self._bottom_slot_divider = _BottomSlotDivider(self._chat_frame)
+        self._bottom_slot_handle = self._chat_vsplitter.handle(1)
+        if self._bottom_slot_handle is not None:
+            self._bottom_slot_handle.installEventFilter(self)
+            self._bottom_slot_divider._hot_source = self._bottom_slot_handle
+        self._chat_vsplitter.splitterMoved.connect(self._sync_bottom_slot_divider)
 
         # 堆叠卡容器（Phase G）：与单卡 CardContainer 并行挂于同侧停靠区下方。
         # LEFT/RIGHT 侧用 wrapper（QVBoxLayout）包裹 [单卡容器, 堆叠容器]，
@@ -8650,6 +8713,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             getattr(self, "_chat_frame", None), getattr(self, "_workbench_frame", None)
         ):
             self._sync_window_controls_geometry()
+            if obj is getattr(self, "_chat_frame", None):
+                self._sync_bottom_slot_divider()
             if obj is getattr(self, "_workbench_frame", None) and self.__dict__.get(
                 "_settings_fullwindow_active", False
             ):
@@ -8700,6 +8765,15 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             elif is_left and kind == QEvent.MouseButtonDblClick and event.button() == Qt.LeftButton:
                 self._toggle_sidebar_from_handle()
                 return True
+        if obj is getattr(self, "_bottom_slot_handle", None):
+            kind = event.type()
+            if kind in (QEvent.Move, QEvent.Resize, QEvent.Show, QEvent.Hide):
+                self._sync_bottom_slot_divider()
+            elif kind == QEvent.Paint:
+                # handle 的 splitterHot 属性切换会触发重绘，同步补绘层换色
+                div = getattr(self, "_bottom_slot_divider", None)
+                if div is not None and div.isVisible():
+                    div.update()
         if obj is self._chat_wrapper and event.type() == QEvent.Resize:
             try:
                 self._sync_chat_wrapper_width()

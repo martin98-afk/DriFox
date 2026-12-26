@@ -363,6 +363,7 @@ class AssistantManager:
     _session_map: Dict[str, str] = {}
 
     def __init__(self, root_dir: Optional[str] = None):
+        self._explicit_root = bool(root_dir)
         self._root: Path = Path(root_dir) if root_dir else self._default_root()
         self._assistants: Dict[str, Assistant] = {}
         self._loaded = False
@@ -374,7 +375,9 @@ class AssistantManager:
     @classmethod
     def get_instance(cls, root_dir: Optional[str] = None) -> "AssistantManager":
         if cls._instance is None:
-            cls._instance = cls(root_dir=root_dir)
+            cls._instance = cls(root_dir=root_dir or globals().get("_inherited_data_root"))
+        if root_dir:
+            cls._instance._explicit_root = True
         if root_dir and Path(root_dir) != cls._instance._root:
             cls._instance._root = Path(root_dir)
             cls._instance._loaded = False
@@ -1147,6 +1150,15 @@ class AssistantManager:
     def _core_ontology(self):
         return _load_core_module("memory.ontology", "memory/ontology.py")
 
+    def _core_policy(self):
+        return _load_core_module("memory.policy", "memory/policy.py")
+
+    def _core_feedback(self):
+        return _load_core_module("memory.feedback", "memory/feedback.py")
+
+    def _core_semantic(self):
+        return _load_core_module("memory.semantic", "memory/semantic.py")
+
     def _core_recall(self):
         return _load_core_module("memory.recall", "memory/recall.py")
 
@@ -1261,10 +1273,84 @@ class AssistantManager:
         )
 
     @_memory_transaction
-    def bind_memory_concept(self, aid, workdir, scope, ref, base, concept):
+    def bind_memory_concept(self, aid, workdir, scope, ref, base, concept, *, expected=""):
         if scope not in ("global", "project"):
             raise ValueError("本体只可绑定到全局或项目长期记忆")
-        return self._core_ontology().bind(self, aid, workdir, scope, ref, base, concept)
+        if (a := self.get(aid)) is None or not a.memory_enabled:
+            raise ValueError("记忆已暂停")
+        return self._core_ontology().bind(self, aid, workdir, scope, ref, base, concept, expected=expected)
+
+    @_memory_transaction
+    def finish_memory_turn(self, aid, wd, sid, answer, reason="completed"):
+        a = self.get(aid)
+        if a is None or not a.memory_enabled:
+            reason = "cancelled"
+        return self._core_feedback().finish(self, aid, wd, sid, answer, reason)
+
+    @_memory_transaction
+    def review_memory_use(self, aid, wd, event_id, outcome, source="user"):
+        if (a := self.get(aid)) is None or not a.memory_enabled:
+            raise ValueError("记忆已暂停")
+        self._core_feedback().review(self, aid, wd, event_id, outcome, source)
+
+    @_memory_transaction
+    def memory_inspection(self, aid, wd):
+        recall, ontology = self._core_recall(), self._core_ontology()
+        rows = list(recall.global_records(self.memory_state(aid)))
+        if wd:
+            rows.extend(recall.project_records(self.read_project_memory(aid, wd).strip()))
+        nodes = ontology.resolve(self, aid, wd, rows, strict=True)
+        blocked = self._core_policy().verdicts(rows, nodes)
+        feedback = self._core_feedback()
+        scopes = ("global", "project") if wd else ("global",)
+        return {
+            "rows": rows,
+            "nodes": nodes,
+            "blocked": blocked,
+            "quality": feedback.quality(self, aid, wd, rows, blocked),
+            "events": list(reversed(feedback.history(self, aid, wd))),
+            "bases": {s: self.memory_fingerprint(aid, s, wd) for s in scopes},
+            "revisions": {s: ontology.revision(self, aid, wd, s) for s in scopes},
+        }
+
+    def memory_read_notice(self, aid, wd, scope, ref=""):
+        """按层读仍保留可编辑原文，在正文之外标明不能当作现行结论的条目。"""
+        recall = self._core_recall()
+        rows = list(recall.global_records(self.memory_state(aid)))
+        if wd:
+            rows.extend(recall.project_records(self.read_project_memory(aid, wd).strip()))
+        nodes = self._core_ontology().resolve(self, aid, wd, rows)
+        blocked = self._core_policy().verdicts(rows, nodes)
+        warnings = [
+            f"{r.ref} {blocked[r.key]}"
+            for r in rows
+            if r.scope == scope and r.key in blocked and (not ref or r.ref == ref)
+        ]
+        if not warnings:
+            return ""
+        return "原文含非当前约定，请勿直接套用（完整清单见 quality）\n" + "、".join(warnings[:12]) + "\n"
+
+    def memory_quality(self, aid, wd):
+        info = self.memory_inspection(aid, wd)
+        details = [f"[{r.scope} {r.ref}] {info['blocked'][r.key]}" for r in info["rows"] if r.key in info["blocked"]]
+        return "\n".join([info["quality"], *details])
+
+    @_memory_transaction
+    def correct_memory(self, aid, wd, scope, ref, base, content, value="", expected=""):
+        a = self.get(aid)
+        if a is None or not a.memory_enabled:
+            raise ValueError("记忆已暂停")
+        return self._core_ontology().correct(self, aid, wd, scope, ref, base, content.strip(), value, expected)
+
+    @_memory_transaction
+    def adapt_memory_edit(self, aid, wd, scope, mode, args):
+        return self._core_ontology().adapt_edit(self, aid, wd, scope, mode, args)
+
+    @_memory_transaction
+    def append_bound_memory(self, aid, wd, content, section, concept, base=""):
+        if (a := self.get(aid)) is None or not a.memory_enabled:
+            raise ValueError("记忆已暂停")
+        return self._core_ontology().append_bound(self, aid, wd, content, section, concept, base)
 
     def memory_ontology(self, aid, workdir):
         return self._core_ontology().describe(self, aid, workdir)
@@ -1275,11 +1361,13 @@ class AssistantManager:
             return []
         return self._core_recall().search_records(self, aid, workdir, query)
 
-    def recall_memory(self, aid, workdir, query, *, session_id="", limit=6) -> str:
+    def recall_memory(self, aid, workdir, query, *, session_id="", limit=6, track_id="", version="") -> str:
         a = self.get(aid)
         if a is None or not a.memory_enabled:
             return ""
-        return self._core_recall().search(self, aid, workdir, query, session_id=session_id, limit=limit)
+        return self._core_recall().search(
+            self, aid, workdir, query, session_id=session_id, limit=limit, track_id=track_id, version=version
+        )
 
     def memory_snapshot_block(self, aid: str, workdir: str = "", *, session_id: str = "") -> str:
         """记忆快照（SessionStart hook 注入会话消息，会话内只注入一次）。
@@ -1298,6 +1386,15 @@ class AssistantManager:
 
         # 全局记忆：按条目装包，超预算整条让位，绝不半条截断
         state = self.memory_state(aid)
+        p_text = (store.read_project_memory(workdir, aid) or "").strip() if workdir else ""
+        recall = self._core_recall()
+        rows = [*recall.global_records(state), *recall.project_records(p_text)]
+        bindings = self._core_ontology().resolve(self, aid, workdir, rows)
+        policy = self._core_policy()
+        blocked = policy.verdicts(rows, bindings)
+        state, p_text = policy.filtered(state, p_text, rows, blocked)
+        if any(reason.startswith("冲突") for reason in blocked.values()):
+            parts.append("存在冲突的记忆已隔离，用 memory_read(scope=quality) 核对后再决定。")
         packed = self._core_view().pack_injection(
             state, self.memory_sections(aid), self.memory_section_quotas(aid), limits["global"]
         )
@@ -1309,7 +1406,6 @@ class AssistantManager:
             )
 
         # 项目记忆
-        p_text = (store.read_project_memory(workdir, aid) or "").strip() if workdir else ""
         packed_project = self._core_view().pack_project(p_text, limits["project"])["text"]
         if packed_project:
             body = self._core_view().as_data(packed_project)
@@ -1488,6 +1584,11 @@ class AssistantManager:
         self._ensure_migrated(aid)
         state = self._core_entries().replay(self._assistant_dir(aid))
         return self._sync_global_view(aid, state)
+
+    @_memory_transaction
+    def read_versioned_entry(self, aid, entry_id):
+        fp = self.memory_fingerprint(aid, "global")
+        return self.memory_state(aid)["entries"].get(entry_id), fp
 
     @_memory_transaction
     def read_versioned_global(self, aid: str) -> tuple[str, str, int]:
@@ -1851,6 +1952,7 @@ class AssistantManager:
     def read_project_memory(self, aid: str, workdir: str) -> str:
         return self._core_store().read_project_memory(workdir, aid)
 
+    @_memory_transaction
     def write_project_memory(self, aid: str, workdir: str, content: str) -> bool:
         return self._core_store().write_project_memory(workdir, aid, content)
 
@@ -1864,6 +1966,7 @@ class AssistantManager:
             return store.memory_fingerprint(store.project_memory_path(workdir, aid))
         return ""
 
+    @_memory_transaction
     def append_memory(self, aid: str, kind: str, text: str, workdir: str = "", section: str = "") -> Dict[str, Any]:
         """向全局/项目记忆追加一块（不覆盖已有内容）。
 
@@ -1948,6 +2051,7 @@ class AssistantManager:
         """校验候选全局记忆是否符合分区 schema（空 schema 恒通过）。"""
         return self._core_store().validate_global_sections(content, self.memory_sections(aid))
 
+    @_memory_transaction
     def write_memory_guarded(
         self,
         aid: str,
@@ -2125,6 +2229,7 @@ class AssistantManager:
         if workdir:
             store.snapshot_memory(a_dir, "project", store.project_memory_path(workdir, aid), workdir)
         self._core_entries().reset(a_dir)
+        self._core_feedback().clear(self, aid)
         store.clear_memory(a_dir, workdir)
 
     # ── 经验 ──

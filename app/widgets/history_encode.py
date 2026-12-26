@@ -67,7 +67,9 @@ class PendingRows:
     def prepare(self, image, height):
         size = image.sizeInBytes()
         if (
-            image.isNull() or image.width() <= 64 or not 0 < height <= image.height()
+            image.isNull()
+            or image.width() <= 64
+            or not 0 < height <= image.height()
             or image.bytesPerLine() != image.width() * 4
             or image.format() not in (QImage.Format_RGBA8888_Premultiplied, QImage.Format_ARGB32_Premultiplied)
         ):

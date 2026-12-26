@@ -24,6 +24,8 @@ persona / pinned）"数据模型。三层记忆支持在助手中心搜索，亦
    项目记忆随项目走，存 ``{项目根}/.drifox/memory/<assistant_id>/``：
    - MEMORY.md                    — 项目长期笔记
    - YYYY-MM-DD.md                — 每日执行日志，整理后改名为 YYYY-MM-DD.distilled.md
+   上述两层按需生成 ontology.json（实体和关系）及 feedback.json（使用和纠正记录）。
+   头像随助手存放。
    - avatars/assistant.{png,jpg,…} — 头像（被 QSS 渲染为圆形）
    人格（persona）分两层：内置人格存 ``plugins/assistant_hub/personas/<id>/persona.md``
    （随版本发布，只读）；用户自建存 ``<app_data>/assistant_hub/personas/<id>/persona.md``

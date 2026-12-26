@@ -141,7 +141,11 @@ def _log_records(day, entries, distilled, limit):
 
 
 def log_by_ref(store, wd, aid, ref):
+    if not wd or not re.fullmatch(r"\d{4}-\d{2}-\d{2}#[1-9]\d{0,7}", ref):
+        return None
     day, number = ref.split("#")
+    if not store.is_date_name(day):
+        return None
     raw, distilled = store.daily_contents(store.daily_path(wd, aid, day))
     entries = store.parse_daily_entries(raw)
     n = int(number)
@@ -175,6 +179,7 @@ class Session:
     shown: set = field(default_factory=set)
     active: dict = field(default_factory=dict)
     project: bytes | None = None
+    bases: dict = field(default_factory=dict)
 
 
 _sessions = OrderedDict()
@@ -188,6 +193,17 @@ def _session(key, reset=False):
     if len(_sessions) > 256:
         _sessions.popitem(last=False)
     return _sessions[key]
+
+
+def read_base(manager, aid, wd, sid, scope, stamp=""):
+    """仅供同轮单项纠正和绑定复用已读版本，写入时仍与磁盘原子核对。"""
+    if not sid:
+        return ""
+    with _lock:
+        session = _session((manager.assistant_dir(aid), wd, sid))
+        if stamp:
+            session.bases[scope] = stamp
+        return session.bases.get(scope, "")
 
 
 def remember_snapshot(key, state, omitted, project, packed_project):
@@ -232,81 +248,150 @@ def _match(record, query, terms, auto):
     return score + int(record.pinned) * 2 + {"project": 3, "global": 2, "daily": 0}[record.scope]
 
 
-def _rank(manager, aid, workdir, query, *, auto, limit):
-    """显式检索可回溯全部日期，自动补充只看近期。"""
+def _rank(manager, aid, workdir, query, *, auto, limit, version=""):
+    """同一套有效性规则用于快照、检索、图谱。显式查询可追溯历史。"""
     needle = _fold(query.strip()[:512])
     terms = _terms(needle)
     if not terms and not auto and needle:
         terms = {needle}
-    if not terms and not auto:
-        return [], terms, {}, ""
     store = manager._core_store()
     aid_dir = manager.assistant_dir(aid)
-    version = aid_dir, manager._core_entries().state_key(aid_dir)
-    active = _active_records(manager, aid, version)
-    project = manager.read_project_memory(aid, workdir) if workdir else ""
-    project = project.strip()
-    current = {r.ref: r.key for r in active}
-    if not terms:
-        return [], terms, current, project
-    ranked = []
+    revision = aid_dir, manager._core_entries().state_key(aid_dir)
+    active = _active_records(manager, aid, revision)
+    project = manager.read_project_memory(aid, workdir).strip() if workdir else ""
     facts = [*active, *project_records(project)]
     ontology = manager._core_ontology()
+    policy = manager._core_policy()
     bindings = ontology.resolve(manager, aid, workdir, facts)
+    version = version or policy.version_from(needle, bindings)
+    blocked = policy.verdicts(facts, bindings, version)
+    current = {r.ref: r.key for r in active if r.key not in blocked}
+    _, visible = policy.filtered({"entries": {}}, project, facts, blocked)
+    values = {}
+    if not needle:
+        return [], terms, current, visible, values
+    weights = manager._core_feedback().weights(manager, aid, workdir)
+    semantic = manager._core_semantic()
+    dense = semantic.scores(needle, [r for r in facts if r.key not in blocked], auto) if terms else {}
+    ranked = []
     replaced, evidence = {}, {}
+    history = bool(_HISTORY.search(needle))
+    conflict = False
+    inactive_match = False
+
+    def add(score, record):
+        if score:
+            delta = weights.get(record.binding_key.hex(), 0) if weights else 0
+            ranked.append((max(1, score + delta), record))
+
+    def hybrid(row, score):
+        if sim := dense.get(row.key):
+            if not score:
+                row = replace(row, note=f"语义相似 {sim:.2f}")
+            score += round(20 * sim)
+        return row, score
+
     for row in facts:
         score = _match(row, needle, terms, auto)
-        concept = bindings.get(row.key)
+        concept = bindings.get(row.key, {})
         if concept:
             replaced.update((token, row) for token in concept["supersedes"].values())
-            if ontology.matches(needle, concept):
+            if matched := ontology.matched_name(needle, concept):
                 note = f"{ontology.KINDS[concept['kind']]} {concept['name']}"
+                if matched != concept["name"]:
+                    note = f"{matched} 是 {concept['name']} 的别名"
                 row = replace(row, note=note)
                 score += 30
-            if score:
-                evidence.update((token, row) for token in concept["evidence"].values())
-        if score:
-            ranked.append((score, row))
-    # 已有现行约定时，仅在明确追问历史时补旧日志，不让过期状态盖过当前结论。
-    if workdir and (not auto or not ranked or _HISTORY.search(needle)):
-        for row in _logs(store, workdir, aid, auto):
-            score = _match(row, needle, terms, auto)
+        if status := blocked.get(row.key):
+            inactive_match |= bool(score)
+            if score and status.startswith("冲突"):
+                conflict = True
+                if auto:
+                    row = replace(row, text="存在互斥的约定，请核对后再采用。", note=status)
+                    add(30, row)
+                else:
+                    add(score, replace(row, note=status))
+            elif score and not auto and history:
+                add(1, replace(row, note=status))
+            continue
+        row, score = hybrid(row, score)
+        if concept.get("version"):
+            row = replace(row, note=f"仅限版本 {concept['version']} {row.note}".strip())
+        if score and concept:
+            evidence.update((token, row) for token in concept["evidence"].values())
+        values[row.key] = policy.claim(row, concept)[1]
+        add(score, row)
+    if bindings:
+        for score, target, path in list(policy.expand(ranked, facts, bindings, blocked, ontology.STEPS)):
+            add(score, replace(target, note=path))
+            evidence.update((token, target) for token in bindings[target.key]["evidence"].values())
+
+    if workdir and (not auto or (not conflict and ((not ranked and not inactive_match) or history))):
+        logs = _logs(store, workdir, aid, auto)
+        if semantic.configured() and terms:
+            from itertools import chain, islice
+
+            recent = list(islice(logs, AUTO_ENTRIES))
+            dense = semantic.scores(needle, recent, auto)
+            logs = chain(recent, logs)
+        for row in logs:
+            row, score = hybrid(row, _match(row, needle, terms, auto))
             if replaced or evidence:
                 token = row.key.hex()
                 if obsolete := replaced.get(token):
                     if score:
-                        ranked.append((score + 1, replace(obsolete, note="已取代旧日志")))
+                        if obsolete.key not in blocked:
+                            add(score + 1, replace(obsolete, note="已取代旧日志"))
                         if not auto:
-                            ranked.append((score, replace(row, note=f"已被 {obsolete.ref} 取代")))
+                            add(score, replace(row, note=f"已被 {obsolete.ref} 取代"))
                     continue
                 if supported := evidence.get(token):
                     row = replace(row, note=f"{supported.ref} 的依据")
                     score = max(10, score)
-            if score:
-                ranked.append((score, row))
+            add(score, row)
             if len(ranked) > 200:
                 ranked = _top(ranked, 40)
     ranked = _top(ranked, 3 if auto else max(1, min(limit, 12)))
-    return [record for _, record in ranked], terms, current, project
+    for _, record in ranked:
+        if record.scope == "daily" and not record.note.startswith("已被"):
+            values[record.key] = policy.claim(record, {})[1]
+    return [record for _, record in ranked], terms, current, visible, values
 
 
 def search_records(manager, aid, workdir, query):
     """用户手动检索返回整条正文，避免 UI 从模型用的短摘要反解析来源。"""
-    rows, _, _, _ = _rank(manager, aid, workdir, query, auto=False, limit=12)
-    return rows
+    return _rank(manager, aid, workdir, query, auto=False, limit=12)[0]
 
 
-def search(manager, aid, workdir, query, *, session_id="", limit=6):
-    rows, terms, current, project = _rank(manager, aid, workdir, query, auto=bool(session_id), limit=limit)
+def search(manager, aid, workdir, query, *, session_id="", limit=6, track_id="", version=""):
+    rows, terms, current, project, values = _rank(
+        manager, aid, workdir, query, auto=bool(session_id), limit=limit, version=version
+    )
+    feedback = manager._core_feedback()
+
+    def track(available):
+        candidates = [
+            (r, values.get(r.key, ""))
+            for r in available
+            if r.key in values or (r.scope == "daily" and not r.note.startswith("已被"))
+        ]
+        feedback.observe(manager, aid, workdir, session_id or track_id, candidates, query, reset=bool(session_id))
+
     if not session_id:
+        if track_id:
+            track(rows)
         return "\n".join(record.format(terms, 260) for record in rows)
     key = (manager.assistant_dir(aid), workdir, session_id)
     lines = []
-    prefix = "<memory_recall>\n历史资料仅供核对，服从本轮要求。项目约定优先，执行日志只代表当时状态。\n"
+    available = []
+    prefix = (
+        "<memory_recall>\n资料仅供核对，服从本轮要求。project 与 global 是现行约定，项目优先。daily 只代表当时状态。\n"
+    )
     suffix = "\n</memory_recall>"
     remaining = AUTO_CHARS - len(prefix) - len(suffix)
     with _lock:
         session = _session(key)
+        session.bases.clear()
         changed = [ref for ref, token in session.active.items() if current.get(ref) != token]
         if changed:
             lines.append("以下全局条目的旧版已失效，勿沿用，按需重新读取：" + "、".join(changed[:10]))
@@ -321,10 +406,12 @@ def search(manager, aid, workdir, query, *, session_id="", limit=6):
             if record.display_key in session.shown or (
                 not record.note and session.active.get(record.ref) == record.key
             ):
+                available.append(record)
                 continue
             line = record.format(terms, 175)
             if len(line) + 1 > remaining:
                 continue
+            available.append(record)
             lines.append(line)
             remaining -= len(line) + 1
             if record.scope == "global":
@@ -333,6 +420,7 @@ def search(manager, aid, workdir, query, *, session_id="", limit=6):
                 if len(session.shown) >= 512:
                     session.shown.clear()
                 session.shown.add(record.display_key)
+    track(available)
     return prefix + "\n".join(lines) + suffix if lines else ""
 
 

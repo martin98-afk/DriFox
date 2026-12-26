@@ -259,6 +259,9 @@ def _loaded_caller(namespace: dict) -> tuple[str, str] | None:
         return scope.plugin, "tool"
     ui = namespace.get("__drifox_webview_imports__")
     if ui is not None:
+        # 未安装代码不能借用正式同名插件的能力，也不能走未声明清单的兼容授权。
+        if getattr(ui, "trial", False):
+            raise PermissionError("试用页面尚未安装，不能访问正式宿主能力")
         module = sys.modules.get(namespace.get("__name__", ""))
         if module is None or module.__dict__ is not namespace:
             raise PermissionError("UI 调用方已卸载")

@@ -1,5 +1,6 @@
 """长会话的等高空白占位与网页首帧遮罩。"""
 
+import os
 from itertools import count
 from time import monotonic
 from weakref import ref
@@ -202,7 +203,10 @@ class HistoryCardCover(QWidget):
                 ):
                     # Qt 已抹去角点。下一次复用时随重置一起清理，避免为离屏的 1px 重新生成一帧。
                     viewer._history_cleanup = cleanup
-                    if viewer.__dict__.get("_compact_lines"):
+                    if (
+                        viewer.__dict__.get("_compact_lines")
+                        and os.getenv("DRIFOX_HISTORY_PRECOMPRESS") == "1"
+                    ):
                         from app.widgets.history_encode import prepare_history_rows
 
                         prepare_history_rows(viewer, watch)

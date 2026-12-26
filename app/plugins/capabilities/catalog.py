@@ -316,6 +316,7 @@ CATALOG: Dict[str, CapabilitySpec] = {
             "写本插件自己的配置项（仅 config_schema 已声明字段，容器重建由宿主广播）",
             _UI,
         ),
+        _spec("plugin.trial", _H, "插件扩展专用的 UI 试制区和确认安装", _UI),
         _spec("plugin.control", _H, "重载/启停其他插件", _UI),
         _spec(
             "plugin.enable",

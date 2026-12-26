@@ -959,6 +959,13 @@ class WorkbenchPanel(QWidget):
         if widget is not None:
             widget.deleteLater()
 
+    def close_plugin_page(self, page_id: str, *, user: bool = True) -> bool:
+        """关闭并销毁已打开的插件页（拖动到垃圾桶 / Delete）；未打开返回 False。"""
+        if page_id not in self._plugin_widgets:
+            return False
+        self._close_plugin_tab(page_id, user=user)
+        return True
+
     def detach_plugin_page(self, page_id: str, *, user: bool = True) -> Optional[QWidget]:
         """摘下插件页签，保留页面和信号连接，供拖动换位复用。"""
         widget = self._plugin_widgets.pop(page_id, None)

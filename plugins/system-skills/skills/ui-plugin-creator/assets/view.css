@@ -1,0 +1,11 @@
+#root { display: flex; flex-direction: column; gap: 10px; padding: 12px 14px; }
+header { display: flex; align-items: center; gap: 8px; }
+strong { overflow-wrap: anywhere; }
+.num { color: var(--text-secondary); }
+textarea {
+    flex: 1; min-height: 36px; resize: none; padding: 10px; border-radius: 9px;
+    background: var(--hover); border: 1px solid var(--border);
+}
+textarea:focus { border-color: var(--accent); outline: none; }
+textarea::placeholder { color: var(--text-secondary); }
+button { align-self: flex-end; }

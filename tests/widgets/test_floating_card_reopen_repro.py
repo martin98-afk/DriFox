@@ -515,6 +515,181 @@ def test_dock_drag_threshold_cancel_and_release(qtbot):
     tm.set_workbench_visible(False)
 
 
+def _trash_point(tm):
+    """页面正中心顶部垃圾桶落点的全局坐标。"""
+    return tm.mapToGlobal(QPoint(tm.width() // 2, 30))
+
+
+def _assert_deleted(qtbot, widget):
+    from PyQt5 import sip
+    from PyQt5.QtCore import QCoreApplication
+
+    for _ in range(10):
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        _pump()
+        if sip.isdeleted(widget):
+            return
+        qtbot.wait(20)
+    assert sip.isdeleted(widget)
+
+
+def _drag_grip_to(grip, tm, point):
+    start = grip.mapToGlobal(grip.rect().center())
+    _drag_event(grip, QEvent.Type.MouseButtonPress, start)
+    _drag_event(grip, QEvent.Type.MouseMove, point)
+    target = grip._preview.target if grip._preview is not None else ""
+    _drag_event(grip, QEvent.Type.MouseButtonRelease, point)
+    return target
+
+
+def test_trash_zone_sits_at_top_center_and_destroys_floating_card(qtbot):
+    cid = "trash-floating"
+    tm, reg = _make_env("left", cid, _EditorCard)
+    reg.toggle_floating_card(cid)
+    card = reg.get_floating_card_widget(cid)
+    assert isinstance(card, _EditorCard)
+    card.editor.setText("草稿")
+    grip = card.findChild(CardDockHandle)
+    assert grip is not None
+    qtbot.waitUntil(lambda: grip.isVisible() and card.width() > 80)
+    _hover(card, 14)
+    trash = _trash_point(tm)
+    start = grip.mapToGlobal(grip.rect().center())
+    middle = tm.mapToGlobal(tm.rect().center())
+    _drag_event(grip, QEvent.Type.MouseButtonPress, start)
+    _drag_event(grip, QEvent.Type.MouseMove, middle)
+    assert grip._preview.target == "full"
+    # 顶部垃圾桶嵌在聊天区落点里：悬停进去必须立即切到 destroy
+    _drag_event(grip, QEvent.Type.MouseMove, trash)
+    assert grip._preview.target == "destroy"
+    assert grip._thumbnail is not None and grip._thumbnail._target == "destroy"
+    _drag_event(grip, QEvent.Type.MouseButtonRelease, trash)
+    _assert_deleted(qtbot, card)
+    assert reg.get_floating_card_widget(cid) is None
+    assert reg.get_floating_cards()[cid].container == "left"
+    # 下次打开重新创建实例（不是复用已销毁控件）
+    reg.toggle_floating_card(cid)
+    qtbot.waitUntil(lambda: reg.get_floating_card_widget(cid) is not None)
+    fresh = reg.get_floating_card_widget(cid)
+    assert fresh is not card
+    assert fresh.editor.text() == "" and fresh.isVisible()
+    tm.set_workbench_visible(False)
+
+
+def test_grip_delete_key_destroys_instance(qtbot):
+    cid = "key-destroy"
+    tm, reg = _make_env("left", cid, _EditorCard)
+    reg.toggle_floating_card(cid)
+    card = reg.get_floating_card_widget(cid)
+    assert isinstance(card, _EditorCard)
+    grip = card.findChild(CardDockHandle)
+    assert grip is not None
+    qtbot.waitUntil(lambda: grip.isVisible() and card.width() > 80)
+    qtbot.keyClick(grip, Qt.Key.Key_Delete)
+    _assert_deleted(qtbot, card)
+    assert reg.get_floating_card_widget(cid) is None
+    tm.set_workbench_visible(False)
+
+
+@pytest.mark.parametrize("dynamic", [False, True], ids=["page", "browser-tab"])
+def test_trash_destroys_dragged_out_workbench_page(qtbot, dynamic):
+    tm, reg = _make_env("left", "unused")
+    panel = tm.workbench_panel
+    key = reg._plugin_tab_key("test-plugin", "preview")
+    if dynamic:
+        card = _EditorCard()
+        assert reg.open_workbench_plugin_tab("test-plugin", "preview", "预览", card, on_close=lambda: True)
+    else:
+        reg.register_workbench_tab("test-plugin", "files", "文件树", _EditorCard)
+        assert tm.open_workbench_tab("files")
+        card = panel.get_plugin_page("files")
+    assert isinstance(card, _EditorCard)
+    qtbot.waitUntil(lambda: card.isVisible() and card.width() > 80)
+    qtbot.wait(300)  # 等工作台展开与页签滑动结束
+    grip = card.findChild(CardDockHandle)
+    assert grip is not None
+    _hover(card, 16)
+    left = tm.mapToGlobal(QPoint(50, tm.height() // 2))
+    assert _drag_grip_to(grip, tm, left) == "left"
+    qtbot.waitUntil(lambda: tm._left_card_container.isAncestorOf(card) and card.isVisible())
+    _hover(card, 16)
+    assert _drag_grip_to(grip, tm, _trash_point(tm)) == "destroy"
+    _assert_deleted(qtbot, card)
+    if dynamic:
+        assert key not in reg._plugin_tabs
+    else:
+        assert reg.get_workbench_page("files") is None
+    # 重新打开时重建新实例
+    if dynamic:
+        fresh = _EditorCard()
+        assert reg.open_workbench_plugin_tab("test-plugin", "preview", "预览", fresh)
+    else:
+        assert tm.open_workbench_tab("files")
+        fresh = panel.get_plugin_page("files")
+    assert isinstance(fresh, _EditorCard) and fresh is not card
+    tm.set_workbench_visible(False)
+
+
+def test_trash_respects_plugin_tab_close_veto(qtbot):
+    tm, reg = _make_env("left", "unused")
+    panel = tm.workbench_panel
+    key = reg._plugin_tab_key("test-plugin", "preview")
+    card = _EditorCard()
+    assert reg.open_workbench_plugin_tab("test-plugin", "preview", "预览", card, on_close=lambda: False)
+    qtbot.waitUntil(lambda: card.isVisible() and card.width() > 80)
+    qtbot.wait(300)
+    grip = card.findChild(CardDockHandle)
+    assert grip is not None
+    _hover(card, 16)
+    assert _drag_grip_to(grip, tm, _trash_point(tm)) == "destroy"
+    _pump()
+    assert key in reg._plugin_tabs and panel.has_card_tab(key)
+    assert card.isVisible()
+    tm.set_workbench_visible(False)
+
+
+def test_trash_destroys_plugin_window(qtbot):
+    tm, reg = _make_env("left", "unused")
+    reg.register_window("test-plugin", "viewer", _EditorCard, title="独立窗口")
+    win = reg.open_window("viewer")
+    assert win is not None
+    card = win._content
+    grip = card.findChild(CardDockHandle)
+    assert grip is not None
+    assert _drag_grip_to(grip, tm, _trash_point(tm)) == "destroy"
+    qtbot.waitUntil(lambda: "viewer" not in reg.get_open_windows())
+    _assert_deleted(qtbot, card)
+    assert reg.open_window("viewer") is not None
+    reg.close_window("viewer")
+    tm.set_workbench_visible(False)
+
+
+def test_trash_destroys_workspace_page(qtbot, monkeypatch):
+    class Page(_EditorCard):
+        def __init__(self, parent, context):
+            super().__init__(parent)
+
+    tm, reg = _make_env("left", "unused")
+    chat = tm._windows[0]
+    tm._content_area.addWidget(chat)
+    monkeypatch.setattr(tm, "_build_ui_context", lambda: {})
+    reg.register_workspace_page("test-plugin", "team", "团队", Page)
+    pages = tm._workspace_page_host
+    pages.show_page("team")
+    card = tm._content_area.currentWidget()
+    assert isinstance(card, Page)
+    grip = card.findChild(CardDockHandle)
+    assert grip is not None
+    assert _drag_grip_to(grip, tm, _trash_point(tm)) == "destroy"
+    _assert_deleted(qtbot, card)
+    assert pages.get_loaded_page_ids() == []
+    pages.show_page("team")
+    assert tm._content_area.currentWidget() is not card
+    pages.teardown_plugin("test-plugin")
+    tm._content_area.removeWidget(chat)
+    tm.set_workbench_visible(False)
+
+
 @pytest.mark.parametrize("dynamic", [False, True], ids=["page", "browser-tab"])
 def test_drag_workbench_page_round_trip(qtbot, dynamic):
     tm, reg = _make_env("left", "unused")

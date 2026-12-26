@@ -23,13 +23,13 @@ brainstorming 技能
                  / tools / providers / team_templates）
 ```
 
-如果是 UI 插件 → 调用 `ui-plugin-creator` 技能（含前端设计）。
+UI 插件先读 `ui-plugin-creator/references/create-and-preview.md`。采用用户选好的位置、制作方式和引用中的试制工作区。试制时只修改 work 下的副本，使用 --stage 提交试用，下面所有安装步骤都交给灵感位里的用户确认操作。一起做时给用户有实际差异的选择，展示能运行的初版，再让用户决定保留或改一处。明确要求直接制作时跳过选择。
 
 ---
 
 ## 阶段二：Scaffold（四步）
 
-1. 确认开发目录和目标宿主实际使用的插件根。优先从本技能 `examples/` 或 `ui-plugin-creator/examples/` 复制最接近的骨架（包括隐藏目录），也可直接建目录。先在临时目录验证，无需下载模板。
+1. 确认开发目录和目标宿主实际使用的插件根。新建 UI 卡片和窗口先用 ui-plugin-creator 的 scripts/scaffold_ui.py，已有插件跳过生成。其他组件优先从本技能 `examples/` 或 `ui-plugin-creator/examples/` 复制最接近的骨架（包括隐藏目录），也可直接建目录。先在临时目录验证，无需下载模板。
 2. 写 `.drifox-plugin/plugin.json`，`name` 与目标目录同名，填写说明、版本、`api_version: 2`、最小 `capabilities` 和实际组件。见 `references/manifest.md`。
 3. 移除不需要的入口，替换所有示例名称，检查清单、依赖和安装脚本。原生 UI 只使用 PyQt5 和公开 SDK，遵守主技能的禁用依赖规则。
 4. 实现组件，运行 `scripts/check_plugin_imports.py <插件目录>`，按 `testing.md` 验证。只在任务包含安装或运行时调试时将插件放入实际插件根。

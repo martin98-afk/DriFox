@@ -216,10 +216,8 @@ html, body { overflow: hidden; }
 #root .tree-body .project > .tool.pin-toggle {
     display: flex;
 }
-/* 新会话仅淡入，加载更多行可展开。分区及项目开合由同一动画帧驱动。 */
-#root .tree-body .list-item.entering {
-    animation: tree-row-reveal 160ms ease-out both;
-}
+/* 新增会话行不做透明度淡入：Servo 下 CSS 动画逐帧整幅重绘，停在起始帧还会让标题持续发灰。
+   加载更多行可展开；分区及项目开合由同一动画帧驱动。 */
 #root .tree-body:not(.list-virtual) .list-item.expanding {
     animation: tree-row-expand 160ms ease-out both;
     overflow: hidden;
@@ -231,10 +229,6 @@ html, body { overflow: hidden; }
     pointer-events: none;
 }
 .tree-body.motion .section-caret { transition: transform 140ms ease-out; }
-@keyframes tree-row-reveal {
-    from { opacity: .35; }
-    to { opacity: 1; }
-}
 @keyframes tree-row-expand {
     from { height: 0; opacity: 0; }
     to { height: var(--row-height); opacity: 1; }

@@ -126,3 +126,9 @@ def neighbors(query, segments):
     except Exception as exc:
         logger.debug(f"[能力检索] 跳过本次句向量检索 {type(exc).__name__}")
         return {}
+
+def local_sentence_vectors(path: str, texts: list[str]):
+    """在本地编码短文本，返回归一化向量矩阵。缺少模型或可选依赖时返回 None。"""
+    if not path or not texts or (encoder := _load(path)) is None:
+        return None
+    return encoder.encode(texts)
