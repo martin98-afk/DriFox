@@ -42,7 +42,8 @@ def test_pack_keeps_newest_when_budget_tight():
     state = entries.empty_state()
     old = _put(state, "工具与环境", "旧" * 60, "2026-01-01T00:00:00+08:00")
     new = _put(state, "工具与环境", "新" * 60, "2026-11-27T00:00:00+08:00")
-    packed = view.pack_injection(state, SECTIONS, {"工具与环境": 4000, "用户偏好": 4000}, budget=80)
+    packed = view.pack_injection(state, SECTIONS, {"工具与环境": 4000, "用户偏好": 4000}, budget=81)
+    assert len(packed["text"]) <= 81
     assert f"- [{new['id']}]" in packed["text"]
     assert f"- [{old['id']}]" not in packed["text"]
     assert [o["id"] for o in packed["omitted"]] == [old["id"]]
@@ -54,7 +55,8 @@ def test_pinned_still_wins_over_newest():
     pinned = _put(state, "工具与环境", "钉" * 60, "2026-01-01T00:00:00+08:00")
     entries._apply_pin(state, {"op": "pin", "id": pinned["id"], "pinned": True})
     _put(state, "工具与环境", "新" * 60, "2026-11-27T00:00:00+08:00")
-    packed = view.pack_injection(state, SECTIONS, {"工具与环境": 4000, "用户偏好": 4000}, budget=80)
+    packed = view.pack_injection(state, SECTIONS, {"工具与环境": 4000, "用户偏好": 4000}, budget=81)
+    assert len(packed["text"]) <= 81
     assert f"- [{pinned['id']}]" in packed["text"]
 
 
@@ -128,7 +130,8 @@ def test_recent_edit_wins_without_changing_markdown_order():
     new = _put(state, "工具与环境", "新" * 60, "2026-02-01T00:00:00+08:00")
     old.update(text="改" * 60, updated_at="2026-01-31T20:00:00+00:00")
     entries._apply_put(state, {"id": old["id"], "entry": old, "supersedes": old["id"]})
-    packed = view.pack_injection(state, SECTIONS, {"工具与环境": 80}, 80)
+    packed = view.pack_injection(state, SECTIONS, {"工具与环境": 81}, 81)
+    assert len(packed["text"]) <= 81
     assert [item["id"] for item in packed["omitted"]] == [new["id"]]
     md = view.render_markdown(state, SECTIONS)
     assert md.index(old["id"]) < md.index(new["id"])

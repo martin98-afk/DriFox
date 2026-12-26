@@ -23,7 +23,7 @@
 
 from typing import Dict, List, Optional, Tuple
 
-from PyQt5.QtCore import QEvent, QObject, QPoint, QRect, Qt, QTimer
+from PyQt5.QtCore import QEvent, QObject, QPoint, QRect, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QCursor
 from PyQt5.QtWidgets import QApplication, QScrollBar, QSplitter, QSplitterHandle, QWidget
 
@@ -80,6 +80,8 @@ def _has_splitter_ancestor(widget: QWidget, depth: int = 8) -> bool:
 
 class SplitterCornerController(QObject):
     """全局角点拖动 + handle 延迟高亮控制器（每进程一个）"""
+
+    dragStarted = pyqtSignal(QSplitter)
 
     HOVER_DELAY_MS = 140
     HIT_PAD = 5  # 角点命中方块的外扩（像素）
@@ -170,9 +172,11 @@ class SplitterCornerController(QObject):
                 if is_handle:
                     self._ensure_pending(obj)
                 self._sync_cursor(obj, event.globalPos())
-        elif et == QEvent.MouseButtonPress:
-            if event.button() == Qt.LeftButton and self._begin_drag(obj, event.globalPos()):
+        elif et == QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
+            if self._begin_drag(obj, event.globalPos()):
                 return True
+            if isinstance(obj, QSplitterHandle):
+                self.dragStarted.emit(obj.splitter())
         return False
 
     # ── 延迟高亮 ──
@@ -389,6 +393,9 @@ class SplitterCornerController(QObject):
             else:
                 horizontal, h_idx = splitter_b, idx_b
                 vertical, v_idx = splitter_a, idx_a
+            # 先让停靠区完成展开，再记录双轴拖动的基准尺寸。
+            self.dragStarted.emit(horizontal)
+            self.dragStarted.emit(vertical)
             self._drag = {
                 "grab": obj,
                 "handle_a": handle_a,
@@ -435,7 +442,12 @@ class SplitterCornerController(QObject):
         min2 = _min_extent(splitter.widget(index), orientation)
         upper = max(min1, total - min2)
         target = min(max(base_sizes[index - 1] + delta, min1), upper)
-        if target == base_sizes[index - 1]:
+        if target == splitter.sizes()[index - 1]:
+            return
+        if orientation == Qt.Vertical and splitter.count() == 2:
+            # 下槽位与普通拖动共用 Qt 的 splitterMoved 记忆路径。setSizes 不发
+            # 该信号，下一轮布局会按交点拖动前的记忆高度回弹。
+            splitter.moveSplitter(splitter.contentsRect().top() + target, index)
             return
         sizes = list(base_sizes)
         sizes[index - 1] = target

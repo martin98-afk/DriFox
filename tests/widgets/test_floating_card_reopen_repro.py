@@ -394,12 +394,85 @@ def test_grip_only_appears_near_top_and_above_late_web_content(qtbot):
     assert card.childAt(center) is late_view
 
 
+def test_grip_fade_reverses_without_holding_clicks(qtbot, monkeypatch):
+    from app.utils.design_tokens import Animations
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    _, reg = _make_env("left", "hover-motion")
+    reg.toggle_floating_card("hover-motion")
+    card = reg.get_floating_card_widget("hover-motion")
+    assert isinstance(card, QWidget)
+    grip = card.findChild(CardDockHandle)
+    assert grip is not None
+    qtbot.waitUntil(lambda: grip.isVisible() and card.width() > 80)
+    _hover(card, 18)
+    qtbot.waitUntil(lambda: 0 < grip._opacity < 1)
+    _hover(card, 100)
+    assert card.childAt(grip.geometry().center()) is not grip
+    _hover(card, 16)
+    qtbot.waitUntil(lambda: grip._opacity == 1)
+    _hover(card, 80)
+    qtbot.waitUntil(lambda: grip._opacity == 0)
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
+    _hover(card, 20)
+    assert grip._opacity == 1
+    _hover(card, 80)
+    assert grip._opacity == 0
+
+
 def _drag_event(handle, kind, global_pos):
     local = handle.mapFromGlobal(global_pos)
     button = Qt.MouseButton.NoButton if kind == QEvent.Type.MouseMove else Qt.MouseButton.LeftButton
     buttons = Qt.MouseButton.NoButton if kind == QEvent.Type.MouseButtonRelease else Qt.MouseButton.LeftButton
     event = QMouseEvent(kind, QPointF(local), QPointF(global_pos), button, buttons, Qt.KeyboardModifier.NoModifier)
     QApplication.sendEvent(handle, event)
+
+
+def test_drag_thumbnail_follows_pointer_then_lands(qtbot, monkeypatch):
+    from PyQt5 import sip
+
+    from app.utils.design_tokens import Animations
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    tm, reg = _make_env("left", "thumbnail", _EditorCard)
+    reg.toggle_floating_card("thumbnail")
+    card = reg.get_floating_card_widget("thumbnail")
+    assert isinstance(card, _EditorCard)
+    card.editor.setText("预览内容")
+    grip = card.findChild(CardDockHandle)
+    assert grip is not None
+    qtbot.waitUntil(lambda: grip.isVisible() and card.width() > 80)
+    _hover(card, 14)
+    start = grip.mapToGlobal(grip.rect().center())
+    middle = tm.mapToGlobal(tm.rect().center())
+    right = tm.mapToGlobal(QPoint(tm.width() - 70, 170))
+    _drag_event(grip, QEvent.Type.MouseButtonPress, start)
+    assert grip._thumbnail is None
+    _drag_event(grip, QEvent.Type.MouseMove, middle)
+    thumb = grip._thumbnail
+    assert thumb is not None and thumb.isVisible() and thumb._target == "full"
+    assert thumb.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+    before = thumb.pos()
+    assert not thumb._snapshot.isNull()
+    pixmap_key = thumb._snapshot.cacheKey()
+    _drag_event(grip, QEvent.Type.MouseMove, right)
+    assert thumb.pos() != before and thumb._target == "right"
+    assert thumb._snapshot.cacheKey() == pixmap_key
+    _drag_event(grip, QEvent.Type.MouseButtonRelease, right)
+    assert thumb._landing and grip._thumbnail is None and tm.workbench_panel.isAncestorOf(card)
+    qtbot.waitUntil(lambda: sip.isdeleted(thumb))
+    assert card.editor.text() == "预览内容"
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
+    start = grip.mapToGlobal(grip.rect().center())
+    _drag_event(grip, QEvent.Type.MouseButtonPress, start)
+    _drag_event(grip, QEvent.Type.MouseMove, middle)
+    thumb = grip._thumbnail
+    assert thumb is not None and thumb._progress == 1
+    qtbot.keyClick(card.editor, Qt.Key.Key_Escape)
+    assert thumb.isHidden() and grip._thumbnail is None and grip._preview is None
+    assert tm.workbench_panel.isAncestorOf(card)
+    tm.set_workbench_visible(False)
 
 
 def test_dock_drag_threshold_cancel_and_release(qtbot):
@@ -439,6 +512,148 @@ def test_dock_drag_threshold_cancel_and_release(qtbot):
     assert reg.get_floating_cards()[cid].container == "bottom"
     assert card.editor.text() == "草稿"
     assert card.findChildren(CardDockHandle) == [grip]
+    tm.set_workbench_visible(False)
+
+
+@pytest.mark.parametrize("dynamic", [False, True], ids=["page", "browser-tab"])
+def test_drag_workbench_page_round_trip(qtbot, dynamic):
+    tm, reg = _make_env("left", "unused")
+    panel = tm.workbench_panel
+    key = reg._plugin_tab_key("test-plugin", "preview")
+    closes = []
+
+    def veto():
+        closes.append(True)
+        return False
+
+    if dynamic:
+        card = _EditorCard()
+        assert reg.open_workbench_plugin_tab("test-plugin", "preview", "预览", card, on_close=veto)
+    else:
+        reg.register_workbench_tab("test-plugin", "files", "文件树", _EditorCard)
+        assert tm.open_workbench_tab("files")
+        card = panel.get_plugin_page("files")
+    assert isinstance(card, _EditorCard)
+    qtbot.waitUntil(lambda: card.isVisible() and card.width() > 80)
+    qtbot.wait(300)  # 等工作台展开与页签滑动结束
+    card.editor.setText("未保存")
+    grip = card.findChild(CardDockHandle)
+    assert grip is not None
+    _hover(card, 16)
+    start = grip.mapToGlobal(grip.rect().center())
+    assert tm.childAt(tm.mapFromGlobal(start)) is grip
+    left = tm.mapToGlobal(QPoint(50, tm.height() // 2))
+    _drag_event(grip, QEvent.Type.MouseButtonPress, start)
+    _drag_event(grip, QEvent.Type.MouseMove, left)
+    _drag_event(grip, QEvent.Type.MouseButtonRelease, left)
+    qtbot.waitUntil(lambda: tm._left_card_container.isAncestorOf(card) and card.isVisible())
+    if dynamic:
+        assert not panel.has_card_tab(key)
+        reg.sync_workbench_cards_to_tab("winA")
+        assert not panel.has_card_tab(key)
+        assert reg.update_workbench_plugin_tab("test-plugin", "preview", title="已改名")
+    else:
+        assert reg.get_workbench_page("files") is card
+        assert panel.get_plugin_page("files") is None
+    for direction in (Qt.Key.Key_Down, Qt.Key.Key_Up, Qt.Key.Key_Right):
+        qtbot.keyClick(grip, direction)
+        qtbot.wait(180)
+        assert card.isVisible()
+        assert card.editor.text() == "未保存"
+        assert card.findChildren(CardDockHandle) == [grip]
+        assert not closes
+    assert panel.isAncestorOf(card)
+    if dynamic:
+        assert panel.has_card_tab(key)
+        assert reg._plugin_tabs[key]["title"] == "已改名"
+        assert not reg._on_plugin_tab_close_requested(key)
+        assert closes == [True]
+        assert reg.close_workbench_plugin_tab("test-plugin", "preview")
+    else:
+        assert panel.get_plugin_page("files") is card
+    tm.set_workbench_visible(False)
+
+
+def test_docked_preview_can_veto_close_and_return_when_displaced(qtbot):
+    tm, reg = _make_env("left", "other")
+    card = _EditorCard()
+    key = reg._plugin_tab_key("test-plugin", "file")
+    assert reg.open_workbench_plugin_tab("test-plugin", "file", "预览", card, on_close=lambda: False)
+    card.editor.setText("草稿")
+    grip = card.findChild(CardDockHandle)
+    assert grip is not None
+    qtbot.keyClick(grip, Qt.Key.Key_Up)
+    qtbot.waitUntil(lambda: card.isVisible() and key in tm.titleBar._tabs)
+    tm.close_replace_card(key)
+    assert key in tm.titleBar._tabs and card.isVisible()
+    qtbot.keyClick(grip, Qt.Key.Key_Left)
+    reg.toggle_floating_card("other")
+    qtbot.waitUntil(lambda: tm.workbench_panel.has_card_tab(key))
+    assert key not in reg.get_floating_cards() and card.editor.text() == "草稿"
+    assert reg.open_workbench_plugin_tab("test-plugin", "file", "预览", on_close=lambda: True)
+    qtbot.keyClick(grip, Qt.Key.Key_Up)
+    tm.close_replace_card(key)
+    assert key not in tm.titleBar._tabs and key not in reg.get_floating_cards()
+    assert key not in reg._plugin_tabs
+    tm.set_workbench_visible(False)
+
+
+def test_plugin_window_can_dock_and_return_to_original_shell(qtbot):
+    tm, reg = _make_env("left", "unused")
+    reg.register_window("test-plugin", "viewer", _EditorCard, title="独立窗口")
+    win = reg.open_window("viewer")
+    assert win is not None
+    card = win._content
+    card.editor.setText("窗口内容")
+    grip = card.findChild(CardDockHandle)
+    assert grip is not None
+    start = grip.mapToGlobal(grip.rect().center())
+    dest = tm.mapToGlobal(QPoint(40, tm.height() // 2))
+    _drag_event(grip, QEvent.Type.MouseButtonPress, start)
+    _drag_event(grip, QEvent.Type.MouseMove, dest)
+    assert grip._preview is not None and grip._preview.parentWidget() is tm
+    _drag_event(grip, QEvent.Type.MouseButtonRelease, dest)
+    qtbot.waitUntil(lambda: tm._left_card_container.isAncestorOf(card) and card.isVisible())
+    assert win.isHidden()
+    qtbot.keyClick(grip, Qt.Key.Key_Right)
+    qtbot.waitUntil(lambda: tm.workbench_panel.isAncestorOf(card) and card.isVisible())
+    start = grip.mapToGlobal(grip.rect().center())
+    dest = tm.mapToGlobal(QPoint(tm.width() // 2, tm.height() * 2 // 3 + 30))
+    _drag_event(grip, QEvent.Type.MouseButtonPress, start)
+    _drag_event(grip, QEvent.Type.MouseMove, dest)
+    assert grip._preview is not None and grip._preview.target == "window"
+    _drag_event(grip, QEvent.Type.MouseButtonRelease, dest)
+    qtbot.waitUntil(lambda: win.isVisible() and card.isVisible())
+    assert card.window() is win and card.editor.text() == "窗口内容"
+    assert reg.close_window("viewer")
+    tm.set_workbench_visible(False)
+
+
+def test_workspace_page_can_return_to_content_area(qtbot, monkeypatch):
+    class Page(_EditorCard):
+        def __init__(self, parent, context):
+            super().__init__(parent)
+
+    tm, reg = _make_env("left", "unused")
+    chat = tm._windows[0]
+    tm._content_area.addWidget(chat)
+    monkeypatch.setattr(tm, "_build_ui_context", lambda: {})
+    reg.register_workspace_page("test-plugin", "team", "团队", Page)
+    pages = tm._workspace_page_host
+    pages.show_page("team")
+    card = tm._content_area.currentWidget()
+    assert isinstance(card, Page)
+    card.editor.setText("工作区")
+    grip = card.findChild(CardDockHandle)
+    assert grip is not None
+    qtbot.keyClick(grip, Qt.Key.Key_Right)
+    qtbot.waitUntil(lambda: tm.workbench_panel.isAncestorOf(card) and card.isVisible())
+    assert tm._content_area.currentWidget() is chat
+    qtbot.keyClick(grip, Qt.Key.Key_Up)
+    assert tm._content_area.currentWidget() is card
+    assert card.editor.text() == "工作区"
+    pages.teardown_plugin("test-plugin")
+    tm._content_area.removeWidget(chat)
     tm.set_workbench_visible(False)
 
 

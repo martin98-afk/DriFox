@@ -4926,6 +4926,7 @@ class OpenAIChatWorker(QThread):
                     transport,
                     cancelled,
                     stream_guard=self._guard_summary_stream,
+                    raise_on_failure=True,
                     auth_headers=self._build_auth_headers(),
                 )
 

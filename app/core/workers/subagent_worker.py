@@ -1583,6 +1583,7 @@ class SubAgentExecutor(QThread):
                     config,
                     transport,
                     lambda: self._is_cancelled,
+                    raise_on_failure=True,
                     auth_headers=auth_headers or None,
                     client=client,
                     cap_max_tokens=lambda m, v: self._cap_max_output_tokens(m, v, config),

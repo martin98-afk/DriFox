@@ -53,7 +53,10 @@ def _flush(qapp, ms=80):
 
 def _make_user_card(qapp) -> MessageCard:
     card = MessageCard(role="user")
-    card.viewer.set_text(_LONG_TEXT)
+    # 历史卡的正文按需创建。按真实提问路径挂载后再改变宽度。
+    card.update_content(_LONG_TEXT)
+    card.finish_streaming()
+    assert card.viewer.get_plain_text() == _LONG_TEXT
     _flush(qapp)
     return card
 
@@ -102,10 +105,13 @@ def test_bubble_shrinks_and_grows_with_cap(qapp):
 def test_no_clip_at_fixed_size(qapp):
     """固定尺寸下 document 实际需求高度不得超过 viewer 高度（无裁剪）。"""
     viewer = PlainTextViewer()
+    # 隐藏的 QTextEdit 尚未分配真实视口，直接读文档会读到默认窄宽。
+    viewer.show()
     viewer.set_text(_LONG_TEXT)
     for cap in (676, 476, 276):
         viewer.set_width_cap(cap)
         _flush(qapp)
+        assert viewer.text_edit.viewport().width() > 0
         need = viewer.text_edit.document().size().height() + 12
         assert viewer.height() >= need - 1, (
             f"cap={cap}: viewer_h={viewer.height()} 低于内容需求 {need:.0f}，底部文字会被裁剪"

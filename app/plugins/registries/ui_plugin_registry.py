@@ -532,6 +532,16 @@ class FloatingCardInfo:
     context_provider: Optional[Callable[[], Dict[str, Any]]] = None
 
 
+@dataclass(frozen=True)
+class _DockedPlugin(FloatingCardInfo):
+    """原页签移出工作台期间的临时挂载记录，不注册命令和插件入口。"""
+
+    origin: str = ""
+    source_id: str = ""
+    owner_window: str = ""
+    scope: Optional[str] = None
+
+
 def _widget_alive(widget: Any) -> bool:
     """widget 是否存活（None / 已销毁 wrapper 均视为不存活）。"""
     if widget is None:
@@ -2207,7 +2217,7 @@ class UIPluginRegistry:
                 del self._parked_completions[wid, sid]
 
     def _floating_card_hosts(self, card_id, main_widget):
-        """输入补全属于具体草稿，不能投影到全局卡片层或跟随活动标签迁移。"""
+        """补全卡的原宿主始终是当前草稿。移出后由 _completion_key 定位该草稿的停靠实例。"""
         info = self._floating_cards.get(card_id)
         if info and info.container == "completion":
             mw = main_widget or self._active_host_window() or self._main_widget
@@ -2231,6 +2241,13 @@ class UIPluginRegistry:
         3. 记账可见但容器已折叠（切页断链）→ 先清假状态再显示。
         """
         _, mw = self._floating_card_hosts(card_id, main_widget)
+        key = self._completion_key(card_id, mw)
+        if key != card_id:
+            # 右侧已激活的页签再次 toggle 会关闭，左侧也无须切到覆盖层。
+            current = self.get_floating_card_widget(key)
+            if current is not None and current.isVisible():
+                return
+            return self.reveal_floating_card(key)
         if mw is None:
             return
         card_manager = getattr(mw, "_card_manager", None)
@@ -2404,7 +2421,7 @@ class UIPluginRegistry:
         if panel is None:
             return None
         try:
-            return panel.get_plugin_page(page_id)
+            return panel.get_plugin_page(page_id) or self.docked_workbench_page(page_id)
         except Exception:
             return None
 
@@ -2956,6 +2973,11 @@ class UIPluginRegistry:
         win = self._open_windows.get(window_id)
         if win is not None:
             try:
+                content = getattr(win, "_content", None)
+                if content is not None and self.take_docked_widget(content):
+                    win.layout().addWidget(content)
+                    content.show()
+                    win.titleBar.raise_()
                 win.show()
                 win.raise_()
                 win.activateWindow()
@@ -2973,6 +2995,7 @@ class UIPluginRegistry:
                 logger.warning(f"[UIPluginRegistry] 创建插件窗口 {window_id} 失败: {e}")
                 return None
             self._open_windows[window_id] = win
+            self.bind_plugin_handle(getattr(win, "_content", None), "window", window_id, title=info.title)
             win.show()
         return win
 
@@ -2983,6 +3006,9 @@ class UIPluginRegistry:
     def toggle_window(self, window_id: str) -> bool:
         """左侧栏点击语义：未开 → 打开；已开 → 关闭。返回窗口中是否已开"""
         if window_id in self._open_windows:
+            win = self._open_windows[window_id]
+            if self._dock_key(getattr(win, "_content", None)) in self._floating_cards:
+                return self.open_window(window_id) is not None
             self.close_window(window_id)
             return False
         win = self.open_window(window_id)
@@ -3027,6 +3053,9 @@ class UIPluginRegistry:
         if win is None:
             return False
         try:
+            content = getattr(win, "_content", None)
+            if content is not None and self.take_docked_widget(content):
+                win.layout().addWidget(content)
             win.hide()
         except RuntimeError:
             self._open_windows.pop(window_id, None)
@@ -3038,6 +3067,9 @@ class UIPluginRegistry:
         if win is None:
             return False
         try:
+            content = getattr(win, "_content", None)
+            if content is not None and self.take_docked_widget(content):
+                content.deleteLater()
             win.close()
             win.deleteLater()
         except RuntimeError:
@@ -3775,24 +3807,282 @@ class UIPluginRegistry:
             pass
         return None
 
+    @staticmethod
+    def _dock_key(widget) -> str:
+        # 相同插件可以同时打开多个页面，例如不同会话的草稿。
+        return f"docked:{id(widget)}"
+
+    def bind_plugin_handle(
+        self, widget: Any, origin: str, source_id: str, *, window_id: str = "", title: str = ""
+    ) -> Any:
+        """非浮动卡入口也使用同一个抓手。只在离开原宿主时临时登记卡片。"""
+        from PyQt5.QtWidgets import QWidget
+
+        if not isinstance(widget, QWidget):
+            return
+        from app.widgets.cards.card_dock_handle import CardDockHandle
+
+        source = weakref.ref(widget)
+
+        def move(side: str) -> None:
+            current = source()
+            if current is None:
+                return
+            key = source_id if origin == "tab" else self._dock_key(current)
+            if key in self._floating_cards:
+                if self.get_floating_card_widget(key) is current:
+                    self.move_floating_card(key, side)
+            elif origin == "completion":
+                self.move_floating_card(source_id, side, self._window_main_widgets.get(window_id))
+            else:
+                self._dock_plugin_widget(current, key, side, origin, source_id)
+
+        home = origin if origin in ("completion", "window") else ""
+        handle = CardDockHandle(widget, home=home, title=title)
+        handle.moveRequested.connect(move)
+        return handle
+
+    def _dock_plugin_widget(self, widget, key, side, origin, source_id, mw=None) -> bool:
+        """摘下原页面并交给主窗口的卡片容器。保留原实例、作用域和信号。"""
+        host = self._resolve_global_host()
+        panel = getattr(host, "workbench_panel", None)
+        if host is None or panel is None or getattr(host, "_card_manager", None) is None:
+            return False
+        if side in ("full", "top") and host._card_manager.is_card_visible("question", host._window_id):
+            return False
+        scope = self._resolve_tab_scope()
+        owner_window = ""
+        if origin == "completion":
+            if mw is None:
+                return False
+            info = self._floating_cards[source_id]
+            owner, title = info.plugin_name, info.title
+            owner_window = mw._window_id
+            scope = self._completion_session_id(mw) or scope
+            self._card_widget_instances[owner_window].pop(source_id)
+            self._unmount_card(mw, owner_window, source_id, widget)
+            if hasattr(widget, "set_completion_budget"):
+                widget.set_completion_budget(None)
+        elif origin == "window":
+            win = self._open_windows.get(source_id)
+            if win is None or win._content is not widget or side == "window":
+                return False
+            owner, title = win._info.plugin_name, win._info.title
+            win.hide()
+        elif origin == "workspace":
+            page = self.get_workspace_page(source_id)
+            if page is None or side == "full" or host._content_area.currentWidget() is not widget:
+                return False
+            owner, title = page.plugin_name, page.title
+            host._show_conversation_view()
+            host._content_area.removeWidget(widget)
+        elif origin == "page":
+            page = self._workbench_tabs.get(source_id)
+            if page is None or side == "right" or panel.get_plugin_page(source_id) is not widget:
+                return False
+            owner, title = page.plugin_name, page.label
+            panel.detach_plugin_page(source_id)
+        else:
+            entry = self._plugin_tabs.get(key)
+            if (
+                side == "right"
+                or entry is None
+                or entry["widget"] is not widget
+                or key not in self._plugin_tabs_mounted
+            ):
+                return False
+            owner, title = entry["plugin"], entry["title"]
+            self._plugin_tabs_mounted.discard(key)
+            panel.close_card_tab(key, user=True)
+        if side in ("full", "top", "bottom") and host.is_workbench_fullscreen():
+            host.set_workbench_fullscreen(False)
+        self._floating_cards[key] = _DockedPlugin(
+            owner,
+            key,
+            type(widget),
+            side,
+            title or source_id,
+            metadata={"hide_sidebar": True},
+            origin=origin,
+            source_id=source_id,
+            scope=scope,
+            owner_window=owner_window,
+        )
+        self._card_widget_instances.setdefault(host._window_id, {})[key] = widget
+        widget._drifox_pending_mount = True
+        self._show_floating_card(key, main_widget=host, resume=True)
+        return True
+
+    def _completion_key(self, card_id, mw) -> str:
+        """选择当前草稿的停靠实例，不让同名插件遮盖其他会话的编辑内容。"""
+        if getattr(self._floating_cards.get(card_id), "container", None) != "completion":
+            return card_id
+        scope = self._completion_session_id(mw) or self._resolve_tab_scope()
+        for key, info in self._floating_cards.items():
+            if (
+                isinstance(info, _DockedPlugin)
+                and info.origin == "completion"
+                and info.source_id == card_id
+                and info.owner_window == getattr(mw, "_window_id", None)
+                and info.scope == scope
+            ):
+                return key
+        return card_id
+
+    def docked_workbench_page(self, page_id: str, *, take: bool = False) -> Any:
+        """工作台页面按会话查找。显式移回时才解除停靠，定向投递仅取实例。"""
+        scope = self._resolve_tab_scope()
+        for key, info in self._floating_cards.items():
+            if (
+                isinstance(info, _DockedPlugin)
+                and info.origin == "page"
+                and info.source_id == page_id
+                and info.scope == scope
+            ):
+                return self._take_docked_page(key) if take else self.get_floating_card_widget(key)
+        return None
+
+    def take_docked_widget(self, widget) -> bool:
+        """原独立窗口或工作区重新接管自己的页面。"""
+        return self._take_docked_page(self._dock_key(widget)) is not None
+
+    def _take_docked_page(self, key: str) -> Any:
+        info = self._floating_cards.get(key)
+        if not isinstance(info, _DockedPlugin):
+            return None
+        self._floating_cards.pop(key)
+        self._card_tab_titles.pop(key, None)
+        if key in self._workbench_card_tabs:
+            self._close_workbench_card_tab(key)
+        for groups in (self._tab_card_visibility, self._workbench_card_scopes):
+            for cards in groups.values():
+                cards.discard(key)
+        for window_id, instances in self._card_widget_instances.items():
+            widget = instances.pop(key, None)
+            if widget is None:
+                continue
+            host = self._window_main_widgets.get(window_id)
+            if info.container == "full" and host is not None:
+                host.detach_replace_tab(key)
+            if host is not None and info.container != "right":
+                self._unmount_card(host, window_id, key, widget)
+            return widget
+        return None
+
+    def close_docked_workbench_tab(self, key: str) -> Optional[bool]:
+        """聊天区 × 仍由原工作台页签决定是否允许关闭。其他卡交回宿主处理。"""
+        info = self._floating_cards.get(key)
+        if not isinstance(info, _DockedPlugin):
+            return None
+        if info.origin == "tab":
+            return self._on_plugin_tab_close_requested(key)
+        if info.origin == "page":
+            self._discard_docked_page(key)
+            return True
+        return None
+
+    def _discard_docked_page(self, key: str) -> None:
+        widget = self._take_docked_page(key)
+        if self._widget_alive(widget):
+            widget.deleteLater()
+
+    def _return_hidden_tab(self, info: _DockedPlugin) -> None:
+        """同侧其他卡片挤走工作台页时，放回后台页签，避免丢失再次打开的入口。"""
+        key = info.card_id
+        if self._floating_cards.get(key) is not info or info.scope != self._resolve_tab_scope():
+            return
+        if key in self._tab_card_visibility.get(info.scope or "", set()):
+            return
+        panel = self._workbench_panel()
+        if panel is None:
+            return
+        if info.origin == "page":
+            panel._append_plugin_tab(info.source_id)
+        elif info.origin == "tab" and info.scope:
+            self._take_docked_page(key)
+            self._sync_workbench_plugin_tabs_to(info.scope, panel)
+
+    def _restore_completion(self, info: _DockedPlugin) -> bool:
+        mw = self._window_main_widgets.get(info.owner_window)
+        if mw is None or self._completion_key(info.source_id, mw) != info.card_id:
+            return False
+        widget = self._take_docked_page(info.card_id)
+        if widget is None:
+            return False
+        host = self._resolve_global_host()
+        if host is not None:
+            if host.is_workbench_fullscreen():
+                host.set_workbench_fullscreen(False)
+            host._show_conversation_view()
+        self._card_widget_instances[info.owner_window][info.source_id] = widget
+        widget._drifox_pending_mount = True
+        self._show_floating_card(info.source_id, main_widget=mw, resume=True)
+        return True
+
+    @staticmethod
+    def _unmount_card(host, window_id, card_id, widget):
+        cm = host._card_manager
+        if cm.is_card_visible(card_id, window_id):
+            # 只隐藏 Qt 控件。插件的 hide_card 可能清空草稿或终止任务。
+            cm.hide_card(card_id, window_id, from_widget=True)
+        if hasattr(cm, "unregister_card"):
+            cm.unregister_card(card_id, window_id)
+            # unregister_card 同时摘除了系统卡回调，再挂载时允许重新绑定。
+            getattr(host, "_system_card_ids", set()).discard(card_id)
+        if UIPluginRegistry._widget_alive(widget):
+            parent = widget.parent() if callable(getattr(widget, "parent", None)) else None
+            if parent is not None and hasattr(parent, "remove_card"):
+                parent.remove_card(card_id)
+
     def move_floating_card(self, card_id: str, container: str, main_widget=None) -> bool:
         """保留每个窗口的卡片实例，只迁移布局和可见性。隐藏卡片等下次打开时再挂载。"""
         from dataclasses import replace
 
-        if container not in ("top", "bottom", "left", "right", "full"):
-            return False
         info = self._floating_cards.get(card_id)
-        if info is None or info.container == "completion":
+        if info is None:
             return False
+        if info.container == "completion":
+            _, mw = self._floating_card_hosts(card_id, main_widget)
+            key = self._completion_key(card_id, mw)
+            if key != card_id:
+                return self.move_floating_card(key, container)
+            if container == "completion":
+                return True
+            widget = self.get_floating_card_widget(card_id, mw)
+            if widget is None or container not in ("top", "bottom", "left", "right", "full"):
+                return False
+            return self._dock_plugin_widget(widget, self._dock_key(widget), container, "completion", card_id, mw)
         if info.container == container:
             return True
 
         host, fallback = self._floating_card_hosts(card_id, main_widget)
+        if (
+            container in ("full", "top")
+            and host is not None
+            and host._card_manager.is_card_visible("question", host._window_id)
+        ):
+            return False
         panel = getattr(host, "workbench_panel", None)
         to_workbench = container == "right" and panel is not None
+        if isinstance(info, _DockedPlugin):
+            if info.origin == "completion" and container == "completion":
+                return self._restore_completion(info)
+            if info.origin == "window" and container == "window":
+                return self.open_window(info.source_id) is not None
+            if info.origin == "workspace" and container == "full" and host is not None:
+                host._workspace_page_host.show_page(info.source_id)
+                return card_id not in self._floating_cards
+            if info.origin == "page" and container == "right":
+                return bool(host and host.open_workbench_tab(info.source_id))
+            if info.origin == "tab" and container == "right":
+                entry = self._plugin_tabs.get(card_id)
+                return bool(entry and self.open_workbench_plugin_tab(entry["plugin"], entry["tab_id"], entry["title"]))
+        if container not in ("top", "bottom", "left", "right", "full"):
+            return False
         if info.container == "full" and host is not None and hasattr(host, "detach_replace_tab"):
             host.detach_replace_tab(card_id)
-        self._floating_cards[card_id] = replace(info, container=container)
+        title = self._plugin_tabs[card_id]["title"] if card_id in self._plugin_tabs else info.title
+        self._floating_cards[card_id] = replace(info, container=container, title=title)
         # 位置属于插件，打开记录属于对话。跨越工作台边界时也要带走后台对话的记录。
         if panel is not None and (info.container == "right" or to_workbench):
             source, target = self._tab_card_visibility, self._workbench_card_scopes
@@ -3820,21 +4110,14 @@ class UIPluginRegistry:
                     if container in ("full", "top", "bottom") and callable(fullscreen) and fullscreen():
                         host.set_workbench_fullscreen(False)
             elif cm is not None:
-                if visible:
-                    # 只隐藏 Qt 控件。插件的 hide_card 可能清空草稿或终止任务。
-                    cm.hide_card(card_id, window_id, from_widget=True)
-                if hasattr(cm, "unregister_card"):
-                    cm.unregister_card(card_id, window_id)
-                    # unregister_card 同时摘除了系统卡回调，再挂载时允许重新绑定。
-                    getattr(mw, "_system_card_ids", set()).discard(card_id)
-                parent = widget.parent() if callable(getattr(widget, "parent", None)) else None
-                if parent is not None and hasattr(parent, "remove_card"):
-                    parent.remove_card(card_id)
+                self._unmount_card(mw, window_id, card_id, widget)
 
             widget._drifox_pending_mount = True
             if visible:
                 self._show_floating_card(card_id, main_widget=mw, resume=True)
 
+        if isinstance(info, _DockedPlugin):
+            return True  # 临时挂载没有侧栏入口，避免拖动时无效刷新插件列表。
         # 拖动其他插件时，「插件扩展」可能同时开着，让位置标记同步更新。
         from app.core.infra.ui_event_bus import EV_PLUGIN_ENTRIES_CHANGED, UIEventBus
 
@@ -3859,10 +4142,28 @@ class UIPluginRegistry:
             widget._card_context = provider()
             widget._card_context_provider = provider
 
-        if info.container == "completion":
-            return widget
-
         from PyQt5.QtWidgets import QWidget
+
+        if info.container == "completion":
+            self.bind_plugin_handle(widget, "completion", card_id, window_id=window_id, title=info.title)
+            if hasattr(widget, "closed"):
+                source = weakref.ref(widget)
+
+                def _close_completion(*_):
+                    current = source()
+                    mw = self._window_main_widgets.get(window_id)
+                    if mw is None or current is None or self.get_floating_card_widget(card_id, mw) is not current:
+                        return
+                    key = self._completion_key(card_id, mw)
+                    if key in self._workbench_card_tabs:
+                        self._close_workbench_card_tab(key)
+                        return
+                    _, owner = self._floating_card_hosts(key, mw)
+                    if owner is not None and owner._card_manager.is_card_visible(key, owner._window_id):
+                        owner._card_manager.hide_card(key, owner._window_id, from_widget=True)
+
+                widget.closed.connect(_close_completion)
+            return widget
 
         if isinstance(widget, QWidget):
             from app.widgets.cards.card_dock_handle import CardDockHandle
@@ -3870,7 +4171,7 @@ class UIPluginRegistry:
             def _move(side: str) -> None:
                 self.move_floating_card(card_id, side, self._window_main_widgets.get(window_id))
 
-            handle = CardDockHandle(widget)
+            handle = CardDockHandle(widget, title=info.title)
             handle.moveRequested.connect(_move)
 
         if hasattr(widget, "closed"):
@@ -3915,6 +4216,9 @@ class UIPluginRegistry:
             main_widget: 目标主窗口（None 时与显示路径一致地解析全局宿主）
         """
         _, mw = self._floating_card_hosts(card_id, main_widget)
+        key = self._completion_key(card_id, mw)
+        if key != card_id:
+            return self.get_floating_card_widget(key)
         window_id = getattr(mw, "_window_id", None) if mw is not None else None
         if window_id is None:
             return None
@@ -3942,6 +4246,9 @@ class UIPluginRegistry:
             True 隐藏成功（Tab host 路径）；False 不可用或卡片未注册。
         """
         host, mw = self._floating_card_hosts(card_id, None)
+        key = self._completion_key(card_id, mw)
+        if key != card_id:
+            return self.hide_floating_card_globally(key)
         if getattr(self._floating_cards.get(card_id), "container", None) == "completion":
             host = mw
         if host is None:
@@ -3989,6 +4296,9 @@ class UIPluginRegistry:
             main_widget: 回退模式的目标主窗口实例（多窗口隔离用）。
         """
         host, mw = self._floating_card_hosts(card_id, main_widget)
+        key = self._completion_key(card_id, mw)
+        if key != card_id:
+            return self._show_floating_card(key, resume=resume)
         if mw is None:
             return
         card_info = self._floating_cards.get(card_id)
@@ -4063,18 +4373,8 @@ class UIPluginRegistry:
             widget._drifox_pending_mount = False
             if container_type == ContainerType.COMPLETION:
                 card_manager.register_card(window_id, container_type, card_id, widget, layer="completion")
-                if hasattr(widget, "closed"):
-                    # 后台完成、插件卸载均可能延迟发出 closed，只允许当前实例收起自己。
-                    source = weakref.ref(widget)
-
-                    def _close_completion(*_):
-                        current = self._card_widget_instances.get(window_id, {}).get(card_id)
-                        if current is None or current is not source():
-                            return
-                        if card_manager.is_card_visible(card_id, window_id):
-                            card_manager.hide_card(card_id, window_id, from_widget=True)
-
-                    widget.closed.connect(_close_completion)
+            elif isinstance(card_info, _DockedPlugin):
+                card_manager.register_card(window_id, container_type, card_id, widget, system_card=True, preserve_state=True)
             else:
                 card_manager.register_card(window_id, container_type, card_id, widget, system_card=True)
 
@@ -4089,6 +4389,16 @@ class UIPluginRegistry:
                     scope = self._active_tab_scope or self._resolve_tab_scope()
                     if scope:
                         self._tab_card_visibility.get(scope, set()).discard(cid)
+                    current = self._floating_cards.get(cid)
+                    if (
+                        isinstance(current, _DockedPlugin)
+                        and current is card_info
+                        and current.origin in ("tab", "page")
+                        and current.container in ("left", "bottom")
+                    ):
+                        from PyQt5.QtCore import QTimer
+
+                        QTimer.singleShot(0, lambda: self._return_hidden_tab(current))
 
                 card_manager.on_card_hidden(window_id, card_id, _on_hidden_for_tab)
 
@@ -4235,7 +4545,7 @@ class UIPluginRegistry:
         #   投影恢复路径（activate=False，切对话 tab 回来只挂载不激活）误调会把
         #   QStackedWidget 的非当前页强行 show 出来——幽灵可见页被常驻页 raise
         #   后压在背景层，与常驻页内容重叠且不可点击。恢复时数据此前已加载。
-        if activate and not resume:
+        if activate and not resume and not isinstance(card_info, _DockedPlugin):
             show_card = getattr(widget, "show_card", None)
             if callable(show_card):
                 try:
@@ -4292,6 +4602,14 @@ class UIPluginRegistry:
             return
         if self._active_tab_scope == previous:
             self._active_tab_scope = session_id
+        from dataclasses import replace
+
+        for key, info in self._floating_cards.items():
+            if isinstance(info, _DockedPlugin) and info.origin != "completion" and info.scope == previous:
+                self._floating_cards[key] = replace(info, scope=session_id)
+                if key in self._tab_card_visibility.get(previous, set()):
+                    self._tab_card_visibility[previous].discard(key)
+                    self._tab_card_visibility.setdefault(session_id, set()).add(key)
         cards = self._workbench_card_scopes.pop(previous, None)
         if cards:
             self._workbench_card_scopes.setdefault(session_id, set()).update(cards)
@@ -4436,12 +4754,15 @@ class UIPluginRegistry:
         if entry is not None and self._widget_alive(entry.get("widget")):
             if title:
                 entry["title"] = str(title)
+                if self._widget_alive(entry.get("handle")):
+                    entry["handle"].title = entry["title"]
             if on_close is not None:
                 entry["on_close"] = on_close
             if activate:
                 panel = self._show_workbench_for_plugin_tab()
                 if panel is None:
                     return False
+                self._take_docked_page(key)
                 panel.open_card_tab(
                     key,
                     entry["title"],
@@ -4477,6 +4798,7 @@ class UIPluginRegistry:
             "close_cb": close_cb,
         }
         self._inject_plugin_tab_context(widget, panel, plugin_name)
+        entry["handle"] = self.bind_plugin_handle(widget, "tab", key, title=entry["title"])
         self._plugin_tabs[key] = entry
         self._plugin_tab_owners.setdefault(plugin_name, set()).add(key)
         if scope:
@@ -4553,6 +4875,8 @@ class UIPluginRegistry:
                 new_title = str(title)
                 if new_title != entry["title"]:
                     entry["title"] = new_title
+                    if self._widget_alive(entry.get("handle")):
+                        entry["handle"].title = new_title
                     changed = True
             if icon is not None:
                 entry["icon"] = icon
@@ -4621,6 +4945,7 @@ class UIPluginRegistry:
 
     def _dispose_plugin_tab(self, key: str):
         """从账本移除动态页签并销毁其 widget（不触碰面板）"""
+        self._take_docked_page(key)
         entry = self._plugin_tabs.pop(key, None)
         if entry is None:
             return None
@@ -4669,7 +4994,7 @@ class UIPluginRegistry:
                 self._plugin_tabs_mounted.discard(key)
         for key in list(self._plugin_tab_scopes.get(scope, ())):
             entry = self._plugin_tabs.get(key)
-            if entry is None or key in self._plugin_tabs_mounted:
+            if entry is None or key in self._plugin_tabs_mounted or isinstance(self._floating_cards.get(key), _DockedPlugin):
                 continue
             widget = entry.get("widget")
             if not self._widget_alive(widget):
@@ -5129,6 +5454,12 @@ class UIPluginRegistry:
         self._identity_avatar_providers = [
             p for p in self._identity_avatar_providers if p.plugin_name != plugin_name
         ]
+        # 清理该插件的动态工作台页签（window.workbench.open_tab）
+        self.close_plugin_tabs_for_plugin(plugin_name)
+        # 临时挂载不进入热重载重建队列（只能由原入口创建）。
+        for key, info in list(self._floating_cards.items()):
+            if isinstance(info, _DockedPlugin) and info.plugin_name == plugin_name:
+                self._discard_docked_page(key)
         # 清理 floating cards + 对应命令
         cards_to_remove = [cid for cid, info in self._floating_cards.items() if info.plugin_name == plugin_name]
         for cid in cards_to_remove:
@@ -5212,8 +5543,6 @@ class UIPluginRegistry:
         self._settings_tabs = {k: v for k, v in self._settings_tabs.items() if v.plugin_name != plugin_name}
         # 清理工作区页面槽（Phase G）
         self._workspace_pages = {k: v for k, v in self._workspace_pages.items() if v.plugin_name != plugin_name}
-        # 清理该插件的动态工作台页签（window.workbench.open_tab）
-        self.close_plugin_tabs_for_plugin(plugin_name)
         # 清理右侧工作台页签槽位（含其联动命令）
         self.unregister_workbench_tabs(plugin_name)
         # 兜底：注销该插件登记进账本的其余 UI 命令（工作区页等）
@@ -5815,6 +6144,12 @@ class UIPluginRegistry:
                 if self._widget_alive(mw):
                     self._park_completions(mw, sid)
         self._discard_completions(session_id=scope)
+        for key, info in list(self._floating_cards.items()):
+            if isinstance(info, _DockedPlugin) and info.scope == scope:
+                if info.origin in ("completion", "page"):
+                    self._discard_docked_page(key)
+                elif info.origin == "window":
+                    self.close_window(info.source_id)
         self._tab_card_visibility.pop(scope, None)
         removed_cards = self._workbench_card_scopes.pop(scope, None) or set()
         for card_id in removed_cards:
@@ -5872,6 +6207,9 @@ class UIPluginRegistry:
                 keys.append(key)
         if not keys:
             return
+        for cid, info in list(self._floating_cards.items()):
+            if isinstance(info, _DockedPlugin) and info.owner_window in keys:
+                self._discard_docked_page(cid)
         for key in keys:
             self._completion_scope.pop(key, None)
             self._discard_completions(window_id=key)

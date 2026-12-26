@@ -936,29 +936,45 @@ class WorkbenchPanel(QWidget):
         existing = self._plugin_widgets.get(page_id)
         if existing is not None:
             return existing
-        widget = self._make_page_widget(info)
+        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+        registry = UIPluginRegistry.get_instance()
+        widget = registry.docked_workbench_page(page_id, take=True)
         if widget is None:
-            return None
+            widget = self._make_page_widget(info)
+            if widget is None:
+                return None
+            self._wire_page_signals(widget)
+            registry.bind_plugin_handle(widget, "page", page_id, title=info.label)
         self._plugin_widgets[page_id] = widget
         self._page_owner[page_id] = getattr(info, "plugin_name", "") or ""
         from app.utils.theme_style import ensure_theme_fresh
 
         ensure_theme_fresh(widget)
-        self._wire_page_signals(widget)
         return widget
 
     def _close_plugin_tab(self, page_id: str, *, user: bool = False) -> None:
         """关闭一个插件页签（卸载 / 用户关页签）：销毁 widget 并从 _tab_order 摘除"""
-        widget = self._plugin_widgets.get(page_id)
+        widget = self.detach_plugin_page(page_id, user=user)
+        if widget is not None:
+            widget.deleteLater()
+
+    def detach_plugin_page(self, page_id: str, *, user: bool = True) -> Optional[QWidget]:
+        """摘下插件页签，保留页面和信号连接，供拖动换位复用。"""
+        widget = self._plugin_widgets.pop(page_id, None)
         if widget is None:
-            return
+            return None
         self._slide.finish_now()
+        self._page_owner.pop(page_id, None)
         removed_idx = self._tab_order.index(page_id) if page_id in self._tab_order else -1
-        self._destroy_plugin_page(page_id)
+        if removed_idx >= 0:
+            self._tab_order.pop(removed_idx)
+        self._remove_widget_from_stack(widget)
         if removed_idx < 0:
             self._rebuild_tab_bar()
-            return
-        self._finalize_tab_removal(page_id, removed_idx, user=user)
+        else:
+            self._finalize_tab_removal(page_id, removed_idx, user=user)
+        return widget
 
     def _rebuild_plugin_widget(self, page_id: str, info: Any) -> None:
         """原位重建插件页 widget（热重载 / 残缺 context 自愈）：保留 tab 位置"""
@@ -2121,16 +2137,6 @@ class WorkbenchPanel(QWidget):
         except TypeError:
             widget = info.widget_class(parent=self._stack)
         return widget if isinstance(widget, QWidget) else None
-
-    def _destroy_plugin_page(self, page_id: str) -> None:
-        """销毁插件页 widget 并从 _tab_order 摘除（显式隐藏 + 移除布局，避免残影）"""
-        widget = self._plugin_widgets.pop(page_id, None)
-        self._page_owner.pop(page_id, None)
-        if page_id in self._tab_order:
-            self._tab_order.remove(page_id)
-        if widget is not None:
-            self._remove_widget_from_stack(widget)
-            widget.deleteLater()
 
     # ── 页签 ──
 

@@ -169,6 +169,7 @@ class SessionScene(QObject):
         self.idle.timeout.connect(self.restore)
         self.restoring = False
         self.last_wheel = 0.0
+        self._replay_start = self._replay_direction = self._replay_turns = 0
         chat.chat_scroll_area.viewport().installEventFilter(self)
         body.installEventFilter(self)
         body.setAttribute(Qt.WA_Hover)
@@ -180,12 +181,16 @@ class SessionScene(QObject):
         viewer = current() if current else None
         # 已发生会话回放且有历史卡占用表面时，才值得分开高频正文。
         separate = os.getenv("DRIFOX_SEPARATE_STREAM")
+        # 只对刚刚反复回看的下一条回复隔离频繁提交。单次去程和返程最多换向一次。
+        repeated = self._replay_turns >= 2
+        self._replay_start = self.hits
+        self._replay_direction = self._replay_turns = 0
         if separate is None and body is not None and body.__dict__.get("_adaptive_rows") and self.hits:
             # 配对表面还有空位且多数历史已停放时，直接沿用字形缓存和设备。
             # 历史仍在绘制或已满时沿用独立表面，不挤走现有页面。
             watch = body.__dict__.get("_servo_scroll_watch")
             members = list(watch.members) if watch is not None and body.__dict__.get("_session_rows") else ()
-            share = 0 < len(members) < 8 and all(
+            share = not repeated and 0 < len(members) < 8 and all(
                 (page := member._view()) is not None and not sip.isdeleted(page)
                 and page.__dict__.get("_paired_surface") and not page.__dict__.get("_streaming")
                 for member in members
@@ -211,6 +216,17 @@ class SessionScene(QObject):
     def remember(self, slot, item):
         self.store.put(slot, item)
         self.saved += 1
+
+    def can_stay_parked(self, chat, index, slot):
+        """停滚后的邻域补建可沿用已验收原图。任何可见或待交互的卡片都要恢复。"""
+        item = self.store.items.get(id(slot))
+        return bool(
+            item is not None and item.slot() is slot and not self.restoring and index not in self.active
+            and not chat.__dict__.get("_message_search_query") and not QApplication.mouseButtons()
+            and slot.parentWidget() is self.parent() and slot.visibleRegion().isEmpty()
+            and not slot.hasFocus() and not slot.underMouse()
+            and len(chat._message_batch[index]) == 1 and item.matches(slot, chat._message_batch[index][0])
+        )
 
     def defer(self, chat, index, slot):
         item = self.store.items.get(id(slot))
@@ -270,10 +286,19 @@ class SessionScene(QObject):
     def eventFilter(self, body, event):
         kind = event.type()
         if body is not self.parent():
-            # Windows 和 Linux 的普通滚轮可只有角度增量。只记录输入时刻，
-            # 不将角度当成物理像素，也不修改原滚动距离或方向。
-            if kind == QEvent.Wheel and event.pixelDelta().isNull() and event.angleDelta().y():
-                self.last_wheel = monotonic()
+            # Windows 和 Linux 也可能只给角度。只取方向，不改变原始滚轮或推算位移。
+            if kind == QEvent.Wheel:
+                pixels = event.pixelDelta()
+                delta = event.angleDelta().y() if pixels.isNull() else pixels.y()
+                if delta and pixels.isNull():
+                    self.last_wheel = monotonic()
+                if (
+                    delta and self.hits > self._replay_start and self._replay_turns < 2
+                    and self.parent().__dict__.get("_session_rows")
+                ):
+                    if self._replay_direction * delta < 0:
+                        self._replay_turns += 1
+                    self._replay_direction = delta
             return False
         if self.cache is not None:
             if kind in (QEvent.Hide, QEvent.StyleChange):

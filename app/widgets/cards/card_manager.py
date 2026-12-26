@@ -275,6 +275,7 @@ class CardManager:
         stackable: bool = False,
         visible_when: Callable[[], bool] = None,
         order_hint: int = 100,
+        preserve_state: bool = False,
     ):
         """注册卡片到管理器
 
@@ -294,6 +295,7 @@ class CardManager:
             visible_when: 状态谓词，返回该卡是否"应该可见"。为 None 表示
                 仅由显式 show_card/hide_card 驱动，不参与谓词重算。
             order_hint: 层内排序权重，小值靠前
+            preserve_state: 已从其他宿主接管的页面只变更 Qt 显隐，禁止重跑插件初始化或清空草稿。
         """
         self._ensure_window_initialized(window_id)
 
@@ -311,6 +313,7 @@ class CardManager:
             "stackable": bool(stackable),
             "visible_when": visible_when,
             "order_hint": order_hint,
+            "preserve_state": preserve_state,
         }
         if system_card:
             win_data["system_cards"].add(card_id)
@@ -374,6 +377,8 @@ class CardManager:
         # 多窗口隔离：检查 widget 是否已被删除
         if self._check_and_remove_deleted_card(window_id, card_id, container_type, card_widget):
             return
+
+        resume = resume or win_data["card_meta"].get(card_id, {}).get("preserve_state", False)
 
         # ★ L2 状态层：可堆叠卡片走"层可见集重算"路径
         # 不与同层其他卡互斥（子智能体运行中打 / 不再吞掉状态卡），
@@ -569,7 +574,8 @@ class CardManager:
             # 插件的 hide_card 可能同步发出 closed。先清可见记录，避免重入触发两次隐藏通知。
             self._hand_over_stack_top(win_data, container_type, card_id, [])
         try:
-            if not from_widget and hasattr(card_widget, "hide_card"):
+            preserve = win_data["card_meta"].get(card_id, {}).get("preserve_state", False)
+            if not from_widget and not preserve and hasattr(card_widget, "hide_card"):
                 card_widget.hide_card()
             else:
                 card_widget.setVisible(False)
@@ -741,7 +747,8 @@ class CardManager:
                 if self._check_and_remove_deleted_card(window_id, card_id, container_type, card_widget):
                     continue
                 try:
-                    if hasattr(card_widget, "hide_card"):
+                    preserve = win_data["card_meta"].get(card_id, {}).get("preserve_state", False)
+                    if not preserve and hasattr(card_widget, "hide_card"):
                         card_widget.hide_card()
                     else:
                         card_widget.setVisible(False)

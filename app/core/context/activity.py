@@ -16,6 +16,25 @@ TITLES = {
 }
 
 
+SUMMARY_FAILURE_LABELS = {
+    "output_limit": "摘要达到输出上限",
+    "unavailable": "压缩模型不可用",
+    "transient_provider": "摘要服务暂时不可用",
+    "provider_rejected": "服务商拒绝了摘要请求",
+    "summary_request_too_large": "摘要请求超出容量",
+    "provider_error": "摘要服务异常",
+    "transport": "摘要连接中断或超时",
+    "invalid_response": "未收到完整摘要",
+    "unknown": "模型摘要未采用",
+}
+
+TRIGGER_DETAILS = {
+    "tool_history": "已达到工具历史压缩线，提前整理对话。",
+    "budget": "历史用量达到本次请求的可用输入上限。",
+    "window": "上下文用量达到自动压缩线。",
+}
+
+
 def clean_activity(item: object) -> dict:
     if not isinstance(item, dict):
         return {}
@@ -26,6 +45,12 @@ def clean_activity(item: object) -> dict:
     model = item.get("model")
     if kind in ("running", "model") and isinstance(model, str) and re.fullmatch(r"[\w.:/@+ -]{1,100}", model):
         result["model"] = model
+    reason = item.get("reason")
+    if kind == "fallback" and isinstance(reason, str) and reason in SUMMARY_FAILURE_LABELS:
+        result["reason"] = reason
+    trigger = item.get("trigger")
+    if kind in ("model", "local", "fallback", "window") and isinstance(trigger, str) and trigger in TRIGGER_DETAILS:
+        result["trigger"] = trigger
     for key in ("before", "after", "messages", "chars", "seconds"):
         value = item.get(key)
         if type(value) is int and 0 <= value < 2**53:
@@ -57,6 +82,8 @@ def checkpoint_activity(previous: dict, checkpoint: dict, attempted: bool) -> di
     event = {"kind": kind, "model": state.get("summary_model")}
     if kind != "tools":
         event["messages"] = state.get("summarized_count")
+        event["trigger"] = state.get("trigger")
+        event["reason"] = state.get("summary_failure_reason")
     stats = checkpoint.get("pipeline_stats")
     for stat in stats if isinstance(stats, list) else ():
         if isinstance(stat, dict) and stat.get("tier_id") == "codex_compact" and stat.get("saved_tokens"):
@@ -65,7 +92,11 @@ def checkpoint_activity(previous: dict, checkpoint: dict, attempted: bool) -> di
 
 
 def activity_label(event: dict) -> str:
-    fields = [TITLES[event["kind"]]]
+    title = TITLES[event["kind"]]
+    reason = event.get("reason")
+    if event["kind"] == "fallback" and isinstance(reason, str) and reason in SUMMARY_FAILURE_LABELS:
+        title = f"{SUMMARY_FAILURE_LABELS[reason]}，已用本地摘录"
+    fields = [title]
     if event.get("model"):
         fields.append(event["model"])
     if "before" in event and "after" in event:

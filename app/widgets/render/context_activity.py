@@ -2,13 +2,13 @@
 
 from html import escape
 
-from app.core.context.activity import activity_label, clean_activity
+from app.core.context.activity import TRIGGER_DETAILS, activity_label, clean_activity
 
 _DETAILS = {
     "running": "正在整理较早的对话，等待模型返回摘要。",
     "model": "已采用模型摘要。可从会话的上下文处理记录查看最近一次摘要。",
     "local": "本次使用本地摘录，未使用模型摘要。",
-    "fallback": "未获得可用的完整摘要。已切换到本地摘录，部分历史细节可能缺失。",
+    "fallback": "本地摘录可能遗漏部分细节，原始对话仍保留在会话中。",
     "window": "按预算保留近期消息和当前输入。",
     "tools": "工具输出已按预算缩短，原始结果请在工具记录中核对。",
     "handoff": "已收到上一会话的工作记录。可在历史面板回查原始对话。",
@@ -26,8 +26,10 @@ def render_activity(item: object) -> str:
     detail = _DETAILS[kind]
     if event.get("messages"):
         detail = f"涉及 {event['messages']} 条历史消息。" + detail
+    if event.get("trigger"):
+        detail = TRIGGER_DETAILS[event["trigger"]] + detail
     if "before" in event:
-        detail += "用量为该步骤处理前后的历史估算值。"
+        detail += "箭头前后为历史用量估算值，圆环显示当前请求占用。"
     return (
         f'<details class="dfx-context-activity" data-state="{kind}">'
         f'<summary><span aria-hidden="true">{icon}</span>{escape(activity_label(event))}</summary>'

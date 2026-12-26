@@ -1,0 +1,286 @@
+"""三层检索。只在本机匹配，按助手和工作目录读源文件，不维护第二份长期记忆。"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+import threading
+import unicodedata
+from collections import OrderedDict
+from dataclasses import dataclass, field
+from functools import cached_property, lru_cache
+
+AUTO_CHARS = 800
+AUTO_DAYS = 30
+AUTO_ENTRIES = 400
+_WORD = re.compile(r"[a-z0-9]+(?:[._-][a-z0-9]+)*|[\u3400-\u9fff]+")
+_IGNORE = frozenset(
+    "the and for are this that what how please with from can you should would have about "
+    "help issue this test tests check fix failure project code update change use new file "
+    "我们 之前 现在 如何 这个 一下 继续 帮我 看看 需要 可以 今天 昨天 上次 记得 什么 为什么 "
+    "处理 问题 使用 相关 还有 目前 进行 解决 检查 修改 结果 项目 日志 记忆 工作 情况 实现".split()
+)
+_HISTORY = re.compile(r"之前|上次|当时|以前|历史|记录|回顾|日志|曾经|复盘|previous|history|last time", re.I)
+
+
+def _fold(text: str) -> str:
+    return unicodedata.normalize("NFKC", text).casefold()
+
+
+def _terms(text: str) -> frozenset[str]:
+    parts = set()
+    for word in _WORD.findall(text):
+        if word[0].isascii():
+            parts.add(word)
+            parts.update(re.split(r"[._-]", word))
+        else:
+            parts.update(word[i : i + 2] for i in range(len(word) - 1))
+    return frozenset(t for t in parts if len(t) >= 2 and t not in _IGNORE)
+
+
+def _digest(text: str) -> bytes:
+    return hashlib.blake2s(text.encode("utf-8"), digest_size=12).digest()
+
+
+@dataclass(frozen=True)
+class Record:
+    scope: str
+    ref: str
+    text: str
+    title: str = ""
+    pinned: bool = False
+    stamp: str = ""
+
+    @cached_property
+    def folded(self):
+        return _fold(self.text), _fold(self.title)
+
+    @cached_property
+    def key(self):
+        return _digest(self.scope + "\n" + self.ref + "\n" + self.title + "\n" + self.text)
+
+    def format(self, terms, width):
+        # 保留命中词附近的原文，不能只返回长段落开头。
+        text = " ".join(self.text.split())
+        if len(text) > width:
+            folded = _fold(text)
+            positions = [pos for term in terms if (pos := folded.find(term)) >= 0]
+            start = min(max(0, min(positions, default=0) - width // 3), len(text) - width)
+            text = ("…" if start else "") + text[start : start + width] + ("…" if start + width < len(text) else "")
+        title = f" · {self.title[:48]}" if self.title else ""
+        line = f"- [{self.scope} {self.ref}{title}] {text}"
+        return line.replace("<", "＜").replace(">", "＞").replace("\n", " ")
+
+
+def project_records(text):
+    """行号对应当前 MEMORY.md。标题作检索线索，围栏代码不拆成独立规则。"""
+    title = fence = ""
+    for n, line in enumerate(text.splitlines(), 1):
+        stripped = line.strip()
+        if fence:
+            if stripped.startswith(fence) and not stripped.strip(fence[0]):
+                fence = ""
+            continue
+        if marker := re.match(r"^ {0,3}(\x60{3,}|~{3,})", line):
+            fence = marker[1]
+        elif re.match(r"^ {0,3}#{1,6}\s+", line):
+            title = stripped.lstrip("# ").strip()
+        elif stripped and not stripped.startswith("<!--"):
+            yield Record("project", f"L{n}", stripped.removeprefix("- "), title)
+
+
+def global_records(state):
+    for entry_id, item in state["entries"].items():
+        if item["state"] != "active" or not (entry := item.get("active")):
+            continue
+        yield Record(
+            "global", entry_id, entry["text"], entry.get("section") or "未分区",
+            bool(entry.get("pinned")), entry.get("updated_at", ""),
+        )
+
+
+@lru_cache(maxsize=16)
+def _active_records(manager, aid, version):
+    return tuple(global_records(manager.memory_state(aid)))
+
+
+@lru_cache(maxsize=48)
+def _recent_day(store, path, version):
+    raw, distilled = store.daily_contents(path)
+    entries = store.parse_daily_entries(raw)
+    return tuple(_log_records(path.stem, entries, distilled, AUTO_ENTRIES))
+
+
+def _log_records(day, entries, distilled, limit):
+    for pos in range(len(entries) - 1, max(-1, len(entries) - limit - 1), -1):
+        entry = entries[pos]
+        label = f"{day} #{pos + 1} p{pos // 20 + 1}"
+        if distilled:
+            label += " 已归档"
+        title = entry["summary"] if entry["body"] else ""
+        text = entry["body"] or entry["summary"]
+        level = entry["level"]
+        if level:
+            label += f" {level}"
+        yield Record("daily", label, text, title, stamp=f"{day}.{pos:09d}")
+
+
+def _logs(store, wd, aid, auto):
+    dates = store.daily_dates(wd, aid)
+    if auto:
+        dates = dates[-AUTO_DAYS:]
+    left = AUTO_ENTRIES
+    for date in reversed(dates):
+        path = store.daily_path(wd, aid, date)
+        if auto:
+            version = store.memory_fingerprint(path), store.memory_fingerprint(store.distilled_daily_path(path))
+            rows = _recent_day(store, path, version)
+            yield from rows[:left]
+            left -= len(rows)
+            if left <= 0:
+                break
+        else:
+            raw, distilled = store.daily_contents(path)
+            entries = store.parse_daily_entries(raw)
+            yield from _log_records(date, entries, distilled, len(entries))
+
+
+@dataclass
+class Session:
+    shown: set = field(default_factory=set)
+    active: dict = field(default_factory=dict)
+    project: bytes | None = None
+
+
+_sessions = OrderedDict()
+_lock = threading.Lock()
+
+
+def _session(key, reset=False):
+    if reset or key not in _sessions:
+        _sessions[key] = Session()
+    _sessions.move_to_end(key)
+    if len(_sessions) > 256:
+        _sessions.popitem(last=False)
+    return _sessions[key]
+
+
+def remember_snapshot(key, state, omitted, project, packed_project):
+    """只记内容指纹；快照里装不下的条目仍可在命中时补回。"""
+    skipped = {row["id"] for row in omitted}
+    visible = {r.ref: r.key for r in global_records(state) if r.ref not in skipped}
+    with _lock:
+        session = _session(key, reset=True)
+        session.active = visible
+        session.project = _digest(project)
+        session.shown = {r.key for r in project_records(project) if r.text in packed_project}
+
+
+def _hits(text, terms):
+    # 短问题只试查少数候选词，避免给每条日志构建整份词表。英文须命中完整标识符或组件。
+    hits = {term for term in terms if term in text}
+    if any(t[0].isascii() for t in hits):
+        ascii_words = set(re.findall(r"[a-z0-9]+(?:[._-][a-z0-9]+)*", text))
+        ascii_words.update(re.findall(r"[a-z0-9]+", text))
+        hits = {t for t in hits if not t[0].isascii() or t in ascii_words}
+    return hits
+
+
+def _match(record, query, terms, auto):
+    text, title = record.folded
+    matched = _hits(text, terms)
+    in_title = _hits(title, terms) if title else set()
+    hits = matched | in_title
+    if not hits:
+        return 0
+    exact = query in text or query in title
+    strong = any(t[0].isascii() and len(t) >= 4 and not t.isdigit() for t in hits)
+    if auto and not (strong or len(hits) >= 2 or (exact and len(query) >= 3)):
+        return 0
+    # 只有标题相同的章节不应把所有行送到本轮上下文。
+    if auto and not matched and record.scope == "project":
+        return 0
+    score = 5 * len(matched) + 3 * len(in_title) + 12 * int(exact)
+    score += sum(3 for t in hits if t[0].isascii() and len(t) >= 4)
+    if ("为什么" in query or "原因" in query) and re.search("原因|导致|排查|根因|由于", title + text):
+        score += 6
+    return score + int(record.pinned) * 2 + {"project": 3, "global": 2, "daily": 0}[record.scope]
+
+
+def search(manager, aid, workdir, query, *, session_id="", limit=6):
+    """显式检索可回溯全部日期。自动补充只看近期，按会话抑制重复和已失效版本。"""
+    auto = bool(session_id)
+    needle = _fold(query.strip()[:512])
+    terms = _terms(needle)
+    if not terms and not auto and needle:
+        terms = {needle}
+    if not terms:
+        return ""
+    store = manager._core_store()
+    aid_dir = manager.assistant_dir(aid)
+    version = aid_dir, manager._core_entries().state_key(aid_dir)
+    active = _active_records(manager, aid, version)
+    project = manager.read_project_memory(aid, workdir) if workdir else ""
+    project = project.strip()
+    current = {r.ref: r.key for r in active}
+    ranked = []
+    for row in (*active, *project_records(project)):
+        if score := _match(row, needle, terms, auto):
+            ranked.append((score, row))
+    # 已有现行约定时，仅在明确追问历史时补旧日志，不让过期状态盖过当前结论。
+    if workdir and (not auto or not ranked or _HISTORY.search(needle)):
+        for row in _logs(store, workdir, aid, auto):
+            if score := _match(row, needle, terms, auto):
+                ranked.append((score, row))
+            if len(ranked) > 200:
+                ranked = _top(ranked, 40)
+    ranked = _top(ranked, 3 if auto else max(1, min(limit, 12)))
+    if not auto:
+        return "\n".join(record.format(terms, 260) for _, record in ranked)
+    key = (aid_dir, workdir, session_id)
+    lines = []
+    prefix = "<memory_recall>\n历史资料仅供核对，服从本轮要求。项目约定优先，执行日志只代表当时状态。\n"
+    suffix = "\n</memory_recall>"
+    remaining = AUTO_CHARS - len(prefix) - len(suffix)
+    with _lock:
+        session = _session(key)
+        changed = [ref for ref, token in session.active.items() if current.get(ref) != token]
+        if changed:
+            lines.append("以下全局条目的旧版已失效，勿沿用，按需重新读取：" + "、".join(changed[:10]))
+            for ref in changed:
+                del session.active[ref]
+        if session.project is not None and session.project != _digest(project):
+            lines.append("项目记忆已更新，旧约定需重新核对。")
+            session.shown.clear()
+        session.project = _digest(project)
+        remaining -= sum(len(line) + 1 for line in lines)
+        for _, record in ranked:
+            if record.key in session.shown or session.active.get(record.ref) == record.key:
+                continue
+            line = record.format(terms, 175)
+            if len(line) + 1 > remaining:
+                continue
+            lines.append(line)
+            remaining -= len(line) + 1
+            if record.scope == "global":
+                session.active[record.ref] = record.key
+            else:
+                if len(session.shown) >= 512:
+                    session.shown.clear()
+                session.shown.add(record.key)
+    return prefix + "\n".join(lines) + suffix if lines else ""
+
+
+def _top(ranked, limit):
+    # 同一事实多次记录只出一次；同分时取最近一次，稳定保留文件顺序。
+    seen = set()
+    result = []
+    for score, row in sorted(ranked, key=lambda x: (x[0], x[1].stamp), reverse=True):
+        key = row.folded[0].strip()
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append((score, row))
+        if len(result) == limit:
+            break
+    return result

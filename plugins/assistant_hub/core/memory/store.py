@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""store.py — 记忆存储层（照抄 WorkBuddy 双层结构 · 每助手独立）。
+"""store.py — 全局记忆视图、项目记忆与执行日志的文件存储。
 
 布局（每助手一套）：
   全局记忆  <app_data>/assistant_hub/<aid>/MEMORY.md        跨项目；模型可读写
@@ -20,6 +20,7 @@ import json
 import os
 import re
 import threading
+from collections import OrderedDict
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -151,6 +152,7 @@ def section_quotas(
 _SNAP_NAME_RE = re.compile(r"^\d{8}-\d{6}\.md$")
 
 # 注入相关内容量（manager/prompts 使用）
+DISTILL_BATCH = 7  # 一批最多处理七个有日志的日期
 DAILY_LOOKBACK = 7  # 注入的近期日志条数
 STALE_DAILY_DAYS = 30  # 超期未蒸馏阈值（天）
 GLOBAL_MEMORY_MAX_CHARS = 4000
@@ -184,7 +186,13 @@ _LOG_LEVELS = {"DEBUG", "INFO", "WARNING", "ERROR"}
 
 def is_date_name(stem: str) -> bool:
     """文件名是否标准日期（YYYY-MM-DD）；同时是 date 参数的穿越防线。"""
-    return bool(_DATE_RE.match(stem))
+    if not _DATE_RE.fullmatch(stem):
+        return False
+    try:
+        datetime.fromisoformat(stem)
+        return True
+    except ValueError:
+        return False
 
 
 def parse_daily_stem(stem: str) -> Optional[tuple]:
@@ -652,18 +660,56 @@ def read_project_memory(workdir: str | Path, aid: str) -> str:
     return read_text(project_memory_path(workdir, aid))
 
 
+# 只记本会话读过的原文页码和版本。补记、换项目、换助手均须重新核对。
+_reviewed = OrderedDict()
+_review_lock = threading.Lock()
+
+
+def _daily_version(path):
+    return memory_fingerprint(path), memory_fingerprint(distilled_daily_path(path))
+
+
+def _track_read(path, session, page, version):
+    key = session, path
+    with _review_lock:
+        prev, seen = _reviewed.get(key, (None, set()))
+        if prev != version:
+            seen = set()
+        seen.add(page)
+        _reviewed[key] = (version, seen)
+        _reviewed.move_to_end(key)
+        if len(_reviewed) > 1024:
+            _reviewed.popitem(last=False)
+
+
+def _missing_page(path, session, version):
+    with _review_lock:
+        prev, seen = _reviewed.get((session, path), (None, set()))
+        if prev != version:
+            return 1
+        return next((i for i in range(1, version[-1] + 1) if i not in seen), 0)
+
+
+def daily_contents(path: Path) -> tuple[str, bool]:
+    """同一天的归档在前、新补记在后，读写与归档共用一把锁。"""
+    with _lock_for(path):
+        archived = read_text(distilled_daily_path(path))
+        pending = read_text(path)
+        if archived.strip() and pending.strip():
+            return archived.rstrip("\n") + "\n\n" + pending.lstrip("\n"), False
+        return (pending, False) if pending.strip() else (archived, bool(archived.strip()))
+
+
 def read_daily(workdir: str | Path, aid: str, date: str = "") -> str:
-    """读某天日志全文；未蒸馏版缺失时回落已蒸馏版（蒸馏后仍可查）。"""
+    """按日期读完整时间线，归档后补记也能同时看到。"""
     if not workdir:
         return ""
-    p = daily_path(workdir, aid, date)
-    text = read_text(p)
-    if not text.strip():
-        text = read_text(distilled_daily_path(p))
-    return text
+    return daily_contents(daily_path(workdir, aid, date))[0]
 
 
-def read_daily_paged(workdir: str | Path, aid: str, date: str = "", page: int = 1, per_page: int = 20) -> Dict:
+def read_daily_paged(
+    workdir: str | Path, aid: str, date: str = "", page: int = 1, per_page: int = 20, *, review_session=None
+) -> Dict:
     """单日日志条目分页读取（防长日志整块砸上下文）。
 
     按空行切段（条目流天然边界），返回 {ok, content, page, pages, total, distilled}；
@@ -671,20 +717,18 @@ def read_daily_paged(workdir: str | Path, aid: str, date: str = "", page: int = 
     """
     if not workdir:
         return {"ok": False, "error": "no_workdir"}
-    p = daily_path(workdir, aid, date)
-    raw = read_text(p)
-    distilled = False
-    if not raw.strip():
-        dp = distilled_daily_path(p)
-        raw = read_text(dp)
-        distilled = dp.exists() and bool(raw.strip())
+    path = daily_path(workdir, aid, date)
+    version = _daily_version(path)
+    raw, distilled = daily_contents(path)
     if not raw.strip():
         return {"ok": False, "error": "not_found"}
-    entries = [e.strip() for e in re.split(r"\n\s*\n", raw) if e.strip()]
+    entries = [e["raw"] for e in parse_daily_entries(raw)]
     total = len(entries)
     pages = max(1, (total + per_page - 1) // per_page)
     page = min(max(int(page or 1), 1), pages)
     start = (page - 1) * per_page
+    if review_session is not None and not distilled and version == _daily_version(path):
+        _track_read(path, review_session, page, (*version, per_page, pages))
     return {
         "ok": True,
         "content": "\n\n".join(entries[start : start + per_page]),
@@ -771,22 +815,13 @@ def query_daily(
             pat = None
     q = search.strip().lower()
     lv = {str(x).upper() for x in (levels or [])}
-    files: List[tuple] = []
-    for f in d.glob("*.md"):
-        parsed = parse_daily_stem(f.stem)
-        if f.name == PROJECT_MEMORY_FILE or parsed is None:
-            continue
-        date, _distilled = parsed
-        if from_date and date < from_date:
-            continue
-        if to_date and date > to_date:
-            continue
-        files.append((date, f))
     total = 0
     matched: List[str] = []
     days: set = set()
-    for _date, f in sorted(files):
-        raw = read_text(f)
+    for _date in daily_dates(workdir, aid):
+        if (from_date and _date < from_date) or (to_date and _date > to_date):
+            continue
+        raw = read_daily(workdir, aid, _date)
         if not raw.strip():
             continue
         for ent in parse_daily_entries(raw):
@@ -815,28 +850,24 @@ def query_daily(
     }
 
 
-def list_daily(workdir: str | Path, aid: str, limit: int = DAILY_LOOKBACK) -> List[Dict]:
-    """近期日志列表（新→旧）：[{"date", "chars", "distilled"}...]；已蒸馏仍列出。"""
+def daily_dates(workdir: str | Path, aid: str) -> list[str]:
+    """实际存在的日期，归档和补记按同一天计算。"""
     if not workdir:
         return []
-    d = project_dir(workdir, aid)
-    if not d.exists():
-        return []
-    out: List[Dict] = []
-    for f in sorted(d.glob("*.md"), key=lambda p: p.name, reverse=True):
-        parsed = parse_daily_stem(f.stem)
-        if f.name == PROJECT_MEMORY_FILE or parsed is None:
-            continue  # MEMORY.md 与用户杂项不进日志索引
-        date, distilled = parsed
-        try:
-            size = len(f.read_text(encoding="utf-8").strip())
-        except Exception:
-            continue
-        if size <= 0:
-            continue
-        out.append({"date": date, "chars": size, "distilled": distilled})
-        if len(out) >= max(limit, 0):
-            break
+    return sorted({part[0] for p in project_dir(workdir, aid).glob("*.md") if (part := parse_daily_stem(p.stem))})
+
+
+def list_daily(workdir: str | Path, aid: str, limit: int = DAILY_LOOKBACK) -> List[Dict]:
+    """近期日志列表，每天仅列一次。"""
+    out = []
+    if limit <= 0:
+        return out
+    for date in reversed(daily_dates(workdir, aid)):
+        raw, distilled = daily_contents(daily_path(workdir, aid, date))
+        if raw.strip():
+            out.append({"date": date, "chars": len(raw.strip()), "distilled": distilled})
+            if len(out) >= limit:
+                break
     return out
 
 
@@ -891,7 +922,7 @@ def undistilled_before(workdir: str | Path, aid: str, before: str = "") -> List[
     return out
 
 
-def mark_distilled(workdir: str | Path, aid: str, date: str) -> Dict:
+def mark_distilled(workdir: str | Path, aid: str, date: str, *, review_session=None) -> Dict:
     """把 YYYY-MM-DD.md 归档为 YYYY-MM-DD.distilled.md（保留可查，蒸馏时忽略）。
 
     归档档已存在但 .md 还有残留条目（蒸馏打标之后又有追加，典型是跨天会话
@@ -908,8 +939,24 @@ def mark_distilled(workdir: str | Path, aid: str, date: str) -> Dict:
     p = daily_path(workdir, aid, date)
     with _lock_for(p):
         target = distilled_daily_path(p)
+        if review_session is not None and p.exists():
+            # 归档时在写锁内复核版本，不把读完之后才补写的内容一起标成已整理。
+            pending = p.read_text(encoding="utf-8")
+            archived = target.read_text(encoding="utf-8") if target.exists() else ""
+            if pending.strip():
+                count = len(parse_daily_entries(archived)) + len(parse_daily_entries(pending))
+                missing = _missing_page(p, review_session, (*_daily_version(p), 20, (count + 19) // 20))
+                if missing:
+                    return {
+                        "ok": False,
+                        "error": f"尚未读完当前版本，请 memory_read(scope=daily, date={date}, page={missing}) 后核对",
+                    }
         if target.exists():
-            residue = read_text(p)
+            # 读失败不能当作空文件，否则归档会覆盖已写入的内容。
+            try:
+                residue = p.read_text(encoding="utf-8")
+            except FileNotFoundError:
+                residue = ""
             if not residue.strip():
                 # 空残留（如抖动重试留下的空壳）：直接删掉收敛
                 try:
@@ -917,9 +964,12 @@ def mark_distilled(workdir: str | Path, aid: str, date: str) -> Dict:
                 except OSError:
                     pass
                 return {"ok": True, "date": date, "file": str(target), "merged": 0}
-            base = read_text(target).rstrip("\n")
+            base = target.read_text(encoding="utf-8").rstrip("\n")
             merged = len(parse_daily_entries(residue))
-            _atomic_write(target, base + "\n\n" + residue.strip("\n") + "\n")
+            # 上次可能已合并但删除残留失败，重试不重复归档。
+            tail = "\n\n" + residue.strip("\n")
+            if not base.endswith(tail):
+                _atomic_write(target, base + tail + "\n")
             try:
                 p.unlink()
             except OSError as e:
@@ -963,18 +1013,31 @@ def write_project_memory(workdir: str | Path, aid: str, content: str) -> bool:
 
 
 def memory_fingerprint(path: Path) -> str:
-    """记忆文件版本指纹（乐观锁 base）：mtime_ns + 字符数；文件缺失返回 empty。
+    """记忆文件版本指纹（乐观锁 base）：mtime_ns + 字节数 + inode；文件缺失返回 empty。
 
     memory_read 返回给模型，整体替换时带回校验：不一致 = 磁盘已被别处改过。
     """
     try:
         st = Path(path).stat()
-        return f"m{st.st_mtime_ns}c{st.st_size}"
+        return f"m{st.st_mtime_ns}c{st.st_size}i{st.st_ino}"
     except OSError:
         return "empty"
 
 
-def append_memory_file(path: Path, text: str, section: str = "") -> Dict:
+def read_versioned(path: Path) -> tuple[str, str]:
+    """项目全文和版本在同一读临界区取得，外部改写时拒绝将旧内容与新版本配对。"""
+    with _lock_for(path):
+        fp = memory_fingerprint(path)
+        try:
+            text = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            text = ""
+        if memory_fingerprint(path) != fp:
+            raise OSError("读取期间记忆文件有变化，请重新读取")
+        return text.strip(), fp
+
+
+def append_memory_file(path: Path, text: str, section: str = "", *, limit: int = 0) -> Dict:
     """向 MEMORY.md 追加一块内容（不碰已有行；高频「记一条」的低风险通道）。
 
     section 非空时插入到对应 "## 分区" 块末尾（块不存在则在文件末尾新建该块），
@@ -993,15 +1056,17 @@ def append_memory_file(path: Path, text: str, section: str = "") -> Dict:
                 newline = stream.newlines
         except FileNotFoundError:
             old, newline = "", None
+        block = section_block_text(old, section) if section else old
+        if "\n" + body + "\n" in "\n" + block.strip() + "\n":
+            return {"ok": True, "chars": len(old.strip()), "duplicate": True}
         if section:
             new = insert_into_section(old, section, body)
         else:
             new = (old.rstrip("\r\n") + "\n" + body + "\n") if old.strip() else (body + "\n")
+        chars = len(new.strip())
+        if limit and chars > limit:
+            return {"ok": False, "error": f"写入被拒绝：{chars} 字超过上限 {limit}，请先合并旧条目"}
         _atomic_write(path, new, newline=newline if isinstance(newline, str) else None)
-        try:
-            chars = len(path.read_text(encoding="utf-8").strip())
-        except Exception:
-            chars = 0
     return {"ok": True, "chars": chars}
 
 
@@ -1011,6 +1076,10 @@ def write_memory_guarded(
     base: str = "",
     consolidate: bool = False,
     snapshot=None,
+    *,
+    before: str = "",
+    limit: int = 0,
+    require_base: bool = False,
 ) -> Dict:
     """带护栏的整体替换：乐观锁 + 收缩确认 + 快照，全部在锁内完成。
 
@@ -1033,13 +1102,25 @@ def write_memory_guarded(
             return {"ok": False, "error": "conflict", "cur_base": cur_fp}
         if exists:
             try:
-                old_text = path.read_text(encoding="utf-8").strip()
+                raw = path.read_text(encoding="utf-8", newline="")
+                newline = "\r\n" if "\r\n" in raw else "\n"
+                original = raw.replace("\r\n", "\n")
+                old_text = original.strip()
             except (OSError, ValueError):
                 # 内容读不到：shrink 检查会拿空串失效，同样拒写
                 return {"ok": False, "error": "unreadable"}
         else:
-            old_text = ""
+            old_text, original, newline = "", "", None
+        if require_base and old_text and not base:
+            return {"ok": False, "error": "请先 memory_read(scope=project) 读取当前 base 再修改"}
+        if before:
+            start = original.find(before)
+            if start < 0 or original.find(before, start + 1) >= 0:
+                return {"ok": False, "error": "before 必须精确匹配一处原文，请重新读取项目记忆"}
+            body = original.replace(before, content, 1)
         new_chars = len(body.strip())
+        if limit and new_chars > limit and new_chars >= len(old_text):
+            return {"ok": False, "error": f"项目记忆 {new_chars} 字超过上限 {limit}，请先精简"}
         if (
             not consolidate
             and len(old_text) >= SHRINK_CHECK_MIN_CHARS
@@ -1056,7 +1137,7 @@ def write_memory_guarded(
                 snapshot()
             except Exception:
                 pass  # 快照失败不阻断写入（与既有语义一致）
-        _atomic_write(path, body + "\n")
+        _atomic_write(path, body if before else body + "\n", newline=newline)
     return {"ok": True, "chars": new_chars}
 
 
@@ -1087,19 +1168,29 @@ def append_daily(
     lvl = str(level or "INFO").strip().upper()
     if lvl not in _LOG_LEVELS:
         lvl = "INFO"
-    stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    head = f"{stamp} | {lvl} | "
-    s = (summary or "").strip()
-    if s:
-        head += f"{s.splitlines()[0].strip()} | "
-    path = daily_path(workdir, aid, date)
+    now = datetime.now()
+    day = date or now.strftime("%Y-%m-%d")
+    path = daily_path(workdir, aid, day)
+    # 空行是旧日志格式的条目分隔符，正文内部仅留普通换行。
+    body = re.sub(r"\n\s*\n", "\n", body.replace("\r\n", "\n").replace("\r", "\n"))
+    title = " ".join((summary or "").split()).replace(" | ", " ｜ ")[:30]
+    payload = f"{lvl} | " + (f"{title} | " if title else "") + body
+    head = f"{now:%Y-%m-%d %H:%M:%S} | "
     with _lock_for(path):
         path.parent.mkdir(parents=True, exist_ok=True)
         is_new = not path.exists() or path.stat().st_size == 0
+        if not is_new:
+            # 只去除连续重试，不抹掉两次独立执行之间的状态变化。
+            with path.open("rb") as stream:
+                stream.seek(max(0, path.stat().st_size - 4096))
+                tail = stream.read().decode("utf-8", errors="ignore").replace("\r\n", "\n")
+            last = tail.rstrip().rsplit("\n\n", 1)[-1]
+            if _ENTRY_HEAD_RE.match(last) and last[len(head):] == payload:
+                return {"ok": True, "duplicate": True, "date": day, "file": str(path)}
         with open(path, "a", encoding="utf-8") as f:
             if not is_new:
                 f.write("\n")  # 条目间空行分隔（Markdown 段落边界）
-            f.write(head + body + "\n")
+            f.write(head + payload + "\n")
     try:
         chars = len(path.read_text(encoding="utf-8"))
     except Exception:
@@ -1173,13 +1264,14 @@ def _prune_snapshots(sdir: Path) -> None:
             pass
 
 
-def snapshot_memory(aid_dir: Path, kind: str, source: Path, workdir: str = "") -> Dict:
+def snapshot_memory(aid_dir: Path, kind: str, source: Path, workdir: str = "", *, text: str | None = None) -> Dict:
     """把 source 文件快照入组；源缺失/空白不快照；异常吞掉返回 ok=False（不得阻断主写）。"""
     try:
         src = Path(source)
-        if not src.exists() or src.stat().st_size <= 0:
-            return {"ok": False, "error": "no_source"}
-        text = src.read_text(encoding="utf-8")
+        if text is None:
+            if not src.exists() or src.stat().st_size <= 0:
+                return {"ok": False, "error": "no_source"}
+            text = src.read_text(encoding="utf-8")
         if not text.strip():
             return {"ok": False, "error": "empty_source"}
         sdir = snapshot_dir(aid_dir, kind, workdir)
@@ -1224,6 +1316,8 @@ def read_snapshot(aid_dir: Path, kind: str, name: str, workdir: str = "") -> str
 def restore_snapshot(aid_dir: Path, kind: str, name: str, target: Path, workdir: str = "") -> Dict:
     """恢复快照到 target；恢复前 target 现有内容先入快照（可反悔），原子写回。"""
     content = read_snapshot(aid_dir, kind, name, workdir)
+    if not content.strip():
+        return {"ok": False, "error": "快照缺失、为空或不可读，当前记忆未修改"}
     tgt = Path(target)
     backup = ""
     if tgt.exists() and tgt.stat().st_size > 0:

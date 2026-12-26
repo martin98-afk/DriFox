@@ -19,6 +19,7 @@ module_prefixes 摘除后、下一轮 hook 尚未重建）经 hooks 文件桥接
 """
 
 import importlib.util
+import re
 import sys
 import threading
 import time
@@ -38,6 +39,15 @@ _WRITE_RETRY = 3
 
 # 单条记忆的软阈值：超过只提醒不拒写（碎片化条目才好压缩和重定位）
 _ENTRY_HINT_CHARS = 150
+
+# 只拦截高置信度的明文凭据，错误回执不能包含原文。
+_SECRET = re.compile(
+    r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----"
+    r"|\b(?:sk-(?:proj-)?|gh[pousr]_|github_pat_)[a-zA-Z0-9_-]{20,}"
+    r"|\bBearer\s+[a-zA-Z0-9_.+/=-]{16,}"
+    r"|(?:api[_-]?key|access[_-]?token|password|密码|密钥)\s*['\"]?\s*[:=：]\s*['\"]?[\w./+=-]{12,}",
+    re.IGNORECASE,
+)
 
 # 窗口期桥接缓存（不写 sys.modules：AST 安全网限制；注册在 hooks 文件内完成）
 _bridge_mod: Optional[Any] = None
@@ -131,6 +141,9 @@ def _resolve_aid(mgr, tool_ctx) -> str:
     except Exception:
         sid = ""
     try:
+        # 与注入钩子一致；历史会话映射可能仍指向已经取消的临时助手。
+        if hasattr(mgr, "get_session_override"):
+            return mgr.get_session_override(sid) or mgr.active_id()
         return mgr.resolve_session_aid(sid)
     except Exception:
         return mgr.active_id()
@@ -180,6 +193,25 @@ def _parse_levels(v) -> "List[str] | str":
     return out
 
 
+def _memory_page(text, page, size):
+    """超长文档可逐页读完，最后一页不再静默丢失。"""
+    size = min(8000, max(512, size))
+    if len(text) <= size:
+        return text
+    pages = (len(text) + size - 1) // size
+    page = max(1, min(pages, _to_int(page, 1)))
+    start = (page - 1) * size
+    more = f"下一页加 page={page + 1}，" if page < pages else ""
+    return f"（全文 {len(text)} 字，第 {page}/{pages} 页，{more}请勿用单页覆盖全文）\n" + text[start:start + size]
+
+
+def _review_args(mgr, tool_ctx):
+    # 老版 manager 没有分页核对能力，热更新窗口期保持原始签名。
+    if not hasattr(mgr, "distill_batch_size"):
+        return {}
+    return {"review_session": str((tool_ctx or {}).get("session_id") or "")}
+
+
 def _read_impl(tool_ctx, **kw) -> ToolResult:
     mgr = _get_manager()
     if mgr is None:
@@ -192,6 +224,16 @@ def _read_impl(tool_ctx, **kw) -> ToolResult:
     wd = _workdir(tool_ctx)
 
     try:
+        if scope == "recall" or (not scope and kw.get("search")):
+            query = str(kw.get("search") or "").strip()
+            if not query:
+                return ToolResult(False, error="recall 请提供 search，使用主题、错误标识或关键词")
+            if not mgr.get(aid).memory_enabled:
+                return _paused()
+            hits = mgr.recall_memory(aid, wd, query, limit=_to_int(kw.get("limit"), 6))
+            if not hits:
+                return ToolResult(True, content="未命中相关记忆，可换用项目术语或错误标识检索。")
+            return ToolResult(True, content="相关记忆（按相关性，daily 仅代表当时状态，p 为页码）\n" + hits)
         if scope == "sections":
             sections = mgr.memory_sections(aid)
             if not sections:
@@ -245,18 +287,14 @@ def _read_impl(tool_ctx, **kw) -> ToolResult:
                     return ToolResult(False, error=f"条目 {entry_id} 不存在或已停用")
                 entry = item["active"]
                 return ToolResult(True, content=f"## {entry.get('section') or '未分区'}\n- [{entry_id}] {entry['text']}")
-            text = mgr.read_global_memory(aid).strip()
             lim = mgr.memory_max_chars(aid)["global"]
-            used = int(mgr.memory_usage_chars(aid)["global"])
-            # 截断只为防上下文爆炸（超两倍上限才切），超限判定走成本口径：
-            # 按文件字符切会把条目尾巴切掉、id 也切掉，模型反而没法整理。
-            if len(text) > lim * 2:
-                text = (
-                    text[: lim * 2]
-                    + f"\n...（已截断：全文 {len(text)} 字符超上限 {lim} 两倍。先合并去重、删过时条目，"
-                    "再用 memory_write(scope=global) 整体写回精简版。）"
-                )
-            fp = mgr.memory_fingerprint(aid, "global")
+            if hasattr(mgr, "read_versioned_global"):
+                text, fp, used = mgr.read_versioned_global(aid)
+            else:
+                text = mgr.read_global_memory(aid).strip()
+                used = int(mgr.memory_usage_chars(aid)["global"])
+                fp = mgr.memory_fingerprint(aid, "global")
+            text = _memory_page(text, kw.get("page"), lim * 2)
             budget = f"（上限 {lim}，已用 {used}，剩 {max(0, lim - used)} 字；已用按注入成本计：正文 + 每行 id 开销）"
             if used > lim:
                 budget += "\n**ACTION REQUIRED**：全局记忆已超上限，先合并去重或按 id 删过时条目再写。"
@@ -264,15 +302,13 @@ def _read_impl(tool_ctx, **kw) -> ToolResult:
         if scope == "project":
             if not wd:
                 return ToolResult(True, content="当前没有设置工作目录，无法读取项目记忆。")
-            text = mgr.read_project_memory(aid, wd).strip()
             lim = mgr.memory_max_chars(aid)["project"]
-            if len(text) > lim:
-                text = (
-                    text[:lim]
-                    + f"\n...（截断：全文 {len(text)} 字符超上限 {lim}。处理原则：合并去重、删过时条目、压缩表述，"
-                    "再用 memory_write(scope=project) 整体写回精简版。）"
-                )
-            fp = mgr.memory_fingerprint(aid, "project", wd)
+            if hasattr(mgr, "read_versioned_project"):
+                text, fp = mgr.read_versioned_project(aid, wd)
+            else:
+                text = mgr.read_project_memory(aid, wd).strip()
+                fp = mgr.memory_fingerprint(aid, "project", wd)
+            text = _memory_page(text, kw.get("page"), lim)
             return ToolResult(True, content=((text or "（项目记忆为空）") + f"\n(base: {fp})"))
         if scope == "daily":
             if not wd:
@@ -290,7 +326,7 @@ def _read_impl(tool_ctx, **kw) -> ToolResult:
             if date and not has_filter:
                 # 单日全文（条目分页：防长日志整块砸上下文）
                 page = _to_int(kw.get("page"), 1)
-                r = mgr.read_daily_paged(aid, wd, date, page=page)
+                r = mgr.read_daily_paged(aid, wd, date, page=page, **_review_args(mgr, tool_ctx))
                 if not r.get("ok"):
                     if r.get("error") == "not_found":
                         return ToolResult(True, content=f"（{date} 无日志）")
@@ -429,12 +465,20 @@ def _write_impl(tool_ctx, **kw) -> ToolResult:
 
     scope = str(kw.get("scope") or "").strip().lower()
     content = str(kw.get("content") or "").strip()
+    if any(_SECRET.search(str(value)) for value in kw.values()):
+        return ToolResult(False, error="检测到疑似明文凭据，未写入。请去除敏感值，仅保留配置项名和处理方法。")
     is_mark = scope == "daily" and bool(kw.get("mark_distilled"))
-    mode = str(kw.get("mode") or "replace").strip().lower()
+    # 与公开 schema 一致。旧调用携带 base 或 dry_run 时仍为整篇替换。
+    default_mode = "replace" if kw.get("base") or kw.get("dry_run") or kw.get("consolidate") else "append"
+    mode = str(kw.get("mode") or default_mode).strip().lower()
+    if kw.get("dry_run") and (scope != "global" or mode != "replace"):
+        return ToolResult(False, error="dry_run 只支持 global replace，本次未写入")
+    if mode == "patch" and (scope != "project" or not kw.get("before") or not kw.get("base")):
+        return ToolResult(False, error="项目 patch 需要 before 原文及上次读到的 base")
     if scope == "daily" and kw.get("mode") and mode != "append":
         return ToolResult(False, error="每日日志仅支持追加和蒸馏打标")
-    if scope == "project" and mode not in ("append", "replace"):
-        return ToolResult(False, error="项目记忆仅支持 append 或 replace")
+    if scope == "project" and mode not in ("append", "replace", "patch"):
+        return ToolResult(False, error="项目记忆仅支持 append、patch 或 replace")
     if not content and not is_mark and not (scope == "global" and mode in ("delete", "plan")):
         return ToolResult(False, error="content 不能为空")
     wd = _workdir(tool_ctx)
@@ -455,7 +499,7 @@ def _write_impl(tool_ctx, **kw) -> ToolResult:
                 return ToolResult(True, content="当前没有设置工作目录，无法写项目记忆。")
             lim = mgr.memory_max_chars(aid)[scope]
             label = "全局" if scope == "global" else "项目"
-            if mode not in ("replace", "append", "delete", "update", "merge", "plan"):
+            if mode not in ("replace", "append", "delete", "update", "merge", "plan", "patch"):
                 return ToolResult(
                     False,
                     error=(
@@ -466,13 +510,16 @@ def _write_impl(tool_ctx, **kw) -> ToolResult:
             err = _validate_v2_args(kw)
             if err:
                 return ToolResult(False, error=err)
+            section = str(kw.get("section") or "").strip()
+            if "\n" in section or "\r" in section:
+                return ToolResult(False, error="分区名只能占一行")
             if scope == "global" and mode in ("update", "merge", "plan"):
                 if mode == "update":
                     r = mgr.update_memory_entry(
                         aid,
                         str(kw.get("id") or ""),
                         content,
-                        str(kw.get("section") or ""),
+                        section,
                         source={"kind": "conversation"},
                     )
                 elif mode == "merge":
@@ -480,7 +527,7 @@ def _write_impl(tool_ctx, **kw) -> ToolResult:
                         aid,
                         [str(x) for x in kw.get("ids") or []],
                         content,
-                        str(kw.get("section") or ""),
+                        section,
                     )
                 else:
                     r = mgr.apply_memory_plan(aid, kw.get("plan") or [], str(kw.get("reason") or ""))
@@ -512,7 +559,6 @@ def _write_impl(tool_ctx, **kw) -> ToolResult:
                 )
             # 全局记忆分区：schema 非空时强制归属（空 = 自由格式，全部跳过）
             sections = mgr.memory_sections(aid) if scope == "global" else []
-            section = str(kw.get("section") or "").strip()
             dry_run = bool(kw.get("dry_run")) and scope == "global" and mode == "replace"
             if sections:
                 names = [str(s.get("name") or "") for s in sections]
@@ -542,31 +588,22 @@ def _write_impl(tool_ctx, **kw) -> ToolResult:
                             False,
                             error=_section_diag_text(v, mode="replace"),
                         )
-                    if dry_run:
-                        counts = _counts_text(v)
-                        return ToolResult(
-                            True,
-                            content=f"分区校验通过（dry_run，未落盘）。各分区条目数：{counts}。去掉 dry_run 真写即可。",
-                        )
             if mode == "append":
-                # 末尾追加：不覆盖任何已有行；超限预检（追加后总量）
-                if scope == "global":
-                    # 与注入同口径：已有部分的正文 + 行头，新条目再加一条行头
-                    cur_chars = int(mgr.memory_usage_chars(aid)["global"])
-                    new_total = cur_chars + len(content) + 11
-                else:
-                    cur_text = str(mgr.read_project_memory(aid, wd) or "").strip()
-                    new_total = len(cur_text) + len(content) + (1 if cur_text else 0)
-                if new_total > lim:
-                    return ToolResult(
-                        False,
-                        error=_over_quota_hint(
-                            mgr, aid, scope, section, new_total - lim, lim
-                        ),
-                    )
+                # 当前 manager 在同一把锁内去重、校验限额、提交。旧版保留工具层预检。
+                if not hasattr(mgr, "replace_global_memory"):
+                    if scope == "global":
+                        new_total = int(mgr.memory_usage_chars(aid)["global"]) + len(content) + 12
+                    else:
+                        cur = str(mgr.read_project_memory(aid, wd) or "").strip()
+                        new_total = len(cur) + len(content) + int(bool(cur))
+                    if new_total > lim:
+                        return ToolResult(False, error=_over_quota_hint(mgr, aid, scope, section, new_total - lim, lim))
                 r = _retry(lambda: mgr.append_memory(aid, scope, content, workdir=wd, section=section))
                 if not r.get("ok"):
                     return ToolResult(False, error=f"追加失败: {r.get('error')}")
+                ref = f" [{r['id']}]" if r.get("id") else ""
+                if r.get("duplicate"):
+                    return ToolResult(True, content=f"{label}记忆已有相同内容{ref}，未重复写入。")
                 where = f"「{section}」分区" if section else ""
                 note = ""
                 if len(content) > _ENTRY_HINT_CHARS:
@@ -576,7 +613,7 @@ def _write_impl(tool_ctx, **kw) -> ToolResult:
                     )
                 return ToolResult(
                     True,
-                    content=f"已追加到{label}记忆{where}（现 {r.get('chars')} 字）。已有内容不受影响。{note}",
+                    content=f"已追加到{label}记忆{where}{ref}（现 {r.get('chars')} 字）。已有内容不受影响。{note}",
                 )
             # ── 整体替换：超限预检 → 乐观锁 + 收缩确认 → 锁内快照落盘 ──
             projected = len(content)
@@ -601,12 +638,15 @@ def _write_impl(tool_ctx, **kw) -> ToolResult:
                         mgr, aid, scope, first_sec, projected - lim, lim
                     ),
                 )
+            if dry_run:
+                counts = _counts_text(v) if sections else "自由格式"
+                return ToolResult(True, content=f"分区校验通过（dry_run，未落盘）。{counts}，预计 {projected}/{lim} 字。")
             base = str(kw.get("base") or "").strip()
             consolidate = bool(kw.get("consolidate"))
             if scope == "global" and hasattr(mgr, "replace_global_memory"):
                 r = _retry(
                     lambda: mgr.replace_global_memory(
-                        aid, content, confirm=bool(kw.get("confirm")), base=base
+                        aid, content, confirm=bool(kw.get("confirm")), base=base, require_base=True
                     )
                 )
                 if not r.get("ok") and r.get("error") == "confirm_required":
@@ -640,6 +680,7 @@ def _write_impl(tool_ctx, **kw) -> ToolResult:
                         consolidate=consolidate,
                         snapshot=lambda: mgr.snapshot_memory(aid, "project", wd),
                         workdir=wd,
+                        **({"before": str(kw["before"])} if mode == "patch" else {}),
                     )
                 )
             if not r.get("ok", False):
@@ -676,10 +717,10 @@ def _write_impl(tool_ctx, **kw) -> ToolResult:
         if scope == "daily":
             if not wd:
                 return ToolResult(True, content="当前没有设置工作目录，无法写工作日志。")
-            # 打蒸馏标：把全部未蒸馏日志归档为 .distilled（保留可查，蒸馏/门禁均忽略）。
-            # 全量语义：门禁流程本就是「全部蒸馏完才放行」，逐日打标是机械循环；
-            # 一条命令收敛，date 参数因此从工具面彻底移除（写日期一律时钟决定）。
+            # 按门禁给出的批次核对，已读页与当前文件版本不一致时保留待整理状态。
             if kw.get("mark_distilled"):
+                if content:
+                    return ToolResult(False, error="打标和追加请分开调用，防止遗漏本次日志。")
                 try:
                     dates = mgr.undistilled_daily_before(aid, wd)
                 except Exception as e:
@@ -687,8 +728,10 @@ def _write_impl(tool_ctx, **kw) -> ToolResult:
                 if not dates:
                     return ToolResult(True, content="当前没有未打标日志。")
                 done, merged_total, failures = [], 0, []
-                for d in dates:
-                    r = _retry(lambda d=d: mgr.mark_daily_distilled(aid, wd, d))
+                options = _review_args(mgr, tool_ctx)
+                batch = dates[:mgr.distill_batch_size()] if options else dates
+                for d in batch:
+                    r = _retry(lambda d=d: mgr.mark_daily_distilled(aid, wd, d, **options))
                     if not r.get("ok"):
                         failures.append(f"{d}: {r.get('error')}")
                         continue
@@ -699,6 +742,8 @@ def _write_impl(tool_ctx, **kw) -> ToolResult:
                 msg = f"已给 {len(done)} 天日志打蒸馏标（{', '.join(done)}，保留可查）。"
                 if merged_total:
                     msg += f" 归档后又有追加的残留条目 {merged_total} 条已并入归档。"
+                if len(dates) > len(batch):
+                    msg += f" 还有 {len(dates) - len(batch)} 天，重试写入以获取下一批清单。"
                 if failures:
                     msg += " 失败: " + "; ".join(failures)
                 return ToolResult(True, content=msg)
@@ -729,6 +774,8 @@ def _write_impl(tool_ctx, **kw) -> ToolResult:
                         ),
                     )
                 return ToolResult(False, error=f"写日志失败: {r.get('error')}")
+            if r.get("duplicate"):
+                return ToolResult(True, content=f"{r['date']} 已记录相同执行结果，未重复追加。")
             return ToolResult(True, content=f"已追加到 {r.get('date')} 工作日志（现 {r.get('chars')} 字）。")
 
         return ToolResult(False, error="scope 必须是 global / project / daily 之一")
@@ -749,12 +796,12 @@ _READ_SCHEMA = {
     "function": {
         "name": "memory_read",
         "description": (
-            "缺旧决策、项目约定或历史工作时查。默认概览；global/project 读长期记忆，daily 查日志。写或整理全局记忆前先读 sections。"
+            "查旧决策或历史先用 scope=recall + search 跨三层检索，有来源可回查。默认概览，global/project 读长期记忆，daily 查日志，写全局前读 sections。"
         ),
         "parameters": {
             "type": "object",
             "properties": {
-                "scope": {"type": "string", "description": "global/project/daily/sections"},
+                "scope": {"type": "string", "description": "recall/global/project/daily/sections"},
                 "id": {"type": "string", "description": "global 条目全文"},
                 "date": {
                     "type": "string",
@@ -762,7 +809,7 @@ _READ_SCHEMA = {
                 },
                 "page": {
                     "type": "integer",
-                    "description": "单日页码，默认 1，每页 20 条",
+                    "description": "长文档或日志页码，默认 1，日志每页 20 条",
                 },
                 "level": {
                     "type": "string",
@@ -778,7 +825,7 @@ _READ_SCHEMA = {
                 },
                 "search": {
                     "type": "string",
-                    "description": "忽略大小写正则，无效按子串",
+                    "description": "recall 用中文主题或标识符；daily 支持忽略大小写正则，无效按子串",
                 },
                 "summary_only": {
                     "type": "boolean",
@@ -786,7 +833,7 @@ _READ_SCHEMA = {
                 },
                 "limit": {
                     "type": "integer",
-                    "description": "索引条数，默认 7，最多 90",
+                    "description": "recall 默认 6 条，最多 12；日志索引默认 7 天，最多 90",
                 },
             },
         },
@@ -814,17 +861,18 @@ _WRITE_SCHEMA = {
                 "mode": {
                     "type": "string",
                     "description": (
-                        "project/global：append（默认）或 replace；global 另有 "
+                        "project/global：append（默认）或 replace；project 可用 patch 修改一处；global 另有 "
                         "update/delete（软删）/merge/plan"
                     ),
                 },
+                "before": {"type": "string", "description": "project patch 唯一原文，content 为替代文本，须带 base"},
                 "index": {
                     "type": "integer",
                     "description": "global 删除：分区内序号，从 1 起，可替代 id",
                 },
                 "section": {
                     "type": "string",
-                    "description": "global 追加/按序号删必填，照抄分区名",
+                    "description": "global 追加/按序号删用已有分区名，project 追加可指定二级标题",
                 },
                 "dry_run": {
                     "type": "boolean",
@@ -848,7 +896,7 @@ _WRITE_SCHEMA = {
                 },
                 "mark_distilled": {
                     "type": "boolean",
-                    "description": "daily 标记该日已蒸馏，保留原文，可省 content",
+                    "description": "daily 标记已整理的旧日志，保留原文，省略 content",
                 },
                 "id": {
                     "type": "string",
@@ -886,7 +934,7 @@ def _validate_v2_args(kw) -> str:
     if mode == "delete" and not str(kw.get("id") or "").strip():
         if not (str(kw.get("section") or "").strip() and kw.get("index")):
             return "delete 需要 id（或 section + index 双参数）"
-    if mode == "merge" and len(kw.get("ids") or []) < 2:
+    if mode == "merge" and (not isinstance(kw.get("ids"), list) or len(kw["ids"]) < 2):
         return "merge 需要至少两个 ids"
     if mode == "plan" and not isinstance(kw.get("plan"), list):
         return "plan 需要 plan 数组"

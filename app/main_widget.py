@@ -15021,6 +15021,15 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 anchor = self.chat_layout.indexOf(ph)
                 if anchor < 0:
                     continue
+                if (
+                    (batch_idx < vp_start or batch_idx > vp_end)
+                    and (body := self.__dict__.get("chat_container")) is not None
+                    and body.__dict__.get("_session_rows")
+                    and (scene := body.__dict__.get("_session_scene")) is not None
+                    and scene.can_stay_parked(self, batch_idx, ph)
+                ):
+                    # 会话已经保存原像素。只跳过空闲邻域预建，视口重建与导航仍走原路径。
+                    continue
                 pending_restore.append((batch_idx, anchor))
             if pending_restore:
                 # ⚠️ 这里刻意**不做**锚点几何补偿（T42 撤除）。

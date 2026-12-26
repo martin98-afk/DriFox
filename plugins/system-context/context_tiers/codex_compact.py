@@ -281,19 +281,19 @@ def _summary_models(config: PluginConfigValues) -> tuple[str, str]:
 
 
 def _summary_request(
-    transcript: str, window: int, limit: int, config: PluginConfigValues
+    transcript: str, window: int, limit: int, config: PluginConfigValues, chat: dict
 ) -> SummaryRequest | SummaryCandidates | None:
     enabled = config.get("codex_model_summary", False)
     if str(enabled).lower() not in ("1", "true", "yes", "on") or not transcript or limit <= 0:
         return None
     primary, backup = _summary_models(config)
     if not primary and not backup:
-        return _plan_summary(transcript, window, limit, config)
+        return _plan_summary(transcript, window, limit, config, chat)
 
     def candidates():
         # 当前模型沿用本轮连接。只有真正运行到指定模型时才读取其配置。
         if not primary:
-            plan = _plan_summary(transcript, window, limit, config)
+            plan = _plan_summary(transcript, window, limit, config, chat)
             if plan:
                 yield None, plan
         resolve = caps_for("model.config_for", plugin="system-context", surface="tool")
@@ -313,8 +313,7 @@ def _summary_request(
                     continue
                 percent = min(100, max(1, config.get_int("codex_effective_percent", 95)))
                 size = resolve_context_limit(target) * percent // 100
-                output = resolve_max_output_tokens(target)
-                plan = _plan_summary(transcript, size, min(limit, output, size // 4), config, output)
+                plan = _plan_summary(transcript, size, min(limit, size // 4), config, target)
             except Exception:
                 continue
             if plan:
@@ -324,8 +323,10 @@ def _summary_request(
 
 
 def _plan_summary(
-    transcript: str, window: int, limit: int, config: PluginConfigValues, max_output: int | None = None
+    transcript: str, window: int, limit: int, config: PluginConfigValues, model: dict
 ) -> SummaryRequest | None:
+    max_output = resolve_max_output_tokens(model)
+    limit = min(limit, max_output)
     if limit <= 0:
         return None
     # 摘要请求和发送给下一轮的摘要各有预算。额外保留的原文不能挤占推理模型的生成空间。
@@ -341,16 +342,24 @@ def _plan_summary(
     chunks = _segments(transcript, room, maximum)
     requests = []
     cap = max(limit, config.get_int("codex_summary_tokens", 2048))
+    # 思考和正文共用服务商的输出额度。仅使用本段空余窗口，不扩大最终保留的摘要。
+    thinking = model.get("思考模式")
+    extra = 0
+    if thinking is True or (thinking is None and model.get("思考等级") not in (None, "", "none", "off")):
+        extra = max(0, config.get_int("codex_summary_reasoning_tokens", 4096))
+    if len(chunks) > 1:
+        brief = f"本段正文尽量控制在 {max(1, limit // (2 * len(chunks)))} 字内，合并重复内容，直接写要点。"
+        system = {"role": "system", "content": _PROMPT + brief}
     for chunk in chunks:
         if not chunk:
             return None
         messages = [system, {"role": "user", "content": chunk}]
-        # 优先使用空闲窗口，保持分段边界不变。分段总生成上限仍受原有摘要配置控制。
+        # 各段分享正文额度，另按目标模型限制每次请求的总输出。
         remaining = window - count_messages_tokens(messages)
         if remaining <= 0:
             return None
-        tokens = max(1, min(remaining, cap // len(chunks)))
-        requests.append(SummaryRequest(messages, min(tokens, max_output) if max_output else tokens))
+        tokens = min(remaining, max_output, max(1, cap // len(chunks)) + extra)
+        requests.append(SummaryRequest(messages, tokens))
     first = requests[0]
     return SummaryRequest(first.messages, first.max_tokens, tuple(requests[1:]))
 
@@ -363,7 +372,7 @@ def _ends_with_tool(messages: list[dict]) -> bool:
 
 def _tool_cutoff(messages: list[dict], previous: int, config: PluginConfigValues, used: int) -> int:
     """按本次任务的工具用量提前摘要。保留最近完整调用组，旧组积累到半个预算才换前缀。"""
-    limit = config.get_int("codex_tool_history_tokens", 65536)
+    limit = config.get_int("codex_tool_history_tokens", 0)
     if not 0 < limit <= used or not _ends_with_tool(messages):
         return 0
     recent = max(0, config.get_int("codex_recent_tokens", 24000))
@@ -738,6 +747,7 @@ class CodexCompactTier:
             "source": "codex",
             "kind": "codex",
             "original_count": len(raw),
+            "trigger": "tool_history" if tool_cutoff else ("budget" if used >= view.budget else "window"),
             "summarized_count": cutoff - len(protected),
             "kept_count": len(tail) + len(fixed) + len(users),
             "summary_count": int(bool(body or evidence)),
@@ -765,7 +775,7 @@ class CodexCompactTier:
             output = limit - count_messages_tokens([{"role": "user", "content": _PREFIX + evidence}])
             window = view.hard_limit * min(100, max(1, config.get_int("codex_effective_percent", 95))) // 100
             # 旧摘要带来的误差不能成为下一次摘要的唯一依据。只追加本次从原文独立提取的事实。
-            request = _summary_request(transcript + original_evidence, window, output, config)
+            request = _summary_request(transcript + original_evidence, window, output, config, view.llm_config)
         return TierOutcome(result, note=state["note"], checkpoint=checkpoint, summary_request=request)
 
 def register(registry):

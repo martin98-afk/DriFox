@@ -126,3 +126,97 @@ def test_completion_new_session_and_disposal(ui_app, qtbot):
     finally:
         registry.unload_plugin(owner)
         _reset_to_empty_session(window)
+
+
+def test_completion_drag_keeps_edits_and_session_owner(ui_app, qtbot):
+    """拖到全局停靠区仍属于原会话，切换后不会被另一份同名草稿覆盖。"""
+    from PyQt5.QtCore import QEvent, QPoint, QPointF
+    from PyQt5.QtGui import QMouseEvent
+    from PyQt5.QtWidgets import QApplication
+
+    from app.widgets.cards.card_dock_handle import CardDockHandle
+
+    window, tm = ui_app["chat_window"], ui_app["tm"]
+    qtbot.waitUntil(lambda: not window._initialization_in_progress, timeout=30000)
+    owner, key = "test-dock-panel", "test-dock-panel:preview"
+    registry = UIPluginRegistry.get_instance()
+    registry.register_floating_card(owner, key, _Panel, container="completion", metadata={"hide_sidebar": True})
+    a, b = (_seed_history(window, _make_messages(1, False), f"拖动-{name}") for name in "AB")
+
+    def switch(sid):
+        tm._bind_session(sid)
+        qtbot.waitUntil(lambda: window._displayed_session_id == sid and not window._loading_session, timeout=10000)
+
+    try:
+        switch(a)
+        registry.reveal_floating_card(key, window)
+        first = registry.get_floating_card_widget(key, window)
+        assert isinstance(first, _Panel)
+        qtbot.waitUntil(first.isVisible)
+        first.setPlainText("A 的编辑")
+        grip = first.findChild(CardDockHandle)
+        assert grip is not None
+        qtbot.wait(300)
+        viewport = first.viewport()
+        assert viewport is not None
+        local = QPointF(viewport.width() // 2, 8)
+        move = QMouseEvent(
+            QEvent.Type.MouseMove,
+            local,
+            Qt.MouseButton.NoButton,
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        QApplication.sendEvent(viewport, move)
+        start = grip.mapToGlobal(grip.rect().center())
+        assert tm.childAt(tm.mapFromGlobal(start)) is grip
+        dest = tm.mapToGlobal(QPoint(45, tm.height() // 2))
+        for kind, at in [
+            (QEvent.Type.MouseButtonPress, start),
+            (QEvent.Type.MouseMove, dest),
+            (QEvent.Type.MouseButtonRelease, dest),
+        ]:
+            event = QMouseEvent(
+                kind,
+                QPointF(grip.mapFromGlobal(at)),
+                QPointF(at),
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+            QApplication.sendEvent(grip, event)
+        qtbot.waitUntil(lambda: tm._left_card_container.isAncestorOf(first) and first.isVisible())
+        assert registry.get_floating_card_widget(key, window) is first
+        assert window._completion_container._plugin_id is None
+        assert first.toPlainText() == "A 的编辑"
+        switch(b)
+        assert first.isHidden() and registry.get_floating_card_widget(key, window) is None
+        registry.reveal_floating_card(key, window)
+        second = registry.get_floating_card_widget(key, window)
+        assert isinstance(second, _Panel) and second is not first
+        second.setPlainText("B 的编辑")
+        first.closed.emit()
+        assert second.isVisible() and first.context()["session_id"] == a
+        switch(a)
+        qtbot.waitUntil(first.isVisible)
+        assert registry.get_floating_card_widget(key, window) is first
+        assert first.toPlainText() == "A 的编辑" and second.isHidden()
+        for direction in (Qt.Key.Key_Right, Qt.Key.Key_Down, Qt.Key.Key_Up, Qt.Key.Key_Home):
+            qtbot.keyClick(grip, direction)
+            qtbot.wait(300)
+            registry.reveal_floating_card(key, window)
+            assert first.isVisible() and first.toPlainText() == "A 的编辑"
+        assert window._completion_container._plugin_id == key
+        assert first.receivers(first.closed) == 1
+        switch(b)
+        qtbot.waitUntil(second.isVisible)
+        assert second.toPlainText() == "B 的编辑"
+        assert registry.move_floating_card(key, "right", window)
+        assert tm.workbench_panel.isAncestorOf(second)
+        registry.unload_plugin(owner)
+        qtbot.waitUntil(lambda: sip.isdeleted(first) and sip.isdeleted(second))
+    finally:
+        registry.unload_plugin(owner)
+        _reset_to_empty_session(window)
+        tm.set_workbench_visible(False)
+        qtbot.wait(350)  # 共享外壳需等工作台收起动画结束，再测首页输入框几何

@@ -142,6 +142,8 @@ class HistoryFrame:
 
     def store(self, slot):
         if isinstance(_frames, FrameStore):
+            # 进程额度可在运行中收紧，下一次存入按当前值执行淘汰。
+            _frames.budget = _LIMIT
             _frames.put(slot, self)
             return
         if len(self.data) >= _LIMIT:

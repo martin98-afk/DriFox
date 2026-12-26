@@ -47,10 +47,21 @@ def test_context_activity_in_execution_group(ui_app, qtbot, ui_capture, monkeypa
     window._on_context_activity({"kind": "running", "model": "backup-v2"})
     wait_for(f"{label}.includes('backup-v2')")
     assert "small:7b" not in js(label)
-    window._on_context_activity({"kind": "fallback", "before": 8200, "after": 2400, "messages": 12})
+    window._on_context_activity(
+        {
+            "kind": "fallback",
+            "before": 8200,
+            "after": 2400,
+            "messages": 12,
+            "trigger": "tool_history",
+            "reason": "output_limit",
+        }
+    )
     wait_for("document.querySelector('.dfx-context-activity')?.dataset.state === 'fallback'")
     assert js("document.querySelectorAll('.dfx-context-activity').length") == 1
     assert "backup-v2" not in js(label)
+    assert "摘要达到输出上限" in js(label)
+    assert "工具历史压缩线" in js("document.querySelector('.dfx-context-activity > div').textContent")
     js("document.querySelector('.dfx-context-activity summary').click()")
     wait_for("document.querySelector('.dfx-context-activity > div')?.offsetHeight > 0")
     ui_capture(card, "context-fallback")

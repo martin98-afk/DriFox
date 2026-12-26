@@ -4044,6 +4044,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
 
         # 应用样式（使用 _apply_theme_stylesheet 以确保 objectName 选择器生效）
         self._apply_theme_stylesheet()
+        if self._splitter_corners is not None:
+            self._splitter_corners.dragStarted.connect(self._global_bottom_container.prepare_dock_drag)
 
         # 工作区页面宿主（Phase G）：插件 register_workspace_page 注册的主页面
         from app.widgets.workspace_page_host import WorkspacePageHost
@@ -6008,6 +6010,16 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         """
         from app.widgets.cards.card_manager import CardManager, GLOBAL_WINDOW_ID
 
+        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+        was_active_current = self._replace_active.get(self._current_scope_key()) == card_id
+        closed = UIPluginRegistry.get_instance().close_docked_workbench_tab(card_id)
+        if isinstance(closed, bool):
+            if closed and was_active_current:
+                self._activate_remaining_replace_card()
+            self._schedule_replace_highlight()
+            return
+
         was_active_current = self.detach_replace_tab(card_id)
         # 真正隐藏卡片本身（避免「tab 消失但卡片仍显示」）
         if card_id in KNOWN_GLOBAL_REPLACE_CARDS:
@@ -6017,8 +6029,6 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             except Exception:
                 pass
         else:
-            from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
-
             try:
                 UIPluginRegistry.get_instance().hide_floating_card_globally(card_id)
             except Exception:

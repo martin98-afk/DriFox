@@ -1,0 +1,56 @@
+{"ms": 81.56, "opts": {"pattern": "resolve_context_budget", "include": "*.py"}, "digest": "fd967ca416e06b6a18c43666fd3f357f21926385de1a256dd8551375b68d2c67", "seed": 0, "version": "baseline"}
+{"ms": 227.76, "opts": {"pattern": "resolve_context_budget", "include": "*.py", "context": 3}, "digest": "41fb773b1041367a6ecfa02fca49ce7e22c1285f2d1e80dbb042d07ae987dabd", "seed": 0, "version": "baseline"}
+{"ms": 181.21, "opts": {"pattern": "def (?:get|set)_session_workdir", "include": "*.py"}, "digest": "de375efabb46d53775a5f6f3d7a9603e38c55235dd19884a78ad335c10644d44", "seed": 0, "version": "baseline"}
+{"ms": 83.5, "opts": {"pattern": "_nonexistent_marker_", "include": "*.py"}, "digest": "b6f6481864b3b479ee24c305d16714f1d6bba5aad08cb92e755cb3b24cf1e5c4", "seed": 0, "version": "baseline"}
+{"ms": 55.69, "opts": {"pattern": "resolve_context_budget", "include": "*.py"}, "digest": "fd967ca416e06b6a18c43666fd3f357f21926385de1a256dd8551375b68d2c67", "seed": 0, "version": "candidate"}
+{"ms": 56.51, "opts": {"pattern": "resolve_context_budget", "include": "*.py", "context": 3}, "digest": "41fb773b1041367a6ecfa02fca49ce7e22c1285f2d1e80dbb042d07ae987dabd", "seed": 0, "version": "candidate"}
+{"ms": 140.9, "opts": {"pattern": "def (?:get|set)_session_workdir", "include": "*.py"}, "digest": "de375efabb46d53775a5f6f3d7a9603e38c55235dd19884a78ad335c10644d44", "seed": 0, "version": "candidate"}
+{"ms": 44.06, "opts": {"pattern": "_nonexistent_marker_", "include": "*.py"}, "digest": "b6f6481864b3b479ee24c305d16714f1d6bba5aad08cb92e755cb3b24cf1e5c4", "seed": 0, "version": "candidate"}
+{"ms": 53.81, "opts": {"pattern": "resolve_context_budget", "include": "*.py"}, "digest": "fd967ca416e06b6a18c43666fd3f357f21926385de1a256dd8551375b68d2c67", "seed": 1, "version": "candidate"}
+{"ms": 56.02, "opts": {"pattern": "resolve_context_budget", "include": "*.py", "context": 3}, "digest": "41fb773b1041367a6ecfa02fca49ce7e22c1285f2d1e80dbb042d07ae987dabd", "seed": 1, "version": "candidate"}
+{"ms": 159.52, "opts": {"pattern": "def (?:get|set)_session_workdir", "include": "*.py"}, "digest": "de375efabb46d53775a5f6f3d7a9603e38c55235dd19884a78ad335c10644d44", "seed": 1, "version": "candidate"}
+{"ms": 45.76, "opts": {"pattern": "_nonexistent_marker_", "include": "*.py"}, "digest": "b6f6481864b3b479ee24c305d16714f1d6bba5aad08cb92e755cb3b24cf1e5c4", "seed": 1, "version": "candidate"}
+{"ms": 124.41, "opts": {"pattern": "resolve_context_budget", "include": "*.py"}, "digest": "fd967ca416e06b6a18c43666fd3f357f21926385de1a256dd8551375b68d2c67", "seed": 1, "version": "baseline"}
+{"ms": 330.46, "opts": {"pattern": "resolve_context_budget", "include": "*.py", "context": 3}, "digest": "41fb773b1041367a6ecfa02fca49ce7e22c1285f2d1e80dbb042d07ae987dabd", "seed": 1, "version": "baseline"}
+{"ms": 218.26, "opts": {"pattern": "def (?:get|set)_session_workdir", "include": "*.py"}, "digest": "de375efabb46d53775a5f6f3d7a9603e38c55235dd19884a78ad335c10644d44", "seed": 1, "version": "baseline"}
+{"ms": 97.37, "opts": {"pattern": "_nonexistent_marker_", "include": "*.py"}, "digest": "b6f6481864b3b479ee24c305d16714f1d6bba5aad08cb92e755cb3b24cf1e5c4", "seed": 1, "version": "baseline"}
+{"ms": 99.8, "opts": {"pattern": "resolve_context_budget", "include": "*.py"}, "digest": "fd967ca416e06b6a18c43666fd3f357f21926385de1a256dd8551375b68d2c67", "seed": 2, "version": "baseline"}
+{"ms": 256.61, "opts": {"pattern": "resolve_context_budget", "include": "*.py", "context": 3}, "digest": "41fb773b1041367a6ecfa02fca49ce7e22c1285f2d1e80dbb042d07ae987dabd", "seed": 2, "version": "baseline"}
+{"ms": 191.73, "opts": {"pattern": "def (?:get|set)_session_workdir", "include": "*.py"}, "digest": "de375efabb46d53775a5f6f3d7a9603e38c55235dd19884a78ad335c10644d44", "seed": 2, "version": "baseline"}
+{"ms": 90.0, "opts": {"pattern": "_nonexistent_marker_", "include": "*.py"}, "digest": "b6f6481864b3b479ee24c305d16714f1d6bba5aad08cb92e755cb3b24cf1e5c4", "seed": 2, "version": "baseline"}
+{"ms": 82.58, "opts": {"pattern": "resolve_context_budget", "include": "*.py"}, "digest": "fd967ca416e06b6a18c43666fd3f357f21926385de1a256dd8551375b68d2c67", "seed": 2, "version": "candidate"}
+{"ms": 74.23, "opts": {"pattern": "resolve_context_budget", "include": "*.py", "context": 3}, "digest": "41fb773b1041367a6ecfa02fca49ce7e22c1285f2d1e80dbb042d07ae987dabd", "seed": 2, "version": "candidate"}
+{"ms": 217.19, "opts": {"pattern": "def (?:get|set)_session_workdir", "include": "*.py"}, "digest": "de375efabb46d53775a5f6f3d7a9603e38c55235dd19884a78ad335c10644d44", "seed": 2, "version": "candidate"}
+{"ms": 68.1, "opts": {"pattern": "_nonexistent_marker_", "include": "*.py"}, "digest": "b6f6481864b3b479ee24c305d16714f1d6bba5aad08cb92e755cb3b24cf1e5c4", "seed": 2, "version": "candidate"}
+{"ms": 80.83, "opts": {"pattern": "resolve_context_budget", "include": "*.py"}, "digest": "fd967ca416e06b6a18c43666fd3f357f21926385de1a256dd8551375b68d2c67", "seed": 3, "version": "candidate"}
+{"ms": 76.49, "opts": {"pattern": "resolve_context_budget", "include": "*.py", "context": 3}, "digest": "41fb773b1041367a6ecfa02fca49ce7e22c1285f2d1e80dbb042d07ae987dabd", "seed": 3, "version": "candidate"}
+{"ms": 213.73, "opts": {"pattern": "def (?:get|set)_session_workdir", "include": "*.py"}, "digest": "de375efabb46d53775a5f6f3d7a9603e38c55235dd19884a78ad335c10644d44", "seed": 3, "version": "candidate"}
+{"ms": 69.31, "opts": {"pattern": "_nonexistent_marker_", "include": "*.py"}, "digest": "b6f6481864b3b479ee24c305d16714f1d6bba5aad08cb92e755cb3b24cf1e5c4", "seed": 3, "version": "candidate"}
+{"ms": 100.52, "opts": {"pattern": "resolve_context_budget", "include": "*.py"}, "digest": "fd967ca416e06b6a18c43666fd3f357f21926385de1a256dd8551375b68d2c67", "seed": 3, "version": "baseline"}
+{"ms": 253.31, "opts": {"pattern": "resolve_context_budget", "include": "*.py", "context": 3}, "digest": "41fb773b1041367a6ecfa02fca49ce7e22c1285f2d1e80dbb042d07ae987dabd", "seed": 3, "version": "baseline"}
+{"ms": 186.67, "opts": {"pattern": "def (?:get|set)_session_workdir", "include": "*.py"}, "digest": "de375efabb46d53775a5f6f3d7a9603e38c55235dd19884a78ad335c10644d44", "seed": 3, "version": "baseline"}
+{"ms": 91.07, "opts": {"pattern": "_nonexistent_marker_", "include": "*.py"}, "digest": "b6f6481864b3b479ee24c305d16714f1d6bba5aad08cb92e755cb3b24cf1e5c4", "seed": 3, "version": "baseline"}
+{"ms": 104.01, "opts": {"pattern": "resolve_context_budget", "include": "*.py"}, "digest": "fd967ca416e06b6a18c43666fd3f357f21926385de1a256dd8551375b68d2c67", "seed": 4, "version": "baseline"}
+{"ms": 252.43, "opts": {"pattern": "resolve_context_budget", "include": "*.py", "context": 3}, "digest": "41fb773b1041367a6ecfa02fca49ce7e22c1285f2d1e80dbb042d07ae987dabd", "seed": 4, "version": "baseline"}
+{"ms": 161.72, "opts": {"pattern": "def (?:get|set)_session_workdir", "include": "*.py"}, "digest": "de375efabb46d53775a5f6f3d7a9603e38c55235dd19884a78ad335c10644d44", "seed": 4, "version": "baseline"}
+{"ms": 94.59, "opts": {"pattern": "_nonexistent_marker_", "include": "*.py"}, "digest": "b6f6481864b3b479ee24c305d16714f1d6bba5aad08cb92e755cb3b24cf1e5c4", "seed": 4, "version": "baseline"}
+{"ms": 55.86, "opts": {"pattern": "resolve_context_budget", "include": "*.py"}, "digest": "fd967ca416e06b6a18c43666fd3f357f21926385de1a256dd8551375b68d2c67", "seed": 4, "version": "candidate"}
+{"ms": 94.96, "opts": {"pattern": "resolve_context_budget", "include": "*.py", "context": 3}, "digest": "41fb773b1041367a6ecfa02fca49ce7e22c1285f2d1e80dbb042d07ae987dabd", "seed": 4, "version": "candidate"}
+{"ms": 209.89, "opts": {"pattern": "def (?:get|set)_session_workdir", "include": "*.py"}, "digest": "de375efabb46d53775a5f6f3d7a9603e38c55235dd19884a78ad335c10644d44", "seed": 4, "version": "candidate"}
+{"ms": 69.77, "opts": {"pattern": "_nonexistent_marker_", "include": "*.py"}, "digest": "b6f6481864b3b479ee24c305d16714f1d6bba5aad08cb92e755cb3b24cf1e5c4", "seed": 4, "version": "candidate"}
+{"ms": 74.65, "opts": {"pattern": "resolve_context_budget", "include": "*.py"}, "digest": "fd967ca416e06b6a18c43666fd3f357f21926385de1a256dd8551375b68d2c67", "seed": 5, "version": "candidate"}
+{"ms": 90.65, "opts": {"pattern": "resolve_context_budget", "include": "*.py", "context": 3}, "digest": "41fb773b1041367a6ecfa02fca49ce7e22c1285f2d1e80dbb042d07ae987dabd", "seed": 5, "version": "candidate"}
+{"ms": 191.44, "opts": {"pattern": "def (?:get|set)_session_workdir", "include": "*.py"}, "digest": "de375efabb46d53775a5f6f3d7a9603e38c55235dd19884a78ad335c10644d44", "seed": 5, "version": "candidate"}
+{"ms": 58.2, "opts": {"pattern": "_nonexistent_marker_", "include": "*.py"}, "digest": "b6f6481864b3b479ee24c305d16714f1d6bba5aad08cb92e755cb3b24cf1e5c4", "seed": 5, "version": "candidate"}
+{"ms": 91.71, "opts": {"pattern": "resolve_context_budget", "include": "*.py"}, "digest": "fd967ca416e06b6a18c43666fd3f357f21926385de1a256dd8551375b68d2c67", "seed": 5, "version": "baseline"}
+{"ms": 251.98, "opts": {"pattern": "resolve_context_budget", "include": "*.py", "context": 3}, "digest": "41fb773b1041367a6ecfa02fca49ce7e22c1285f2d1e80dbb042d07ae987dabd", "seed": 5, "version": "baseline"}
+{"ms": 222.27, "opts": {"pattern": "def (?:get|set)_session_workdir", "include": "*.py"}, "digest": "de375efabb46d53775a5f6f3d7a9603e38c55235dd19884a78ad335c10644d44", "seed": 5, "version": "baseline"}
+{"ms": 116.37, "opts": {"pattern": "_nonexistent_marker_", "include": "*.py"}, "digest": "b6f6481864b3b479ee24c305d16714f1d6bba5aad08cb92e755cb3b24cf1e5c4", "seed": 5, "version": "baseline"}
+{"ms": 96.52, "opts": {"pattern": "resolve_context_budget", "include": "*.py"}, "digest": "fd967ca416e06b6a18c43666fd3f357f21926385de1a256dd8551375b68d2c67", "seed": 6, "version": "baseline"}
+{"ms": 326.38, "opts": {"pattern": "resolve_context_budget", "include": "*.py", "context": 3}, "digest": "41fb773b1041367a6ecfa02fca49ce7e22c1285f2d1e80dbb042d07ae987dabd", "seed": 6, "version": "baseline"}
+{"ms": 214.22, "opts": {"pattern": "def (?:get|set)_session_workdir", "include": "*.py"}, "digest": "de375efabb46d53775a5f6f3d7a9603e38c55235dd19884a78ad335c10644d44", "seed": 6, "version": "baseline"}
+{"ms": 98.97, "opts": {"pattern": "_nonexistent_marker_", "include": "*.py"}, "digest": "b6f6481864b3b479ee24c305d16714f1d6bba5aad08cb92e755cb3b24cf1e5c4", "seed": 6, "version": "baseline"}
+{"ms": 71.67, "opts": {"pattern": "resolve_context_budget", "include": "*.py"}, "digest": "fd967ca416e06b6a18c43666fd3f357f21926385de1a256dd8551375b68d2c67", "seed": 6, "version": "candidate"}
+{"ms": 62.4, "opts": {"pattern": "resolve_context_budget", "include": "*.py", "context": 3}, "digest": "41fb773b1041367a6ecfa02fca49ce7e22c1285f2d1e80dbb042d07ae987dabd", "seed": 6, "version": "candidate"}
+{"ms": 172.5, "opts": {"pattern": "def (?:get|set)_session_workdir", "include": "*.py"}, "digest": "de375efabb46d53775a5f6f3d7a9603e38c55235dd19884a78ad335c10644d44", "seed": 6, "version": "candidate"}
+{"ms": 54.66, "opts": {"pattern": "_nonexistent_marker_", "include": "*.py"}, "digest": "b6f6481864b3b479ee24c305d16714f1d6bba5aad08cb92e755cb3b24cf1e5c4", "seed": 6, "version": "candidate"}

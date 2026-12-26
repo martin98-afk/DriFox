@@ -18,6 +18,39 @@ def _history(count=14):
     return raw
 
 
+def test_large_window_waits_for_configured_threshold_unless_tools_opt_in(settings):
+    import json
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[2] / "plugins/system-context/.drifox-plugin/plugin.json"
+    fields = json.loads(path.read_text(encoding="utf-8"))["config_schema"]["fields"]
+    defaults = {field["key"]: field.get("default") for field in fields}
+    settings.update(codex_effective_percent="100", codex_auto_compact_limit="82", codex_compact_unit="percent")
+    raw = _history(80)
+    pipeline = ContextPipeline()
+    view = pipeline.project_for_send(raw[1:], CONFIG, reported_tokens=77_653)
+    assert 65536 < view.used_tokens < view.target_tokens == 820_000
+    assert not view.summary_request and not view.compaction_cache
+    assert int(defaults["codex_tool_history_tokens"]) == 0
+    # 追加下一轮，使上一轮成为可摘要的完整历史。
+    history = [*raw[1:], user("继续")]
+    assert not pipeline.project_for_send(history, CONFIG, reported_tokens=819_999).summary_request
+    reached = pipeline.project_for_send(history, CONFIG, reported_tokens=820_000)
+    assert reached.summary_request and reached.compaction_cache["state"]["trigger"] == "window"
+
+    settings["codex_tool_history_tokens"] = "65536"
+    ctx = RequestContext()
+    first = ctx.project(raw, CONFIG, [], lambda _: "保留这份摘要")
+    assert ctx.cache["state"]["trigger"] == "tool_history"
+    settings.pop("codex_tool_history_tokens")
+    # 关闭提前摘要后，旧摘要仍可复用。后续工具累计超过旧阈值也不重新摘要。
+    restored = RequestContext(deepcopy(ctx.cache))
+    for index in range(80):
+        raw.extend(group(200 + index, 1000))
+    second = restored.project(raw, CONFIG, [], lambda _: pytest.fail("不应再次触发工具历史摘要"))
+    assert second[: len(first)] == first
+
+
 @pytest.mark.parametrize("responses", [False, True])
 def test_loop_checkpoint_is_stable_and_keeps_complete_groups(settings, responses):
     settings.update(codex_tool_history_tokens="9000", codex_recent_tokens=3600)

@@ -81,3 +81,23 @@ def test_file_effects_are_separate_from_format_success_and_unchanged_inputs():
     assert report["verified_file_changes"]["pairs"] == 2
     assert report["both_passed"]["pairs"] == 0
     assert not report["all_cases_met_targets"]
+
+
+@pytest.mark.parametrize("case", ["inventory", "route", "align"])
+def test_prompt_cases_require_model_tool_choices(case):
+    import json
+
+    from app.core.tools.explicit_reads import requested_paths, requested_search
+
+    prompt, inputs, answer, expected = fixture(case, 7)
+    assert not requested_paths(prompt) and requested_search(prompt) is None
+    if case == "inventory":
+        assert answer == "/".join(inputs[f"{name}.txt"].strip().removeprefix("code=") for name in "abc")
+    elif case == "route":
+        selected = json.loads(inputs["router.json"])["default"]
+        assert selected not in prompt and inputs[selected].strip() == f"build={answer}"
+    else:
+        assert f"timeout={answer}" in inputs["server.ini"].splitlines()
+        assert expected == {"client.ini": inputs["client.ini"].replace("timeout=30", f"timeout={answer}")}
+        rows = [row(version, case, files_ok=True, terminal="turn.completed") for version in ("baseline", "candidate")]
+        assert summarize(rows)["offline"]["verified_file_changes"]["pairs"] == 1

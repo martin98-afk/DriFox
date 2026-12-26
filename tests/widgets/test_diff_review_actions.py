@@ -288,29 +288,25 @@ def test_rail_marks_align_with_rendered_rows(review):
     patch = "--- a/a.txt\n+++ b/a.txt\n@@ -1,3 +1,5 @@\n-old\n+new\n+added\n+extra\n same\n-removed\n+last\n"
     js = load(DiffHtmlGenerator.generate_html_report(patch))
     # 轨道标记按正文实际像素定位：改动块与对应行上下对齐，而不是按行数均分整条轨道。
-    assert js("""(() => {
-        const rows = document.querySelectorAll('.du-row[data-type=added]');
-        const mark = pick('.rail .add').getBoundingClientRect();
-        const first = rows[0].getBoundingClientRect(), last = rows[rows.length-1].getBoundingClientRect();
-        return Math.abs(mark.top-first.top) < 1.5 && Math.abs(mark.bottom-last.bottom) < 1.5;
-    })()""")
-    assert js("""(() => {
-        const mark = pick('.rail .del').getBoundingClientRect();
-        const row = pick('.du-row[data-type=deleted]').getBoundingClientRect();
-        return Math.abs(mark.top-row.top) < 1.5 && Math.abs(mark.bottom-row.bottom) < 1.5;
-    })()""")
+    js("""window.railAligned = () => {
+        const split = !pick('.diff-split').style.display;
+        const selector = {add: split ? '.ds-pair.add' : '.du-row[data-type=added]',
+            del: split ? '.ds-pair.del' : '.du-row[data-type=deleted]', mod: '.ds-pair.mod'};
+        const marks = Array.from(document.querySelectorAll('.rail button'));
+        return marks.length > 0 && marks.every(mark => {
+            const kind = mark.classList.contains('add') ? 'add' : mark.classList.contains('del') ? 'del' : 'mod';
+            const id = Number(mark.dataset.change);
+            const own = Array.from(document.querySelectorAll(selector[kind]))
+                .filter(row => row._row.change?.id === id);
+            if (!own.length) return false;
+            const m = mark.getBoundingClientRect();
+            const first = own[0].getBoundingClientRect(), last = own[own.length-1].getBoundingClientRect();
+            return Math.abs(m.top-first.top) < 1.5 && Math.abs(m.bottom-last.bottom) < 1.5;
+        });
+    }""")
+    assert js("railAligned()")
     js("tap('#btn-split')")
-    assert js("""(() => {
-        const rows = document.querySelectorAll('.ds-pair.add');
-        const mark = pick('.rail .add').getBoundingClientRect();
-        const first = rows[0].getBoundingClientRect(), last = rows[rows.length-1].getBoundingClientRect();
-        return Math.abs(mark.top-first.top) < 1.5 && Math.abs(mark.bottom-last.bottom) < 1.5;
-    })()""")
-    assert js("""(() => {
-        const mark = pick('.rail .mod').getBoundingClientRect();
-        const row = pick('.ds-pair.mod').getBoundingClientRect();
-        return Math.abs(mark.top-row.top) < 1.5 && Math.abs(mark.bottom-row.bottom) < 1.5;
-    })()""")
+    assert js("railAligned()")
 
 
 def test_rail_marks_follow_wrapped_rows(review):
@@ -347,11 +343,12 @@ def test_rail_marks_scale_with_scroll_height(review, qtbot):
     js = load(DiffHtmlGenerator.generate_html_report(patch))
     # 内容超过视口时，轨道标记与滚动条滑块共用 scrollHeight 坐标；未挂载的远处改动也能点击定位。
     assert js("""(() => {
-        const scroll = pick('.diff-scroll'), rail = pick('.rail'), mark = document.querySelectorAll('.rail button')[30];
+        const scroll = pick('.diff-scroll'), rail = pick('.rail');
+        const mark = document.querySelector('.rail button[data-change="30"].del');
         const expected = (8 + 30*5*25) * rail.clientHeight / scroll.scrollHeight;
         return Math.abs(mark.getBoundingClientRect().top - rail.getBoundingClientRect().top - expected) < 2;
     })()""")
-    js("""const mark = document.querySelectorAll('.rail button')[30], rect = mark.getBoundingClientRect();
+    js("""const mark = document.querySelector('.rail button[data-change="30"].del'), rect = mark.getBoundingClientRect();
         mark.dispatchEvent(new MouseEvent('click',{bubbles:true,clientY:rect.top+rect.height/2}))""")
     qtbot.waitUntil(lambda: js("pick('.current-line .du-code')?.textContent === 'old_31'"))
     assert js("pick('.diff-scroll').scrollTop") > 0

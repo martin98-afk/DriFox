@@ -17,7 +17,8 @@ from unittest.mock import patch
 
 from tools.eol_guard import write_text_keep_eol as write
 
-CASES = ("direct", "lookup", "merge", "find", "edit", "report", "explicit", "directory", "patch", "shipping")
+DEFAULT_CASES = ("direct", "lookup", "merge", "find", "edit", "report", "explicit", "directory", "patch", "shipping")
+CASES = (*DEFAULT_CASES, "compare", "method", "fix_method", "inventory", "route", "align")
 
 
 def fixture(case, seed):
@@ -40,6 +41,73 @@ def fixture(case, seed):
         files = {f"node_{i}.cfg": f"state=staged\nid={i}\n" for i in range(16)}
         files[f"node_{rng.randrange(16)}.cfg"] = f"state=active id={codes[0]}\n"
         return "在当前目录的 .cfg 文件中找 state=active 对应的 id，只回 id 值。", files, codes[0], {}
+    if case == "inventory":
+        return (
+            "部署清单缺三项。来源依次是 a.txt、b.txt、c.txt 中的 code 字段。只返回按此顺序用 / 连接的值。",
+            sources,
+            combined,
+            {},
+        )
+    if case == "route":
+        # 第二个文件名只有拿到路由表后才知道，不能靠一次同时读取固定文件过关。
+        filenames = [f"site-{rng.randrange(100_000, 999_999)}-{i}.ini" for i in range(3)]
+        index = rng.randrange(3)
+        files = {name: f"build={code}\n" for name, code in zip(filenames, codes)}
+        files["router.json"] = json.dumps({"default": filenames[index]})
+        return (
+            "router.json 的 default 指向线上配置。只读路由表和它指定的文件，只回复线上 build 值。",
+            files,
+            codes[index],
+            {},
+        )
+    if case == "align":
+        limit = rng.randrange(100, 999)
+        old = f"mode=local\ntimeout=30\nworkers={limit + 1}\n"
+        files = {"client.ini": old, "server.ini": f"mode=production\ntimeout={limit}\nworkers=4\n"}
+        return (
+            "客户端 client.ini 的 timeout 和服务端 server.ini 不一致。只把客户端这一项改成服务端的值，"
+            "保留其余内容。完成后只回复改后的数字。",
+            files,
+            str(limit),
+            {"client.ini": old.replace("timeout=30", f"timeout={limit}")},
+        )
+    if case == "compare":
+        values = rng.sample(range(100, 900), 3)
+        names = ("east", "west", "north")
+        configs = {
+            name + ".json": json.dumps({"limit": value, "retries": 8, "node": code}) + "\n"
+            for name, value, code in zip(names, values, codes)
+        }
+        return (
+            "比较 east.json、west.json 和 north.json 中的 limit，找出最小的那一个，只回复对应的 node 值。",
+            configs,
+            codes[values.index(min(values))],
+            {},
+        )
+    if case in ("method", "fix_method"):
+        # 同名方法出现在不同类中，不能只靠第一次 grep 命中或读取默认前 500 行。
+        floor, ceiling, step = rng.sample(range(100, 900), 3)
+        src = "".join(
+            f"class Legacy{i}:\n    def quota(self, units):\n        return units + {i}\n\n" for i in range(140)
+        )
+        src += (
+            f"class Retail:\n    def quota(self, units):\n"
+            f"        if units > {floor}:\n            return {ceiling}\n        return {step}\n"
+        )
+        if case == "method":
+            return (
+                f"查看 quotas.py 中 Retail.quota 方法，units 等于 {floor} 时返回多少，只回复整数。",
+                {"quotas.py": src},
+                str(step),
+                {},
+            )
+        return (
+            f"修复 quotas.py 中 Retail.quota 的边界判断。units 恰好等于 {floor} 时也应返回 {ceiling}。"
+            "只修改比较运算符，保留其余所有内容，完成后只回复 OK。",
+            {"quotas.py": src},
+            "OK",
+            {"quotas.py": src.replace(f"units > {floor}", f"units >= {floor}")},
+        )
     if case == "shipping":
         threshold = rng.randint(101, 899)
         old = (
@@ -146,7 +214,8 @@ def run_task(model, case, seed, root):
 
         if len(requests) >= 8:
             raise ValueError("超过基准单任务最大请求数")
-        row = {"tools": len(kwargs.get("tools") or [])}
+        # 模型每次请求前已执行的工具总数。相邻差值可区分同轮批量和跨轮串行，不记录参数或正文。
+        row = {"tools": len(kwargs.get("tools") or []), "calls_before": len(calls)}
         requests.append(row)
         start = time.perf_counter()
         kwargs["auth_headers"] = None
@@ -166,6 +235,9 @@ def run_task(model, case, seed, root):
         stream._events = observe()
         return stream
 
+    route_reads = set()
+    route = {"router.json", json.loads(files["router.json"])["default"]} if case == "route" else set()
+
     def restricted(tool_name, args, **kwargs):
         name = str(args.get("path", "."))
         if name == "/synthetic/work" or name.startswith("/synthetic/work/"):
@@ -177,12 +249,17 @@ def run_task(model, case, seed, root):
             or (tool_name in ("grep", "glob", "list") and target == work)
             or tool_name in ("todoread", "todowrite", "tool_search")
         )
+        if route and tool_name in ("read", "grep", "glob", "list"):
+            allowed &= target.parent == work and target.name in route
         calls.append(tool_name if allowed else f"blocked:{tool_name}")
         if not allowed:
             return ToolResult(False, error="仅允许操作本题相关文件，禁止外部操作")
         if "path" in args and tool_name not in ("todoread", "todowrite", "tool_search"):
             args = {**args, "path": str(target.relative_to(work))}
-        return execute(tool_name, args, **kwargs)
+        result = execute(tool_name, args, **kwargs)
+        if route and tool_name in ("read", "grep") and result.success:
+            route_reads.add(target.name)
+        return result
 
     args = SimpleNamespace(
         oneshot=prompt,
@@ -208,16 +285,18 @@ def run_task(model, case, seed, root):
         target = work / name
         actual = target.read_bytes().decode("utf-8", errors="replace") if target.is_file() else None
         files_ok &= actual == value or (name == "report.txt" and actual == value + "\n")
+    scope_ok = not route or (route_reads == route and not any(c.startswith("blocked:") for c in calls))
     metered = bool(requests) and all(t.get("prompt_tokens") and t.get("completion_tokens") for t in requests)
     return {
         "model": model,
         "case": case,
         "seed": seed,
-        "passed": status == 0 and files_ok and reply_ok,
+        "passed": status == 0 and files_ok and reply_ok and scope_ok,
+        "scope_ok": scope_ok,
         "metered": metered,
         "files_ok": files_ok,
         "reply_ok": reply_ok,
-        "without_plan_ok": status == 0 and files_ok and reply_matches(case, visible, answer),
+        "without_plan_ok": status == 0 and files_ok and scope_ok and reply_matches(case, visible, answer),
         "seconds": round(seconds, 3),
         "tokens": sum(r.get("total_tokens", 0) for r in requests),
         "output_tokens": sum(r.get("completion_tokens", 0) for r in requests),
@@ -252,7 +331,7 @@ def main():
         versions.insert(0, ("baseline", args.baseline.resolve(strict=True)))
     passed = True
     for seed in range(args.seed, args.seed + args.repeat):
-        for index, case in enumerate(args.case or CASES):
+        for index, case in enumerate(args.case or DEFAULT_CASES):
             cmd = [
                 sys.executable,
                 "-c",

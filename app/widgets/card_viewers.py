@@ -3932,6 +3932,12 @@ class CodeWebViewer(ServoView):
                 #content-placeholder .v2-live-part {{ display: block; }}
                 #content-placeholder .v2-live-part > :first-child {{ margin-top: 0; }}
                 #content-placeholder .v2-live-part + .v2-live-text {{ margin-top: 8px; }}
+                /* 普通工具块只有 4px 下边距。流式正文与图表前缀先保留最终段落的 8px，
+                   后续转成正式 Markdown 时仍按原来的折叠外边距排列。 */
+                #content-placeholder > [data-block-kind="tool"] + [data-block-kind="text"] > .v2-live-text:not(.think-compact):first-child,
+                #content-placeholder > [data-block-kind="tool"] + [data-block-kind="text"] > .v2-live-part:first-child {{
+                    margin-top: 8px;
+                }}
                 /* 尾部行内渲染产物：结构由 HTML 自带，不需要 pre-wrap 保留空白 */
                 #content-placeholder .v2-live-text.v2-live-html {{
                     white-space: normal;

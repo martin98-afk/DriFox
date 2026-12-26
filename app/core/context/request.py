@@ -10,28 +10,28 @@ from typing import Any
 
 from loguru import logger
 
+from app.core.context.activity import SUMMARY_FAILURE_LABELS
 from app.core.context.budget import ContextBudgetError, resolve_context_budget
 from app.core.context.pipeline import ContextPipeline
 from app.core.infra.token_estimator import count_messages_tokens, count_tools_tokens
-from app.plugins.contracts.request_control import RequestControl
 from app.plugins.contracts.context_policy import SummaryCandidates, SummaryRequest, checkpoint_matches, prefix_digest
+from app.plugins.contracts.request_control import RequestControl
+from app.plugins.contracts.stream_sink import StreamInterruptedError
 
 
-SUMMARY_FAILURE_REASONS = frozenset(
-    {
-        "transient_provider",
-        "provider_rejected",
-        "summary_request_too_large",
-        "provider_error",
-        "transport",
-        "invalid_response",
-        "unknown",
-    }
-)
+SUMMARY_FAILURE_REASONS = frozenset(SUMMARY_FAILURE_LABELS)
+
+
+class _SummaryOutputLimit(StreamInterruptedError):
+    """已达到本次生成上限。重复发送同一请求不会增加可用输出。"""
 
 
 def summary_failure_reason(error: Exception) -> str:
-    """Return a stable, bounded category for summary fallback diagnostics."""
+    """只向摘要记录写入固定类别，不保存异常文本。"""
+    if isinstance(error, _SummaryOutputLimit):
+        return "output_limit"
+    if isinstance(error, StreamInterruptedError):
+        return "transient_provider" if error.retryable else "invalid_response"
     if isinstance(error, (TimeoutError, ConnectionError, OSError)):
         return "transport"
     if isinstance(error, (TypeError, ValueError)):
@@ -108,6 +108,8 @@ def collect_summary(
     stream_guard: Callable | None = None,
     attempts: int = 3,
     timeout: float = 120.0,
+    *,
+    raise_on_failure: bool = False,
     **options: Any,
 ) -> str:
     """使用传入的协议、模型与连接，不启工具，不把摘要流混入聊天正文。"""
@@ -125,16 +127,19 @@ def collect_summary(
                 if cancelled():
                     return ""
                 if event.type in ("error", "tool_call_begin", "tool_call_done"):
-                    raise RuntimeError("摘要响应包含错误或工具调用")
+                    raise StreamInterruptedError("摘要响应包含错误或工具调用")
                 if event.type == "content_delta" and event.text:
                     parts.append(event.text)
                 if event.type == "finish":
+                    if event.finish_reason in ("length", "max_tokens", "max_output_tokens"):
+                        raise _SummaryOutputLimit("摘要达到输出上限")
                     if event.finish_reason not in ("stop", "end_turn", "completed"):
-                        raise RuntimeError(f"摘要未完整生成: {event.finish_reason}")
+                        raise StreamInterruptedError("摘要未完整生成")
                     finished = True
-            if not finished:
-                raise RuntimeError("摘要流提前结束")
-            return "".join(parts).strip()
+            text = "".join(parts).strip()
+            if not finished or not text:
+                raise StreamInterruptedError("摘要流未完成或正文为空")
+            return text
         finally:
             close = getattr(events, "close", None)
             if callable(close):
@@ -154,6 +159,8 @@ def collect_summary(
     except Exception as exc:
         if cancelled():
             return ""
+        if raise_on_failure:
+            raise
         logger.warning(f"[Context] 隔离模型请求失败，类别={summary_failure_reason(exc)}")
         return ""
 
@@ -167,6 +174,7 @@ def isolated_completion(
     *,
     timeout: float = 120.0,
     attempts: int = 3,
+    raise_on_failure: bool = False,
 ):
     """摘要和只读选择子代理共用隔离传输。无工具，按目标配置独立建连及鉴权。"""
     from app.core.modelmeta.provider_profile import resolve_extra_headers
@@ -208,6 +216,7 @@ def isolated_completion(
             stream_guard=stream_guard,
             attempts=attempts,
             timeout=timeout,
+            raise_on_failure=raise_on_failure,
             auth_headers=headers or None,
             client=client,
         )
@@ -268,7 +277,7 @@ class RequestContext:
             source = (
                 nullcontext(summarize)
                 if target is None
-                else isolated_completion(target, self.session_id, cancelled, stream_guard)
+                else isolated_completion(target, self.session_id, cancelled, stream_guard, raise_on_failure=True)
             )
             # 各候选独立分段。失败时丢弃整批，不与下一模型的摘要拼接。
             parts = []
@@ -280,13 +289,17 @@ class RequestContext:
                         safe = pipeline.filter_request(segment.messages, selected, projected=True)
                         part = generate(replace(segment, messages=safe, remaining=())).strip()
                         if not part:
-                            break
+                            raise StreamInterruptedError("摘要正文为空")
                         parts.append(part)
             except Exception as exc:
-                logger.warning(f"[Context] 摘要请求未完成 ({type(exc).__name__})")
+                if cancelled():
+                    return
+                reason = summary_failure_reason(exc)
+                logger.warning(f"[Context] 摘要请求未完成，类别={reason}，分段={len(parts) + 1}")
+                yield name, "", reason
                 continue
-            if len(parts) == 1 + len(plan.remaining) and not cancelled():
-                yield name, "\n".join(parts)
+            if not cancelled():
+                yield name, "\n".join(parts), ""
 
     def measured_checkpoint(self, messages: list[dict]) -> dict:
         """把本次真实输入计量绑定到已压缩请求。只保存原文指纹，不复制对话。"""
@@ -369,17 +382,22 @@ class RequestContext:
         view = project()
         # 服务商超限后的本地重试显式传 None，不能通过插件候选绕过该限制。
         if summarize is not None and view.used_tokens <= view.budget and view.summary_request is not None:
-            info = {"summary_fallback": True}
+            info: dict[str, Any] = {"summary_fallback": True, "summary_failure_reason": "unavailable"}
             try:
-                for name, summary in self._summaries(
+                for name, summary, reason in self._summaries(
                     view.summary_request, pipeline, config, summarize, cancelled, stream_guard, on_summary
                 ):
+                    if reason:
+                        info["summary_failure_reason"] = reason
+                        continue
                     candidate = project(summary)
                     if candidate.used_tokens <= candidate.budget:
                         view = candidate
                         info = {"summary_model": name}
                         break
+                    info["summary_failure_reason"] = "summary_request_too_large"
             except Exception as exc:
+                info["summary_failure_reason"] = summary_failure_reason(exc)
                 logger.warning(f"[Context] 摘要调用失败，使用本地投影 ({type(exc).__name__})")
             if cancelled():
                 return messages

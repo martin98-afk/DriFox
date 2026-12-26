@@ -70,6 +70,14 @@ def test_prose_frames_during_tool_rounds_and_charts(qtbot, monkeypatch, tmp_path
             return [r.x, r.y - document.body.getBoundingClientRect().y, r.width, parseFloat(getComputedStyle(p).lineHeight), devicePixelRatio];
         }})()""")
         first = len(frames) - 1
+        if compact and anchor == "第二轮结果":
+            # 取工具组与前一段的真实间距，覆盖前一段仍保留流式包装时的首帧。
+            gap = js("""(() => {
+                const b = document.querySelectorAll('.dfx-group-button')[1];
+                const p = Array.from(b.previousElementSibling.querySelectorAll('p')).at(-1);
+                return b.getBoundingClientRect().top - p.getBoundingClientRect().bottom;
+            })()""")
+            assert gap == pytest.approx(8, abs=0.1)
         initial_width = area.viewport().width()
         arrivals.append(round((time.perf_counter() - started) * 1000, 2))
         for chunk in chunks:
@@ -187,4 +195,19 @@ def test_prose_frames_during_tool_rounds_and_charts(qtbot, monkeypatch, tmp_path
             assert mismatch.getbbox() is None, (frames[i], mismatch.getbbox())
         assert len(steps) >= 4
         progress.append(steps)
+    # 每段完成后，下一次工具调用、图表接管和最终定稿也不能移动已显示的首行。
+    # 用原图中标题的实际像素校验，不依赖段落节点在替换前后保持相同身份。
+    stable = {}
+    for i, (name, _, _, offset) in enumerate(frames):
+        with Image.open(directory / name) as image:
+            for _, last, (x, y, width, line, ratio) in checks:
+                if i < last:
+                    continue
+                left, top = round(x * ratio), round((y - offset) * ratio)
+                right, bottom = left + round(min(64, width) * ratio), top + round(line * ratio)
+                if top < 0 or bottom > image.height:
+                    continue
+                pixels = image.crop((left, top, right, bottom)).tobytes()
+                assert pixels == stable.setdefault(last, pixels), (frames[last], frames[i])
+    assert len(stable) == len(checks)
     write_text_keep_eol(directory / "progress.json", json.dumps(progress))

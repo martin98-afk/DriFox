@@ -36,7 +36,7 @@ def summarize(rows):
         changes = [
             pair
             for pair in measured
-            if pair["candidate"]["case"] in {"edit", "report", "patch", "shipping"}
+            if pair["candidate"]["case"] in {"edit", "report", "patch", "shipping", "fix_method", "align"}
             and all(pair[v].get("files_ok") and pair[v].get("terminal") == "turn.completed" for v in VERSIONS)
         ]
         results[model] = {

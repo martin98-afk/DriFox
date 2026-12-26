@@ -485,6 +485,14 @@ class CardContainer(QWidget):
                     best = m
         return best
 
+    def prepare_dock_drag(self, splitter):
+        """按下手柄时完成展开，避免动画的临时最大高度把手柄推离鼠标。"""
+        if splitter is not self._dock_splitter:
+            return
+        anim = self._expand_animation
+        if anim is not None and anim.state() == QPropertyAnimation.Running and anim.endValue() > 0:
+            anim.setCurrentTime(anim.duration())
+
     def _on_dock_splitter_moved(self, *_args):
         """splitter 手动拖拽：把当前轴向尺寸实时记忆到可见卡片
 
@@ -742,6 +750,15 @@ class CardContainer(QWidget):
             return
         self._schedule_expand()
 
+    def _on_card_height_changed(self, *_args):
+        # 插件可能在 resizeEvent 内同步报告高度。此时 QSplitter 已分配新高度，
+        # 但 splitterMoved 还没更新记忆，立即展开会把手柄拉回上一次的位置。
+        # 普通停靠卡与 Resize 共用一次布局检查，内容定高卡仍即时响应。
+        if self._dock_splitter is not None and not self._visible_cards_follow_content():
+            self._schedule_expand(source="resize")
+        else:
+            self._schedule_expand()
+
     def _schedule_expand(self, source: str = ""):
         """防抖调度：有可见卡片则展开，否则折叠
 
@@ -854,9 +871,6 @@ class CardContainer(QWidget):
             except (TypeError, RuntimeError):
                 pass
 
-        # 解除轴向最小尺寸限制，确保折叠动画能跑到 0
-        self._set_axis_min(0)
-
         if has_visible:
             # ── 停靠区已展开（轴向 max 已释放、尺寸由外层 QSplitter 控制）──
             # 卡片内容变化：仅恢复一个较小的绝对最小锁，保证不缩成 1px 细条，
@@ -879,7 +893,8 @@ class CardContainer(QWidget):
                 self._apply_visible_card_dock_size()
                 return
 
-
+            # 仅重新测量时解锁，拖动已展开的停靠区无需每帧清零再恢复下限。
+            self._set_axis_min(0)
             # ── 展开：snap 或动画到 layout 算出的自然尺寸（轴向） ──
             # 先放开轴向 max，让 layout 算出"展开后该有多大"
             self._set_axis_max(self._EXPAND_MAX)
@@ -1035,6 +1050,7 @@ class CardContainer(QWidget):
             self._animate_height(current_h, natural_h, on_finished=on_expand_done)
         else:
             # ── 折叠：snap 或动画到 0，结束后锁定轴向 max=0 ──
+            self._set_axis_min(0)
             # 停靠模式：折叠前记忆当前占比（重开时恢复）
             if self._dock_splitter is not None:
                 self._remember_dock_size()
@@ -1161,7 +1177,7 @@ class CardContainer(QWidget):
 
         # 连接卡片内部高度变化信号 → 容器重新展开（支持拖拽、自适应等动态高度）
         if hasattr(card_widget, "heightChanged"):
-            card_widget.heightChanged.connect(self._schedule_expand)
+            card_widget.heightChanged.connect(self._on_card_height_changed)
 
     def _forget_deleted_cards(self):
         from PyQt5 import sip
@@ -1181,7 +1197,7 @@ class CardContainer(QWidget):
         # 补全卡切回或插件换位后会重新 add_card，旧容器不再监听同一控件。
         widget.destroyed.disconnect(self._forget_deleted_cards)
         if hasattr(widget, "heightChanged"):
-            widget.heightChanged.disconnect(self._schedule_expand)
+            widget.heightChanged.disconnect(self._on_card_height_changed)
         widget.removeEventFilter(self)
         self._layout.removeWidget(widget)
         if not self._horizontal:

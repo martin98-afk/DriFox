@@ -1010,7 +1010,7 @@ class ServoView(QWidget):
             _apply_servo_process_defaults(environment)
             # 仅本地共享进程默认接收预塑形提示，保留显式关闭开关。
             if chat_owner is not None and not remote:
-                from app.widgets.servo_features import history_frames_enabled, scene_rows_enabled
+                from app.widgets.servo_features import history_frames_enabled, scene_rows_enabled, session_rows_enabled
 
                 if not environment.contains("DRIFOX_STREAM_PLAN"):
                     environment.insert("DRIFOX_STREAM_PLAN", "1")
@@ -1023,6 +1023,8 @@ class ServoView(QWidget):
                     environment.insert("DRIFOX_STAGE18", "1")
                 if not environment.contains("DRIFOX_STAGE19") and scene_rows_enabled():
                     environment.insert("DRIFOX_STAGE19", "1")
+                if not environment.contains("DRIFOX_STAGE20") and session_rows_enabled():
+                    environment.insert("DRIFOX_STAGE20", "1")
             # Windows 系统代理通常只保存在 Internet Settings 注册表中，
             # 不会出现在子进程环境里；Servo 通过 HTTP(S)_PROXY 读取代理。
             for key, value in _servo_proxy_environment().items():

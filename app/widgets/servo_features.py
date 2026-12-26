@@ -18,5 +18,6 @@ def scene_rows_enabled():
 
 
 def session_rows_enabled():
-    """启动前只允许显式选择。就绪后的绘制还要核验宿主能力。"""
-    return os.getenv("DRIFOX_STAGE20") == "1" and scene_rows_enabled()
+    """本机默认使用会话原图。外部版本需显式开启，绘制前仍核验就绪通知。"""
+    default = "0" if os.getenv("DRIFOX_SERVO_HOST") else "1"
+    return scene_rows_enabled() and os.getenv("DRIFOX_STAGE20", default) == "1"

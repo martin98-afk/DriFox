@@ -231,6 +231,11 @@ class WorkspacePageHost:
             widget = info.widget_class(parent=self._tab_window._content_area, context=context)
             self._tab_window._content_area.addWidget(widget)
             self._loaded[page_id] = (info, widget, context)
+            UIPluginRegistry.get_instance().bind_plugin_handle(widget, "workspace", page_id, title=info.title)
+        else:
+            widget = self._loaded[page_id][1]
+            if UIPluginRegistry.get_instance().take_docked_widget(widget):
+                self._tab_window._content_area.addWidget(widget)
         if team_only:
             self.sync_return_action()
         self._tab_window._content_area.setCurrentWidget(self._loaded[page_id][1])
@@ -305,6 +310,9 @@ class WorkspacePageHost:
 
     def _discard_widget(self, widget):
         try:
+            from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+            UIPluginRegistry.get_instance().take_docked_widget(widget)
             self._tab_window._content_area.removeWidget(widget)
             widget.deleteLater()
         except Exception:

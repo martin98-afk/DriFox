@@ -359,9 +359,19 @@ macOS，PyQt5 离屏，使用本地 Servo。保存各功能修改前的源码，
 
 复测用 `tests/perf/test_history_interaction.py`，覆盖移动视口、24 张固定高度卡片分批回收和 80 个长名称的搜索高亮、筛选、排序。功能检查见 `tests/widgets/test_chat_interaction_continuity.py`、`tests/widgets/test_provider_model_interactions.py` 和 `tests/ui/test_long_reply_finish.py`。
 
+### 2026-12-26 · 第二十阶段的原图行、正文续排和空闲回收
+
+- 本机源码版默认 `native/bin/drifox-servo-host` 已切至第十九阶段，SHA-256 为 `87a35b5d3a820b18aa6688524fffeabef5d1b72c7464e41b853096aca0afb6f6`。移除外部路径和实验覆盖，完全退出后重启。第十八阶段保留在宿主仓库 `target/stage18/drifox-servo-host`。已验证默认共享会话请求原图行及二进制通知。外部路径仍需显式声明各项能力。
+- 第二十阶段单独指定 `DRIFOX_SERVO_HOST` 为宿主仓库 `target/stage20/drifox-servo-host` 的绝对路径，同时打开 `DRIFOX_STAGE17=1 DRIFOX_STAGE18=1 DRIFOX_STAGE19=1 DRIFOX_STAGE20=1`。实际绘制需协商 `ready.session_rows`。Windows 与 Linux 使用本平台二进制并设 `DRIFOX_SERVO_SHARED_CANVAS=1`。仅完成两平台映射、行带、通知和堆回收模块的交叉检查，尚无真机性能数据。
+- 首屏交接分开记录进程启动和首文档，用户滚动仍可随时接管。历史提问按实际视口起排。外框分区绘制，滚动区分段共用压缩器，按占位生命期结算原始行。已离屏且命中原图的候选页跳过邻域重复补建，可见和交互恢复按原路径进行。可用 `DRIFOX_SEPARATE_STREAM=1` 强制符合条件的短流使用独立表面。跨字体尾段续排保留原始文字、断点、逐字进度和选区。
+- 工具组前后按正式段落预留可折叠外边距。修正普通模式 4 像素、紧凑模式 6 像素的接管偏移，客户端两阶段共用。逐帧覆盖两种模式、六段正文和两个图表。第十九阶段默认 2× 及候选 1× 和两轮 2× 共检查 1188 帧。2× 默认入口严格主窗口通过，实际桌面还需手动体验。
+- macOS 离屏隔离副本交错各三次取中位。640 像素混排首滚不抓图的首程步间 P95 从 24.46 升至 25.64 毫秒，同组完整短流 CPU 从 1016 降至 847 毫秒。自动分流前，四轮往返步间 P95 从 19.47 降至 18.30 毫秒，完整短流 CPU 从 1002 升至 1082 毫秒，计入再空闲 3 秒则从 1269 降至 1118 毫秒。空闲末两进程物理内存从 404.23 降至 361.27 MiB。32 卡滚动常态占用从 326.09 降至 297.82 MiB，P95 从 18.57 升至 18.86 毫秒。新增 12 张轻量页有 1 张超过 10 MB，最高 10.404 MB，保留页面和清晰度。
+- 单独强制分流和自动共享对照后，追加仅在真实历史回放后滚轮两次换向时优先隔离下一条回复的规则。保持已有网页复用和手动开关。最终自动分流的四轮往返重测，滚动步间 P95 从 21.44 降至 18.29 毫秒。回复阶段两版均为两个表面，纯流式 CPU 从 750 升至 763 毫秒，完整短流从 938 升至 988 毫秒，含随后 3 秒空闲从 1210 降到 1037 毫秒。空闲末两进程中位从 403.33 降到 376.19 MiB，候选三次跨度 26.19 MiB。分流发生在滚动之后，滚动结果不能单独归因于这一步。
+- 在原主窗口命令上加 `DRIFOX_CANVAS_PAINT_CLOCK=1` 记录最后一次网页绘制返回。四轮往返加 `DRIFOX_MEASURE_IDLE=1` 分时采样。严格握手可用 `DRIFOX_ASSERT_SCENE=1` 或候选的 `DRIFOX_ASSERT_SESSION_ROWS=1`。延迟注入 `DRIFOX_TEST_LAUNCH_MS` 只供 POSIX 测试。逐帧见 `tests/perf/test_servo_prose_frames.py`，正文几何和揭示见 `tests/perf/test_servo_stream_plan.py`，配套测试见 `tests/widgets/test_stage20_canvas.py`。完整复测命令和失败样本见 Servo 仓库 `docs/components/rendering-stage20.md`、`docs/components/rendering-stage20.json`。
+
 ### 2026-12-26 · 第十九阶段的快滚、流式与原图交接
 
-- 本机默认文件 `native/bin/drifox-servo-host` 已切到第十八阶段，SHA-256 为 `2fcec85f5545020b675a1db18938b330ccce37b48a9e4c7bd83d64ec210a9d39`。移除外部路径及阶段实验开关，完全退出后重启。对照第十七阶段可显式指向宿主工作区 `target/stage17/drifox-servo-host`，启用 `DRIFOX_STAGE17=1` 并关闭后两阶段。
+- 以下为当时的部署前记录。测试时本机默认文件 `native/bin/drifox-servo-host` 为第十八阶段，SHA-256 为 `2fcec85f5545020b675a1db18938b330ccce37b48a9e4c7bd83d64ec210a9d39`。移除外部路径及阶段实验开关，完全退出后重启。对照第十七阶段可显式指向宿主工作区 `target/stage17/drifox-servo-host`，启用 `DRIFOX_STAGE17=1` 并关闭后两阶段。
 - 单独选择第十九阶段需同时设置 `DRIFOX_SERVO_HOST` 为宿主工作区 `target/stage19/drifox-servo-host` 的绝对路径和 `DRIFOX_STAGE17=1 DRIFOX_STAGE18=1 DRIFOX_STAGE19=1`。Windows 与 Linux 使用本平台二进制，另设 `DRIFOX_SERVO_SHARED_CANVAS=1`。客户端用 `ready.scene_rows` 识别原图调度能力，按视图请求定长帧通知，仍接受旧版 JSON。停放页只从同一滚动区、同一尺寸和倍率的屏外原图移交像素。重排、选区、导出和图表未委托给预览控件。
 - 内置入口也采用修正后的首组启动计时。仅实际等待首组交接时，给宿主启动额外至多 1.5 秒，用户滚开立即交还。POSIX 离屏回归可设 `DRIFOX_TEST_SLOW_LAUNCH=1` 延迟 1.8 秒。紧凑画布建页时同时检查实际滚动视口，避免 2× 下超过 800 逻辑行的图表后续正文缺帧。紧凑工具标题在正文前预留折叠外边距。流式页脚只重绘波形所在矩形。
 - 十九阶段可用 `DRIFOX_STREAM_LOAN=1` 单独试验静态原图暂停，默认关闭。严格主窗口测试分别记录建卡、流式和停止后 300 ms 的 CPU。补充分组中关闭暂停后，首滚短流完整 CPU 从 1117 降到 958 ms，全程滚动步间 P95 从 18.76 升至 21.36 ms。常驻 32 卡对照中，网页绘制返回 P95 从 1.84 降到 0.99 ms，滚动态常态增加 3.14 MiB。另有 2 次新增轻量页超过十进制 10 MB 预算。

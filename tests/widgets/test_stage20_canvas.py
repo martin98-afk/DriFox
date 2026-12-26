@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from weakref import ref
 
 from PyQt5.QtCore import QPoint, Qt
-from PyQt5.QtGui import QImage, QPainter, QRegion
+from PyQt5.QtGui import QImage, QPainter, QRegion, QWheelEvent
 from PyQt5.QtWidgets import QWidget
 import pytest
 
@@ -163,3 +163,65 @@ def test_stream_admission_preserves_overrides(scene_data, monkeypatch, populatio
     scene.render_stream(card)
     assert requests == [separate]
     assert "_separate_stream" not in card.__dict__
+
+
+@pytest.mark.parametrize("pixels", [False, True])
+def test_repeat_replay_isolates_only_the_next_reply(scene_data, monkeypatch, pixels):
+    from app.widgets.session_scene import SessionScene
+
+    data = scene_data
+    monkeypatch.setenv("DRIFOX_STAGE17", "1")
+    monkeypatch.delenv("DRIFOX_SEPARATE_STREAM", raising=False)
+    scene = SessionScene(data.chat)
+    data.body._session_replay = data.body._servo_paired_surface = True
+    data.body._session_rows = data.body._adaptive_rows = True
+    scene.remember(data.slot, data.capture())
+    view = QWidget(data.body)
+    view._paired_surface = view._frames_paused = True
+    data.body._servo_scroll_watch = SimpleNamespace(members=[SimpleNamespace(_view=ref(view))])
+    card = SimpleNamespace(viewer=None)
+    requests = []
+    card.ensure_rendered = lambda: requests.append(card.__dict__.get("_separate_stream", False))
+
+    def wheel(*directions):
+        for delta in directions:
+            motion = QPoint(0, delta)
+            event = QWheelEvent(
+                QPoint(), QPoint(), motion if pixels else QPoint(), QPoint() if pixels else motion,
+                Qt.NoButton, Qt.NoModifier, Qt.ScrollUpdate, False,
+            )
+            assert not scene.eventFilter(data.area.viewport(), event)
+
+    wheel(120, -120, 120)
+    scene.hits += 1
+    wheel(120, 0, -120)
+    scene.render_stream(card)
+    scene.hits += 1
+    wheel(120, -120, -120, 120)
+    scene.render_stream(card)
+    wheel(120, -120, 120)
+    scene.render_stream(card)
+    assert requests == [False, True, False]
+
+
+def test_only_verified_offscreen_slot_can_skip_idle_creation(scene_data):
+    from app.widgets.session_scene import SessionScene
+
+    data = scene_data
+    scene = SessionScene(data.chat)
+    slot = data.slot
+    assert not scene.can_stay_parked(data.chat, 0, slot)
+    scene.remember(slot, data.capture())
+    assert scene.can_stay_parked(data.chat, 0, slot)
+    data.message["content"] = "编辑之后"
+    assert not scene.can_stay_parked(data.chat, 0, slot)
+    data.message["content"] = "正文"
+    data.chat._message_search_query = "正文"
+    assert not scene.can_stay_parked(data.chat, 0, slot)
+    data.chat._message_search_query = ""
+    scene.active[0] = ref(slot)
+    assert not scene.can_stay_parked(data.chat, 0, slot)
+    scene.active.clear()
+    data.chat.show()
+    assert not slot.visibleRegion().isEmpty()
+    assert not scene.can_stay_parked(data.chat, 0, slot)

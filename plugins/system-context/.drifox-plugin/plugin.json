@@ -91,10 +91,10 @@
         "collapsed_group": "压缩时机与窗口",
         "label": "长任务工具历史压缩线（Token）",
         "type": "number",
-        "default": "65536",
+        "default": "0",
         "min": 0,
         "max": 10000000,
-        "description": "单次任务累积大量工具调用和结果时提前摘要，保留当前输入和近期完整调用组。沿用压缩模型与备用模型设置，可能增加摘要请求。填 0 仅按窗口压缩。"
+        "description": "默认 0，仅按窗口压缩。填正数后，单次任务累积的工具调用和结果达到该值时可提前摘要，保留当前输入和近期完整调用组。开启后可能增加摘要请求。"
       },
       {
         "key": "codex_compact_reserve_percent",
@@ -114,7 +114,17 @@
         "default": "2048",
         "min": 64,
         "max": 64000,
-        "description": "按剩余窗口自动缩小摘要长度。"
+        "description": "控制保留的摘要总长度，含原文证据。窗口不足时自动缩小。"
+      },
+      {
+        "key": "codex_summary_reasoning_tokens",
+        "collapsed_group": "摘要与原文保留",
+        "label": "摘要思考预留（Token/段）",
+        "type": "number",
+        "default": "4096",
+        "min": 0,
+        "max": 64000,
+        "description": "摘要模型启用思考时，每段额外允许的生成量，受模型输出上限和剩余窗口限制。可能增加用量，不改变保留的摘要长度。填 0 关闭。"
       },
       {
         "key": "codex_summary_parts",
