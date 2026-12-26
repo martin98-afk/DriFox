@@ -57,9 +57,38 @@ def test_pending_layout_tracks_both_axes_and_hands_off_latest_size(pane, qtbot):
     splitter.moveSplitter(365, 1)
     splitter.resize(800, 314)
     _assert_edges(view)
-    qtbot.waitUntil(lambda: view._last_resize[:2] == (round(365 * view.devicePixelRatioF()), round(314 * view.devicePixelRatioF())))
+    ratio = view.devicePixelRatioF()
+    qtbot.waitUntil(lambda: view._last_resize[:2] == (round(365 * ratio), round(314 * ratio)))
+    # 等待下一帧超时只能推进视口，不能把刚到的旧排版当作新预览。
+    _assert_edges(view)
     _frame(view, "#112233")
     _frame(view, "#224466")
+    qtbot.waitUntil(lambda: view._resize_preview is None)
+    _assert_edges(view, "#224466")
+
+
+@pytest.mark.parametrize("reason", ["band", "offset", "opt_out"])
+def test_partial_or_managed_frames_never_defer_resize(pane, reason):
+    splitter, view = pane
+    _frame(view)
+    if reason == "band":
+        view._band_pending = object()
+    elif reason == "offset":
+        view._image_y = 40
+    else:
+        view._preview_splitter_resize = False
+    for target in (412, 430):
+        splitter.moveSplitter(target, 1)
+        assert view._last_resize[0] == round(target * view.devicePixelRatioF())
+        assert view._resize_preview is None
+
+
+def test_single_static_frame_eventually_replaces_preview(pane, qtbot):
+    splitter, view = pane
+    _frame(view)
+    splitter.moveSplitter(432, 1)
+    _frame(view, "#224466")
+    _assert_edges(view)
     qtbot.waitUntil(lambda: view._resize_preview is None)
     _assert_edges(view, "#224466")
 
@@ -78,6 +107,25 @@ def test_discard_preview_before_view_reuse(pane, action):
         view.shutdownRenderer()
     assert view._resize_preview is None
     assert not view._resize_guard.isActive()
+
+
+def test_release_submits_latest_size_before_returning_to_the_event_loop(pane, qtbot):
+    from app.widgets.splitter_corners import SplitterCornerController
+
+    splitter, view = pane
+    controller = SplitterCornerController(splitter)
+    controller.dragFinished.connect(ServoView.flush_splitter_resizes)
+    handle = splitter.handle(1)
+    _frame(view)
+    try:
+        qtbot.mousePress(handle, Qt.LeftButton)
+        splitter.moveSplitter(432, 1)
+        splitter.moveSplitter(455, 1)
+        qtbot.mouseRelease(handle, Qt.LeftButton)
+        assert view._last_resize[0] == round(view.width() * view.devicePixelRatioF())
+        _assert_edges(view)
+    finally:
+        controller.stop()
 
 
 def test_explicit_columns_move_only_registered_rows(pane):
@@ -112,7 +160,10 @@ def test_plugin_splitter_tracks_before_renderer_reply(qtbot, orientation):
 
         def aligned(image):
             offset = round(20 * image.devicePixelRatioF())
-            return not image.isNull() and image.pixelColor(image.width() - offset, image.height() - offset).name() == "#ee0088"
+            return (
+                not image.isNull()
+                and image.pixelColor(image.width() - offset, image.height() - offset).name() == "#ee0088"
+            )
 
         qtbot.waitUntil(lambda: aligned(view._image), timeout=10000)
         # 不泵事件，检查渲染进程尚未回帧时的同步绘制。

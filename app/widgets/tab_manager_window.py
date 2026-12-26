@@ -4108,7 +4108,10 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         # 应用样式（使用 _apply_theme_stylesheet 以确保 objectName 选择器生效）
         self._apply_theme_stylesheet()
         if self._splitter_corners is not None:
+            from app.widgets.servo_view import ServoView
+
             self._splitter_corners.dragStarted.connect(self._global_bottom_container.prepare_dock_drag)
+            self._splitter_corners.dragFinished.connect(ServoView.flush_splitter_resizes)
             self._splitter_corners.cornerDragChanged.connect(self._set_chat_splitter_drag)
 
         # 工作区页面宿主（Phase G）：插件 register_workspace_page 注册的主页面

@@ -16,7 +16,7 @@ import tempfile
 from threading import Thread
 import time
 from typing import cast
-from weakref import ref
+from weakref import WeakSet, ref
 
 from PyQt5 import sip
 from PyQt5.QtCore import (
@@ -929,6 +929,7 @@ class _ChatServoProcess(_ServoProcess):
 class ServoView(QWidget):
     _manage_hidden_frame_pause = True
     _preview_splitter_resize = True
+    _pending_splitter_views: WeakSet["ServoView"] = WeakSet()
     _resize_columns: tuple[tuple[int, int, int], ...] = ()
     _resize_preview: QImage | None = None
     _resize_guard: QTimer | None = None
@@ -1881,8 +1882,8 @@ class ServoView(QWidget):
             self.framePresented.emit()
             self._finish_frame_metrics(metrics_started, "iosurface_blit")
             return
-        # 第一次到达新宽度的像素帧可能仍是旧排版。下一帧同尺寸才换掉预览，
-        # 并在退出当前回调、释放共享映射的临时引用之后提交最新宽度。
+        # 第一次到达新尺寸的像素帧可能仍是旧排版。下一帧同尺寸才换掉预览，
+        # 并在退出当前回调、释放共享映射的临时引用之后提交最新尺寸。
         if (
             self._resize_preview is not None
             and self._resize_guard is not None
@@ -1929,7 +1930,9 @@ class ServoView(QWidget):
             image_bits.setsize(stride * height)
             image_bits[:] = memoryview(pixels)[: stride * height]
             self._image.setDevicePixelRatio(ratio)
-            self.update()
+            # 预览只在控件变动和交接时画，收到中间帧无需重复缩放同一张图。
+            if self._resize_preview is None:
+                self.update()
         else:
             column_width = end_col - first_col
             offset = first * stride + first_col * 4
@@ -1988,7 +1991,7 @@ class ServoView(QWidget):
         """整页列表可指定随右缘平移的区域，每项为逻辑像素 (上沿, 下沿, 距右边缘宽度)。"""
         self._resize_columns = columns
 
-    def _begin_resize_preview(self, width, height, scale):
+    def _begin_resize_preview(self, width: int, height: int, scale: float) -> None:
         image = self._image
         if (
             image.isNull() or self._closed or not self.isVisible() or self._surface_receiver is not None
@@ -2012,21 +2015,40 @@ class ServoView(QWidget):
             self._resize_guard.setSingleShot(True)
             self._resize_guard.timeout.connect(self._finish_resize_preview)
         # 隐式共享 Qt 已持有的成品帧，旧尺寸迟到的脏区不能改写这份预览。
-        self._resize_preview = QImage(image)
+        if self._resize_preview is None:
+            self._resize_preview = QImage(image)
         # 正常由第二张同尺寸帧交接。静态页可能只有一帧，超时也要提交最新尺寸。
-        self._resize_guard.start(90 if columns else 40)
+        self._resize_guard.start(90)
         self.update()
 
+    @classmethod
+    def flush_splitter_resizes(cls, window: QWidget) -> None:
+        # 拖动中可以合并中间尺寸。松手不等下一帧或超时，直接下发末次视口。
+        # 只访问确实推迟过提交的视图，不遍历主窗口中的消息和后台插件。
+        for view in tuple(cls._pending_splitter_views):
+            if not sip.isdeleted(view) and view.window() is window and view.isVisible():
+                cls._pending_splitter_views.discard(view)
+                view._resize_page()
+
     def _cancel_resize_preview(self):
+        self._pending_splitter_views.discard(self)
         self._resize_preview = None
         if self._resize_guard is not None:
             self._resize_guard.stop()
 
     def _finish_resize_preview(self):
+        self._pending_splitter_views.discard(self)
+        guard = self._resize_guard
+        if guard is not None and self.isVisible() and not self._closed and not self._frames_paused:
+            # 0 表示已收到第二张匹配帧，才可用它做下一次预览的底图。
+            # 超时且仍在拖动时只推进视口，避免把首帧的旧排版带入下一拍。
+            if guard.interval() == 0:
+                self._resize_preview = None
+            self._resize_page()
+            if guard.isActive():
+                return
         self._resize_preview = None
         self.update()
-        if self.isVisible() and not self._closed and not self._frames_paused:
-            self._resize_page()
 
     def setResizeCoalescingInterval(self, interval_ms: int) -> None:
         # 连续尺寸变化合并处理，只向 Servo 提交最新视口。
@@ -2227,6 +2249,7 @@ class ServoView(QWidget):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         if self._resize_preview is not None and not self._frames_paused:
+            self._pending_splitter_views.add(self)
             self.update()
             return
         timer = self.__dict__.get("_resize_coalesce_timer")
@@ -2261,7 +2284,8 @@ class ServoView(QWidget):
 
         # 通用页不知道 DOM 列边界。保留两端按钮、圆角和滚动条的原始比例，
         # 只在发生变化的轴上伸缩中段。单轴拖动最多画 3 段，交点拖动最多 9 块。
-        def spans(pixels, target):
+        def spans(pixels: int, target: int):
+            # 每段都列出源图物理起点、长度和目标逻辑起点、长度。
             edge = min(64, round(pixels / ratio) // 4, target // 4)
             if not edge or round(target * ratio) == pixels:
                 return ((0, pixels, 0, target),)
@@ -2273,7 +2297,8 @@ class ServoView(QWidget):
             )
 
         columns = spans(image.width(), self.width())
-        painter.setRenderHint(QPainter.SmoothPixmapTransform)
+        # 高分屏直接采样，避免每拍给数百万像素做双线性插值。
+        painter.setRenderHint(QPainter.SmoothPixmapTransform, ratio < 2)
         for sy, sh, y, h in spans(image.height(), self.height()):
             for sx, sw, x, w in columns:
                 painter.drawImage(QRectF(x, y, w, h), image, QRectF(sx, sy, sw, sh))

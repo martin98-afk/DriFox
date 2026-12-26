@@ -102,9 +102,13 @@ def test_right_handle_drag_keeps_card_painted(ui_app, qtbot, monkeypatch, mode):
             ),
             timeout=60000,
         )
+        # 等追加卡片的异步高度落定后，再按用户上滚的路径回到采样卡片。
+        # 否则前一会话的贴底状态会把首卡移出视口，松手后被正常回收。
+        qtbot.wait(800)
+        mw._mark_user_scroll_input()
         mw.chat_scroll_area.verticalScrollBar().setValue(0)
         mw._do_debounced_resize()
-        qtbot.wait(800)
+        qtbot.waitUntil(lambda: not card.viewer.visibleRegion().isEmpty())
 
     if mode == "preview_cycle":
         ctrl = tm._wb_preview_ctrl
@@ -151,6 +155,8 @@ def test_right_handle_drag_keeps_card_painted(ui_app, qtbot, monkeypatch, mode):
     scrollbar = mw.chat_scroll_area.verticalScrollBar()
 
     def sample(tag):
+        if mode == "many":
+            assert not card.viewer.visibleRegion().isEmpty(), f"{tag} 采样卡片已离开视口"
         st = {
             "tag": tag,
             "t": round((time.monotonic() - t0) * 1000),

@@ -3212,3 +3212,21 @@ QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q \
   tests/widgets/test_think_title_render.py tests/widgets/test_v2_stream_reveal_slice.py \
   tests/widgets/test_message_card_think_live_preview.py tests/perf/test_servo_stream_cadence.py::test_summary_stream_and_expand
 ```
+
+## Servo 分栏拖动与松手交接（2026-12-26）
+
+`ServoView` 的视口合并间隔默认已是 0 ms。第一张符合新尺寸的像素帧有时还带着上一次排版。分栏内的整页视图现在先按当前控件大小画上一张可用帧，变动轴两端各保留最多 64 个逻辑像素，中段临时伸缩。历史列表继续优先使用 `setResizeColumns` 上报的逐行边界。消息卡的可见绘制带不做整图拉伸，左右把手和交点拖动在本轮布局结束后同步可见卡片，松手补齐最后一次宽度。
+
+拖动中连续两张匹配尺寸的帧触发交接。静态页只有一张帧时保留 90 ms 兜底。松手时只向当前窗口仍有待提交尺寸的视图补发最终视口，无需等兜底计时器。帧回执仍在复制像素后发送。
+
+在 macOS 上用 Qt offscreen、同一份本地 drifox-servo-host 和插件 WebView 对照 `1dbdc187b`。通过分隔条按下、移动、释放事件往返 5 轮，每轮 104 步，目标步距 4 个逻辑像素、间隔 8 ms。测量固定在右侧或底部、距边缘 12 px 的色块与预期位置的绝对偏差。普通页面读取离屏窗口合成像素，2 倍缩放的 600 行页面使用控件抓图。
+
+| 场景 | 改前中位 / P95 偏差（px） | 改后中位 / P95 偏差（px） | 最后移动到真实帧对齐的中位数（ms），改前 → 改后 |
+| --- | ---: | ---: | ---: |
+| 左右拖动 | 8 / 16 | 0 / 0 | 24.86 → 27.22 |
+| 上下拖动 | 8 / 16 | 0 / 0 | 28.00 → 29.33 |
+| 2 倍缩放大页面 | 12 / 20 | 0 / 0 | 35.19 → 38.42 |
+
+最后一列要求预览已退出、原图尺寸及色块位置都与控件相符。该样本显示拖动中的边缘更贴合，实际排版仍异步完成。大页面采样包含额外一次控件绘制，移动间隔 P95 为 9.08 → 10.57 ms。未测物理鼠标或桌面合成帧率。
+
+回归覆盖 `tests/widgets/test_servo_splitter_resize.py`、`tests/ui/test_sidebar_drag_live.py` 和 `tests/ui/test_bottom_splitter_drag.py`。多卡片、反向拖动、按住停顿与松手后的正文像素检查见 `tests/ui/test_workbench_drag_pixels.py`。
