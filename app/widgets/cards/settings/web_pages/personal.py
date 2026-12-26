@@ -263,7 +263,7 @@ registerPage('personal', function(row) {
             <div class="pi-cache-row"><i class="pi-dot in"></i><span>缓存读取</span><b class="pi-cache-read">—</b></div>
             <div class="pi-cache-row"><i class="pi-dot cw"></i><span>缓存写入</span><b class="pi-cache-write">—</b></div>
             <div class="pi-cache-row"><i class="pi-dot miss"></i><span>未命中输入</span><b class="pi-cache-uncached">—</b></div>
-            <div class="pi-cache-row" style="display:none" title="服务商未返回缓存读取量，这部分输入不计入命中率"><span>未上报缓存明细</span><b class="pi-cache-unknown">—</b></div>
+            <div class="pi-cache-row pi-cache-missing" style="display:none" title="服务商未返回缓存读取量，这部分输入不计入命中率"><span>未上报缓存明细</span><b class="pi-cache-unknown">—</b></div>
           </div>
         </div>
       </div>
@@ -532,6 +532,9 @@ registerPage('personal', function(row) {
         const key = JSON.stringify(u) + '|' + (document.documentElement.getAttribute('data-scheme') || 'light');
         if (key === usageRenderedKey) return;
         usageRenderedKey = key;
+        find('.pi-usage-note').textContent = u.stale
+            ? '暂时无法刷新，显示上次统计结果。重新打开此页会重试。'
+            : '数据来自本机会话历史，只在本机统计，不随云同步上传。';
         const daysMap = u.days || {};
         const now = new Date();
         const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
@@ -553,7 +556,7 @@ registerPage('personal', function(row) {
         const vals = items.map(it => it.total).filter(v => v > 0).sort((a, b) => a - b);
         if (!vals.length) {
             heatMsg.hidden = false;
-            heatMsg.textContent = '暂无 token 用量记录';
+            heatMsg.textContent = u.stale ? '暂时无法刷新用量，请重新打开此页重试。' : '暂无 token 用量记录';
             heatItems = [];
             heatViewW = 0;
             heatViewH = 0;
@@ -690,7 +693,7 @@ registerPage('personal', function(row) {
         cacheUncachedEl.textContent = fmtTokens(cUnc);
         const unknownEl = find('.pi-cache-unknown');
         unknownEl.textContent = fmtTokens(+cache.unknown || 0);
-        unknownEl.parentElement.style.display = +cache.unknown > 0 ? '' : 'none';
+        find('.pi-cache-missing').style.display = +cache.unknown > 0 ? '' : 'none';
 
         advBar.hidden = false;
         advBox.hidden = !advOpen();

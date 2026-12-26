@@ -518,3 +518,138 @@ def test_web_studio_on_stage_renders_live_editor_and_reports_script_failure(stud
     qtbot.waitUntil(lambda: trial.install.isEnabled(), timeout=10000)
     assert trial.widget and not trial.error
     assert len(page._track.session.revisions) == 2
+
+
+def test_quick_templates_retain_widgets_feedback_and_draft(studio, qtbot):
+    page, js = studio.page, studio.js
+    js("document.querySelector('.hub-create').click()")
+    js("document.querySelector('.studio-routes button:last-child').click()")
+    js("document.querySelector('.studio-title').value = '收工清单'")
+    js("document.querySelector('.studio-palette button:nth-of-type(2)').click()")
+    qtbot.waitUntil(lambda: page._studio_draft.get("tint") == "#087864")
+    js("document.querySelector('.studio-footer button').click()")
+    qtbot.waitUntil(lambda: page.trial.isVisible())
+    first = page._track
+    card = page.trial.widget
+    assert card.heading.text() == "收工清单" and card.accent == "#087864"
+    assert card.path is None and not page.trial.error
+    card.input.setText("工作记录")
+    qtbot.keyClick(card.input, Qt.Key.Key_Return)
+    card.tasks.item(0).setCheckState(Qt.CheckState.Checked)
+    assert "全部完成" in card.status.text()
+    card.tasks.setCurrentRow(0)
+    card.remove.click()
+    assert card.undo.isVisible() and not card.tasks.count()
+    card.undo.click()
+    assert card.tasks.item(0).text() == "工作记录" and "全部完成" in card.status.text()
+    assert first.session.plugin not in studio.reg.get_floating_cards()
+    studio.writer.assert_not_called()
+    page.trial.back.click()
+    assert page.rpc_start_template("focus", "window", "", "#285ecb")["ok"]
+    focus = page.trial.widget
+    focus.lengths[0].click()
+    focus.action.click()
+    assert focus.timer.isActive()
+    focus.action.click()
+    assert focus.action.text() == "继续"
+    focus.action.click()
+    focus.end = 0
+    focus._tick()
+    assert focus.rounds == 1 and not focus.timer.isActive()
+    page.trial.back.click()
+    assert page.rpc_start_template("lines", "left", "", "#8042b6")["ok"]
+    lines = page.trial.widget
+    lines.example.click()
+    assert lines.result.toPlainText().splitlines() == ["苹果", "梨", "橙子"]
+    lines.unique.click()
+    assert len(lines.result.toPlainText().splitlines()) == 4
+    page.trial.back.click()
+    assert page.rpc_switch_project(first.folder.name)["ok"]
+    assert page.rpc_trial(first.folder.name)["ok"]
+    assert page.trial.widget is card and "全部完成" in card.status.text()
+    assert len(first.session.revisions) == 1
+    page.trial.edit.click()
+    qtbot.waitUntil(lambda: js("!studio.panel.hidden"))
+    js("document.querySelector('.studio-feedback button').click()")
+    qtbot.waitUntil(lambda: js("document.querySelector('#studio-brief').value.includes('常用操作')"))
+    js("document.querySelector('.studio-footer button').click()")
+    qtbot.waitUntil(lambda: studio.writer.called)
+    assert "常用操作" in studio.writer.call_args.args[0]
+    assert "--result" in studio.writer.call_args.kwargs["context_text"]
+    assert first.waiting
+    assert page.rpc_trial(first.folder.name)["ok"]
+    assert page.trial.widget is card and card.tasks.count() == 1
+
+
+def test_template_input_is_bounded_and_project_cache_releases_oldest(studio):
+    page = studio.page
+    for args in (
+        ("../ui", "left", "", "#285ecb"),
+        ("lines", "none", "", "#285ecb"),
+        ("focus", "left", "bad\nname", "#285ecb"),
+        ("lines", "right", "", "unsupported"),
+    ):
+        assert not page.rpc_start_template(*args)["ok"]
+    assert not page._track
+    projects = []
+    for i in range(4):
+        assert page.rpc_start_template("lines", "right", f"工具 {i}", "#285ecb")["ok"]
+        projects.append(page._track)
+        page.trial.back.click()
+    assert len(page._panels) == 3 and projects[0].session.ready is None
+    assert not page.rpc_switch_project("../")["ok"]
+    for _ in range(4):
+        assert page.rpc_dismiss_track()["ok"]
+    assert not page._projects and not page._track and not page._panels
+    assert not page._watcher.directories()
+
+
+def test_stage_reports_current_render_result_and_hides_premature_trial(studio, qtbot):
+    import subprocess
+    import sys
+    from pathlib import Path
+    from tools.eol_guard import write_text_keep_eol as write
+
+    page, js = studio.page, studio.js
+    js("document.querySelector('.hub-create').click()")
+    js("document.querySelector('.studio-examples button').click()")
+    js("document.querySelector('.studio-footer button').click()")
+    qtbot.waitUntil(lambda: js("!!document.querySelector('.track.waiting.open')"))
+    assert js("document.querySelector('.track-detail .btn').hidden")
+    track = page._track
+    root = track.session.work / "stage-check"
+    (root / "ui").mkdir(parents=True)
+    (root / ".drifox-plugin").mkdir()
+    manifest = {"name": root.name, "version": "0.1.0", "components": {"ui": True}, "api_version": 2, "capabilities": []}
+    write(root / ".drifox-plugin/plugin.json", json.dumps(manifest))
+    path = root / "ui/__init__.py"
+    write(path, "def register_ui(registry):\n    raise ValueError('无法读取便签')\n")
+    script = (
+        Path(__file__).resolve().parents[2] / "plugins/system-skills/skills/ui-plugin-creator/scripts/preview_ui.py"
+    )
+
+    def run(*args):
+        return subprocess.run(
+            [sys.executable, str(script), str(root), *args], capture_output=True, text=True, timeout=20
+        )
+
+    assert run("--stage").returncode == 0
+    qtbot.waitUntil(lambda: bool(page.trial.error))
+    result = run("--result")
+    assert result.returncode and "无法读取便签" in result.stderr
+    write(
+        path,
+        """from PyQt5.QtWidgets import QLineEdit
+
+def register_ui(registry):
+    registry.register_floating_card("stage-check", "notes", QLineEdit, "right", title="工作便签")
+""",
+    )
+    assert run("--stage", "--try", "输入一个词", "--changes", "修复启动问题").returncode == 0
+    assert "尚未收到" in run("--result").stdout
+    qtbot.waitUntil(lambda: page.trial.widget is not None)
+    assert page.trial.widget.isVisible()
+    assert "输入一个词" in page.trial.notice.text() and "修复启动问题" in page.trial.notice.text()
+    page.trial.widget.setText("仅保留在试用控件")
+    assert "已显示" in run("--result").stdout
+    assert "仅保留在试用控件" not in (track.folder / "result.json").read_text()

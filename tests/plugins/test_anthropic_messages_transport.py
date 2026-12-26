@@ -403,3 +403,36 @@ def test_header_timeout_never_replays_delivered_request(transport, monkeypatch):
     with pytest.raises(TimeoutError, match="等待响应头超时"):
         transport.create_stream(_CACHE_CFG, _CACHE_MESSAGES)
     assert [c["timeout"] for c in calls] == [(30, 180)]
+
+
+@pytest.mark.parametrize(
+    "extra, expected",
+    [
+        ({"cache_creation_input_tokens": 500}, (500, 0)),
+        ({"cache_creation": {"ephemeral_5m_input_tokens": 300, "ephemeral_1h_input_tokens": 200}}, (300, 200)),
+    ],
+)
+def test_normalized_anthropic_writes_are_not_double_counted(mod, extra, expected):
+    from app.core.workers.cache_tracker import CacheHitRateTracker
+    from app.core.workers.chat_worker import _build_token_usage
+    from app.utils.token_usage_stats import _cache_totals
+
+    raw = {"input_tokens": 1000, "output_tokens": 200, "cache_read_input_tokens": 8000, **extra}
+    normalized = mod._usage_from_anthropic(raw)
+    tracker = CacheHitRateTracker()
+    stats = tracker.record_usage_dict(normalized)
+    usage = _build_token_usage(normalized, stats)
+    assert usage["input"] == 9500
+    assert (usage["cache_write_5m"], usage["cache_write_1h"]) == expected
+    assert _cache_totals(usage, usage["input"]) == (8000, 500, 1000, 0)
+    assert stats.hit_rate == tracker.get_current_hit_rate() == 8000 / 9500
+
+
+def test_anthropic_missing_cache_read_is_not_reported_zero(mod):
+    from app.core.workers.cache_tracker import CacheHitRateTracker
+
+    tracker = CacheHitRateTracker()
+    missing = tracker.record_usage_dict(mod._usage_from_anthropic({"input_tokens": 99}))
+    zero = tracker.record_usage_dict(mod._usage_from_anthropic({"input_tokens": 99, "cache_read_input_tokens": 0}))
+    assert not missing.cache_reported and zero.cache_reported
+    assert tracker.get_session_stats().cache_misses == 1

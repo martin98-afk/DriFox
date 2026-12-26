@@ -5,11 +5,14 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import traceback
+from uuid import uuid4
 
 from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtWidgets import QHBoxLayout, QLabel, QPlainTextEdit, QPushButton, QVBoxLayout, QWidget
 
 from app.plugins.sdk import theme_manager
+
+from .studio import PLACEMENTS
 
 
 class PreviewTrack:
@@ -23,11 +26,25 @@ class PreviewTrack:
         self.loaded_signal = ""
         self.entry = ""
         self.error = ""
+        self.hint = ""
+        self.changes = ""
+        self.title = ""
+        self.waiting = True
+        self.started = False
+        self.failed = False
+
+    def check_work(self):
+        if self.started or self.session.plugin:
+            return
+        try:
+            self.started = any(p.is_dir() and not p.name.startswith(".") for p in self.session.work.iterdir())
+        except OSError:
+            pass
 
     def scan(self) -> bool:
         path = self.folder / "ready.json"
         try:
-            if path.is_symlink() or not path.is_file() or path.stat().st_size > 4096:
+            if path.is_symlink() or not path.is_file() or path.stat().st_size > 8192:
                 return False
             data = json.loads(path.read_bytes())
             if not isinstance(data, dict):
@@ -38,9 +55,25 @@ class PreviewTrack:
             self.signal = signal
             self.entry = str(data.get("entry") or "")
             self.error = str(data.get("error") or "")
+            self.hint = str(data.get("hint") or "")[:90]
+            self.changes = str(data.get("changes") or "")[:90]
             return True
         except OSError, ValueError:
             return False
+
+    def report(self, error=""):
+        """只反馈本次界面启动状态，用户在试用控件里的操作和内容不回传。"""
+        if not self.loaded_signal or self.loaded_signal != self.signal:
+            return
+        result = {"revision": self.loaded_signal, "ok": not error, "error": error[:4500]}
+        try:
+            if self.folder.resolve() != self.folder:
+                return
+            tmp = self.folder / (".result-" + uuid4().hex)
+            tmp.write_bytes(json.dumps(result, ensure_ascii=False).encode())
+            tmp.replace(self.folder / "result.json")
+        except OSError:
+            pass
 
     def status(self) -> dict:
         return {
@@ -50,7 +83,10 @@ class PreviewTrack:
             "together": self.together,
             "signal": self.signal if self.signal != self.loaded_signal else "",
             "version": len(self.session.revisions),
-            "plugin": self.session.plugin,
+            "plugin": self.title or self.session.plugin,
+            "waiting": self.waiting,
+            "started": self.started,
+            "failed": self.failed,
             "installed": self.session.installed,
             "liked": self.session.liked,
         }
@@ -173,6 +209,8 @@ class TrialPanel(QWidget):
         self.reset()
         self.track = track
         track.loaded_signal = track.signal
+        track.waiting = False
+        track.failed = False
         self.error = ""
         self.reviewing = False
         self.retry.setText("重载")
@@ -199,6 +237,7 @@ class TrialPanel(QWidget):
             slot.addWidget(widget)
             if hasattr(widget, "closed"):
                 widget.closed.connect(self.leave)
+            self.content.show()
             widget.show()
             if track.session.ready is None:
                 self._watch_web(widget)
@@ -273,12 +312,31 @@ class TrialPanel(QWidget):
         if self.track is None:
             return
         self.track.session.mark_ready()
-        self.title.setText(f"试用 · 第 {len(self.track.session.revisions)} 版")
+        track = self.track
+        revision = track.session.ready
+        track.report()
+        track.title = revision.title
+        track.placement = PLACEMENTS.get(revision.placement, track.placement)
+        self.title.setText(f"试用 · 第 {len(track.session.revisions)} 版")
+        self.show_hint()
         self.install.setEnabled(True)
         self.like.setEnabled(True)
 
+    def show_hint(self):
+        if self.track is None:
+            return
+        texts = [
+            f"这次改了什么  {self.track.changes}" if self.track.changes else "",
+            f"试试看  {self.track.hint}" if self.track.hint else "",
+        ]
+        self.notice.setText("\n".join(filter(None, texts)))
+        self.notice.setVisible(any(texts))
+
     def fail(self, reason):
         track = self.track
+        if track:
+            track.failed = True
+            track.report(reason)
         self.reset()
         self.track = track
         self.error = reason
@@ -286,7 +344,8 @@ class TrialPanel(QWidget):
         self.like.hide()
         self.install.hide()
         self.edit.setText("让 AI 修复")
-        self.notice.hide()
+        self.notice.setText("正式插件没有改变。点「让 AI 修复」会自动附上错误位置，不用手动复制。")
+        self.notice.show()
         self.retry.setText("重试")
         details = QPlainTextEdit(self)
         details.setReadOnly(True)
@@ -317,11 +376,24 @@ class TrialPanel(QWidget):
         revision = session.ready
         if not revision:
             return
+        if session.installed:
+            entries = self.hub._api()
+            activate = entries.get("activate")
+            kind = "window" if revision.placement == "window" else "card"
+            if callable(activate) and activate(kind, revision.entry):
+                self.hub.rpc_close()
+            else:
+                self.notice.setText("已安装，请从插件列表打开。")
+            return
         if not self.reviewing:
             self.reviewing = True
-            action = "更新已安装的" if session.baseline is not None else "安装到用户插件目录"
-            permissions = "、".join(revision.capabilities) or "无"
-            self.notice.setText(f"{action} {session.plugin}？\n声明的能力为 {permissions}。确认后会加载正式版本。")
+            action = "更新" if session.baseline is not None else "安装"
+            self.notice.setText(
+                f"{action}「{revision.title}」到{self.track.placement}？\n"
+                f"{revision.describe_access()}\n"
+                f"插件标识  {session.plugin}"
+            )
+            self.notice.setToolTip("、".join(revision.capabilities))
             self.notice.show()
             self.install.setText("确认安装")
             self.edit.setText("取消")
@@ -334,9 +406,11 @@ class TrialPanel(QWidget):
             self.notice.setText(f"安装未完成\n{exc}")
             self.notice.show()
             return
-        self.install.setText("已安装")
-        self.install.setDisabled(True)
-        self.notice.setText(f"{session.plugin} 已安装，返回插件列表即可打开。")
+        self.title.setText("★★★  已安装")
+        can_open = revision.placement in PLACEMENTS or revision.placement == "top"
+        self.install.setText("立即打开" if can_open else "已安装")
+        self.install.setEnabled(can_open)
+        self.notice.setText(f"「{revision.title}」已安装。以后可以从插件列表打开。")
         self.notice.show()
         self.hub.refresh()
 
@@ -344,7 +418,8 @@ class TrialPanel(QWidget):
         if self.track is None:
             return
         self.reviewing = False
-        self.notice.hide()
+        self.notice.setToolTip("")
+        self.show_hint()
         self.edit.setText("再改改")
         self.install.setText("安装" if self.track.session.baseline is None else "更新")
         self.like.show()

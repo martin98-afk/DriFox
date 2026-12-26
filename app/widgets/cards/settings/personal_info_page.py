@@ -180,6 +180,8 @@ class PersonalInfoPage(SettingsWebPage):
 
     def _on_usage_ready(self, data):
         self._usage_loading = False
+        if data is None:
+            data = dict(self._token_usage or {}, stale=True)
         self._token_usage = data
         self._refresh()
 

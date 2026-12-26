@@ -1,4 +1,4 @@
-"""上下文处理的展示事件。仅保留操作类别、模型名和计量，不复制摘要、工具输出或异常。"""
+"""上下文处理的展示事件。仅保留操作类别、模型名、计量、交接正文与模型摘要正文，不复制工具输出或异常。"""
 
 from __future__ import annotations
 
@@ -42,6 +42,10 @@ def clean_activity(item: object) -> dict:
     if not isinstance(kind, str) or kind not in TITLES:
         return {}
     result: dict = {"kind": kind}
+    if kind in ("handoff", "model"):
+        content = item.get("content")
+        if isinstance(content, str) and content.strip():
+            result["content"] = content
     model = item.get("model")
     if kind in ("running", "model") and isinstance(model, str) and re.fullmatch(r"[\w.:/@+ -]{1,100}", model):
         result["model"] = model
@@ -56,6 +60,25 @@ def clean_activity(item: object) -> dict:
         if type(value) is int and 0 <= value < 2**53:
             result[key] = value
     return result
+
+def _summary_content(checkpoint: dict) -> str:
+    """取出模型摘要正文（去掉内部前缀与原文证据）。"""
+    message = checkpoint.get("summary_message")
+    if not isinstance(message, dict):
+        return ""
+    content = message.get("content")
+    if not isinstance(content, str):
+        return ""
+    start = message.get("_excerpt_length")
+    end = message.get("_evidence_length")
+    if (
+        isinstance(start, int) and not isinstance(start, bool)
+        and isinstance(end, int) and not isinstance(end, bool)
+        and 0 <= start <= len(content)
+        and 0 <= end <= len(content) - start
+    ):
+        content = content[start : len(content) - end if end else len(content)]
+    return content.strip()
 
 
 def checkpoint_activity(previous: dict, checkpoint: dict, attempted: bool) -> dict:
@@ -84,6 +107,10 @@ def checkpoint_activity(previous: dict, checkpoint: dict, attempted: bool) -> di
         event["messages"] = state.get("summarized_count")
         event["trigger"] = state.get("trigger")
         event["reason"] = state.get("summary_failure_reason")
+    if kind == "model":
+        summary_content = _summary_content(checkpoint)
+        if summary_content:
+            event["content"] = summary_content
     stats = checkpoint.get("pipeline_stats")
     for stat in stats if isinstance(stats, list) else ():
         if isinstance(stat, dict) and stat.get("tier_id") == "codex_compact" and stat.get("saved_tokens"):

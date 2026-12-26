@@ -75,9 +75,28 @@ def test_observer_works_without_debug_window(monkeypatch):
 
     transport = SimpleNamespace(create_stream=send, id="openai_chat", supports_input_capture=True)
     monkeypatch.setattr(TransportRegistry.get_instance(), "resolve", lambda _: transport)
-    worker = SimpleNamespace(session_id="test", _cache_tracker=CacheHitRateTracker(), _get_http_client=lambda: None,
-                             _cap_max_output_tokens=None)
+    worker = SimpleNamespace(
+        session_id="test",
+        _cache_tracker=CacheHitRateTracker(),
+        _get_http_client=lambda: None,
+        _cap_max_output_tokens=None,
+    )
     bound = OpenAIChatWorker._get_chat_transport(worker, "openai_chat")
     for n, change in [(1, "first"), (2, "append")]:
         bound.create_stream({}, [{"role": "user", "content": "x"}] * n)
         assert worker._cache_tracker.record_usage_dict({"prompt_tokens": 10}).prefix["change"] == change
+
+
+def test_moving_anthropic_marker_is_append_but_tool_input_changes_count():
+    marker = {"type": "ephemeral"}
+    tool = {"type": "tool_use", "input": {"cache_control": "keep"}}
+    marked = {**tool, "cache_control": marker}
+    first = {"role": "assistant", "content": [marked]}
+    record("s", {"messages": [first]}, "anthropic_messages")
+    assert marked["cache_control"] == marker
+    second = {"role": "user", "content": [{"type": "text", "text": "next", "cache_control": marker}]}
+    body = {"messages": [{"role": "assistant", "content": [tool]}, second]}
+    assert record("s", body, "anthropic_messages")["change"] == "append"
+    tool["input"]["cache_control"] = "changed"
+    assert record("s", body, "anthropic_messages")["change"] == "history"
+    assert record("s", body, "anthropic_messages", {"provider_name": "other"})["change"] == "route"

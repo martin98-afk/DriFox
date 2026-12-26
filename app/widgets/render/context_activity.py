@@ -1,4 +1,4 @@
-"""执行过程中的上下文处理行。正文只展示经过校验的模型名、数字和固定文案。"""
+"""执行过程中的上下文处理行。正文只展示经过校验的模型名、数字、固定文案、交接正文与模型摘要正文。"""
 
 from html import escape
 
@@ -24,14 +24,19 @@ def render_activity(item: object) -> str:
     warning = kind in ("fallback", "interrupted")
     icon = "!" if warning else {"handoff": "↪", "running": "…"}.get(kind, "✓")
     detail = _DETAILS[kind]
-    if event.get("messages"):
-        detail = f"涉及 {event['messages']} 条历史消息。" + detail
-    if event.get("trigger"):
-        detail = TRIGGER_DETAILS[event["trigger"]] + detail
-    if "before" in event:
-        detail += "箭头前后为历史用量估算值，圆环显示当前请求占用。"
+    body_class = ""
+    if kind in ("handoff", "model") and event.get("content"):
+        detail = escape(event["content"])
+        body_class = ' class="dfx-activity-doc"'
+    else:
+        if event.get("messages"):
+            detail = f"涉及 {event['messages']} 条历史消息。" + detail
+        if event.get("trigger"):
+            detail = TRIGGER_DETAILS[event["trigger"]] + detail
+        if "before" in event:
+            detail += "箭头前后为历史用量估算值，圆环显示当前请求占用。"
     return (
         f'<details class="dfx-context-activity" data-state="{kind}">'
         f'<summary><span aria-hidden="true">{icon}</span>{escape(activity_label(event))}</summary>'
-        f"<div>{detail}</div></details>"
+        f"<div{body_class}>{detail}</div></details>"
     )

@@ -628,8 +628,9 @@ def _usage_from_anthropic(usage: Dict[str, Any], output_key: str = "output_token
         "completion_tokens": output,
         "total_tokens": prompt + output,
         **({"prompt_tokens_details": {"cached_tokens": cache_read}} if cache_read is not None else {}),
-        # 非 OpenAI 字段：只供 [AnthropicCache] 打点，sink 与 tracker 不消费
+        # prompt 已包含这部分输入，保留写入分档供 tracker 展示和计费估算。
         "cache_creation_tokens": cache_creation,
+        **({"cache_creation": cc} if isinstance(cc, dict) else {}),
     }
 
 

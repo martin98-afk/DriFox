@@ -117,3 +117,44 @@ def test_install_failure_restores_old_files(project, monkeypatch):
         assert (live / "ui/__init__.py").read_text() == ENTRY
     finally:
         edit.close()
+
+
+@pytest.mark.parametrize("position", ["left", "right", "bottom", "full", "completion", "window"])
+def test_starter_uses_real_registry_and_persists_only_after_install(project, fresh_registry, position):
+    from importlib import import_module
+
+    from PyQt5.QtCore import Qt
+
+    _, parent, _, live = project
+    create = import_module("plugins.plugin-hub.ui.starter").create_starter
+    trial = UITrial()
+    title = "下班前的 '清单'"
+    create(trial, "checklist", position, title, "#087864")
+    try:
+        draft = trial.load(parent)
+        assert draft.path is None and trial.ready
+        assert trial.ready.title == title and trial.ready.placement == position
+        assert trial.ready.capabilities == ["storage.data_dir"]
+        draft.input.setText("试用数据")
+        draft.add.click()
+        trial.install()
+        assert fresh_registry.is_loaded(trial.plugin)
+        if position == "window":
+            entry = fresh_registry.get_window_info(trial.plugin)
+        else:
+            entry = fresh_registry.get_floating_cards()[trial.plugin]
+            assert entry.container == position
+        assert entry is not None
+        card = entry.widget_class(parent=parent)
+        assert card.tasks.count() == 0
+        assert card.path and card.path.is_relative_to(live.parent.parent)
+        card.input.setText("正式数据")
+        card.add.click()
+        card.tasks.item(0).setCheckState(Qt.CheckState.Checked)
+        opened = entry.widget_class(parent=parent)
+        assert opened.tasks.item(0).text() == "正式数据"
+        assert opened.tasks.item(0).checkState() == Qt.CheckState.Checked
+    finally:
+        trial.close()
+        if trial.plugin:
+            fresh_registry.unload_plugin(trial.plugin)

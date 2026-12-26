@@ -25777,12 +25777,177 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         source = payload["expected_session_id"]
         if not source or not payload.get("content") or not self._session_in_window(source):
             return
+        if not self._action_session_matches({"expected_session_id": source}):
+            # 后台会话触发交接：新会话留在后台继续，不把当前查看的会话切走。
+            self._handle_background_handoff(payload)
+            return
         target = self._handle_action_new(payload)
         if target and target != source and self.backend._ui_session_id == target:
             self._handle_action_send({
                 "text": payload["text"], "expected_session_id": target,
                 "ephemeral": False, "hook_event": "SessionSend",
             })
+
+    def _handoff_source_location(self, source_sid: str, source_session) -> Dict[str, str]:
+        """读取源会话的项目 / 工作目录 / 工作树，供后台交接继承。"""
+        project = ""
+        workdir = ""
+        worktree_path = ""
+        if source_session is not None:
+            project = str(getattr(source_session, "originating_project", "") or "")
+            meta = getattr(source_session, "metadata", None)
+            if isinstance(meta, dict):
+                project = project or str(meta.get("project") or "")
+                workdir = str(meta.get("workdir") or "")
+                worktree_path = str(meta.get("worktree_path") or "")
+        if (not project or not workdir or not worktree_path) and self.history_manager is not None:
+            try:
+                record = self.history_manager.get_session_by_session_id(source_sid, cache_messages=False)
+            except Exception:
+                record = None
+            if isinstance(record, dict):
+                project = project or str(record.get("project") or "")
+                worktree_path = worktree_path or str(record.get("worktree_path") or "")
+                meta = record.get("metadata")
+                if isinstance(meta, dict):
+                    project = project or str(meta.get("project") or "")
+                    workdir = workdir or str(meta.get("workdir") or "")
+                    worktree_path = worktree_path or str(meta.get("worktree_path") or "")
+        backend = getattr(self, "backend", None)
+        if backend is not None:
+            if not project:
+                try:
+                    project = str(backend.get_session_project(source_sid) or "")
+                except Exception:
+                    project = ""
+            if not workdir:
+                try:
+                    workdir = str(backend.get_session_workdir(source_sid) or "")
+                except Exception:
+                    workdir = ""
+        return {
+            "project": project or "默认项目",
+            "workdir": workdir,
+            "worktree_path": worktree_path,
+        }
+
+    def _handle_background_handoff(self, payload: dict) -> None:
+        """后台会话触发交接：新建会话在后台继续，不改变当前查看的会话。"""
+        source = str(payload.get("expected_session_id") or "")
+        content = str(payload.get("content") or "")
+        text = str(payload.get("text") or "")
+        backend = getattr(self, "backend", None)
+        if not (source and content and text and backend is not None):
+            return
+        if not self._session_in_window(source):
+            return
+        src_session = None
+        try:
+            src_session = backend._session_by_id(source)
+        except Exception:
+            src_session = None
+        team_ctx = {}
+        try:
+            team_ctx = self._handoff_team_context_for_session(source)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[ActionQueue] 后台交接团队上下文捕获失败: {exc}")
+            team_ctx = {}
+        loc = self._handoff_source_location(source, src_session)
+        creator = getattr(backend, "create_detached_session", None)
+        if not callable(creator):
+            logger.warning("[ActionQueue] 后台交接缺少 create_detached_session，无法在后台新建会话")
+            return
+        try:
+            session = creator()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[ActionQueue] 后台交接创建会话失败: {exc}")
+            return
+        if session is None:
+            return
+        target = str(getattr(session, "session_id", "") or "")
+        if not target:
+            return
+        # 继承源会话的项目 / 工作目录 / 工作树 / 模型选择。
+        try:
+            session.originating_project = loc["project"]
+            meta = session.metadata if isinstance(session.metadata, dict) else {}
+            meta["project"] = loc["project"]
+            if loc["workdir"]:
+                meta["workdir"] = loc["workdir"]
+            if loc["worktree_path"]:
+                meta["worktree_path"] = loc["worktree_path"]
+            src_meta = getattr(src_session, "metadata", None) if src_session is not None else None
+            src_model = src_meta.get("model") if isinstance(src_meta, dict) else None
+            if isinstance(src_model, dict) and src_model.get("model_name"):
+                meta["model"] = dict(src_model)
+            session.metadata = meta
+            if not (isinstance(meta.get("model"), dict) and meta["model"].get("model_name")):
+                self._store_window_model_for_session(session)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[ActionQueue] 后台交接继承源会话上下文失败: {exc}")
+        title = " ".join(str(payload.get("title") or "").split())
+        if title:
+            try:
+                session.set_topic_summary(title)
+            except Exception:
+                pass
+        team_attached = False
+        if team_ctx:
+            try:
+                team_attached = self._attach_handoff_team_identity(session, team_ctx, persist=False)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[TeamHandoff] 后台交接续接团队成员身份失败: {exc}")
+                team_attached = False
+        # 先建好会话 runner：SessionStart 上下文按 session_id 解析项目/工作目录，
+        # 需要从 runner.session 读到刚继承的 metadata。
+        try:
+            backend.ensure_session_runner(target, session)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[ActionQueue] 后台交接创建会话引擎失败: {exc}")
+        try:
+            backend.trigger_session_start_hook(
+                session,
+                handoff={"source_session_id": source, "content": content},
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[ActionQueue] 后台交接 SessionStart hook 失败: {exc}")
+        try:
+            if self.history_manager is not None and not getattr(session, "is_temp", False):
+                self.history_manager.save_session(
+                    list(getattr(session, "messages", None) or []),
+                    title=str(getattr(session, "topic_summary", "") or getattr(session, "name", "") or ""),
+                    session_id=target,
+                    project=loc["project"],
+                    worktree_path=loc["worktree_path"],
+                    metadata=self._persistable_session_metadata(session),
+                    allow_empty=True,
+                    **self._team_kwargs_for_session(session),
+                )
+                self._notify_history_data_changed(broadcast=True)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[ActionQueue] 后台交接目标会话落库失败: {exc}")
+        try:
+            sent = backend.send_to_session(
+                target,
+                text,
+                session=session,
+                _ephemeral=False,
+                _hook_event="SessionSend",
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[ActionQueue] 后台交接继续指令发送失败: {exc}")
+            sent = None
+        if not sent:
+            logger.warning(f"[ActionQueue] 后台交接继续指令未派发 target={target[:8]}")
+        if team_attached:
+            try:
+                self._sync_active_windows_to_team_manager()
+                self._rearm_team_watcher()
+                host = TabManagerWindow.get_instance()
+                if host is not None:
+                    host._sync_team_tray()
+            except Exception:  # noqa: BLE001
+                pass
 
     def _handle_action_new(self, payload: dict):
         """动作队列的新建会话：worker 必须先真正停下
@@ -25860,7 +26025,15 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             from app.core.team.team_manager import session_team_meta
 
             session = None
-            if self.session_manager is not None:
+            backend = getattr(self, "backend", None)
+            if backend is not None:
+                lookup = getattr(backend, "_session_by_id", None)
+                if callable(lookup):
+                    try:
+                        session = lookup(sid)
+                    except Exception:
+                        session = None
+            if session is None and self.session_manager is not None:
                 cur = self.session_manager.get_current_session()
                 if cur is not None and str(getattr(cur, "session_id", "") or "") == sid:
                     session = cur
@@ -25907,19 +26080,20 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             "was_leader": was_leader,
         }
 
-    def _reattach_handoff_team_member(self, ctx: Dict[str, Any]) -> bool:
-        """把交接新建出的当前会话接入源会话的团队（同 run/同角色，旧会话离队）。"""
+    def _attach_handoff_team_identity(
+        self, session, ctx: Dict[str, Any], *, sid: str = "", persist: bool = True
+    ) -> bool:
+        """把交接目标会话接入源会话的团队（同 run/同角色，旧会话离队）。不触碰窗口 UI。"""
         old_sid = str((ctx or {}).get("source_sid") or "")
         run_id = str((ctx or {}).get("run_id") or "")
         agent_name = str((ctx or {}).get("agent_name") or "")
         team_label = str((ctx or {}).get("team_label") or "")
         model_profile = str((ctx or {}).get("model_profile") or "")
-        sid = str(getattr(self, "_current_session_id", "") or "")
-        if not (sid and run_id and agent_name) or sid == old_sid:
+        target_sid = str(sid or getattr(session, "session_id", "") or "")
+        if not (target_sid and run_id and agent_name) or target_sid == old_sid:
             return False
         from app.core.team.team_manager import set_session_team_meta
 
-        session = self.session_manager.get_current_session() if self.session_manager else None
         if session is not None:
             try:
                 set_session_team_meta(session, run_id=run_id, name=team_label, agent=agent_name)
@@ -25943,7 +26117,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             logger.warning(f"[TeamHandoff] 旧成员会话离队失败: {exc}")
         try:
             tm.join_team(
-                window_id=sid,
+                window_id=target_sid,
                 agent_name=agent_name,
                 run_id=run_id,
                 team_label=team_label,
@@ -25954,15 +26128,27 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return False
         if (ctx or {}).get("was_leader"):
             try:
-                tm.set_leader_window_id(sid)
+                tm.set_leader_window_id(target_sid)
             except Exception as exc:  # noqa: BLE001
                 logger.warning(f"[TeamHandoff] 新成员接管 leader 失败: {exc}")
-        try:
-            self._persist_session_team_meta(
-                session, run_id=run_id, team_name=team_label, agent_name=agent_name
-            )
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(f"[TeamHandoff] 新成员会话团队字段落库失败: {exc}")
+        if persist and session is not None:
+            try:
+                self._persist_session_team_meta(
+                    session, run_id=run_id, team_name=team_label, agent_name=agent_name
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[TeamHandoff] 新成员会话团队字段落库失败: {exc}")
+        return True
+
+    def _reattach_handoff_team_member(self, ctx: Dict[str, Any]) -> bool:
+        """把交接新建出的当前会话接入源会话的团队（同 run/同角色，旧会话离队）。"""
+        run_id = str((ctx or {}).get("run_id") or "")
+        agent_name = str((ctx or {}).get("agent_name") or "")
+        team_label = str((ctx or {}).get("team_label") or "")
+        sid = str(getattr(self, "_current_session_id", "") or "")
+        session = self.session_manager.get_current_session() if self.session_manager else None
+        if not self._attach_handoff_team_identity(session, ctx, sid=sid):
+            return False
         self._team_run_id = run_id
         self._team_name = team_label
         self._team_agent_name = agent_name

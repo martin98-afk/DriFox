@@ -19,6 +19,7 @@ CSS = '''
  border-width:0 1.5px 1.5px 0; transform:rotate(45deg); opacity:.72; }
 .dfx-context-activity[open] > summary::after { transform:rotate(225deg); }
 .dfx-context-activity > div { margin:2px 0 8px 26px; line-height:1.6; }
+.dfx-context-activity > div.dfx-activity-doc { white-space:pre-wrap; overflow-wrap:anywhere; }
 .dfx-context-activity[data-state=running] > summary { color:var(--accent); }
 .dfx-context-activity[data-state=running] > summary > span {
  font-size:0; height:12px; background:repeating-linear-gradient(90deg,currentColor 0 2px,transparent 2px 4px);

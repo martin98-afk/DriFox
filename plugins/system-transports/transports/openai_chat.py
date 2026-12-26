@@ -553,8 +553,7 @@ class OpenAIChatTransport:
     @staticmethod
     def _usage_event(usage: Any) -> StreamEvent:
         usage_dict: Dict[str, Any] = {
-            key: field_value(usage, key, 0) or 0
-            for key in ("prompt_tokens", "completion_tokens", "total_tokens")
+            key: field_value(usage, key, 0) or 0 for key in ("prompt_tokens", "completion_tokens", "total_tokens")
         }
         if (cached := cache_read_tokens(usage)) is not None:
             usage_dict["prompt_tokens_details"] = {"cached_tokens": cached}

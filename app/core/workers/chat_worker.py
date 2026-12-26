@@ -400,6 +400,8 @@ def _build_token_usage(last_usage: Dict[str, Any], cache_stats=None) -> Dict[str
         usage["cache_write_5m"] = cache_stats.cache_creation_5m_tokens
         usage["cache_write_1h"] = cache_stats.cache_creation_1h_tokens
         usage["input_includes_cache"] = cache_stats.input_includes_cache
+        if cache_stats.input_includes_cache and (usage["cache_write_5m"] or usage["cache_write_1h"]):
+            usage["input_includes_cache_write"] = True
     return usage
 
 class OpenAIChatWorker(QThread):
@@ -3065,7 +3067,11 @@ class OpenAIChatWorker(QThread):
                 if msg.get("role") == "assistant":
                     break
                 if msg.get("_handoff_received") and msg.get("_hook_event") == "SessionStart":
-                    self._publish_context_activity({"kind": "handoff"})
+                    event = {"kind": "handoff"}
+                    handoff_content = msg.get("_handoff_content")
+                    if isinstance(handoff_content, str) and handoff_content.strip():
+                        event["content"] = handoff_content
+                    self._publish_context_activity(event)
                     break
             self.full_response = ""
             self._prev_stophook_response = None

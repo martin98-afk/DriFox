@@ -225,7 +225,6 @@ class AggregatedCacheStats:
         reported = self.requests - self.cache_unknown
         return self.cache_hits / reported if reported else 0.0
 
-
     def cost_usd(self, model: str = "") -> float:
         prices = _get_pricing(model)
         bi = prices["input"]
@@ -233,8 +232,12 @@ class AggregatedCacheStats:
         w5 = self.cache_creation_5m_tokens * bi * CACHE_WRITE_5M_MULTIPLIER
         w1 = self.cache_creation_1h_tokens * bi * CACHE_WRITE_1H_MULTIPLIER
         rd = self.cache_read_tokens * bi * CACHE_READ_MULTIPLIER
-        bs = (self.uncached_input_tokens + self.unknown_input_tokens
-              - self.cache_creation_5m_tokens - self.cache_creation_1h_tokens) * bi
+        bs = (
+            self.uncached_input_tokens
+            + self.unknown_input_tokens
+            - self.cache_creation_5m_tokens
+            - self.cache_creation_1h_tokens
+        ) * bi
         ot = self.completion_tokens * ou
         return (w5 + w1 + rd + bs + ot) / 1_000_000
 
@@ -249,21 +252,26 @@ class AggregatedCacheStats:
         savings = self.cost_without_cache_usd(model) - self.cost_usd(model)
         nocache = self.cost_without_cache_usd(model)
         savings_pct = (savings / nocache * 100) if nocache > 0 else 0.0
+        reported = self.requests > self.cache_unknown
+        token_rate = f"{self.hit_rate:.1%}" if reported else "N/A"
+        request_rate = f"{self.per_request_hit_rate:.1%}" if reported else "N/A"
         return (
             "Cache Statistics\n"
             "━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
             f"Requests:        {self.requests}\n"
             f"  ├─ Hits:       {self.cache_hits}\n"
-            f"  └─ Misses:     {self.cache_misses}\n"
-            f"Token Hit Rate:  {self.hit_rate:.1%}\n"
-            f"Per-Request Hit: {self.per_request_hit_rate:.1%}\n"
-            f"Total-Input Hit: {self.total_input_hit_rate:.1%}\n"
+            f"  ├─ Misses:     {self.cache_misses}\n"
+            f"  └─ Unreported: {self.cache_unknown}\n"
+            f"Token Hit Rate:  {token_rate}\n"
+            f"Per-Request Hit: {request_rate}\n"
+            f"Total-Input Hit: {token_rate}\n"
             "━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
             "Tokens:\n"
             f"  ├─ Cache Reads:     {self.cache_read_tokens:>10,}\n"
             f"  ├─ Cache Writes 5m: {self.cache_creation_5m_tokens:>10,}\n"
             f"  ├─ Cache Writes 1h: {self.cache_creation_1h_tokens:>10,}\n"
             f"  ├─ Uncached Input:  {self.uncached_input_tokens:>10,}\n"
+            f"  ├─ Unknown Input:   {self.unknown_input_tokens:>10,}\n"
             f"  └─ Output:          {self.completion_tokens:>10,}\n"
             "━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
             f"Cost With Cache:    ${self.cost_usd(model):.4f}\n"
@@ -355,7 +363,6 @@ class CacheHitRateTracker:
         self._last_stats = None
         self._last_model = ""
         logger.info("[CacheTracker] Session started")
-
 
     def set_provider_hooks(self, semantics: str = "", normalizer=None) -> None:
         """注入服务商插件的缓存 usage 处理钩子（ProviderDef.usage_semantics/usage_normalizer）。
@@ -460,7 +467,7 @@ class CacheHitRateTracker:
         def count(obj, key, default=0):
             try:
                 return max(0, int(field_value(obj, key, default) or 0))
-            except (TypeError, ValueError, OverflowError):
+            except TypeError, ValueError, OverflowError:
                 return 0
 
         prompt = field_value(usage, "prompt_tokens")
@@ -474,13 +481,14 @@ class CacheHitRateTracker:
             cache_reported=read is not None,
             cache_read_tokens=read or 0,
         )
-        if not included:
+        if not included or field_value(usage, "cache_creation_tokens") is not None:
             creation = field_value(usage, "cache_creation")
-            if any(field_value(creation, k) is not None for k in ("ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens")):
-                stats.cache_creation_5m_tokens = count(creation, "ephemeral_5m_input_tokens")
-                stats.cache_creation_1h_tokens = count(creation, "ephemeral_1h_input_tokens")
-            else:
-                stats.cache_creation_5m_tokens = count(usage, "cache_creation_input_tokens")
+            total = count(usage, "cache_creation_tokens" if included else "cache_creation_input_tokens")
+            stats.cache_creation_1h_tokens = count(creation, "ephemeral_1h_input_tokens")
+            # 没有分档的旧回执沿用 5 分钟口径，有总量和明细时只计一次。
+            stats.cache_creation_5m_tokens = max(
+                count(creation, "ephemeral_5m_input_tokens"), total - stats.cache_creation_1h_tokens
+            )
         return stats
 
     def _parse_usage_dict(self, usage_dict: Dict) -> Optional[CacheStats]:
@@ -494,7 +502,6 @@ class CacheHitRateTracker:
 
     def get_current_hit_rate(self) -> float:
         return self._session_stats.hit_rate
-
 
     def get_hit_rate_display(self) -> str:
         """多维度命中率显示"""
@@ -514,5 +521,3 @@ class CacheHitRateTracker:
     def set_model(self, model: str):
         """设置当前使用的模型"""
         self._last_model = model
-
-

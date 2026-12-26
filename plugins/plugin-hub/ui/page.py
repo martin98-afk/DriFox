@@ -14,6 +14,7 @@ from PyQt5.QtWidgets import QApplication, QWidget
 from app.plugins.sdk import EV_PLUGIN_ENTRIES_CHANGED, EV_THEME_CHANGED, caps_for
 
 from .preview import PreviewTrack, TrialPanel
+from .starter import COLORS, STARTERS, create_starter
 from .studio import PLACEMENTS, editable_entries, make_request
 from .webui import WebUIPage
 
@@ -37,6 +38,8 @@ class PluginHubPage(WebUIPage):
         self._watching = False
         self._studio_draft = None
         self._track: PreviewTrack | None = None
+        self._projects: dict[str, PreviewTrack] = {}
+        self._panels: dict[str, TrialPanel] = {}
         super().__init__(parent)
         self.trial = TrialPanel(self)
         self._layout.addWidget(self.trial, 1)
@@ -161,15 +164,43 @@ class PluginHubPage(WebUIPage):
             "count": len(rows),
             "targets": targets,
             "track": self._track.status() if self._track else None,
+            "projects": [t.status() for t in reversed(self._projects.values()) if t is not self._track],
         }
+
+    def _release_panel(self, key: str) -> None:
+        panel = self._panels.pop(key)
+        panel.reset()
+        self._layout.removeWidget(panel)
+        panel.deleteLater()
 
     def _watch_track(self, track: PreviewTrack | None) -> None:
         if track is not self._track:
-            self.trial.reset()
-            if self._track:
-                self.destroyed.disconnect(self._track.session.close)
+            previous = self._track
+            if previous:
+                self.trial.hide()
+                if previous.folder.name not in self._projects:
+                    self.destroyed.disconnect(previous.session.close)
+                    self._release_panel(previous.folder.name)
             if track:
-                self.destroyed.connect(track.session.close)
+                key = track.folder.name
+                self._projects.pop(key, None)
+                self._projects[key] = track
+                if key in self._panels:
+                    self.trial = self._panels.pop(key)
+                else:
+                    if previous is not None:
+                        self.trial = TrialPanel(self)
+                        self._layout.addWidget(self.trial, 1)
+                    self.destroyed.connect(track.session.close)
+                self._panels[key] = self.trial
+                # 最多保留三个活跃控件。更早的作品可从其工作目录重新试用。
+                if len(self._panels) > 3:
+                    oldest = next(iter(self._panels))
+                    self.destroyed.disconnect(self._projects[oldest].session.close)
+                    self._release_panel(oldest)
+            elif previous:
+                self.trial = TrialPanel(self)
+                self._layout.addWidget(self.trial, 1)
         self._track = track
         old = self._watcher.directories()
         if old:
@@ -178,14 +209,17 @@ class PluginHubPage(WebUIPage):
             # 只监听当前任务目录。没有监听权限时，重新展开卡片也会检查。
             with suppress(OSError):
                 track.folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-                self._watcher.addPath(str(track.folder))
+                self._watcher.addPaths([str(track.folder), str(track.session.work)])
 
     def _check_previews(self) -> None:
         track = self._track
         if not track:
             return
         changed = track.scan()
+        started = track.started
+        track.check_work()
         if self.isVisible():
+            changed |= started != track.started
             # 隐藏期间文件通知可能已经消费。重新显示时只替换尚未试过的版本。
             if self.trial.track is track and not self.trial.isHidden() and track.loaded_signal != track.signal:
                 self.trial.load(track, announced=True)
@@ -211,8 +245,38 @@ class PluginHubPage(WebUIPage):
             self.trial.load(track, announced=announced)
         return {"ok": True}
 
+    def rpc_start_template(self, key: str, position: str, title: str, color: str) -> dict:
+        if not self.isVisible() or not all(isinstance(s, str) for s in (key, position, title, color)):
+            return {"ok": False}
+        try:
+            create = caps_for("plugin.trial", plugin=_PLUGIN, surface="ui")
+            if not callable(create):
+                raise RuntimeError("试制区不可用，请检查插件权限。")
+            track = PreviewTrack(create())
+            track.brief, track.hint = create_starter(track.session, key, position, title, color)
+            track.placement = PLACEMENTS[position]
+        except (OSError, RuntimeError, ValueError) as exc:
+            return {"ok": False, "error": str(exc)}
+        self._studio_draft = None
+        self._watch_track(track)
+        self.trial.load(track)
+        self.refresh()
+        return {"ok": True}
+
+    def rpc_switch_project(self, track_id: str) -> dict:
+        track = self._projects.get(track_id)
+        if not track or not self.isVisible():
+            return {"ok": False}
+        self._watch_track(track)
+        self._check_previews()
+        self.refresh()
+        return {"ok": True, "track": track.status()}
+
     def rpc_dismiss_track(self) -> dict:
-        self._watch_track(None)
+        if self._track:
+            self._projects.pop(self._track.folder.name, None)
+        self._watch_track(next(reversed(self._projects.values()), None))
+        self._check_previews()
         self.refresh()
         return {"ok": True}
 
@@ -312,11 +376,19 @@ class PluginHubPage(WebUIPage):
         active: bool = True,
         together: bool = True,
         revising: bool = False,
+        instant: bool = False,
+        starter: str = "checklist",
+        name: str = "",
+        tint: str = "",
     ) -> None:
         # 隐藏 8 秒后 Web 文档会销毁，未交给输入框的需求仅留在本卡内存中。
         if position in (*PLACEMENTS, "keep") and isinstance(brief, str) and isinstance(plugin, str):
             self._studio_draft = {
                 "brief": brief[:2000],
+                "instant": bool(instant),
+                "starter": starter if isinstance(starter, str) and starter in STARTERS else "checklist",
+                "name": str(name)[:24],
+                "tint": tint if tint in COLORS else COLORS[0],
                 "position": position,
                 "plugin": plugin,
                 "active": bool(active),
@@ -357,6 +429,9 @@ class PluginHubPage(WebUIPage):
                     track = PreviewTrack(create(plugin))
                 session = track.session
                 prompt, title, context = make_request(brief, position, target, together, session.work, revising)
+                if revising:
+                    context += f"\n当前作品为 {track.title or track.brief}，上一轮需求为 {track.brief}。"
+                    context += "只改用户点出的地方，并用一次实际操作判断修改是否生效。"
                 if session.liked:
                     folder = session.revisions[session.liked - 1]
                     context += f"\n我喜欢第 {session.liked} 版。只读参考 {folder} 的外观，在工作副本中继续修改。"
@@ -379,10 +454,11 @@ class PluginHubPage(WebUIPage):
             return self.rpc_close()
         self._studio_draft = None
         track.brief = brief.strip()[:160] if brief else ""
-        track.placement = PLACEMENTS.get(position, "保持原位")
+        track.placement = PLACEMENTS.get(position, track.placement or "保持原位")
         track.together = together
+        track.waiting = True
         if revising:
-            self.trial.reset()
+            # 等待下一次交付时仍可回到当前版本，保留用户试用中的状态。
             track.error = ""
         self._watch_track(track)
         if not together:

@@ -29,6 +29,20 @@ def _fingerprint(value) -> int:
     return hash(orjson.dumps(value))
 
 
+def _anthropic_message_fingerprint(item) -> int:
+    # 缓存断点随末条消息移动。只剔除块自身的标记，保留工具参数中的同名字段。
+    blocks = item.get("content") if isinstance(item, dict) else None
+    if isinstance(blocks, list) and any(isinstance(b, dict) and "cache_control" in b for b in blocks):
+        item = dict(item)
+        item["content"] = [
+            {k: v for k, v in block.items() if k != "cache_control"}
+            if isinstance(block, dict) and "cache_control" in block
+            else block
+            for block in blocks
+        ]
+    return _fingerprint(item)
+
+
 def snapshot(protocol: str, config: dict, body: dict) -> Prefix:
     extra = body.get("extra_body") or {}
 
@@ -42,12 +56,20 @@ def snapshot(protocol: str, config: dict, body: dict) -> Prefix:
     first = 0
     while first < len(items) and isinstance(items[first], dict) and items[first].get("role") in ("system", "developer"):
         first += 1
-    route = (protocol, value("model"), config.get("config_id"), config.get("API_URL"), config.get("服务商"))
+    fingerprint = _anthropic_message_fingerprint if protocol == "anthropic_messages" else _fingerprint
+    route = (
+        protocol,
+        value("model"),
+        config.get("config_id"),
+        config.get("API_URL"),
+        config.get("服务商"),
+        config.get("provider_name"),
+    )
     return Prefix(
         _fingerprint(route),
         _fingerprint((value("tools"), value("tool_choice"))),
         _fingerprint((value("system"), value("instructions"), items[:first])),
-        tuple(_fingerprint(item) for item in items[first : first + _MAX_ITEMS]),
+        tuple(fingerprint(item) for item in items[first : first + _MAX_ITEMS]),
         len(items) - first,
         time.monotonic(),
     )

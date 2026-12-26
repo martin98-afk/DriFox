@@ -226,3 +226,15 @@ class TestProviderHooks:
         tracker.start_session()
         tracker.record_usage_dict(_openai_usage(10000, 9900), model="gpt-5.2")
         assert tracker.get_session_stats().hit_rate == pytest.approx(0.99)
+
+
+def test_summary_and_cost_exclude_unknown_from_hit_rate_but_keep_input():
+    tracker = CacheHitRateTracker()
+    tracker.record_usage_dict({"prompt_tokens": 500})
+    assert "Token Hit Rate:  N/A" in tracker.summary()
+    tracker.record_usage_dict({"prompt_tokens": 1000, "prompt_tokens_details": {"cached_tokens": 800}})
+    stats = tracker.get_session_stats()
+    assert stats.hit_rate == pytest.approx(0.8)
+    assert stats.cost_without_cache_usd() == pytest.approx(1500 * 3 / 1e6)
+    assert stats.cost_usd() == pytest.approx((500 + 200 + 80) * 3 / 1e6)
+    assert "Unreported: 1" in tracker.summary()

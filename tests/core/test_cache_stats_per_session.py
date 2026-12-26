@@ -311,3 +311,18 @@ def test_ui_engine_cancel_or_stop_saves_cache_stats_before_worker_detached(actio
     assert backend.saved[0][0] == "sess-a"
     assert backend.saved[0][1]["hit_rate"] == pytest.approx(0.6)
     assert engine._conversation_executor._current_worker is None
+
+
+def test_cache_tooltip_distinguishes_zero_unknown_and_partial(qapp):
+    from app.widgets.context_usage_tooltip import ContextBreakdownTooltip
+
+    tip = ContextBreakdownTooltip()
+    tip._rebuild_stats({"requests": 1, "cache_unknown": 1}, 0)
+    assert tip._cache_val.text() == "未上报"
+    tip._rebuild_stats({"requests": 1, "cache_unknown": 0, "hit_rate": 0}, 0)
+    assert tip._cache_val.text() == "0%"
+    tip._rebuild_stats({"requests": 3, "cache_unknown": 1, "hit_rate": 0.62, "cost_savings": 1}, 0)
+    assert tip._cache_val.text() == "62% · 1 次未上报"
+    tip._rebuild_stats({}, 0)
+    assert tip._cache_row.isHidden()
+    tip.deleteLater()

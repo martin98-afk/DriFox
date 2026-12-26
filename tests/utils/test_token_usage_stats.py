@@ -1,6 +1,7 @@
 """Token 用量统计回归：全量扫描回退 + 增量统计表（回填 / 增量 / 回退）。"""
 
 import sqlite3
+from contextlib import contextmanager
 from datetime import date, datetime
 
 import pytest
@@ -47,15 +48,11 @@ class _FakeDB:
         except Exception as exc:  # noqa: BLE001
             return False, str(exc)
 
-    def execute_sql_batch_immediate(self, statements):
-        try:
-            for sql, params in statements:
-                self._conn.execute(sql, params)
-            self._conn.commit()
-            return True, []
-        except Exception as exc:  # noqa: BLE001
-            self._conn.rollback()
-            return False, str(exc)
+    @contextmanager
+    def atomic_write(self):
+        with self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            yield self._conn
 
 
 def _sample_sessions():
@@ -350,10 +347,13 @@ def test_restart_updates_and_deletes_before_first_page_open(monkeypatch):
     today = date(2026, 12, 23)
     assert token_usage_stats.load_daily_usage(today)["days"]["2026-12-23"] == [800, 200]
     token_usage_stats.clear_cache()
-    sessions[0][1].append({
-        "role": "assistant", "timestamp": "2026-12-23 13:15:00",
-        "token_usage": {"input": 1000, "output": 55, "cache_read": 999, "input_includes_cache": True},
-    })
+    sessions[0][1].append(
+        {
+            "role": "assistant",
+            "timestamp": "2026-12-23 13:15:00",
+            "token_usage": {"input": 1000, "output": 55, "cache_read": 999, "input_includes_cache": True},
+        }
+    )
     token_usage_stats.record_session_usage("s1", sessions[0][1])
     token_usage_stats.clear_cache()  # 两次启动之间从未打开统计页
     actual = token_usage_stats.load_daily_usage(today)
@@ -374,9 +374,12 @@ def test_backfill_is_atomic_and_retries_after_failure(monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(engine, "get_sessions_lightweight", lambda **kw: None)
         assert not token_usage_stats.ensure_backfilled()
-    with monkeypatch.context() as patch:
-        patch.setattr(db, "execute_sql_batch_immediate", lambda statements: (False, "write failed"))
-        assert not token_usage_stats.ensure_backfilled()
+    assert db.execute_sql(
+        "CREATE TRIGGER fail_backfill BEFORE INSERT ON token_usage_sessions "
+        "BEGIN SELECT RAISE(ABORT, 'write failed'); END"
+    )[0]
+    assert not token_usage_stats.ensure_backfilled()
+    db.execute_sql("DROP TRIGGER fail_backfill")
     assert db.execute_sql("SELECT input FROM token_usage_daily WHERE day='2026-12-20'")[1][0]["input"] == 123
     assert token_usage_stats.load_daily_usage(date(2026, 12, 23))["days"]["2026-12-20"] == [1200, 300]
 
@@ -384,11 +387,19 @@ def test_backfill_is_atomic_and_retries_after_failure(monkeypatch):
 def test_unreported_read_does_not_count_as_a_miss(monkeypatch):
     sessions = _sample_sessions()
     _setup(monkeypatch, sessions)
-    sessions[0][1].append({
-        "role": "assistant", "timestamp": "2026-12-23 13:15:00",
-        "token_usage": {"input": 1000, "output": 55, "cache_read": 0, "cache_reported": False,
-                        "input_includes_cache": True},
-    })
+    sessions[0][1].append(
+        {
+            "role": "assistant",
+            "timestamp": "2026-12-23 13:15:00",
+            "token_usage": {
+                "input": 1000,
+                "output": 55,
+                "cache_read": 0,
+                "cache_reported": False,
+                "input_includes_cache": True,
+            },
+        }
+    )
     today = date(2026, 12, 23)
     for read in (token_usage_stats.load_daily_usage, token_usage_stats.collect_daily_usage):
         out = read(today)
@@ -412,3 +423,68 @@ def test_sqlite_reconciles_missed_callbacks_after_restart(monkeypatch):
     db.execute_sql("DELETE FROM sessions WHERE session_id='s1'")
     sessions.pop(0)
     assert not token_usage_stats.load_daily_usage(today)["days"]
+
+
+def test_sqlite_read_failure_preserves_previous_totals_until_recovered(monkeypatch):
+    sessions = _sample_sessions()[:1]
+    db, engine = _setup(monkeypatch, sessions)
+    db.execute_sql("CREATE TABLE sessions (session_id TEXT PRIMARY KEY, messages BLOB)")
+    db.execute_sql("INSERT INTO sessions VALUES('s1', 'df-log-v1:1')")
+    today = date(2026, 12, 23)
+    old = token_usage_stats.load_daily_usage(today)
+    engine.id = "sqlite"
+    engine.get_full_session = lambda sid: None
+    engine.get_full_messages = lambda sid: []
+    db.execute_sql("UPDATE sessions SET messages='df-log-v1:2'")
+    stale = token_usage_stats.load_daily_usage(today)
+    assert stale["days"] == old["days"] and stale["stale"]
+    assert db.execute_sql("SELECT session_id FROM token_usage_dirty")[1]
+    engine.get_full_session = lambda sid: {"messages": sessions[0][1]}
+    assert token_usage_stats.load_daily_usage(today) == old
+    assert not db.execute_sql("SELECT session_id FROM token_usage_dirty")[1]
+    db.execute_sql("DELETE FROM sessions")
+    engine.get_full_session = lambda sid: None
+    assert token_usage_stats.load_daily_usage(today)["days"] == {}
+
+
+def test_storage_not_ready_cannot_stamp_an_empty_upgrade(monkeypatch):
+    db, engine = _setup(monkeypatch, _sample_sessions())
+    today = date(2026, 12, 23)
+    old = token_usage_stats.load_daily_usage(today)
+    db.execute_sql("UPDATE token_usage_meta SET value='2'")
+    token_usage_stats.clear_cache()
+    engine.is_initialized = False
+    engine.get_sessions_lightweight = lambda **kwargs: []
+    assert token_usage_stats.load_daily_usage(today)["days"] == old["days"]
+    engine.is_initialized = True
+    engine.id = "__builtin_noop__"
+    assert not token_usage_stats.ensure_backfilled()
+    assert db.execute_sql("SELECT value FROM token_usage_meta")[1][0]["value"] == "2"
+
+
+def test_second_reader_cannot_count_the_same_pending_update_twice(monkeypatch):
+    sessions = _sample_sessions()[:1]
+    db, _ = _setup(monkeypatch, sessions)
+    db.execute_sql("CREATE TABLE sessions (session_id TEXT PRIMARY KEY, messages BLOB)")
+    today = date(2026, 12, 23)
+    assert token_usage_stats.ensure_backfilled()
+    db.execute_sql("INSERT INTO sessions VALUES('s1', 'df-log-v1:1')")
+    older = sessions[0][1].copy()
+    sessions[0][1].pop(3)
+    read = token_usage_stats._read_contribution
+
+    def concurrent_read(db, engine, sid):
+        new = read(db, engine, sid)
+        # 另一个进程在本进程读完、提交之前先完成补算。
+        with db.atomic_write() as conn:
+            conn.execute("DELETE FROM token_usage_dirty WHERE session_id=?", (sid,))
+            old = token_usage_stats._load_contrib(conn, sid)
+            for sql, params in token_usage_stats._session_delta(sid, old, new):
+                conn.execute(sql, params)
+        return new
+
+    monkeypatch.setattr(token_usage_stats, "_read_contribution", concurrent_read)
+    assert token_usage_stats.ensure_backfilled()
+    token_usage_stats.record_session_usage("s1", older)
+    assert db.execute_sql("SELECT input FROM token_usage_daily WHERE day='2026-12-23'")[1] == [{"input": 0}]
+    assert "2026-12-23" not in token_usage_stats.load_daily_usage(today)["days"]

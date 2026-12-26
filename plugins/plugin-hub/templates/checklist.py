@@ -6,16 +6,13 @@ from pathlib import Path
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QHBoxLayout, QLineEdit, QListWidget, QListWidgetItem, QPushButton
 
-from app.plugins.sdk import caps_for
-
 from .base import Tool
 
 
 class Page(Tool):
-    def __init__(self, name, title, accent, parent=None):
+    def __init__(self, name, title, accent, parent=None, *, storage=None):
         super().__init__(title, accent, parent)
-        root = caps_for("storage.data_dir", plugin=name, surface="ui")
-        self.path = Path(root) / "plugin_data" / name / "tasks.json" if root else None
+        self.path = Path(storage) / "plugin_data" / name / "tasks.json" if storage else None
         self.warning = ""
         row = QHBoxLayout()
         self.input = QLineEdit(self)
@@ -34,7 +31,14 @@ class Page(Tool):
         self.box.addWidget(self.tasks, 1)
         self.remove = QPushButton("移除所选", self)
         self.remove.setEnabled(False)
-        self.box.addWidget(self.remove)
+        self.undo = QPushButton("撤销移除", self)
+        self.undo.hide()
+        self.undo.clicked.connect(self._undo)
+        self.removed = None
+        actions = QHBoxLayout()
+        actions.addWidget(self.remove)
+        actions.addWidget(self.undo)
+        self.box.addLayout(actions)
         if self.path:
             try:
                 rows = json.loads(self.path.read_bytes())
@@ -47,7 +51,7 @@ class Page(Tool):
                     self._append(text, done)
             except FileNotFoundError:
                 pass
-            except (OSError, ValueError):
+            except OSError, ValueError:
                 self.path = None
                 self.warning = "未能读取原清单，本次只临时记录。"
         self.tasks.itemChanged.connect(self._sync)
@@ -72,8 +76,19 @@ class Page(Tool):
             self._sync()
 
     def _remove(self):
-        if self.tasks.currentRow() >= 0:
-            self.tasks.takeItem(self.tasks.currentRow())
+        index = self.tasks.currentRow()
+        if index >= 0:
+            self.removed = (index, self.tasks.takeItem(index))
+            self.undo.show()
+            self._sync()
+
+    def _undo(self):
+        if self.removed is not None:
+            index, item = self.removed
+            self.removed = None
+            self.undo.hide()
+            self.tasks.insertItem(index, item)
+            self.tasks.setCurrentRow(index)
             self._sync()
 
     def _sync(self, *_args, save=True):

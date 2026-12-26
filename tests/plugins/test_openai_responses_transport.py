@@ -238,3 +238,23 @@ def test_create_stream_headers_timeout(transport):
     transport.create_stream(_cfg(), [{"type": "message"}], client=client)
     assert calls[0]["timeout"].read == 180.0
     assert calls[0]["timeout"].connect == 60.0
+
+
+@pytest.mark.parametrize(
+    "extra, expected",
+    [
+        ({"input_tokens_details": SimpleNamespace(cached_tokens=3072)}, 3072),
+        ({"input_tokens_details": {"cached_tokens": 0}, "prompt_cache_hit_tokens": 3072}, 0),
+        ({"input_tokens_details": {"cached_tokens": None}, "prompt_cache_hit_tokens": "3072"}, 3072),
+        ({"input_tokens_details": {}}, None),
+    ],
+)
+def test_responses_cache_usage_is_already_in_input(transport, extra, expected):
+    from app.core.workers.cache_tracker import CacheHitRateTracker
+
+    usage = SimpleNamespace(input_tokens=4096, output_tokens=20, **extra)
+    event = next(iter(transport.to_events([_ev("response.completed", response=SimpleNamespace(usage=usage))])))
+    stats = CacheHitRateTracker().record_usage_dict(event.usage)
+    assert stats.total_input_tokens == 4096
+    assert stats.cache_reported == (expected is not None)
+    assert stats.cache_read_tokens == (expected or 0)

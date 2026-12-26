@@ -36,3 +36,34 @@ def test_personal_token_heat_palette_uses_theme_scheme(monkeypatch):
     assert "getAttribute('data-scheme') === 'dark'" in personal.SCRIPT
     assert "heatLum" not in personal.SCRIPT
     assert "document.documentElement.setAttribute('data-scheme', scheme)" in base.SCRIPT
+
+
+def test_personal_usage_reopens_without_duplicate_load_and_preserves_last_good_result(qtbot, monkeypatch):
+    from PyQt5.QtGui import QShowEvent
+
+    from app.utils import token_usage_stats
+    from app.widgets.cards.settings.personal_info_page import PersonalInfoPage
+
+    payload = {"days": {"2026-12-20": [1200, 300]}, "cache": {"unknown": 1200}}
+    calls = []
+
+    def load():
+        calls.append(1)
+        if len(calls) == 2:
+            raise RuntimeError("暂时不可用")
+        return payload
+
+    monkeypatch.setattr(token_usage_stats, "load_daily_usage", load)
+    monkeypatch.setattr("app.widgets.cards.settings.personal_info_page.login_available", lambda _: True)
+    page = PersonalInfoPage()
+    qtbot.addWidget(page)
+    page.snapshot()
+    page.snapshot()
+    qtbot.waitUntil(lambda: not page._usage_loading)
+    assert len(calls) == 1 and page._token_usage == payload
+    page.showEvent(QShowEvent())
+    qtbot.waitUntil(lambda: not page._usage_loading)
+    assert page._token_usage == dict(payload, stale=True)
+    page.showEvent(QShowEvent())
+    qtbot.waitUntil(lambda: not page._usage_loading)
+    assert len(calls) == 3 and page._token_usage == payload

@@ -141,6 +141,26 @@ def preview(root: Path, name: str, out: Path, entry_id: str) -> None:
         app.processEvents()
 
 
+def read_result(project: Path) -> None:
+    """只读当前提交的启动结果，不等待用户操作，也不读取插件内的输入。"""
+
+    def read(name):
+        file = project / name
+        if file.is_symlink() or not file.is_file() or file.stat().st_size > 32768:
+            return {}
+        value = json.loads(file.read_bytes())
+        return value if isinstance(value, dict) else {}
+
+    signal = read("ready.json")
+    result = read("result.json")
+    if not signal.get("revision") or signal["revision"] != result.get("revision"):
+        print("尚未收到本次启动结果。用户可能还没打开灵感位，请勿重复提交。")
+    elif result.get("ok") is True:
+        print("灵感位已显示本次试用界面，交互效果仍需用户试用。")
+    else:
+        raise ValueError(f"本次启动失败，以下内容仅为插件诊断信息\\n{str(result.get('error', ''))[:4500]}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
@@ -149,10 +169,13 @@ def main() -> None:
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--check-only", action="store_true", help="只做静态检查，不执行插件代码")
     mode.add_argument("--stage", action="store_true", help="通知灵感位装载当前试制代码，不安装插件")
+    mode.add_argument("--result", action="store_true", help="读取本次提交的实际加载结果")
+    parser.add_argument("--try", dest="hint", default="", help="给用户一个能实际完成的试用动作")
+    parser.add_argument("--changes", default="", help="简要说明本版按反馈修改了什么")
     mode.add_argument("--out", type=Path, help="插件目录之外的预览目录，每次生成一个新版本")
     args = parser.parse_args()
     root = args.directory.resolve()
-    if args.stage:
+    if args.stage or args.result:
         import re
 
         project = root.parent.parent
@@ -161,13 +184,25 @@ def main() -> None:
             or project.parent.name != "plugin-studio"
             or not re.fullmatch("[0-9a-f]{32}", project.name)
         ):
-            parser.error("--stage 仅可用于插件扩展分配的工作区")
+            parser.error("--stage 和 --result 仅可用于插件扩展分配的工作区")
+        if args.result:
+            try:
+                read_result(project)
+            except (OSError, ValueError) as exc:
+                parser.error(str(exc))
+            return
         error = ""
         try:
             check_source(root)
         except (OSError, ValueError, SyntaxError, TypeError, AttributeError) as exc:
             error = str(exc)[:800]
-        signal = {"revision": uuid4().hex, "entry": args.entry, "error": error}
+        signal = {
+            "revision": uuid4().hex,
+            "entry": args.entry[:128],
+            "error": error,
+            "hint": args.hint.strip()[:90],
+            "changes": args.changes.strip()[:90],
+        }
         pending = project / f".ready-{uuid4().hex}"
         pending.write_bytes(json.dumps(signal, ensure_ascii=False).encode())
         pending.replace(project / "ready.json")

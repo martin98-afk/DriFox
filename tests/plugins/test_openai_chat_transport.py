@@ -724,17 +724,20 @@ def test_capability_type_not_leaked_into_extra_body(transport):
     assert "capability_type" not in result["top_level"]
 
 
-@pytest.mark.parametrize("fields,expected", [
-    ({"prompt_cache_hit_tokens": 9000}, 9000),
-    ({"cached_tokens": 7200}, 7200),
-    ({"cache_read_input_tokens": 4500}, 4500),
-    ({"prompt_tokens_details": {"cached_tokens": 1234}}, 1234),
-    ({"prompt_tokens_details": SimpleNamespace(cached_tokens=None), "prompt_cache_hit_tokens": 9000}, 9000),
-    ({"prompt_tokens_details": SimpleNamespace(cached_tokens=0), "prompt_cache_hit_tokens": 9000}, 0),
-    ({"prompt_tokens_details": SimpleNamespace(cached_tokens=None)}, None),
-    ({"prompt_cache_hit_tokens": "N/A"}, None),
-    ({}, None),
-])
+@pytest.mark.parametrize(
+    "fields,expected",
+    [
+        ({"prompt_cache_hit_tokens": 9000}, 9000),
+        ({"cached_tokens": 7200}, 7200),
+        ({"cache_read_input_tokens": 4500}, 4500),
+        ({"prompt_tokens_details": {"cached_tokens": 1234}}, 1234),
+        ({"prompt_tokens_details": SimpleNamespace(cached_tokens=None), "prompt_cache_hit_tokens": 9000}, 9000),
+        ({"prompt_tokens_details": SimpleNamespace(cached_tokens=0), "prompt_cache_hit_tokens": 9000}, 0),
+        ({"prompt_tokens_details": SimpleNamespace(cached_tokens=None)}, None),
+        ({"prompt_cache_hit_tokens": "N/A"}, None),
+        ({}, None),
+    ],
+)
 def test_cache_stream_and_non_stream_agree(transport, fields, expected):
     from app.core.workers.cache_tracker import CacheHitRateTracker
     from app.core.workers.chat_worker import _build_token_usage
@@ -749,4 +752,6 @@ def test_cache_stream_and_non_stream_agree(transport, fields, expected):
         assert _build_token_usage(event.usage, stats)["cache_reported"] == (expected is not None)
         assert tracker.get_session_stats().cache_misses == int(expected == 0)
         tracker.record_usage_dict({"prompt_tokens": 10000, "prompt_tokens_details": {"cached_tokens": 5000}})
-        assert tracker.get_current_hit_rate() == pytest.approx((5000 + (expected or 0)) / (10000 if expected is None else 20000))
+        assert tracker.get_current_hit_rate() == pytest.approx(
+            (5000 + (expected or 0)) / (10000 if expected is None else 20000)
+        )

@@ -68,8 +68,10 @@ def _restore_tool_order(session, key: tuple, tools: list, pins: set | None) -> l
     if isinstance(saved, dict) and saved.get("scope") == scope_id:
         previous = saved.get("order")
         if (
-            isinstance(previous, list) and len(previous) == len(order)
-            and all(isinstance(item, str) for item in previous) and set(previous) == set(order)
+            isinstance(previous, list)
+            and len(previous) == len(order)
+            and all(isinstance(item, str) for item in previous)
+            and set(previous) == set(order)
         ):
             by_name = dict(zip(order, tools))
             tools = [by_name[item] for item in previous]

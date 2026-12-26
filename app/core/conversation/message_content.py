@@ -1122,6 +1122,9 @@ def normalize_message(message: Any) -> Optional[Dict[str, Any]]:
         normalized["_hook_event"] = message["_hook_event"]
         if message["_hook_event"] == "SessionStart" and message.get("_handoff_received") is True:
             normalized["_handoff_received"] = True
+            handoff_content = message.get("_handoff_content")
+            if isinstance(handoff_content, str) and handoff_content.strip():
+                normalized["_handoff_content"] = handoff_content
     else:
         # 迁移旧数据：为 user 角色的 hook 格式消息补上 _hook_event。
         # include_team_mail=True（Bug11）：TeamMail 是 user 角色，历史数据

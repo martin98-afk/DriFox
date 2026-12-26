@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from contextlib import suppress
 from dataclasses import dataclass
+from hashlib import sha256
 import importlib.util
 import inspect
 import json
@@ -52,6 +53,11 @@ def _tree(root: Path) -> dict[Path, bytes]:
     return result
 
 
+def _fingerprint(files: dict[Path, bytes]) -> dict[Path, bytes]:
+    """非活跃项目只保留原插件的内容摘要，避免长时间持有整份文件和真实配置。"""
+    return {path: sha256(data).digest() for path, data in files.items()}
+
+
 def _materialize(files: dict[Path, bytes], dest: Path) -> None:
     dest.mkdir(parents=True, exist_ok=False)
     for rel, data in files.items():
@@ -73,6 +79,7 @@ class _Entries:
     def __init__(self, name: str):
         self.name = name
         self.pages: dict[str, type] = {}
+        self.details: dict[str, tuple[str, str]] = {}
 
     def __getattr__(self, method: str):
         if not method.startswith("register_") or not hasattr(UIPluginRegistry, method):
@@ -88,6 +95,10 @@ class _Entries:
                     raise ValueError(f"无效或重复的试用入口 {key}")
                 live = UIPluginRegistry.get_instance()
                 if method == "register_floating_card":
+                    if bound["container"] not in ("top", "bottom", "left", "right", "full", "completion"):
+                        raise ValueError(f"入口 {key} 的显示位置无效")
+                    if bound["container"] == "completion" and key in {"command", "file_mention"}:
+                        raise ValueError(f"入口 {key} 为系统保留名称")
                     current = live.get_floating_cards().get(key)
                 elif method == "register_window":
                     current = live.get_window_info(key)
@@ -99,6 +110,10 @@ class _Entries:
                 if current is not None and current.plugin_name != self.name:
                     raise ValueError(f"入口 {key} 已由 {current.plugin_name} 使用，请另取标识")
                 self.pages[key] = bound["widget_class"]
+                self.details[key] = (
+                    str(bound.get("title") or self.name),
+                    str(bound.get("container") or method.removeprefix("register_")),
+                )
 
         return collect
 
@@ -109,6 +124,20 @@ class Revision:
     files: dict[Path, bytes]
     entry: str
     capabilities: list[str]
+    title: str = ""
+    placement: str = ""
+
+    def describe_access(self) -> str:
+        labels = []
+        for key in self.capabilities:
+            spec = catalog.get(key)
+            if key == "storage.data_dir":
+                labels.append("获取本地数据目录")
+            elif spec:
+                labels.append(spec.summary)
+            else:
+                labels.append("全部能力" if key == "*" else key)
+        return "、".join(labels) or "未申请宿主能力"
 
 
 class UITrial:
@@ -136,9 +165,10 @@ class UITrial:
             info = PluginManager.get_instance().get_plugin(plugin)
             if not info or info.plugin_type != "user" or info.overridden_by == "system" or info.path.resolve() != live:
                 raise ValueError("只能复制当前启用的用户插件")
-            self.baseline = _tree(live)
+            originals = _tree(live)
+            self.baseline = _fingerprint(originals)
             # 真实配置只在确认更新时原样带回，不复制进试制区。
-            _materialize({k: v for k, v in self.baseline.items() if k != Path("config.json")}, self.work / plugin)
+            _materialize({k: v for k, v in originals.items() if k != Path("config.json")}, self.work / plugin)
 
     def _target(self, name: str) -> Path:
         root = self.base / "plugins"
@@ -210,6 +240,7 @@ class UITrial:
                 revision.entry = next(iter(registry.pages))
             if revision.entry not in registry.pages:
                 raise ValueError(f"请指定可试用的卡片、窗口或页面入口，可选 {list(registry.pages)}")
+            revision.title, revision.placement = registry.details[revision.entry]
             widget = registry.pages[revision.entry](parent=parent)
             if not isinstance(widget, QWidget):
                 raise TypeError("试用页面必须是 QWidget")
@@ -272,13 +303,14 @@ class UITrial:
         pm = PluginManager.get_instance()
         info = pm.get_plugin(name)
         update = self.baseline is not None
+        originals = {}
         if update:
             if (
                 not info
                 or info.plugin_type != "user"
                 or info.overridden_by == "system"
                 or info.path.resolve() != target
-                or _tree(target) != self.baseline
+                or _fingerprint(originals := _tree(target)) != self.baseline
             ):
                 raise ValueError("原插件已改变，请保留当前修改并重新核对")
         elif info or target.exists() or target.is_symlink() or (pm._SYSTEM_PLUGIN_DIR / name).exists():
@@ -290,8 +322,8 @@ class UITrial:
         pending = self.folder / ("install-" + uuid4().hex)
         install_files = dict(revision.files)
         config = Path("config.json")
-        if self.baseline and config in self.baseline:
-            install_files[config] = self.baseline[config]
+        if config in originals:
+            install_files[config] = originals[config]
         _materialize(install_files, pending)
         reload_plugin = PluginHostService.get_instance().reload_plugin_targeted
         register_builtin_reloaders(get_reloader_registry())
@@ -315,5 +347,5 @@ class UITrial:
             raise
         finally:
             resume_plugin_watcher()
-        self.baseline = install_files
+        self.baseline = _fingerprint(install_files)
         self.installed = True
