@@ -60,7 +60,7 @@ def test_snapshot_tools_visible_without_join(registry_env):
     """新契约：team_manage 与 team_send_message 都对非成员可见。
 
     create 不再把调用窗口入队，非成员会话必须能直接给成员派任务，
-    因此两者都从 team_only 集合移除；join 前后工具集不翻转。
+    因此这两项在加入前后都可见，加入后额外开放 team_task。
     """
     reg, tm = registry_env["reg"], registry_env["tm"]
     wid = "win_71"
@@ -75,7 +75,8 @@ def test_snapshot_tools_visible_without_join(registry_env):
     snap2 = _visible_tools(reg, key2[2])
 
     assert key2[2] is True
-    assert snap2 == snap1
+    assert "team_task" not in snap1
+    assert snap2 == snap1 | {"team_task"}
 
 
 def test_snapshot_key_distinct_by_in_team(registry_env):
@@ -89,6 +90,6 @@ def test_snapshot_key_distinct_by_in_team(registry_env):
 def test_team_only_set_matches_contract(registry_env):
     reg = registry_env["reg"]
     team_only = reg.team_only_tools()
-    # 新契约：两个团队工具都对非成员可见（create 后原窗口直接派任务）
+    assert "team_task" in team_only
     assert "team_send_message" not in team_only
     assert "team_manage" not in team_only

@@ -149,6 +149,7 @@ class UIEngine(BaseEngine):
         self._adapter.retry_resolved.connect(lambda: self._emit("retry_resolved"))
         self._adapter.stream_started.connect(lambda: self._emit("stream_started"))
         self._adapter.context_updated.connect(lambda tc, lim, fa=False: self._emit("context_updated", tc, lim, fa))
+        self._adapter.context_activity.connect(lambda event: self._emit("context_activity", event))
         self._adapter.context_checkpoint.connect(lambda checkpoint: self._emit("context_checkpoint", checkpoint))
 
         # 调用父类构造
@@ -1174,6 +1175,7 @@ class UIEngine(BaseEngine):
                 if name in (
                     "context_updated",
                     "context_checkpoint",
+                    "context_activity",
                     "content_received",
                     "reasoning_content_received",
                     "messages_updated",

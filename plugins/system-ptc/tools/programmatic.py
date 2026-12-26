@@ -699,7 +699,12 @@ def _impl(tool_ctx, code=None, description="", timeout=20, script=None, args=Non
             workdir = tool_ctx.get("workdir")
             path = Path(workdir) / path if workdir else path
         try:
-            code = path.read_text(encoding="utf-8")
+            # 先按字节限读，避免超大脚本在预算检查前被完整加载。
+            with path.open("rb") as stream:
+                raw = stream.read(131072 + 1)
+            if len(raw) > 131072:
+                return ToolResult(False, error="请提供不超过 128 KiB 的程序")
+            code = raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
         except OSError as exc:
             return ToolResult(False, error=f"读取脚本失败：{exc}")
         except UnicodeDecodeError:

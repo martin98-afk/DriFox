@@ -183,7 +183,7 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
                                   chat._viewport_batch_range(), flush=True)
             gaps.append((time.perf_counter() - before) * 1000)
             offsets.append(bar.maximum() - bar.value())
-            if probe == "trace" and os.getenv("DRIFOX_CANVAS_TIMELINE") and len(gaps) <= 90:
+            if probe in ("all", "trace") and os.getenv("DRIFOX_CANVAS_TIMELINE") and len(gaps) <= 90:
                 print("步进", len(gaps), chat._viewport_batch_range(), len(chat._pending_lazy_cards),
                       [(idx, bool(c[0].viewer), bool(c[0].viewer and c[0].viewer.__dict__.get("_history_frame_verified")),
                         c[0].height(), c[0].viewer._surface_height() if c[0].viewer else 0,
@@ -211,7 +211,7 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
                         or cover.visibleRegion().isEmpty() or not frame.matches(cover)
                     ):
                         continue
-                    image = QImage(frame.size, QImage.Format_RGBA8888_Premultiplied)
+                    image = QImage(frame.size, frame.image_format)
                     image.setDevicePixelRatio(frame.ratio)
                     image.fill(0)
                     painter = QPainter(image)

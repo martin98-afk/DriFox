@@ -914,11 +914,32 @@ class TestRenderLinkage:
 
         assert ToolNameMapper.to_native("Read") == "read"
         assert ToolNameMapper.to_native("Edit") == "edit"
+        assert ToolNameMapper.to_native("LS") == "list"
+        assert ToolNameMapper.to_native("Search") == "grep"
+        assert ToolNameMapper.to_native("wEbSeArCh") == "websearch"
         assert ToolNameMapper.to_claude_style("edit") == "Edit"
         assert ToolNameMapper.is_known("Read")
         assert not ToolNameMapper.is_known("nonsense_tool")
         # 动态 ALIAS_MAP 兼容
         assert "read" in ToolNameMapper.ALIAS_MAP
+
+
+    def test_mapper_refreshes_after_registry_replacement(self, monkeypatch):
+        from app.tools.tool_name_mapper import ToolNameMapper
+
+        monkeypatch.setattr("app.tools._ensure_plugin_tools_loaded", lambda: None)
+        for name in ("before", "after"):
+            ToolRegistry.reset_instance()
+            reg = ToolRegistry.get_instance()
+            assert reg.register(
+                name,
+                {"type": "function", "function": {"name": name}},
+                impl=lambda **kw: "ok",
+                danger="safe",
+                aliases=["StableAlias"],
+                source="plugin:test",
+            )
+            assert ToolNameMapper.to_native("StableAlias") == name
 
 
 class TestPermissionLinkage:
@@ -1412,6 +1433,7 @@ class TestPerToolPolicy:
             executor._backend = backend
             # 绕过 __init__ 构造最小 worker(仅测 _check_ui_tool_permission)
             worker = SubAgentExecutor.__new__(SubAgentExecutor)
+            worker._task_session_id = "permission-test"
             worker.tool_executor = executor
             worker.agent_manager = None
             worker.agent_name = ""
@@ -1733,6 +1755,15 @@ class TestWebFetchTinyFishFallback:
         )
         monkeypatch.setattr(mod, "_get_client", lambda: changed)
         assert not mod._webfetch_impl(ctx, **args, offset=3, snapshot=digest).success
+
+
+    def test_bad_result_counts_rejected_before_fetch(self, monkeypatch):
+        mod = self._load()
+        monkeypatch.setattr(mod, "_api_key", lambda *_: pytest.fail("invalid inputs should not start a search"))
+        for size in (False, 0, -1, 1.5):
+            assert not mod._websearch_impl({}, query="test", num_results=size).success
+            assert not mod._webfetch_impl({}, url="https://example.com", max_chars=size).success
+        assert not mod._webfetch_impl({}, url="https://example.com", snapshot=["invalid"]).success
 
 
 class TestSelfContained:

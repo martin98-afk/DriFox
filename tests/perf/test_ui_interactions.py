@@ -88,3 +88,68 @@ def test_composer_glow_during_resize(qapp, qtbot):
 
     _sample("输入框改宽绘制", resize_and_paint, qapp, rounds=80)
     assert not glow.grab().isNull()
+
+
+def test_large_draft_with_listener(qapp, qtbot):
+    editor = SendableTextEdit()
+    qtbot.addWidget(editor)
+    editor.resize(640, 50)
+    editor.show()
+    drafts = {}
+    editor.draftTextChanged.connect(lambda text: drafts.update(current=text))
+    editor.setPlainText(("中文日志🥕 0123456789 abcdefghijklmnopqrstuvwxyz" * 2 + "\n") * 5000)
+    editor.moveCursor(QTextCursor.End)
+    qapp.processEvents()
+    _sample("长草稿同步", lambda: editor.insertPlainText("字"), qapp)
+    assert drafts["current"] == editor.toPlainText()
+
+
+def test_preview_scrub(qapp, qtbot):
+    from app.widgets.edge_navigator import EdgeNavigator
+
+    viewport = QWidget()
+    qtbot.addWidget(viewport)
+    viewport.resize(700, 540)
+    viewport.show()
+    edge = EdgeNavigator(viewport)
+    edge.set_items([dict(key=str(i), title=f"问题 {i}", excerpt=f"第 {i} 个回答。" * 100) for i in range(80)])
+    edge.expand(keyboard=True)
+    edge.anim.setCurrentTime(edge.anim.duration())
+    qapp.processEvents()
+    rows = iter([1, 2, 3, 4, 5] * 9)
+    _sample("往返预览五条长回复", lambda: edge.select(next(rows)), qapp)
+    assert edge.preview.title == "问题 5"
+
+
+def test_model_editor_batches(qtbot):
+    from app.widgets.model_list_edit_dialog import ModelListEditorWidget
+
+    models = [f"model-{i}" for i in range(240)]
+    editor = ModelListEditorWidget(models)
+    qtbot.addWidget(editor)
+    durations = []
+    start = perf_counter_ns()
+    while editor._pending_rows:
+        t = perf_counter_ns()
+        editor._build_rows_batch()
+        durations.append((perf_counter_ns() - t) / 1e6)
+    total = (perf_counter_ns() - start) / 1e6
+    t = perf_counter_ns()
+    editor._batch_set_enabled(models, False)
+    print(f"建行总计 {total:.1f} ms  最慢批次 {max(durations):.1f} ms  批量停用 {(perf_counter_ns() - t) / 1e6:.1f} ms")
+    assert editor.get_disabled_models() == models
+
+
+def test_combo_bulk_add(qapp, qtbot):
+    from app.widgets.searchable_editable_combobox import SearchableEditableComboBox
+
+    combo = SearchableEditableComboBox()
+    qtbot.addWidget(combo)
+    names = [f"模型-{i}" for i in range(1000)]
+
+    def reload_items():
+        combo.clear()
+        combo.addItems(names)
+
+    _sample("重载 1000 个候选", reload_items, qapp, rounds=10)
+    assert combo.count() == combo.completer().model().rowCount() == 1000

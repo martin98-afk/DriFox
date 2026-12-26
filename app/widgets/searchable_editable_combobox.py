@@ -1,4 +1,4 @@
-from PyQt5.QtCore import QStringListModel, Qt
+from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QCompleter
 from app.ui import EditableComboBox
 
@@ -30,8 +30,8 @@ class SearchableEditableComboBox(EditableComboBox):
 
         # 内部维护一个纯文本列表用于同步
         self._item_texts = []
-        self._completion_model = QStringListModel(self._search_completer)
-        self._search_completer.setModel(self._completion_model)
+        # 补全器直接读下拉列表，避免每插入一项都复制并重置整份候选。
+        self._search_completer.setModel(self.model())
 
         # 限制下拉列表同时显示的最大项数
         try:
@@ -145,35 +145,19 @@ class SearchableEditableComboBox(EditableComboBox):
             return
         super().addItem(text, icon, userData)
         self._item_texts.append(text)
-        self._update_completer_model()
-        # 刷新最大显示项数
-        self._apply_max_visible()
 
     def addItems(self, texts):
-        """重写批量添加：逐条走 addItem 保序去重。
-
-        历史实现用 set 合并 _item_texts，顺序随机化——编辑器里拖拽排好的
-        模型顺序写回后被打乱；且基类 addItems 不去重，菜单可能出现重复项。
-        """
-        for t in texts:
-            self.addItem(t)
-
-    def _apply_max_visible(self):
-        """应用最大显示项数限制"""
-        try:
-            self.setMaxVisibleItems(self._max_visible_items)
-        except Exception:
-            pass
-
-    def _update_completer_model(self):
-        """更新补全器的数据源"""
-        self._completion_model.setStringList(self._item_texts)
+        """保留首次出现顺序，批量插入只触发一次模型通知。"""
+        seen = set(self._item_texts)
+        new = [text for text in dict.fromkeys(texts) if text not in seen]
+        if new:
+            super().addItems(new)
+            self._item_texts.extend(new)
 
     def clear(self):
         """重写清空方法"""
         super().clear()
         self._item_texts = []
-        self._update_completer_model()
         self.setText("")
 
     def get_all_models(self):

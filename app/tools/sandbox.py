@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import copy
 import json
+import ntpath
 import os
 import re
 import shlex
@@ -153,10 +154,25 @@ class SandboxConfig:
 # 对齐；不在此写死工具名清单——插件增删热生效，写死必漏。
 
 
+def _policy_path(value: str) -> str:
+    """兼容从 Windows 迁移的策略条目，实际命令和磁盘操作仍由本机解析。"""
+    value = os.path.expandvars(value)
+    if os.name != "nt" and value.startswith("%"):
+        match = re.match(r"%(\w+)%(?=[\\/]|$)", value)
+        if match and match[1] in os.environ:
+            value = os.environ[match[1]] + value[match.end():].replace("\\", "/")
+    return value
+
+
+def _foreign_drive(path: str) -> bool:
+    return os.name != "nt" and bool(re.match(r"^[A-Za-z]:[\\/]", path))
+
+
 def _norm(p: Union[str, Path]) -> str:
     """展开环境变量/~ 后 resolve，统一大小写与分隔符（Windows 比较用）"""
-    raw = str(p)
-    expanded = os.path.expandvars(raw)
+    expanded = _policy_path(str(p))
+    if _foreign_drive(expanded):
+        return ntpath.normcase(ntpath.normpath(expanded)).replace("\\", "/")
     return os.path.normcase(str(Path(expanded).expanduser().resolve()))
 
 
@@ -175,8 +191,8 @@ def _match_blacklist(norm_path: str, blacklist: list) -> bool:
     —— 属误报（过度拦截），用户会困惑"为什么没配这个目录也被拦"。
     """
     for item in blacklist:
-        item_str = str(item)
-        if os.path.isabs(os.path.expandvars(item_str)):
+        item_str = _policy_path(str(item))
+        if os.path.isabs(item_str) or _foreign_drive(item_str):
             if _under(norm_path, _norm(item_str)):
                 return True
         else:
@@ -198,21 +214,32 @@ def check_path(
     if not path or not str(path).strip():
         return ALLOW
 
-    norm_path = _norm(path)
+    # 本机路径按实际工作目录解析。POSIX 上 %VAR% 可以是字面目录名，
+    # 不能按迁移来的 Windows 策略展开后替代真正的文件位置。
+    try:
+        actual = _resolve_cmd_path(str(path), Path(workdir))
+        norm_path = os.path.normcase(str(actual.resolve()))
+    except (ValueError, RuntimeError, OSError):
+        return CONFIRM
     blacklist: list = list(cfg.get("path.blacklist") or [])
     whitelist: list = list(cfg.get("path.whitelist") or [])
 
     # 黑名单最高优先（读写都拦）
     if blacklist and _match_blacklist(norm_path, blacklist):
         return CONFIRM
+    if _foreign_drive(str(path)):
+        if mode == "write" or _match_blacklist(_norm(path), blacklist):
+            return CONFIRM
+    if mode == "read":
+        return ALLOW
     # 白名单放行出界写
     # 绝对条目直接用；相对条目按 **workdir** 解析（不是进程 cwd），
     # 否则用户在 UI 填 `other_proj` 会静默失效。
     # ⚠ 必须先 expandvars 再判绝对：`%USERPROFILE%\docs` 这类含环境变量的
     # 条目 os.path.isabs() 返回 False，不展开会被误当相对路径拼到 workdir 下。
     for item in whitelist:
-        item_str = str(item)
-        if os.path.isabs(os.path.expandvars(item_str)):
+        item_str = _policy_path(str(item))
+        if os.path.isabs(item_str) or _foreign_drive(item_str):
             if _under(norm_path, _norm(item_str)):
                 return ALLOW
         else:
@@ -835,8 +862,10 @@ def sandbox_check_tool(
             and not _matches_any_prefix(command, cfg.get("command.confirm_prefixes"))
         ):
             verdict = ALLOW
+        if verdict == DENY:
+            return DENY
         if verdict == CONFIRM and is_delete_command(command) and delete_exempt(command, cfg, workdir):
-            return ALLOW
+            verdict = ALLOW
         # ── 黑名单定向检查（命令类工具的路径边界）──
         # 背景：command 分支原不查路径，导致 path.blacklist 对命令类工具完全失效
         # （AI 用 `type D:/secrets/key.pem` 可静默读取敏感目录）。而 CONFIRM_COMMANDS
@@ -845,7 +874,7 @@ def sandbox_check_tool(
         # 只检查黑名单（其余无条件 allow），故统一传 "read" 可避开 mode 推断
         # （rm=write / type=read / git、npm、python -m 无法静态判定）。
         # read 模式不判 workdir 边界 → 零误报（plan 用 16 个真实 AI 命令实测 16/16）。
-        # 顺序：放在 delete_exempt 之后（用户显式豁免优先于黑名单）。
+        # 删除豁免不跳过后续黑名单、其他写入和网络检查。
         # 幂等：黑名单为空（默认 []）时整块短路，零性能开销、零行为变化。
         if cfg.get("path.blacklist"):
             wd = workdir if workdir is not None else _current_workdir()
@@ -855,10 +884,10 @@ def sandbox_check_tool(
                     continue
                 # 引号内可能是完整子命令（powershell -c "Get-Content X"），
                 # 需二次拆分才拿得到其中的路径 token（与 delete_targets 同款处理）
-                candidates = _split_tokens(raw) if " " in raw.strip() else [raw]
+                candidates = [raw, *_split_tokens(raw)] if " " in raw.strip() else [raw]
                 for item in candidates:
                     item = _strip_quotes(item)
-                    if not item or item.startswith(("-", "/")):
+                    if not item or item.startswith("-"):
                         continue
                     if check_path(wd, item, "read", cfg) == CONFIRM:
                         return CONFIRM
@@ -879,7 +908,7 @@ def sandbox_check_tool(
             if _wt:
                 wd_w = workdir if workdir is not None else _current_workdir()
                 for item in _wt:
-                    if check_path(wd_w, str(_resolve_cmd_path(item, wd_w)), "write", cfg) == CONFIRM:
+                    if check_path(wd_w, item, "write", cfg) == CONFIRM:
                         return CONFIRM
         if verdict == ALLOW:
             net = check_network(command, cfg)
@@ -909,12 +938,8 @@ def sandbox_check_tool(
         return ALLOW
     items = raw_paths if isinstance(raw_paths, list) else [raw_paths]
     wd = workdir if workdir is not None else _current_workdir()
-    # 相对路径按 workdir 拼接（与命令分支写边界同源 _resolve_cmd_path）：
-    # 文件工具执行时相对路径按 workdir 解析（file_tools._resolve），
-    # check_path 的 _norm 按进程 cwd 解析，原样传会把 workdir 内的相对
-    # 写入误判成越界（2026-11-03 安全中心对工作目录内写入弹审批的根因）。
-    verdicts = [check_path(wd, str(_resolve_cmd_path(str(p), wd)), mode, cfg) for p in items if p]
-    if any(v == CONFIRM for v in verdicts):
+    # 与命令工具共用 check_path 的工作目录基准。首项需确认时不再扫描后续路径。
+    if any(check_path(wd, str(p), mode, cfg) == CONFIRM for p in items if p):
         return CONFIRM
     return ALLOW
 

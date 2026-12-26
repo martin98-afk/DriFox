@@ -327,3 +327,21 @@ def test_history_worker_does_not_replace_reused_viewer(qapp):
     view._on_history_text_done(old)
     assert "_history_text_job" not in view.__dict__
     assert not updates
+
+
+def test_old_final_markdown_does_not_replace_new_reply(qapp):
+    from concurrent.futures import Future
+
+    old = Future()
+    updates = []
+    view = _viewer_stub(
+        _history_text_job=((-2, None, "old"), old),
+        _final_render_seq=-3,
+        _render_seq=8,
+        _final_render_pending=True,
+        _is_history=False,
+        _perform_update=lambda: updates.append(True),
+    )
+    view._on_history_text_done(old)
+    assert "_history_text_job" not in view.__dict__
+    assert view._final_render_pending and not updates

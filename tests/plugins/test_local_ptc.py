@@ -920,3 +920,24 @@ def test_script_search_ranks_coding_tasks_within_visible_scope(worker):
     """,
     )
     assert json.loads(out) == ["grep", "read", False]
+
+
+def test_script_rejects_oversize_before_decoding(worker, tmp_path):
+    entry = ToolRegistry.get_instance().get("programmatic")
+    (tmp_path / "large.js").write_bytes(b"x" * 131072 + b"\xff")
+    result = entry.impl({"workdir": str(tmp_path)}, script="large.js")
+    assert not result.success and "128 KiB" in result.error
+
+
+def test_nested_team_check_uses_calling_session(worker, monkeypatch):
+    from app.core.tools.nested_calls import NestedCalls
+
+    registry = ToolRegistry.get_instance()
+    parent = registry.get("programmatic")
+    child = registry.get("read")
+    monkeypatch.setattr(child, "team_only", True)
+    monkeypatch.setattr(worker, "session_id", "background")
+    monkeypatch.setattr(worker.tool_executor, "_check_team_member", lambda sid: sid == "background")
+    calls = NestedCalls(worker, "p", parent)
+    assert calls._allowed("read", child, {"read"}, set())
+    assert not calls._allowed("read", child, set(), set())

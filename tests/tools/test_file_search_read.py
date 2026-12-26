@@ -1,5 +1,6 @@
 """文件搜索与按行读取使用同一套行号，预览截断时仍统计全部命中文件。"""
 
+import hashlib
 from importlib import import_module
 
 import pytest
@@ -45,7 +46,8 @@ def test_grep_counts_files_after_preview_limit(tmp_path, monkeypatch):
 def test_grep_context_merges_overlaps_and_marks_matches(tmp_path):
     (tmp_path / "a.py").write_bytes(b"one\r\nhit\r\nthree\r\nhit\r\nfive")
     found = ft._grep_impl({"workdir": str(tmp_path)}, path="a.py", pattern="^hit$", context=1)
-    assert found.content.splitlines() == [f"匹配文件: a.py [ref={found.data['refs']['a.py']}]", "1-one", "2:hit", "3-three", "4:hit", "5-five"]
+    fingerprint = hashlib.blake2s((tmp_path / "a.py").read_bytes(), digest_size=2).hexdigest()
+    assert found.content.splitlines() == [f"匹配文件: a.py#{fingerprint} [ref={found.data['refs']['a.py']}]", "1-one", "2:hit", "3-three", "4:hit", "5-five"]
 
 
 @pytest.mark.parametrize("files_only", [False, True])
@@ -63,7 +65,8 @@ def test_grep_global_limit_probes_one_more_hit(tmp_path, monkeypatch, files_only
     monkeypatch.setattr(ft, "_grep_file", record)
     result = ft._grep_impl(ctx, pattern="hit", files_only=files_only, max_matches=1)
     assert visited == ["a", "b"] and "结果未全部展示" in result.content
-    assert result.content.splitlines()[0] == ("a" if files_only else f"匹配文件: a [ref={result.data['refs']['a']}]")
+    fingerprint = hashlib.blake2s(b"hit\n", digest_size=2).hexdigest()
+    assert result.content.splitlines()[0] == ("a" if files_only else f"匹配文件: a#{fingerprint} [ref={result.data['refs']['a']}]")
     assert ("1:hit" in result.content) is not files_only
 
     result = ft._grep_impl(ctx, pattern="hit", files_only=files_only, max_matches=3)
@@ -163,3 +166,79 @@ def test_grep_max_files_zero_hits_is_not_no_match(tmp_path):
     result = ft._grep_impl({"workdir": str(tmp_path)}, pattern="hit", include="*.py", max_files=2)
     assert result.success and not result.content.startswith("无匹配")
     assert "结果不完整" in result.content and result.data["truncated"] is True
+
+
+def test_symbols_parse_once_and_reject_ambiguous_names(tmp_path, monkeypatch):
+    file = tmp_path / "symbols.py"
+    file.write_bytes(b"def a(): pass\ndef b(): pass\ndef a(): pass\n")
+    parse = ft._read_engine.ast.parse
+    calls = []
+
+    def counted(*args, **kwargs):
+        calls.append(True)
+        return parse(*args, **kwargs)
+
+    monkeypatch.setattr(ft._read_engine.ast, "parse", counted)
+    ctx = {"workdir": str(tmp_path)}
+    assert ft._read_impl(ctx, path=file.name, mode="outline").success
+    assert ft._read_impl(ctx, path=file.name, mode="symbols", symbols=["b"]).success
+    assert len(calls) == 2
+    ambiguous = ft._read_impl(ctx, path=file.name, mode="symbols", symbols=["a"])
+    assert not ambiguous.success and "不唯一" in ambiguous.error
+
+
+def test_read_and_grep_share_fingerprint_and_ref_bytes(tmp_path, monkeypatch):
+    path = tmp_path / "a.py"
+    original = b"before\n"
+    ctx = {"workdir": str(tmp_path)}
+    snapshot = ft._snapshot_bytes
+
+    def change_after_read(target):
+        raw = snapshot(target)
+        path.write_bytes(b"after\n")
+        return raw
+
+    monkeypatch.setattr(ft, "_snapshot_bytes", change_after_read)
+    for mode in ("read", "grep"):
+        path.write_bytes(original)
+        if mode == "read":
+            result = ft._read_impl(ctx, path=path.name)
+            ref = result.data["ref"]
+        else:
+            result = ft._grep_impl(ctx, path=path.name, pattern="before")
+            ref = result.data["refs"][path.name]
+        store, owner = ft._edit_engine.state(ctx)
+        assert store.find(owner, path, ref).raw == original
+        assert "before" in result.content and hashlib.blake2s(original, digest_size=2).hexdigest() in result.content
+
+
+def test_grep_skips_snapshot_reads_once_preview_full(tmp_path, monkeypatch):
+    monkeypatch.setattr(ft, "_MAX_GREP_CONTENT_LENGTH", 40)
+    for name in ("a.py", "b.py", "c.py"):
+        (tmp_path / name).write_bytes(b"match " * 400)
+    seen = []
+    original = ft._snapshot_bytes
+
+    def track(path):
+        seen.append(path.name)
+        return original(path)
+
+    monkeypatch.setattr(ft, "_snapshot_bytes", track)
+    result = ft._grep_impl({"workdir": str(tmp_path)}, pattern="match")
+    assert result.content.startswith("搜索到 3 个文件:")
+    assert seen == ["a.py"]
+
+
+def test_webp_needs_both_signatures():
+    assert not ft._looks_like_image(b"RIFF1234WAVE", ".webp")
+    assert not ft._looks_like_image(b"invalid WEBP", ".webp")
+    assert ft._looks_like_image(b"RIFF1234WEBP", ".webp")
+
+
+def test_grep_bom_first_line_matches_read(tmp_path):
+    path = tmp_path / "bom.py"
+    path.write_bytes(b"\xef\xbb\xbfvalue = 1\r\n")
+    ctx = {"workdir": str(tmp_path)}
+    result = ft._grep_impl(ctx, path=path.name, pattern="^value")
+    assert result.success and result.data["refs"][path.name]
+    assert result.content.splitlines()[1] == "1:value = 1"

@@ -42,7 +42,10 @@ def _brief_args(args: Any, limit: int = _LOG_ARG_VALUE_LIMIT) -> str:
         return s if len(s) <= limit else f"{s[:limit]}…(+{len(s) - limit} chars)"
     parts = []
     for k, v in args.items():
-        if isinstance(v, str) and len(v) > limit:
+        if isinstance(v, (list, tuple, dict)):
+            # 大批量 edits 和嵌套调用包含完整文件，不能先构造整份 repr 再截断。
+            parts.append(f"{k}=<{type(v).__name__} len={len(v)}>")
+        elif isinstance(v, str) and len(v) > limit:
             parts.append(f"{k}={v[:limit]!r}…(+{len(v) - limit} chars)")
         else:
             s = repr(v)
@@ -50,6 +53,33 @@ def _brief_args(args: Any, limit: int = _LOG_ARG_VALUE_LIMIT) -> str:
                 s = f"{s[:limit]}…(+{len(s) - limit} chars)"
             parts.append(f"{k}={s}")
     return "{" + ", ".join(parts) + "}"
+
+
+def _hook_tool_input(args: dict, *, pre: bool) -> dict:
+    """为 Hook 单独补全字段别名，保留实际执行和记录使用的原参数。"""
+    normalized = dict(args)
+    aliases = [("newString", "new_string"), ("oldString", "old_string"), ("path", "file_path"), ("file", "file_path")]
+    if pre:
+        aliases.append(("content", "tool_input_content"))
+    for source, target in aliases:
+        if source in normalized:
+            normalized.setdefault(target, normalized[source])
+        elif target in normalized:
+            normalized[source] = normalized[target]
+    for key in ("edits", "corrections"):
+        items = args.get(key)
+        if not isinstance(items, list):
+            continue
+        copied = [dict(item) if isinstance(item, dict) else item for item in items]
+        for item in copied:
+            if isinstance(item, dict):
+                if "newString" in item:
+                    item.setdefault("new_string", item["newString"])
+                if "oldString" in item:
+                    item.setdefault("old_string", item["oldString"])
+        normalized[key] = copied
+    return normalized
+
 
 from app.core.lsp.lsp_manager import get_lsp_manager
 from app.tools import BuiltinTools, ToolResult
@@ -480,24 +510,7 @@ class ToolExecutor:
             if session:
                 local_session_id = session.session_id or ""
 
-        # 创建标准化 tool_input 副本（兼容 Claude Code 字段命名）
-        _normalized_input = dict(args)
-        for _src, _dst in [
-            ("newString", "new_string"),
-            ("oldString", "old_string"),
-            ("path", "file_path"),
-            ("file", "file_path"),
-        ]:
-            if _src in _normalized_input and _dst not in _normalized_input:
-                _normalized_input[_dst] = _normalized_input[_src]
-            if _dst in _normalized_input and _src not in _normalized_input:
-                _normalized_input[_src] = _normalized_input[_dst]
-        for _edit in _normalized_input.get("edits", []):
-            if isinstance(_edit, dict):
-                if "newString" in _edit and "new_string" not in _edit:
-                    _edit["new_string"] = _edit["newString"]
-                if "oldString" in _edit and "old_string" not in _edit:
-                    _edit["old_string"] = _edit["oldString"]
+        _normalized_input = _hook_tool_input(args, pre=False)
 
         context = {
             "project_root": self._resolve_session_workdir(local_session_id) or os.getcwd(),
@@ -932,26 +945,7 @@ class ToolExecutor:
         # 供 Pre/Post 两段 hook 复用；条件不满足时两段 hook 均早退，不会消费该值。
         current_message_text = ""
         if trigger_hooks and self._backend and self._backend.hook_manager:
-            # 创建标准化 tool_input 副本（兼容 Claude Code 字段命名）
-            _normalized_input = dict(args)  # 浅拷贝，不污染原始 args
-            for _src, _dst in [
-                ("newString", "new_string"),
-                ("oldString", "old_string"),
-                ("path", "file_path"),
-                ("file", "file_path"),
-                ("content", "tool_input_content"),  # 额外别名（部分钩子用）
-            ]:
-                if _src in _normalized_input and _dst not in _normalized_input:
-                    _normalized_input[_dst] = _normalized_input[_src]
-                if _dst in _normalized_input and _src not in _normalized_input:
-                    _normalized_input[_src] = _normalized_input[_dst]  # 双向兼容
-            # MultiEdit edits 子项驼峰→蛇形
-            for _edit in _normalized_input.get("edits", []):
-                if isinstance(_edit, dict):
-                    if "newString" in _edit and "new_string" not in _edit:
-                        _edit["new_string"] = _edit["newString"]
-                    if "oldString" in _edit and "old_string" not in _edit:
-                        _edit["old_string"] = _edit["oldString"]
+            _normalized_input = _hook_tool_input(args, pre=True)
 
             # 调用方 hook context 覆盖（如 subagent 传入 current_role="subagent"）
             _hook_ctx = hook_context or {}
@@ -1050,18 +1044,32 @@ class ToolExecutor:
                             "content": _format_hook_output("PreToolUse", r.output, r.status_message),
                         })
 
-        # 空数组可表示清空列表。仅对 schema 明确允许的数组放行，保留其他必填值校验。
-        required = self._get_required_args(tool_name)
-        missing = [p for p in required if not args.get(p)]
-        if any(args.get(p) == [] for p in missing):
+        # 必填字段需区分缺失与合法的 false、0 和清空列表。保留对空字符串的原有保护。
+        missing = [key for key in self._get_required_args(tool_name) if not args.get(key)]
+        if missing:
             from app.tools.registry import ToolRegistry
 
             entry = ToolRegistry.get_instance().get(tool_name)
             props = entry.schema["function"]["parameters"].get("properties", {}) if entry else {}
-            missing = [
-                p for p in missing
-                if args.get(p) != [] or props.get(p, {}).get("type") != "array" or props[p].get("minItems", 0)
-            ]
+
+            def valid_empty(key: str) -> bool:
+                value = args.get(key)
+                spec = props.get(key) if isinstance(props, dict) else None
+                if value is None or not isinstance(spec, dict):
+                    return False
+                if spec.get("type") not in ("array", "boolean", "integer", "number"):
+                    return False
+                # 只在确有空值时检查该字段，遵守 minItems、minimum 和 enum 等约束。
+                from jsonschema import Draft7Validator
+                from referencing import Registry
+
+                try:
+                    return Draft7Validator(spec, registry=Registry()).is_valid(value)
+                except Exception:
+                    # 第三方 schema 无效或引用不可解析时，沿用必填参数缺失提示。
+                    return False
+
+            missing = [key for key in missing if not valid_empty(key)]
         if missing:
             from app.tools.usage_hint import build_usage_hint
 

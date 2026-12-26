@@ -184,7 +184,19 @@ class HistoryCardCover(QWidget):
             if page.__dict__.get("_history_cover") is self:
                 page.__dict__.pop("_history_cover")
             if self._stamp is not None:
-                page.runJavaScript(f"document.getElementById('dfx-history-{self.token}')?.remove();")
+                cleanup = f"document.getElementById('dfx-history-{self.token}')?.remove();"
+                viewer = page.parent()
+                watch = self._cost_target() if self.__dict__.get("_cost_target") else None
+                if (
+                    viewer is not None and viewer.__dict__.get("_retained_handoff")
+                    and viewer.__dict__.get("_history_frame_verified") and self._web_surface is None
+                    and viewer.__dict__.get("_reserve_rows") and watch is not None
+                    and not sip.isdeleted(watch) and watch._idle.isActive()
+                ):
+                    # Qt 已抹去角点。下一次复用时随重置一起清理，避免为离屏的 1px 重新生成一帧。
+                    viewer._history_cleanup = cleanup
+                else:
+                    page.runJavaScript(cleanup)
             if self._web_surface is not None:
                 page.runJavaScript(f"document.getElementById('dfx-history-backdrop-{self.token}')?.remove();")
         target = self.__dict__.pop("_cost_target", None)

@@ -63,8 +63,11 @@ class _ScrollWatch(QObject):
                 member._sync(settled=True)
                 # 停滚后批量归还纯正文画布的多余行，避免跨会话保留预绘容量。
                 view = member._view()
-                if view is not None and not sip.isdeleted(view) and view.__dict__.pop("_reserve_rows", None):
-                    view._resize_page()
+                if view is not None and not sip.isdeleted(view):
+                    if cleanup := view.__dict__.pop("_history_cleanup", None):
+                        view.page().runJavaScript(cleanup)
+                    if view.__dict__.pop("_reserve_rows", None):
+                        view._resize_page()
 
 
 class CanvasVisibility(QObject):
@@ -127,6 +130,7 @@ class CanvasVisibility(QObject):
                         body._servo_paired_surface = self._view().__dict__.get("_paired_surface", False)
                         body._scene_replay = self._view().__dict__.get("_scene_replay", False)
                         body._frame_budget = self._view().__dict__.get("_frame_budget", False)
+                        body._retained_handoff = self._view().__dict__.get("_retained_handoff", False)
                         ready = body.__dict__.pop("_servo_seed_ready", None)
                         if ready and body._servo_paired_surface:
                             ready()
@@ -204,7 +208,7 @@ class CanvasVisibility(QObject):
             # 紧凑画布仅在宿主支持按需提交时冻结。复用同一行带资源，不保留双份像素。
             or not (view.__dict__.get("_paired_surface") or view.__dict__.get("_frame_budget"))
             or not view.__dict__.get("_retained_scene")
-            or image.format() != QImage.Format_RGBA8888_Premultiplied
+            or image.format() not in (QImage.Format_RGBA8888_Premultiplied, QImage.Format_ARGB32_Premultiplied)
             or view.__dict__.get("_has_charts")
             or view.__dict__.get("_image_y")
             or not view.visibleRegion().isEmpty()
@@ -220,7 +224,7 @@ class CanvasVisibility(QObject):
             self._frozen = frozen
             view._image = QImage()
 
-    def _cache_frame(self, view):
+    def _can_cache_frame(self, view):
         image = view._image
         ratio = view.devicePixelRatioF()
         if (
@@ -234,7 +238,12 @@ class CanvasVisibility(QObject):
             return False
         if sum(_SNAPSHOTS.values()) + image.sizeInBytes() > _CACHE_BYTES:
             return False
-        _SNAPSHOTS[self] = image.sizeInBytes()
+        return True
+
+    def _cache_frame(self, view):
+        if not self._can_cache_frame(view):
+            return False
+        _SNAPSHOTS[self] = view._image.sizeInBytes()
         return True
 
     def _sync(self, settled=False):
@@ -256,6 +265,14 @@ class CanvasVisibility(QObject):
         # 提前一屏恢复，离开一屏半再回收，减少边界往返时的分配。
         margin = height if self._parked else height * 3 // 2
         far = y >= height + margin or y + view.height() <= -margin
+        # 常驻卡片仅在原尺寸成品帧有额度时收回相邻页。长带、图表与无快照页保留预热距离。
+        if (
+            not far and height > 0 and (y >= height or y + view.height() <= 0)
+            and view.__dict__.get("_retained_handoff") and view.__dict__.get("_compact_canvas")
+            and not view.__dict__.get("_has_charts") and not view.__dict__.get("_image_y")
+            and not view.__dict__.get("_reserve_rows")
+        ):
+            far = self in _SNAPSHOTS if self._parked else self._can_cache_frame(view)
         park = far and not (
             view._streaming
             or view._band_pending is not None

@@ -241,6 +241,8 @@ def block_key(block: Dict[str, Any], ctx: RenderCtx, completed: bool) -> tuple[s
     """
     # perf: custom 块的 data 是可变 dict（就地修改不换引用），无廉价失效判据，
     # 不驻留照旧直算；其余类型 sig 均严格覆盖全部指纹输入。
+    if block.get("type") == "context_activity":
+        return "context_activity", fingerprint("context_activity", repr(block.get("event")), ctx.compact)
     if block.get("type") == "custom":
         return _block_key_uncached(block, ctx, completed)
 
@@ -390,6 +392,11 @@ def render_block(block: Dict[str, Any], ctx: RenderCtx, completed: bool, flip_of
     """
     btype = block.get("type")
     kind, key = block_key(block, ctx, completed)
+
+    if btype == "context_activity":
+        from app.widgets.render.context_activity import render_activity
+
+        return BlockRender(kind=kind, key=key, html=render_activity(block.get("event")), home=_reasoning_home(ctx))
 
     if btype == "reasoning":
         html = _render_reasoning_block(block, ctx, completed, flip_offset)

@@ -128,3 +128,25 @@ def test_sandbox_disabled_passthrough():
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def test_absolute_and_relative_paths_follow_session_workdir(tmp_path):
+    protected = tmp_path / "private folder"
+    protected.mkdir()
+    cfg = _cfg(blacklist=[str(protected)])
+    for path in [protected / "foo", "private folder/foo"]:
+        assert sandbox_check_tool("bash", {"command": f'cat "{path}"'}, cfg, workdir=tmp_path) == "confirm"
+    assert sandbox_check_tool("bash", {"command": 'cat "private folder2/foo"'}, cfg, workdir=tmp_path) == "allow"
+
+
+def test_posix_literal_policy_paths(tmp_path, monkeypatch):
+    import os
+
+    from app.tools.sandbox import check_path
+
+    if os.name == "nt":
+        pytest.skip("POSIX 字面路径")
+    monkeypatch.setenv("DRIFOX_LITERAL", str(tmp_path / "other"))
+    for name in ("%DRIFOX_LITERAL%", "D:"):
+        cfg = _cfg(blacklist=[str(tmp_path / name)])
+        assert check_path(tmp_path, f"{name}/file", "read", cfg) == "confirm"

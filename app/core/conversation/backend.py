@@ -3425,6 +3425,9 @@ class ChatBackend(QObject):
         for r in results:
             if r.success and r.output:
                 _inject_hook_to_session(session, "SessionStart", r.output, r.status_message)
+                # 只有目标会话的启动钩子确实注入了交接正文才显示接收记录。
+                if handoff and (body := str(handoff.get("content") or "").strip()) and body in r.output:
+                    session.messages[-1]["_handoff_received"] = True
         self._hook_messages_updated.emit()
 
     def trigger_session_event(

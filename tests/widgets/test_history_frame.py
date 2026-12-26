@@ -21,6 +21,26 @@ def sample(qtbot):
     return target, image, history_frame.HistoryFrame(image, "原文")
 
 
+@pytest.mark.parametrize("replay", [False, True])
+def test_native_channels_survive_storage_and_partial_replay(sample, replay):
+    from PyQt5.QtGui import QPainter
+
+    widget, image, _ = sample
+    native = image.convertToFormat(QImage.Format_ARGB32_Premultiplied)
+    native.setPixel(0, 0, 0x80301120)
+    frame = history_frame.HistoryFrame(native, "原文", replay=replay)
+    assert frame.decode(widget) == native
+    if replay:
+        canvas = QImage(native.size(), native.format())
+        canvas.setDevicePixelRatio(native.devicePixelRatioF())
+        canvas.fill(0)
+        painter = QPainter(canvas)
+        painter.setCompositionMode(QPainter.CompositionMode_Source)
+        frame.data.paint(painter, widget.rect(), native.width(), native.devicePixelRatioF())
+        painter.end()
+        assert canvas == native
+
+
 def test_detached_commands_replay_exact_strips_after_source_is_gone(sample):
     from PyQt5.QtCore import QRect
     from PyQt5.QtGui import QPainter

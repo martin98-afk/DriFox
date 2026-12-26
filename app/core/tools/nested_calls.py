@@ -71,7 +71,7 @@ class NestedCalls:
             or entry.metadata.get("_plugin_root_kind") != "system"
         ):
             return False
-        if entry.team_only and (name not in visible or not self.worker.tool_executor._check_team_member()):
+        if entry.team_only and (name not in visible or not self.worker.tool_executor._check_team_member(self.worker.session_id)):
             return False
         if entry.metadata.get("resolve_call") and name not in visible:
             return False

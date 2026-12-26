@@ -224,7 +224,8 @@ class SendableTextEdit(TextEdit):
     historyModeExited = pyqtSignal()  # 退出历史浏览模式（main_widget 从备份恢复附件）
     attachmentsRemoved = pyqtSignal(list)  # list[str] 正文中被用户删除的 [[basename]] 引用名
     # 复用 _on_text_changed 已取的 toPlainText 快照，供上层草稿缓存等消费
-    draftTextChanged = pyqtSignal(str)
+    # object 保留不可变 str 的引用，避免每键经 QString 往返复制全文。
+    draftTextChanged = pyqtSignal(object)
 
     def __init__(self, parent=None):
         super().__init__(parent)

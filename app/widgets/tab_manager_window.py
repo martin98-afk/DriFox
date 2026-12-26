@@ -2369,7 +2369,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         # ★ 系统「减少动态效果」：跳过插值直接落位，并走**同一条收尾路径**
         # （预览抑制、panel 最小宽度、frame 最小尺寸提示都靠它恢复），
         # 否则这几项开关会永久停在「动画中」状态。
-        if not Animations.motion_enabled():
+        if not Animations.motion_enabled() or abs(end_w - start_w) < 1:
             self._apply_wb_width(float(end_w))
             self._on_wb_anim_finished()
             return
@@ -2382,15 +2382,14 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         # 离场不能用 OutCubic：其尾段拖尾（后 12.5% 宽度要磨掉一半时间）
         # 观感为“收到一半顿一下才收完”（用户实测反馈）。
         collapsing = end_w < start_w
-        anim.setDuration(Animations.EXIT_MS if collapsing else Animations.ENTER_MS)
-        anim.setEasingCurve(QEasingCurve(Animations.EASE_EXIT if collapsing else Animations.EASE_ENTER))
-        # ★ 设值期间屏蔽信号：QVariantAnimation 在 setEndValue 后会立刻以
-        # 新终值补发一次 valueChanged，导致动画尚未 start 就先 _apply_wb_width(0)
-        # 把窗格瞬间推到下限（收起起手闪一下）。起止值就绪后再解除屏蔽。
-        anim.blockSignals(True)
-        anim.setStartValue(float(start_w))
-        anim.setEndValue(float(end_w))
-        anim.blockSignals(False)
+        # 整段配置都要屏蔽：换时长或缓动也会按上一拍的时间同步发出错误宽度。
+        with QSignalBlocker(anim):
+            anim.setDuration(Animations.EXIT_MS if collapsing else Animations.ENTER_MS)
+            anim.setEasingCurve(QEasingCurve(Animations.EASE_EXIT if collapsing else Animations.EASE_ENTER))
+            anim.setStartValue(float(start_w))
+            anim.setEndValue(float(end_w))
+            anim.setCurrentTime(0)
+        self._apply_wb_width(float(start_w))
         anim.start()
 
     def _on_wb_anim_finished(self) -> None:

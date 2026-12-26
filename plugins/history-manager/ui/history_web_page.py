@@ -881,6 +881,21 @@ class HistoryPage(WebUIPage):
     def _result(ok: bool) -> dict:
         return {"ok": bool(ok)}
 
+    def rpc_resize_columns(self, rows: list) -> dict:
+        """由页面提供可见时间、按钮组和搜索栏与左侧内容的分界。"""
+        setter = getattr(self._servo_view, "setResizeColumns", None)
+        if callable(setter):
+            width, height = self.width(), self.height()
+            columns = []
+            for row in rows:
+                if not isinstance(row, list) or len(row) != 3 or not all(isinstance(n, int) for n in row):
+                    continue
+                top, bottom, inset = row
+                if 0 <= top < bottom <= height and 0 < inset < width:
+                    columns.append((top, bottom, inset))
+            setter(tuple(columns))
+        return self._result(True)
+
     def rpc_run_state_rects(self, items: list | None = None, clip: dict | None = None) -> dict:
         """JS 上报的可见运行状态圆点矩形与滚动视口裁剪框（CSS px）：交覆盖层播放预渲染帧。"""
         overlay = getattr(self, "_run_state_overlay", None)

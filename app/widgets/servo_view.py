@@ -22,7 +22,7 @@ from PyQt5.QtCore import (
     QCoreApplication, QDir, QEvent, QLibraryInfo, QObject, QPoint, QPointF, QRectF, QProcess, QProcessEnvironment, Qt, QTemporaryDir, QTemporaryFile, QTimer, QUrl,
     pyqtSignal, pyqtSlot,
 )
-from PyQt5.QtGui import QCursor, QGuiApplication, QKeySequence, QImage, QPainter, QPalette, QTouchDevice, QTouchEvent
+from PyQt5.QtGui import QCursor, QGuiApplication, QKeySequence, QImage, QPainter, QPalette, QRegion, QTouchDevice, QTouchEvent
 from PyQt5.QtWidgets import QWidget
 
 from loguru import logger
@@ -793,6 +793,9 @@ class _ChatServoProcess(_ServoProcess):
 
 class ServoView(QWidget):
     _manage_hidden_frame_pause = True
+    _resize_columns: tuple[tuple[int, int, int], ...] = ()
+    _resize_preview: QImage | None = None
+    _resize_guard: QTimer | None = None
 
     loadStarted = pyqtSignal()
     loadFinished = pyqtSignal(bool)
@@ -1147,7 +1150,7 @@ class ServoView(QWidget):
             and os.environ.get("DRIFOX_SERVO_SHARED_CANVAS", "1") != "0"
         )
         self._canvas_requested = canvas
-        options = {"canvas": True} if canvas else {}
+        options = {"canvas": True, "native_rows": True} if canvas else {}
         if canvas and getattr(self, "_compact_canvas", False):
             options["compact_canvas"] = True
             if getattr(self, "_dense_canvas", False):
@@ -1316,6 +1319,7 @@ class ServoView(QWidget):
                         raise ValueError("共享帧行区间无效")
                     if not 0 <= first_col <= end_col <= width:
                         raise ValueError("共享帧列区间无效")
+                    self._native_rows = bool(event.get("canvas") and event.get("native_rows"))
                     self._present_frame(
                         self._frame_mapping,
                         width,
@@ -1695,12 +1699,30 @@ class ServoView(QWidget):
             self.framePresented.emit()
             self._finish_frame_metrics(metrics_started, "iosurface_blit")
             return
+        # 第一次到达新宽度的像素帧可能仍是旧排版。下一帧同尺寸才换掉预览，
+        # 并在退出当前回调、释放共享映射的临时引用之后提交最新宽度。
+        if (
+            self._resize_preview is not None
+            and self._resize_guard is not None
+            and self._last_resize
+            and self._last_resize[:2] == (width, height)
+            and self._image.width() == width
+            and self._image.height() == height
+        ):
+            self._resize_guard.start(0)
         ratio = self.devicePixelRatioF()
+        # 管道、截图和旧宿主始终使用 RGBA。只有本次明确标记的 macOS 共享映射为 BGRA。
+        image_format = (
+            QImage.Format_ARGB32_Premultiplied
+            if self.__dict__.get("_native_rows") and pixels is self._frame_mapping
+            else QImage.Format_RGBA8888_Premultiplied
+        )
         stride = width * 4
         end_col = width if end_col is None else end_col
         if (
             end is None
             or generation != self._image_generation
+            or self._image.format() != image_format
             or self._image_y != self._paint_y
             or self._image.width() != width
             or self._image.height() != height
@@ -1712,7 +1734,6 @@ class ServoView(QWidget):
             self._finish_frame_metrics(None)
             return
         if first == 0 and end == height and first_col == 0 and end_col == width:
-            image_format = QImage.Format_RGBA8888_Premultiplied
             if (
                 self._image.isNull()
                 or self._image.width() != width
@@ -1735,7 +1756,7 @@ class ServoView(QWidget):
                 column_width,
                 end - first,
                 stride,
-                QImage.Format_RGBA8888_Premultiplied,
+                image_format,
             )
             painter = QPainter(self._image)
             painter.scale(1 / ratio, 1 / ratio)
@@ -1779,6 +1800,20 @@ class ServoView(QWidget):
         process.errorOccurred.disconnect(self._process_error)
         process.finished.disconnect(self._finished)
         process.close_view()
+
+    def setResizeColumns(self, columns: tuple[tuple[int, int, int], ...]) -> None:
+        """整页列表可指定随右缘平移的区域，每项为逻辑像素 (上沿, 下沿, 距右边缘宽度)。"""
+        self._resize_columns = columns
+        if columns and self._resize_guard is None:
+            self._resize_guard = QTimer(self)
+            self._resize_guard.setSingleShot(True)
+            self._resize_guard.timeout.connect(self._finish_resize_preview)
+
+    def _finish_resize_preview(self):
+        self._resize_preview = None
+        self.update()
+        if self.isVisible() and not self._closed and not self._frames_paused:
+            self._resize_page()
 
     def setResizeCoalescingInterval(self, interval_ms: int) -> None:
         # 连续尺寸变化合并处理，只向 Servo 提交最新视口。
@@ -1944,6 +1979,17 @@ class ServoView(QWidget):
         size = (width, height, scale)
         if size == self._last_resize:
             return
+        if (
+            self._resize_columns
+            and self._resize_guard is not None
+            and self.isVisible()
+            and self._image.height() == height
+            and self._image.width() != width
+            and self._image.devicePixelRatioF() == scale
+        ):
+            self._resize_preview = self._image
+            self._resize_guard.start(90)  # 静态页可能只有一帧，超时仍须提交最后一次拖动
+            self.update()
         self._last_resize = size
         self._send(
             "resize",
@@ -1954,6 +2000,9 @@ class ServoView(QWidget):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        if self._resize_preview is not None and not self._frames_paused:
+            self.update()
+            return
         timer = self.__dict__.get("_resize_coalesce_timer")
         if timer is None or self._frames_paused or not self._resize_coalesce_interval_ms:
             self._resize_page()
@@ -1970,6 +2019,34 @@ class ServoView(QWidget):
     def _frame_draw_y(self):
         return self._image_y
 
+    def _draw_resized_columns(self, painter: QPainter, image: QImage) -> None:
+        # 原图只裁切和平移。按行取标题与右栏之间的留白，拉宽时补齐选中行的底色。
+        ratio = image.devicePixelRatioF()
+        source = round(image.width() / ratio)
+        delta = self.width() - source
+        if not delta:
+            painter.drawImage(QPoint(), image)
+            return
+        left = QRegion(self.rect())
+        right = QRegion()
+        for top, bottom, inset in self._resize_columns:
+            split = source - inset
+            if split <= 0 or bottom <= top or top >= self.height():
+                continue
+            right |= QRegion(split + delta, top, inset, bottom - top)
+            left -= QRegion(min(split, split + delta), top, inset + abs(delta), bottom - top)
+            if delta > 0:
+                # 只复制间隙内的一列背景像素，保留搜索框上下边线和选中行底色。
+                painter.drawImage(
+                    QRectF(split, top, delta, bottom - top),
+                    image,
+                    QRectF(round(split * ratio), top * ratio, 1, (bottom - top) * ratio),
+                )
+        painter.setClipRegion(left)
+        painter.drawImage(QPoint(), image)
+        painter.setClipRegion(right)
+        painter.drawImage(QPoint(delta, 0), image)
+
     def paintEvent(self, event):
         metrics_started = time.perf_counter_ns() if self._frame_metrics_enabled else None
         painter = QPainter(self)
@@ -1978,7 +2055,10 @@ class ServoView(QWidget):
         if self._error:
             painter.drawText(self.rect(), Qt.AlignCenter | Qt.TextWordWrap, self._error)
         elif not self._image.isNull():
-            painter.drawImage(QPoint(0, self._frame_draw_y()), self._image)
+            if self._resize_preview is not None:
+                self._draw_resized_columns(painter, self._resize_preview)
+            else:
+                painter.drawImage(QPoint(0, self._frame_draw_y()), self._image)
         painter.end()
         if metrics_started is not None:
             self._record_frame_metric("qt_paint", time.perf_counter_ns() - metrics_started)

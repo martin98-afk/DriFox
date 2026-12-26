@@ -102,7 +102,7 @@ class TestTaskEventBroadcast:
         """stop 触发 stopped 事件，且不得再发 completed（状态语义不矛盾）"""
         events = []
         manager.on_task_event(lambda e, tid, s, d="": events.append((e, s)))
-        task_id, _ = manager.start("ping -n 8 127.0.0.1")
+        task_id, _ = manager.start("ping -n 8 127.0.0.1" if sys.platform == "win32" else "sleep 8")
         task = manager._tasks[task_id]
         time.sleep(0.8)
         manager.stop(task_id)

@@ -77,6 +77,10 @@ def test_compact_canvas_wrap_and_recycle(qtbot, dense):
             pytest.skip("旧宿主未声明紧凑画布能力")
         if dense and "surface_owner" not in data["views"][0]:
             pytest.skip("旧宿主未声明双组紧凑画布能力")
+        if os.getenv("DRIFOX_CANVAS_VERIFY_READ") and "verified_native_reads" in data["views"][0]:
+            assert all(v.__dict__.get("_native_rows") for v in views)
+            assert all(slot["verified_native_reads"] > 0 for slot in data["views"])
+            print("已比对原生读回", data["views"][0]["verified_native_reads"], flush=True)
         assert data["canvas_count"] == count // 8
         if dense:
             assert data["surface_count"] == 1
@@ -187,7 +191,11 @@ def test_history_scroll_and_stream(qtbot):
             if "canvas_scratch_bytes" in stats[0]:
                 assert readback_bytes == 0
                 readback_bytes = stats[0]["canvas_scratch_bytes"]
-                assert readback_bytes > 0
+                if views[0].__dict__.get("_native_rows"):
+                    # 物理表面直读允许完全省掉暂存区。GL 回退仍受单带上限约束。
+                    assert 0 <= readback_bytes <= 2 * 1024 * 1024
+                else:
+                    assert readback_bytes > 0
             assert all(slot["shared_canvas"] for slot in slots)
             assert any(slot["viewport"][1] > 0 for slot in slots)
             capacity = slots[0].get("canvas_capacity", 4)

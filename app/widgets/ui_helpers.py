@@ -1666,6 +1666,8 @@ def render_batch_to_assistant_card(assistant_card, batch: list, immediate_render
             if _is_hook_message_ui(msg):
                 continue
 
+            for event in msg.get("_context_activity") or ():
+                assistant_card.update_context_activity(event, history=True)
             # 处理思考内容：独立 reasoning 块（不再拼进 text 协议串）。
             # 🐛 旧实现拼接 "<think>…</think>\n\n正文" 进 append_text：思考卡混在
             # text 块 wrapper 内（home=CONTENT），v2 简洁模式靠 _v2AfterPatch 把

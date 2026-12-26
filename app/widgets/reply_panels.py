@@ -137,6 +137,13 @@ class _PageLayout(QVBoxLayout):
 
     bottom_aligned = False
 
+    def minimumSize(self):
+        # 动画用固定高度裁剪。解除裁剪后，滚动区应完整容纳内容，不能把
+        # 可伸缩的插件行压回最小高度，否则收尾一帧会突然缩短。
+        size = super().minimumSize()
+        size.setHeight(max(size.height(), self.sizeHint().height()))
+        return size
+
     def setGeometry(self, rect):
         offset = max(0, self.sizeHint().height() - rect.height())
         if offset:

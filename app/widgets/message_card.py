@@ -5370,6 +5370,11 @@ class MessageCard(SimpleCardWidget):
                 else:
                     parts.append("[图片]")
 
+            elif bt == "context_activity":
+                if capture is not None:
+                    positions.append((len(parts), block))
+                else:
+                    parts.append(content_to_markdown([block]))
             elif bt == "tool_streaming":
                 if capture is not None:
                     positions.append((len(parts), block))
@@ -5381,6 +5386,34 @@ class MessageCard(SimpleCardWidget):
         if positions:
             capture(parts, positions)
         return "\n\n".join(part for part in parts if part).strip()
+
+    def _context_activity_running(self) -> bool:
+        blocks = self._content_data
+        if not isinstance(blocks, list) or not blocks or not isinstance(blocks[-1], dict):
+            return False
+        return blocks[-1].get("type") == "context_activity" and blocks[-1]["event"]["kind"] == "running"
+
+    def update_context_activity(self, event: dict, *, history: bool = False) -> None:
+        """压缩是执行过程中的独立一行，分段摘要共用同一个位置。"""
+        from app.core.context.activity import clean_activity
+
+        event = clean_activity(event)
+        if not event or self.role != "assistant" or not isinstance(self._content_data, list):
+            return
+        if history and event["kind"] == "running":
+            return
+        blocks = self._content_data
+        block = {"type": "context_activity", "_output_phase": "process", "event": event}
+        if self._context_activity_running():
+            blocks[-1] = block
+        else:
+            blocks.append(block)
+        self._height_cache.clear()
+        if not self._lazy_rendered or not self.viewer:
+            self._pending_content = blocks
+        elif not history:
+            self._dismiss_waiting_indicator()
+            self._render_tool_progress(immediate=True)
 
     def append_history_blocks(self, blocks: list) -> None:
         self._solidify_text_blocks()
@@ -7151,6 +7184,8 @@ class MessageCard(SimpleCardWidget):
                 False，避免 N 卡同帧全量重渲；交互路径保持默认 True。
         """
         try:
+            if not history and self._context_activity_running():
+                self.update_context_activity({"kind": "interrupted"})
             self._dismiss_waiting_indicator()
             self._streaming_live_timer.stop()
             # [PERF] 先停 20fps 流式脉冲动画：它会周期性 update() 整卡（重绘

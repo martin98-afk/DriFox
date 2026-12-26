@@ -107,8 +107,9 @@ def seed_history(chat):
 
 
 def continue_input(chat, direction, motion):
-    """每个物理输入最多补一次预取。新输入、换向、隐藏或排队都会取消。"""
+    """每次输入最多补一张网页。新输入、换向、换会话或隐藏都会取消。"""
     owner = ref(chat)
+    body = ref(chat.chat_container)
 
     def advance():
         window = owner()
@@ -116,7 +117,7 @@ def continue_input(chat, direction, motion):
             window is None
             or sip.isdeleted(window)
             or window.__dict__.get("_history_motion") is not motion
-            or window._pending_lazy_cards
+            or window.chat_container is not body()
             or window._is_virtual_recycling
             or not window._history_drag_full
             or window._is_jump_in_flight()
@@ -124,6 +125,11 @@ def continue_input(chat, direction, motion):
             or not window._is_lazy_render_page_active()
             or not window._has_recent_user_scroll_input()
         ):
+            return
+        if window._pending_lazy_cards:
+            # 等真实队列清空后再续取。只有当前输入可以保留一个回调，不轮询、不积压。
+            if window.chat_container.__dict__.get("_retained_handoff"):
+                window._after_history_drain = advance
             return
         window._restore_placeholders_in_viewport(ahead=direction)
 

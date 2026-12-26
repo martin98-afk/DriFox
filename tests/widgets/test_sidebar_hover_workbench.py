@@ -517,3 +517,21 @@ class TestPreviewOpenTabDoesNotExpand:
             assert tm_window._workbench_frame.parent() is tm_window._wb_overlay
         finally:
             reg.close_workbench_plugin_tab("probe-preview", "p1")
+
+
+def test_reversing_width_uses_current_geometry(tm_window, monkeypatch):
+    from app.utils.design_tokens import Animations
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    widths = []
+    tm_window._apply_wb_width = widths.append
+    tm_window._start_wb_anim(0, 480)
+    anim = tm_window._wb_anim
+    anim.setCurrentTime(82)
+    before = widths[-1]
+    widths.clear()
+    tm_window._start_wb_anim(before, 0)
+    assert all(abs(w - before) < 1 for w in widths)
+    anim.setCurrentTime(anim.duration())
+    assert widths[-1] == 0
+    assert tm_window.workbench_panel.updatesEnabled()

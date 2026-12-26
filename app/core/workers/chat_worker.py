@@ -402,6 +402,7 @@ class OpenAIChatWorker(QThread):
     queued_user_injected = pyqtSignal(int)  # 本轮消费到 N 条用户插话（繁忙时插话发送）
     compaction_status_changed = pyqtSignal(dict)
     context_checkpoint = pyqtSignal(dict)
+    context_activity = pyqtSignal(dict)
     tool_call_started = pyqtSignal(str, str, dict, str)
     tool_args_updated = pyqtSignal(str, str, dict)  # 工具参数流式更新 (tool_call_id, tool_name, partial_args)
     tool_result_received = pyqtSignal(str, str, dict, object)
@@ -3017,6 +3018,12 @@ class OpenAIChatWorker(QThread):
             current_session_messages = list(self.session_messages)
             self._current_session_messages = list(current_session_messages)
             self._emit_compaction_status(self._last_compaction_state)
+            for msg in reversed(current_session_messages):
+                if msg.get("role") == "assistant":
+                    break
+                if msg.get("_handoff_received") and msg.get("_hook_event") == "SessionStart":
+                    self._publish_context_activity({"kind": "handoff"})
+                    break
             self.full_response = ""
             self._prev_stophook_response = None
             self._reasoning_content = ""
@@ -3244,7 +3251,7 @@ class OpenAIChatWorker(QThread):
                     progress.record([])
                     response_sequence = self._build_response_message_sequence()
                     current_messages.extend(response_sequence)
-                    current_session_messages.extend(self._display_sequence(response_sequence, phase))
+                    current_session_messages.extend(self._context_display_sequence(response_sequence, phase))
                     self._current_session_messages = list(current_session_messages)
                     # 更新 API 消息缓存：追加响应消息
                     self._append_to_api_cache(response_sequence)
@@ -3448,7 +3455,7 @@ class OpenAIChatWorker(QThread):
                     )
                     response_sequence = self._build_response_message_sequence([question_result])
                     current_messages.extend(response_sequence)
-                    current_session_messages.extend(self._display_sequence(response_sequence, phase))
+                    current_session_messages.extend(self._context_display_sequence(response_sequence, phase))
                     self._current_session_messages = list(current_session_messages)
                     # 更新 API 消息缓存
                     self._append_to_api_cache(response_sequence)
@@ -3483,6 +3490,7 @@ class OpenAIChatWorker(QThread):
                 # 现经 ContextPipeline 的 ingest stage 执行：落盘逻辑已迁移为
                 # tool_offload tier（order 15，先于截断层：可回读优于有损截断）。
                 # ingest stage 允许副作用（写盘），send/ui 两个投影入口不会触发本层。
+                self._last_persist_stats = None
                 try:
                     if tool_results:
                         from app.core.context.pipeline import ContextPipeline
@@ -3513,11 +3521,8 @@ class OpenAIChatWorker(QThread):
                                 ),
                                 "saved_chars": _before_chars - _after_chars,
                             }
-                        else:
-                            self._last_persist_stats = None
                 except Exception as e:
                     logger.exception(f"[Persist] ingest 失败, 保留原结果: {e}")
-                    self._last_persist_stats = None
 
                 response_sequence = self._build_response_message_sequence(tool_results)
                 # 🔧 修复：消息序列构建完成后立即释放 _response_chunks
@@ -3528,8 +3533,11 @@ class OpenAIChatWorker(QThread):
                 # [T28 L4] 与上方 clear 对齐（chunks 已合入 response_sequence）
                 self._chunks_total_len = 0
                 current_messages.extend(response_sequence)
-                current_session_messages.extend(self._display_sequence(response_sequence, phase))
+                current_session_messages.extend(self._context_display_sequence(response_sequence, phase))
                 self._current_session_messages = list(current_session_messages)
+                # 工具结果先显示，精简记录落在它之后、下一次模型回复之前。
+                if self._last_persist_stats:
+                    self._publish_context_activity({"kind": "tools", "chars": self._last_persist_stats["saved_chars"]})
 
                 # ====== PostAssistantMessage hook：assistant 响应后触发 ======
                 # 从 response_sequence 提取完整 assistant 文本作为上下文
@@ -3707,6 +3715,26 @@ class OpenAIChatWorker(QThread):
             msg["model_name"] = model_name
         self._attach_model_meta(msg)
         return msg
+
+    def _publish_context_activity(self, event: dict) -> None:
+        if self._is_cancelled:
+            return
+        if event["kind"] != "running":
+            self.__dict__.setdefault("_pending_context_activity", []).append(event)
+        try:
+            self.context_activity.emit(dict(event))
+        except RuntimeError:
+            # 展示通道被销毁不能阻断请求。
+            pass
+
+    def _context_display_sequence(self, sequence, phase):
+        display = self._display_sequence(sequence, phase)
+        if self.__dict__.get("_pending_context_activity"):
+            for msg in display:
+                if msg.get("role") == "assistant":
+                    msg["_context_activity"] = self.__dict__.pop("_pending_context_activity")[-8:]
+                    break
+        return display
 
     @staticmethod
     def _display_sequence(sequence, phase):
@@ -4712,10 +4740,24 @@ class OpenAIChatWorker(QThread):
 
         ctx = None
 
+        summary_started = None
+        previous = {}
+
         def install(checkpoint):
+            nonlocal summary_started, previous
             if not self._is_cancelled:
+                from app.core.context.activity import checkpoint_activity
+
                 self.context_checkpoint.emit(checkpoint)
                 self._emit_compaction_status(checkpoint.get("state", {}))
+                event = checkpoint_activity(previous, checkpoint, summary_started is not None)
+                previous = checkpoint
+                if summary_started is not None:
+                    event = event or {"kind": "interrupted"}
+                    event["seconds"] = int(time.monotonic() - summary_started)
+                    summary_started = None
+                if event:
+                    self._publish_context_activity(event)
 
         source_messages = messages
         project_request = ContextPolicyRegistry.get_instance().projects_requests()
@@ -4726,7 +4768,13 @@ class OpenAIChatWorker(QThread):
             if ctx is None:
                 ctx = self._request_context = RequestContext(self.__dict__.get("_compaction_cache"))
 
+            previous = ctx.cache
+
             def summarize(request):
+                nonlocal summary_started
+                if summary_started is None:
+                    summary_started = time.monotonic()
+                    self._publish_context_activity({"kind": "running"})
                 transport = self._get_chat_transport(self._resolve_transport_id(self.llm_config))
                 return collect_summary(
                     request,
@@ -4737,7 +4785,11 @@ class OpenAIChatWorker(QThread):
                     auth_headers=self._build_auth_headers(),
                 )
 
-            projected = ctx.project(messages, self.llm_config, self.tools, summarize, install)
+            try:
+                projected = ctx.project(messages, self.llm_config, self.tools, summarize, install)
+            finally:
+                if summary_started is not None:
+                    self._publish_context_activity({"kind": "interrupted"})
             if self._is_cancelled or self._lifetime_expired():
                 return None, None
             if projected is not messages:

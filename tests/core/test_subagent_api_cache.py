@@ -178,3 +178,21 @@ def test_make_api_call_hits_cache_without_full_serialize(monkeypatch):
     ex._make_api_call([{"role": "user", "content": "这一段不应触发全量 serialize"}], llm_config=dict(ex.llm_config))
     assert calls["serialize"] == 0, "cache 命中时不得再走全量 serialize"
     assert captured.get("messages") == [{"role": "user", "content": "缓存命中应直接用我"}], "发送体必须是 cache 内容"
+
+
+def test_projected_summary_bypasses_original_cache(monkeypatch):
+    _ensure_plugins_loaded()
+    ex = _build_executor()
+    original = [{"role": "user", "content": "长历史"}]
+    projected = [{"role": "user", "content": "已压缩"}]
+    ex._api_messages_cache = original
+    ex._api_cache_has_vision_refs = False
+    ex._request_context = MagicMock()
+    ex._request_context.project.return_value = projected
+    client = MagicMock()
+    client.chat.completions.create.return_value = iter([])
+    monkeypatch.setattr("app.utils.http_client.build_openai_client", lambda **kw: client)
+
+    ex._make_api_call(original, llm_config=dict(ex.llm_config))
+    assert client.chat.completions.create.call_args.kwargs["messages"] == projected
+    assert ex._api_messages_cache is original

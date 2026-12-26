@@ -34,6 +34,7 @@ class UIConversationAdapter(QObject):
     retry_resolved = pyqtSignal()
     context_updated = pyqtSignal(int, int, bool)  # token_count, limit, from_api
     context_checkpoint = pyqtSignal(dict)
+    context_activity = pyqtSignal(dict)
 
     def __init__(self, core: ConversationCore, executor: ConversationExecutor):
         super().__init__()
@@ -126,4 +127,5 @@ class UIConversationAdapter(QObject):
             "stream_started": self.on_stream_started,
             "context_updated": self.on_context_updated,
             "context_checkpoint": self.on_context_checkpoint,
+            "context_activity": self.context_activity.emit,
         }

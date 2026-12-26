@@ -524,6 +524,11 @@ def ensure_content_blocks(content: Any) -> List[Dict[str, Any]]:
                             echarts=item.get("echarts"),
                         )
                     )
+                elif item_type == "context_activity":
+                    from app.core.context.activity import clean_activity
+
+                    if event := clean_activity(item.get("event")):
+                        blocks.append({"type": "context_activity", "_output_phase": "process", "event": event})
                 elif item_type == "custom":
                     # 自定义内容块：{ "type": "custom", "custom_type": "<type>", "data": {...} }
                     custom_type = item.get("custom_type", "")
@@ -631,7 +636,12 @@ def content_to_markdown(content: Any) -> str:
     blocks = content if isinstance(content, list) else ensure_content_blocks(content)
     for block in blocks:
         block_type = block.get("type")
-        if block_type == "custom":
+        if block_type == "context_activity":
+            from app.core.context.activity import activity_label, clean_activity
+
+            if event := clean_activity(block.get("event")):
+                parts.append(activity_label(event))
+        elif block_type == "custom":
             # 调用注册渲染器获取 HTML
             from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
             custom_type = block.get("custom_type", "")
@@ -985,6 +995,12 @@ def normalize_message(message: Any) -> Optional[Dict[str, Any]]:
         ]
         if tool_calls:
             normalized["tool_calls"] = tool_calls
+        if isinstance(message.get("_context_activity"), list):
+            from app.core.context.activity import clean_activity
+
+            events = [event for item in message["_context_activity"][-8:] if (event := clean_activity(item))]
+            if events:
+                normalized["_context_activity"] = events
         if message.get("_output_phase") in ("process", "final", "stop_continuation"):
             normalized["_output_phase"] = message["_output_phase"]
         # DeepSeek V4 thinking mode: 保留 reasoning_content
@@ -1104,6 +1120,8 @@ def normalize_message(message: Any) -> Optional[Dict[str, Any]]:
     # 保留 _hook_event 标记，确保能通过 save/load 持久化
     if "_hook_event" in message:
         normalized["_hook_event"] = message["_hook_event"]
+        if message["_hook_event"] == "SessionStart" and message.get("_handoff_received") is True:
+            normalized["_handoff_received"] = True
     else:
         # 迁移旧数据：为 user 角色的 hook 格式消息补上 _hook_event。
         # include_team_mail=True（Bug11）：TeamMail 是 user 角色，历史数据

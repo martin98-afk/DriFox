@@ -222,3 +222,28 @@ def test_expected_mismatch_rejects_write(tmp_path):
     assert f.read_bytes() == b"abc"
     leftovers = sorted(p.name for p in tmp_path.iterdir() if p.name != "i.txt")
     assert leftovers == []
+
+
+@pytest.mark.parametrize("original", [b"a\xff", b"a\x00b"])
+def test_edit_invalid_text_preserves_bytes(tmp_path, original):
+    path = tmp_path / "data.txt"
+    path.write_bytes(original)
+    result = _call(tmp_path, path.name, oldString="a", newString="b")
+    assert not result.success
+    assert path.read_bytes() == original
+
+
+def test_write_existing_python_bom(tmp_path):
+    path = tmp_path / "data.py"
+    path.write_bytes(b"\xef\xbb\xbfa = 1\r\n")
+    result = _mod._write_impl({"workdir": str(tmp_path)}, path=path.name, content="a = 2\n")
+    assert result.success, result.error
+    assert path.read_bytes() == b"\xef\xbb\xbfa = 2\r\n"
+    assert "-a = 1" in result.diff
+
+
+def test_missing_write_content_preserves_file(tmp_path):
+    path = tmp_path / "data.txt"
+    path.write_bytes(b"keep")
+    result = _mod._write_impl({"workdir": str(tmp_path)}, path=path.name)
+    assert not result.success and path.read_bytes() == b"keep"

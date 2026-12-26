@@ -12,6 +12,9 @@
 - 「设默认模型」语义退役：「模型名称」由保存链自动维护（见 provider_save_plan）。
 """
 
+from collections import Counter
+from time import perf_counter
+
 from PyQt5.QtCore import QEvent, QSize, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor, QPainter
 from PyQt5.QtWidgets import (
@@ -30,7 +33,7 @@ from PyQt5.QtWidgets import (
 from app.ui import CheckBox, PushButton, SwitchButton, TransparentToolButton
 from app.utils.app_icon import AppIcon
 
-from app.utils.design_tokens import Colors, font_size_css, get_unified_scrollbar_style, scale_font_size
+from app.utils.design_tokens import Colors, font_size_css, get_unified_scrollbar_style, qcolor_from_token, scale_font_size
 from app.utils.utils import get_font_family_css
 from app.widgets.capability_badges import ModelCapabilityBadges
 from app.widgets.flow_layout import FlowLayout  # noqa: F401  （候选区/外部沿用导入路径）
@@ -40,7 +43,8 @@ _DUP_COLOR = "#e05656"  # 重复项前景色
 _ROW_H = 62  # 行高：名称行 + 元信息行（上下文 + 能力胶囊 + 铅笔）+ 分隔线（实测自然高）
 # 同步创建列表数据及首屏行，剩余控件由 QTimer 分批构建，避免阻塞界面。
 _DEFER_ROW_THRESHOLD = 12  # 同步建行上限
-_ROW_BUILD_BATCH = 6  # 每拍建行数（~45ms/拍，低于 50ms 可感卡顿阈值；旧值 40 ≈ 280ms/拍）
+_ROW_BUILD_BATCH = 6
+_ROW_BUILD_SECONDS = 0.005  # 给滚动、输入及下一帧绘制留出时间
 # 表格列宽（行控件与表头共用）：价格/开关列固定；徽章列随字号缩放（_badges_col_width）
 _COL_PRICE_W = 68  # 单个价格列（右对齐；$10.00 实测需 ~46px，余量给名称列）
 _COL_SWITCH_W = 68  # 开关列
@@ -267,23 +271,24 @@ class _ModelRowWidget(QWidget):
 
     def set_enabled_state(self, enabled: bool, animate: bool = False):
         """外部同步开关态（不触发回调；供 set_disabled_models 批量刷新）"""
+        if self.switch.isChecked() == enabled:
+            return
         self.switch.blockSignals(True)
         self.switch.setChecked(enabled)
         self.switch.blockSignals(False)
-        self._apply_text_style()
+        self._apply_state_colors()
 
     def set_duplicate(self, duplicate: bool):
         """重复项标红（不阻止操作；保存链仍会去重）"""
+        if self._duplicate == duplicate:
+            return
         self._duplicate = bool(duplicate)
-        self._apply_text_style()
+        self._apply_state_colors()
 
     def _apply_text_style(self):
         Colors.refresh()
-        enabled = self.switch.isChecked()
-        muted = self._duplicate
-        name_color = _DUP_COLOR if muted else (Colors.TEXT_MUTED if not enabled else Colors.TEXT_PRIMARY)
         self.name_label.setStyleSheet(
-            f"color: {name_color}; font-weight: 600; {get_font_family_css()} "
+            f"font-weight: 600; {get_font_family_css()} "
             f"{font_size_css(14)}; background: transparent; border: none;"
         )
         self.sub_label.setStyleSheet(
@@ -291,15 +296,27 @@ class _ModelRowWidget(QWidget):
             f"background: transparent; border: none;"
         )
         # 价格列：启用态正文色、关闭/重复态灰化（opencode 关闭模型整行变灰的等价表达）
-        price_color = _DUP_COLOR if muted else (Colors.TEXT_MUTED if not enabled else Colors.TEXT_SECONDARY)
-        price_style = (
-            f"color: {price_color}; {get_font_family_css()} {font_size_css(12)}; background: transparent; border: none;"
-        )
+        price_style = f"{get_font_family_css()} {font_size_css(12)}; background: transparent; border: none;"
         for lbl in self.price_labels:
             lbl.setStyleSheet(price_style)
         self._line.setStyleSheet(f"background-color: {Colors.BORDER}; border: none;")
         # 字体/字号变化会改 fontMetrics → 省略结果需重算
         self.name_label._apply_elide()
+        self._apply_state_colors()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        # 首次挂入 QListWidget 时，Qt 会在 polish 中重置子控件的调色板。
+        self._apply_state_colors()
+
+    def _apply_state_colors(self):
+        # 启停只改变前景色，避免每行重新解析七份 QSS 并重算字体和省略宽度。
+        override = _DUP_COLOR if self._duplicate else (None if self.switch.isChecked() else Colors.TEXT_MUTED)
+        for label in (self.name_label, *self.price_labels):
+            base = Colors.TEXT_PRIMARY if label is self.name_label else Colors.TEXT_SECONDARY
+            palette = label.palette()
+            palette.setColor(label.foregroundRole(), qcolor_from_token(override or base))
+            label.setPalette(palette)
 
     def eventFilter(self, obj, event):
         """铅笔按钮 hover 提亮（默认 0.4，进入行时满不透明）"""
@@ -516,6 +533,20 @@ class ModelListEditorWidget(QWidget):
         return f"""
             QWidget {{
                 background: transparent;
+            }}
+            QCheckBox {{
+                color: {Colors.TEXT_PRIMARY};
+                spacing: 5px;
+            }}
+            QCheckBox::indicator {{
+                width: 12px;
+                height: 12px;
+                border-radius: 3px;
+                border: 1px solid {Colors.TEXT_MUTED};
+            }}
+            QCheckBox::indicator:checked {{
+                border-color: {Colors.INPUT_FOCUS_BORDER};
+                background-color: {Colors.INPUT_FOCUS_BORDER};
             }}
             QListWidget {{
                 background-color: {Colors.CONTENT_BG};
@@ -734,19 +765,22 @@ class ModelListEditorWidget(QWidget):
 
     def _build_rows_batch(self):
         """每拍建一批行控件；队列清空后收尾（停 timer + 重算过滤/重复标红）"""
-        batch = self._pending_rows[:_ROW_BUILD_BATCH]
-        del self._pending_rows[:_ROW_BUILD_BATCH]
-        for item in batch:
-            # item 可能已被删除（分批期间用户 Delete/set_models）——不在列表则跳过
+        deadline = perf_counter() + _ROW_BUILD_SECONDS
+        processed = 0
+        for item in self._pending_rows[:_ROW_BUILD_BATCH]:
+            processed += 1
             if self.listWidget.row(item) >= 0:
                 self._build_row_for(item)
+            if perf_counter() >= deadline:
+                break
+        del self._pending_rows[:processed]
+        # 挂载控件不会改变模型名称，等最后一批再统一校准重复标记。
         if self._pending_rows:
-            self._check_duplicates()
-        else:
-            if self._row_build_timer is not None:
-                self._row_build_timer.stop()
-            self._check_duplicates()
-            self._apply_filter()
+            return
+        if self._row_build_timer is not None:
+            self._row_build_timer.stop()
+        self._check_duplicates()
+        self._apply_filter()
 
     def _row_of(self, name: str):
         """按模型名即时反查行控件（不建 name→widget 索引：重复名场景会互相覆盖）"""
@@ -846,7 +880,7 @@ class ModelListEditorWidget(QWidget):
             self._disabled.add(name)
         row = self._row_of(name)
         if row is not None:
-            row._apply_text_style()
+            row._apply_state_colors()
         if self._only_enabled:
             # 只看启用开着：关掉的行立即从视野消失（用户明确要求语义干净）
             self._apply_filter()
@@ -945,10 +979,13 @@ class ModelListEditorWidget(QWidget):
             self._disabled.difference_update(names)
         else:
             self._disabled.update(names)
-        for name in names:
-            row = self._row_of(name)
-            if row is not None and hasattr(row, "set_enabled_state"):
-                row.set_enabled_state(enabled)
+        targets = set(names)
+        for i in range(self.listWidget.count()):
+            item = self.listWidget.item(i)
+            if item.data(Qt.UserRole) in targets:
+                row = self.listWidget.itemWidget(item)
+                if row is not None:
+                    row.set_enabled_state(enabled)
         if self._only_enabled:
             # 批量关掉的行立即从视野消失（与单行语义一致）
             self._apply_filter()
@@ -957,15 +994,17 @@ class ModelListEditorWidget(QWidget):
 
     def _remove_names(self, names: list):
         """按名批量移出主列表（关闭态随之清除；候选区可找回）"""
-        for name in names:
-            self._disabled.discard(name)
-            for i in range(self.listWidget.count()):
-                item = self.listWidget.item(i)
-                if str(item.data(Qt.UserRole) or "") == name:
-                    self.listWidget.takeItem(i)
-                    break
+        remaining = Counter(names)
+        self._disabled.difference_update(remaining)
+        indexes = []
+        for i in range(self.listWidget.count()):
+            name = self.listWidget.item(i).data(Qt.UserRole)
+            if remaining[name]:
+                remaining[name] -= 1
+                indexes.append(i)
+        for index in reversed(indexes):
+            self.listWidget.takeItem(index)
         self._check_duplicates()
-        self._update_list_height()
         self._apply_filter()
 
     def set_disabled_models(self, models: list):
@@ -988,14 +1027,17 @@ class ModelListEditorWidget(QWidget):
         """按搜索关键词 + 只看启用隐藏主列表项（仅视觉过滤，不删数据）；重算高度"""
         kw = self.searchEdit.text().strip().lower()
         only_enabled = self._only_enabled
+        visible = 0
         for i in range(self.listWidget.count()):
             item = self.listWidget.item(i)
             name = str(item.data(Qt.UserRole) or "")
             hidden = bool(kw) and kw not in name.lower()
             if only_enabled and name in self._disabled:
                 hidden = True
-            item.setHidden(hidden)
-        self._update_list_height()
+            visible += not hidden
+            if item.isHidden() != hidden:
+                item.setHidden(hidden)
+        self._update_list_height(visible)
 
     def _on_only_enabled_toggled(self, checked: bool):
         """「只看启用」勾选变化 → 重新过滤"""
@@ -1016,19 +1058,11 @@ class ModelListEditorWidget(QWidget):
         成功新增时滚动到顶部并选中首行（新增直接可见）。
         """
         existing = set(self.get_models())
-        added = 0
-        # 逆序遍历头插：最终顺序与输入一致（首个 token 在最上）。
-        # 总量超阈值时，超出部分 defer（行控件异步建，item 同步入列保数据完整）
-        added_count = sum(1 for t in tokens if t not in existing)
-        seen_in_batch = 0
-        for t in reversed(tokens):
-            if t in existing:
-                continue
-            seen_in_batch += 1
-            defer = added_count > _DEFER_ROW_THRESHOLD and seen_in_batch <= added_count - _DEFER_ROW_THRESHOLD
-            self._make_row_item(t, insert_at=0, defer=defer)
-            existing.add(t)
-            added += 1
+        # 先按首次出现顺序去重，避免重复粘贴将首屏行也算入延迟队列。
+        new_names = [name for name in dict.fromkeys(tokens) if name not in existing]
+        added = len(new_names)
+        for index, name in enumerate(new_names):
+            self._make_row_item(name, insert_at=index, defer=index >= _DEFER_ROW_THRESHOLD)
         if added:
             self._schedule_row_build()
             self._check_duplicates()
@@ -1045,9 +1079,10 @@ class ModelListEditorWidget(QWidget):
         clean = [str(m or "").strip() for m in (models or [])]
         return self._add_tokens([m for m in clean if m])
 
-    def _update_list_height(self):
+    def _update_list_height(self, visible=None):
         """主列表高度随可见行数全部展开，不内滚（滚动交给外层编辑卡）；表头随行数显隐"""
-        visible = sum(1 for i in range(self.listWidget.count()) if not self.listWidget.item(i).isHidden())
+        if visible is None:
+            visible = sum(1 for i in range(self.listWidget.count()) if not self.listWidget.item(i).isHidden())
         self.listWidget.setFixedHeight(max(visible, 1) * _ROW_H + 8)
         header = getattr(self, "headerWidget", None)
         if header is not None:
@@ -1250,7 +1285,6 @@ class ModelListEditorWidget(QWidget):
         self._fill_rows(self._dedupe(models))
         self._check_duplicates()
         self._apply_filter()
-        self._update_list_height()
         self._refresh_header_arrows()
 
     def _fill_rows(self, models: list):

@@ -392,6 +392,7 @@ class ConversationExecutor:
                     "output_phase_finished",
                     "retry_resolved",
                     "compaction_status_changed",
+                    "context_activity",
                     "context_checkpoint",
                 ):
                     try:
@@ -521,6 +522,7 @@ class ConversationExecutor:
         safe_connect("retry_resolved", "retry_resolved")
         safe_connect("context_updated", "context_updated")
         safe_connect("context_checkpoint", "context_checkpoint")
+        safe_connect("context_activity", "context_activity")
 
     def stop(self, timeout_ms: Optional[int] = None) -> List[Dict]:
         """停止当前 Worker，返回中断的消息（同步方式，可能阻塞 UI 线程）

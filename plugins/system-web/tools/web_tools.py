@@ -131,7 +131,7 @@ _WEBSEARCH_SCHEMA = {
             "type": "object",
             "properties": {
                 "query": {"type": "string", "description": "关键词"},
-                "num_results": {"type": "integer", "description": "结果数量"},
+                "num_results": {"type": "integer", "minimum": 1, "description": "结果数量"},
             },
             "required": ["query"],
         },
@@ -141,7 +141,9 @@ _WEBSEARCH_SCHEMA = {
 
 def _websearch_impl(tool_ctx, **kwargs):
     query = kwargs.get("query", "")
-    num_results = int(kwargs.get("num_results") or 10)
+    num_results = kwargs.get("num_results", 10)
+    if type(num_results) is not int or num_results < 1:
+        return ToolResult(False, error="num_results 必须为正整数")
     if not query:
         return ToolResult(False, error="query 不能为空")
 
@@ -317,10 +319,9 @@ def _is_loopback_page(url: str) -> bool:
 def _webfetch_impl(tool_ctx, **kwargs):
     url = kwargs.get("url", "")
     fmt = kwargs.get("format", "markdown")
-    try:
-        offset = int(kwargs.get("offset", 0))
-        max_chars = int(kwargs.get("max_chars", 6000))
-    except (ValueError, TypeError):
+    offset = kwargs.get("offset", 0)
+    max_chars = kwargs.get("max_chars", 6000)
+    if type(offset) is not int or type(max_chars) is not int:
         return ToolResult(False, error="offset 和 max_chars 必须是整数")
     if offset < 0 or max_chars < 1 or fmt not in ("markdown", "text", "html"):
         return ToolResult(False, error="需要 offset ≥ 0、max_chars ≥ 1，格式为 markdown/text/html")
@@ -329,6 +330,8 @@ def _webfetch_impl(tool_ctx, **kwargs):
 
     scope = (tool_ctx.get("session_id", ""), url, fmt)
     requested = kwargs.get("snapshot", "")
+    if not isinstance(requested, str):
+        return ToolResult(False, error="snapshot 必须是字符串")
     if requested:
         with _pages_lock:
             cached = _pages.get((*scope, requested))
@@ -422,7 +425,7 @@ def register(registry):
         cn_name="网页搜索",
         group=GROUP_NETWORK,
         description="网络关键词搜索",
-        aliases=["WebSearch", "web_search", "Search", "SearchWeb"],
+        aliases=["WebSearch", "web_search", "SearchWeb"],
         preview=_preview_websearch,
         summarize=make_summarize_from_preview(_preview_websearch),
         metadata={"permission_arg": "query", "discovery_intent": "web_search"},

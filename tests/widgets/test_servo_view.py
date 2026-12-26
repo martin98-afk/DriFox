@@ -752,6 +752,28 @@ def test_dirty_rectangle_updates_only_the_changed_pixel_region(qtbot, monkeypatc
     assert acknowledgements == ["presented", "presented"]
 
 
+def test_native_rows_switch_back_to_rgba_without_stale_columns(qtbot, monkeypatch):
+    view = ServoView()
+    qtbot.addWidget(view)
+    acknowledgements = []
+    monkeypatch.setattr(view, "_send", lambda command, **kwargs: acknowledgements.append(command))
+    pixels = bytearray([11, 40, 220, 255] * 2)
+    monkeypatch.setattr(view, "_frame_mapping", pixels)
+    view._native_rows = True
+    view._present_frame(pixels, 2, 1, generation=8)
+    pixels[:4] = bytes([0, 0, 0, 255])
+    assert view._image.pixelColor(0, 0).getRgb() == (220, 40, 11, 255)
+    view._present_frame(pixels, 2, 1, 0, 1, 8, 0, 1)
+    assert view._image.pixelColor(0, 0).name() == "#000000"
+    assert view._image.pixelColor(1, 0).getRgb() == (220, 40, 11, 255)
+    # 同代次切回 RGBA 时，脏区之外的列也必须按新格式重新读入。
+    view._native_rows = False
+    view._present_frame(pixels, 2, 1, 0, 1, 8, 0, 1)
+    assert view._image.pixelColor(1, 0).getRgb() == (11, 40, 220, 255)
+    assert acknowledgements == ["presented"] * 3
+    view._frame_mapping = None
+
+
 def test_full_frame_copy_keeps_rgba_format_and_owns_pixels(qtbot, monkeypatch):
     view = ServoView()
     qtbot.addWidget(view)

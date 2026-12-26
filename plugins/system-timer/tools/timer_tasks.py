@@ -133,8 +133,10 @@ def _session_id_of(tool_ctx: Optional[dict]) -> str:
 def _as_positive_int(value: Any) -> Optional[int]:
     """归一为正整数；无法解析或非正数返回 None（视同未提供）。"""
     try:
-        num = int(float(value))
-    except (TypeError, ValueError):
+        if isinstance(value, bool) or (isinstance(value, float) and not value.is_integer()):
+            return None
+        num = int(value)
+    except (TypeError, ValueError, OverflowError):
         return None
     return num if num > 0 else None
 
@@ -210,6 +212,9 @@ def _create(scheduler, tool_ctx, kwargs: dict) -> ToolResult:
 
     delay_val = _as_positive_int(kwargs.get("delay_seconds"))
     interval_val = _as_positive_int(kwargs.get("interval_minutes"))
+    for key, value in (("delay_seconds", delay_val), ("interval_minutes", interval_val)):
+        if kwargs.get(key) is not None and value is None:
+            return ToolResult(False, error=f"{key} 必须是正整数")
     fire_delay, fire_target, fire_err = _parse_fire_at(kwargs.get("fire_at"))
     if fire_err:
         return ToolResult(False, error=fire_err)

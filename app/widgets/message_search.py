@@ -7,11 +7,12 @@ import json
 from bisect import bisect_right
 from typing import Any, cast
 
-from PyQt5.QtCore import QEvent, QTimer, pyqtSignal, Qt
-from PyQt5.QtGui import QKeyEvent
+from PyQt5.QtCore import QEvent, QRectF, Qt, QTimer, QVariantAnimation, pyqtSignal
+from PyQt5.QtGui import QKeyEvent, QPainter
 from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QLineEdit, QSizePolicy
 
-from app.utils.design_tokens import Colors, font_size_css
+from app.utils.design_tokens import Animations, Colors, font_size_css, qcolor_from_token
+from app.utils.motion import retarget
 from app.utils.utils import get_icon
 from app.widgets.composer_buttons import ComposerButton
 
@@ -88,6 +89,59 @@ def collect_message_search_hits(batches: list, query: str):
     return hits.results()
 
 
+class _MatchCount(QLabel):
+    """数字立即更新，底部细线显示当前匹配在全部结果中的位置。"""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self._progress = 0.0
+        self._slide = QVariantAnimation(self)
+        self._slide.valueChanged.connect(self._set_progress)
+        self.setMinimumWidth(60)
+        self.setFixedHeight(28)
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+    def _set_progress(self, value):
+        self._progress = value
+        self.update(0, self.height() - 5, self.width(), 5)
+
+    def clear(self):
+        self._slide.stop()
+        self._progress = 0.0
+        super().clear()
+
+    def hideEvent(self, event):
+        self._slide.stop()
+        super().hideEvent(event)
+
+    def show_match(self, current, total):
+        self.setText(f"{current}/{total}")
+        target = current / total
+        if not retarget(
+            self._slide, self._progress, target, epsilon=0.005,
+            duration=Animations.HOVER_MS if self.isVisible() else 0, curve=Animations.EASE_HOVER,
+        ):
+            self._set_progress(target)
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if not self._progress:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(Qt.PenStyle.NoPen)
+        accent = qcolor_from_token(Colors.TEXT_ACCENT)
+        track = QRectF(6, self.height() - 4, self.width() - 12, 2)
+        accent.setAlpha(38)
+        painter.setBrush(accent)
+        painter.drawRoundedRect(track, 1, 1)
+        accent.setAlpha(220)
+        painter.setBrush(accent)
+        track.setWidth(max(2, track.width() * self._progress))
+        painter.drawRoundedRect(track, 1, 1)
+        painter.end()
+
+
 class MessageSearchBar(QFrame):
     """聊天消息列表上方的浮动搜索条。"""
 
@@ -131,9 +185,7 @@ class MessageSearchBar(QFrame):
         self.input.installEventFilter(self)
         layout.addWidget(self.input, 1)
 
-        self.result_label = QLabel("", self)
-        self.result_label.setMinimumWidth(60)
-        self.result_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.result_label = _MatchCount(self)
         layout.addWidget(self.result_label)
 
         def button(name, hint, action):
@@ -242,12 +294,11 @@ class MessageSearchBar(QFrame):
         self.input.selectAll()
 
     def set_result_count(self, count: int, current: int | None = None) -> None:
-        if not count:
-            self.result_label.setText("未找到")
-        elif current is not None:
-            self.result_label.setText(f"{current}/{count}")
+        if count and current is not None:
+            self.result_label.show_match(current, count)
         else:
-            self.result_label.setText(f"{count} 处命中")
+            self.result_label.clear()
+            self.result_label.setText(f"{count} 处命中" if count else "未找到")
 
     def refresh_theme(self) -> None:
         self.close_button.setIcon(get_icon("关闭"))

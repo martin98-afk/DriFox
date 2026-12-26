@@ -480,3 +480,44 @@ def test_team_tool_rechecks_membership_at_dispatch(monkeypatch):
     monkeypatch.setattr(executor, "_check_team_member", lambda sid: sid == "sess-1")
     assert executor.execute("only_member", {}).success
     tool.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("spec", "value", "allowed"),
+    [
+        ({"type": "boolean"}, False, True),
+        ({"type": "number"}, 0, True),
+        ({"type": "integer", "minimum": 1}, 0, False),
+        ({"type": "boolean"}, 0, False),
+        ({"type": "integer", "$ref": "#/definitions/missing"}, 0, False),
+        ({"type": "string"}, "", False),
+    ],
+)
+def test_required_falsy_value_matches_schema(spec, value, allowed):
+    schema = _schema("t_value", required=["value"])
+    schema["function"]["parameters"]["properties"]["value"] = spec
+    _register("t_value", schema, lambda **kwargs: "ok")
+    assert _new_executor().execute("t_value", {"value": value}).success is allowed
+
+
+def test_hook_aliases_do_not_mutate_edits_or_corrections():
+    from app.core.tools.tool_executor import _hook_tool_input
+
+    for key in ("edits", "corrections"):
+        args = {key: [{"oldString": "a", "newString": "b"}]}
+        for pre in (True, False):
+            normalized = _hook_tool_input(args, pre=pre)
+            assert normalized[key][0]["old_string"] == "a"
+            normalized[key][0]["newString"] = "changed"
+            assert args == {key: [{"oldString": "a", "newString": "b"}]}
+        assert _hook_tool_input({key: None}, pre=True)[key] is None
+
+
+def test_large_nested_args_not_stringified_for_debug():
+    from app.core.tools.tool_executor import _brief_args
+
+    class Item:
+        def __repr__(self):
+            raise AssertionError("不应遍历嵌套参数")
+
+    assert "len=1000" in _brief_args({"edits": [Item()] * 1000})

@@ -7,7 +7,6 @@ from typing import cast
 from loguru import logger
 from PyQt5.QtCore import (
     QAbstractAnimation,
-    QEasingCurve,
     QEvent,
     QPoint,
     QRect,
@@ -22,7 +21,8 @@ from PyQt5.QtGui import QColor, QCursor, QFontMetrics, QGuiApplication, QPainter
 from PyQt5.QtWidgets import QAbstractButton, QAbstractScrollArea, QApplication, QDialog, QWidget
 
 from app.utils.color_parse import parse_color
-from app.utils.design_tokens import Colors
+from app.utils.design_tokens import Animations, Colors
+from app.utils.motion import retarget
 from app.utils.utils import get_unified_font
 
 
@@ -93,11 +93,13 @@ class _Rail(_Surface):
             reading = slot == reading_slot
             length = 7 + (8 * reading) * (1 - nav.progress) + 23 * emphasis
             length = min(length, max_length)
-            color.setAlpha(round(64 + 110 * reading * (1 - nav.progress) + 185 * emphasis**3))
-            painter.setBrush(color)
+            ink = QColor(nav.accent) if reading or emphasis >= 0.75 else color
+            ink.setAlpha(round(64 + 140 * reading * (1 - nav.progress) + 185 * emphasis**3))
+            painter.setBrush(ink)
             y = _PAD + (slot + 0.5) * _PITCH
             painter.drawRoundedRect(QRectF(0, y - 1.1, length, 2.2), 0.5, 0.5)
             if nav.bookmark_in_slot(slot) is not None:
+                painter.setBrush(nav.accent)
                 painter.drawEllipse(QRectF(2 + length, y - 1.25, 2.5, 2.5))
 
     def row_at(self, pos):
@@ -112,7 +114,7 @@ class _Rail(_Surface):
         nav = self.nav
         if not nav.rows or not self.rect().contains(pos):
             return
-        nav.keyboard = False
+        nav._set_keyboard(False)
         nav.select(self.row_at(pos))
         if not nav.opened and not nav.enter_timer.isActive():
             logger.debug(
@@ -213,8 +215,8 @@ class _BookmarkButton(QAbstractButton):
         path.lineTo(13, 17)
         path.lineTo(7.5, 20)
         path.closeSubpath()
-        painter.setPen(QPen(nav.ink if self.isChecked() else nav.secondary, 1.4))
-        painter.setBrush(nav.ink if self.isChecked() else Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(nav.accent if self.isChecked() else nav.secondary, 1.4))
+        painter.setBrush(nav.accent if self.isChecked() else Qt.BrushStyle.NoBrush)
         painter.drawPath(path)
 
 
@@ -230,6 +232,7 @@ class _Preview(_Surface):
         self.layout_key = None
         self.title = self.body = ""
         self._card_image = None
+        self._body_cache = {}
 
     def prepare(self, row, width, max_height):
         nav = self.nav
@@ -251,33 +254,42 @@ class _Preview(_Surface):
         self.caption_height = fm.height() + 3 if self.caption else 0
         # 预览最多三行，限制插件提供的任意长正文进入 Qt 排版的长度。
         excerpt = row.excerpt
-        self.body = excerpt[:1024] + "…" if len(excerpt) > 1024 else excerpt
-        body_width = max(1, width - 36)
-        bounds = QRect(0, 0, body_width, 10000)
-
-        def height(text):
-            return fm.boundingRect(bounds, self._wrap, text).height() if text else 0
-
+        body = excerpt[:1024] + "…" if len(excerpt) > 1024 else excerpt
         limit = min(fm.height() + 2 * fm.lineSpacing(), max_height - self.title_height - self.caption_height - 38)
-        if limit < fm.height():
-            self.body = ""
-        elif height(self.body) > limit:
-            lo, hi = 0, len(self.body)
-            while lo < hi:
-                mid = (lo + hi + 1) // 2
-                if height(self.body[:mid] + "…") <= limit:
-                    lo = mid
-                else:
-                    hi = mid - 1
-            self.body = self.body[:lo].rstrip() + "…"
-        self.resize(
-            width,
-            min(max_height, 32 + self.title_height + self.caption_height + (4 + height(self.body) if self.body else 0)),
-        )
+        # 只留最近几条裁切后的文本和高度，拖动往返无需反复二分排版，也不缓存整页图片。
+        key = (body, width, limit, nav.font().key(), self.logicalDpiY())
+        if key not in self._body_cache:
+            if len(self._body_cache) >= 12:
+                del self._body_cache[next(iter(self._body_cache))]
+            self._body_cache[key] = self._fit_body(fm, body, width, limit)
+        self.body, body_height = self._body_cache[key]
+        height = 32 + self.title_height + self.caption_height + (4 + body_height if self.body else 0)
+        self.resize(width, min(max_height, height))
         self.bookmark.move(width - 42, 15)
         self.bookmark.setChecked(row.key in nav.bookmarks)
         self.setAccessibleName(row.title)
         self.setAccessibleDescription(self.body)
+
+    def _fit_body(self, fm, body, width, limit):
+        if not body or limit < fm.height():
+            return "", 0
+        bounds = QRect(0, 0, max(1, width - 36), 10000)
+
+        def height(text):
+            return fm.boundingRect(bounds, self._wrap, text).height()
+
+        full = height(body)
+        if full <= limit:
+            return body, full
+        lo, hi = 0, len(body)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if height(body[:mid] + "…") <= limit:
+                lo = mid
+            else:
+                hi = mid - 1
+        body = body[:lo].rstrip() + "…"
+        return body, height(body)
 
     def paintEvent(self, a0):
         nav = self.nav
@@ -365,12 +377,8 @@ class EdgeNavigator(QWidget):
         self.enter_timer.timeout.connect(self.expand)
         self.leave_timer.timeout.connect(self._leave)
         self.anim = QVariantAnimation(self)
-        self.anim.setEasingCurve(QEasingCurve.OutCubic)
         self.anim.valueChanged.connect(self._frame)
-        self.anim.finished.connect(self._settled)
         self.track = QVariantAnimation(self)
-        self.track.setDuration(115)
-        self.track.setEasingCurve(QEasingCurve.OutCubic)
         self.track.valueChanged.connect(self._track_frame)
         self._ancestors = []
         # macOS 原生拖动循环内由 AppKit 带着子窗口移动，Qt 不再逐帧重定位。
@@ -413,6 +421,7 @@ class EdgeNavigator(QWidget):
         self.title_font = get_unified_font(11, bold=True)
         self.background = parse_color(Colors.CARD_BG.format(alpha=255))
         self.ink = parse_color(Colors.TEXT_PRIMARY)
+        self.accent = parse_color(Colors.TEXT_ACCENT)
         self.secondary = parse_color(Colors.TEXT_SECONDARY)
         self.border = parse_color(Colors.DIVIDER_COLOR)
         if self.preview:
@@ -443,6 +452,8 @@ class EdgeNavigator(QWidget):
             self.preview = _Preview(self)
         if self.preview:
             self.preview.layout_key = None
+            self.preview._body_cache.clear()
+            self.preview._card_image = None
         self._sync_lens()
         self.setVisible(bool(previews))
         self._sync()
@@ -527,14 +538,11 @@ class EdgeNavigator(QWidget):
         if self.current == row and (self.lens == target or tracking_target):
             return
         self.current = row
-        if not tracking_target:
-            self.track.stop()
-            if self.progress and target != self.lens:
-                self.track.setStartValue(self.lens)
-                self.track.setEndValue(target)
-                self.track.start()
-            else:
-                self.lens = target
+        if not tracking_target and not retarget(
+            self.track, self.lens, target, epsilon=0.01,
+            duration=Animations.HOVER_MS if self.progress else 0, curve=Animations.EASE_HOVER,
+        ):
+            self.lens = target
         self._sync()
 
     def _visible_popup_region(self) -> QRegion:
@@ -694,18 +702,29 @@ class EdgeNavigator(QWidget):
             self._sync()
 
     def _slide(self, target):
-        self.anim.stop()
-        self.anim.setStartValue(self.progress)
-        self.anim.setEndValue(target)
-        self.anim.setDuration(max(1, round(165 * abs(target - self.progress))))
-        self.anim.start()
+        duration = Animations.ENTER_MS if target else Animations.EXIT_MS
+        if not retarget(
+            self.anim, self.progress, target, epsilon=1 / 255,
+            duration=round(duration * abs(target - self.progress)),
+            curve=Animations.EASE_ENTER if target else Animations.EASE_EXIT, on_finished=self._settled,
+        ):
+            self._frame(target)
+            self._settled()
+
+    def _set_keyboard(self, keyboard):
+        self.keyboard = keyboard
+        if keyboard:
+            self.pointer_timer.stop()
+        elif self.opened and not self.pointer_timer.isActive():
+            self.pointer_timer.start()
 
     def expand(self, keyboard=False):
         window = self.window()
         if self.rows and self.isVisible() and window is not None and not window.isMinimized():
-            self.keyboard = keyboard
             self.leave_timer.stop()
-            if not self.opened:
+            if self.opened:
+                self._set_keyboard(keyboard)
+            else:
                 # 最后一道闸：非键盘展开时，真实光标必须落在刻度条或预览卡上。
                 # 切标签页/窗口提升会让 AppKit 补发伪造的进入或移动事件，仅靠
                 # 事件坐标会半屏外弹出预览。
@@ -723,7 +742,7 @@ class EdgeNavigator(QWidget):
                     f"rail={self.surface.mapToGlobal(QPoint()).x()},{self.surface.mapToGlobal(QPoint()).y()} "
                     f"{self.surface.width()}x{self.surface.height()} active={self.window() is not None and self.window().isActiveWindow()}"
                 )
-                self.pointer_timer.start()
+                self._set_keyboard(keyboard)
                 self._slide(1.0)
 
     def collapse(self, immediate=False):
@@ -787,7 +806,7 @@ class EdgeNavigator(QWidget):
         elif self.opened and key == Qt.Key.Key_B:
             self.toggle_bookmark()
         elif self.opened and key in (Qt.Key.Key_Up, Qt.Key.Key_Down, Qt.Key.Key_Home, Qt.Key.Key_End):
-            self.keyboard = True
+            self._set_keyboard(True)
             self.leave_timer.stop()
             destinations: dict[int, int] = {
                 Qt.Key.Key_Up: self.current - 1,

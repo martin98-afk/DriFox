@@ -74,6 +74,27 @@ def page(qtbot):
     control.detach()
 
 
+@pytest.mark.parametrize("reason", ["ok", "stale", "budget", "chart", "stream", "old"])
+def test_adjacent_compact_needs_exact_snapshot_credit(page, monkeypatch, reason):
+    view, control, bar = page
+    view.move(0, 260)
+    view._retained_handoff = reason != "old"
+    view._compact_canvas = True
+    view._has_charts = reason == "chart"
+    view._streaming = reason == "stream"
+    view.settled = True
+    if reason == "stale":
+        view._image_generation = -1
+    if reason == "budget":
+        monkeypatch.setattr(servo_canvas, "_CACHE_BYTES", 0)
+    control._settled()
+    assert view._frames_paused == (reason == "ok")
+    assert control.has_snapshot() == (reason == "ok")
+    bar.setValue(200)
+    control._settled()
+    assert not view._frames_paused and not control.has_snapshot()
+
+
 def test_compact_canvas_keeps_parked_image_without_decode(page):
     view, control, _ = page
     view.settled = True

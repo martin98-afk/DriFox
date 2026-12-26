@@ -226,6 +226,7 @@ const list = kit.list(host, {
     virtualThreshold: 100,
     // 虚拟列表/尺寸变化自己 rAF 重排行（不经过 draw）→ 行重排后再同步覆盖层坐标
     onRender: () => {
+        scheduleResizeColumns();
         scheduleRunStateOverlay();
         if (marked.size) paintSelection();
     },
@@ -233,6 +234,7 @@ const list = kit.list(host, {
 host.addEventListener('scroll', () => {
     if (slidingRow) stopCaptionSlide(slidingRow);
     host.classList.add('scrolling');
+    scheduleResizeColumns();
     // 滚动条脚本已监听 document scroll 事件并按 rAF 合并，无需再手动 dispatch
     window.clearTimeout(scrollTimer);
     scrollTimer = window.setTimeout(() => {
@@ -911,8 +913,51 @@ function draw() {
         if (searching) scheduleFit(host);
     }
     syncPointerHover();
+    scheduleResizeColumns(0);
     scheduleRunStateOverlay();
 }
+
+// 只在列表布局稳定后量可见行。宽度拖动期间复用距右缘的距离，不逐帧读 DOM 或发 RPC。
+let resizeColumnsTimer = 0;
+let resizeColumnsSig = '';
+function scheduleResizeColumns(delay = 64) {
+    window.clearTimeout(resizeColumnsTimer);
+    resizeColumnsTimer = window.setTimeout(() => {
+        const view = host.getBoundingClientRect();
+        const rows = [];
+        if (head.style.display !== 'none') {
+            // 连同输入框的右圆角、清空按钮一起移动，分界落在输入框的右内边距。
+            const field = search.getBoundingClientRect();
+            const bar = head.getBoundingClientRect();
+            const padding = parseFloat(getComputedStyle(search.input).paddingRight);
+            const split = Math.max(field.left, field.right - padding + 1);
+            rows.push([Math.round(bar.top), Math.round(bar.bottom), Math.round(window.innerWidth - split)]);
+        }
+        // 同一行可能有多个并列按钮（置顶图钉、更多、新建）。以最左的可见控件为界。
+        const edges = new Map();
+        for (const part of host.querySelectorAll(
+            '.chat-side, .label-actions, .label > .tool, .reset-filter, .project > .tool, .project-state-counts, .draft-note'
+        )) {
+            const r = part.getBoundingClientRect();
+            if (!r.width || r.bottom <= view.top || r.top >= view.bottom) continue;
+            const row = part.parentElement;
+            edges.set(row, Math.min(edges.get(row) ?? Infinity, r.left));
+        }
+        for (const [row, edge] of edges) {
+            const r = row.getBoundingClientRect();
+            const top = Math.round(Math.max(view.top, r.top));
+            const bottom = Math.round(Math.min(view.bottom, r.bottom));
+            const gap = row.classList.contains('label') || row.classList.contains('draft') ? 0 : 2;
+            if (top < bottom) rows.push([top, bottom, Math.round(window.innerWidth - edge) + gap]);
+        }
+        const sig = JSON.stringify(rows);
+        if (sig === resizeColumnsSig) return;
+        resizeColumnsSig = sig;
+        drifox.rpc('resize_columns', {rows}).catch(() => { resizeColumnsSig = ''; });
+    }, delay);
+}
+host.addEventListener('focusin', () => scheduleResizeColumns(0));
+host.addEventListener('focusout', () => scheduleResizeColumns(0));
 
 // ── 运行状态圆点：动画交给 Qt 覆盖层播放预渲染帧（见 run_state_overlay.py）──
 // Servo 无合成器：Web 内 CSS 动画每帧整幅重绘回读、steps 低频又只有 2.5~5 帧/秒。
@@ -971,6 +1016,7 @@ function beginRunStateAnimate() {
     runStateAnimTimer = window.setTimeout(() => {
         runStateAnimTimer = 0;
         host.classList.remove('run-state-animating');
+        scheduleResizeColumns();
         runStateOverlaySig = '';
         scheduleRunStateOverlay();
     }, ROW_ANIM_MS);
@@ -1044,11 +1090,13 @@ host.addEventListener('pointerover', e => {
     const row = e.target && e.target.closest ? e.target.closest('.list-item') : null;
     if (row === overlayHoverRow) return;
     overlayHoverRow = row;
+    scheduleResizeColumns(0);
     scheduleRunStateOverlay();
 }, {passive:true});
 host.addEventListener('pointerleave', () => {
     pointerAt = null;
     clearPointerHover();
+    scheduleResizeColumns(0);
     if (overlayHoverRow === null) return;
     overlayHoverRow = null;
     scheduleRunStateOverlay();

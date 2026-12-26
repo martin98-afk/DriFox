@@ -963,10 +963,11 @@ class TeamManager:
         def _group_tools(group_name: str) -> list:
             """按注册表分组取工具名（能力判定不写死工具名，随插件 group 声明）"""
             try:
+                from app.tools import _ensure_plugin_tools_loaded
                 from app.tools.registry import ToolRegistry
 
-                reg = ToolRegistry.get_instance()
-                return [n for n in reg.names() if reg.get(n).group == group_name]
+                _ensure_plugin_tools_loaded()
+                return list(ToolRegistry.get_instance().tools_in_group(group_name))
             except Exception:
                 return []
 

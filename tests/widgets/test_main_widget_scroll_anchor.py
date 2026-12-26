@@ -249,6 +249,56 @@ def test_away_flag_set_when_scroll_up_then_cleared_at_bottom():
     assert win._user_intentionally_away_from_bottom is False
 
 
+def test_history_lookahead_counts_input_distance_only_for_same_direction():
+    from time import monotonic
+
+    body = MagicMock()
+    body._retained_handoff = True
+    body._servo_scroll_watch._frame_cost = 0.02
+    win = _make_window(
+        chat_container=body,
+        _history_motion=(monotonic(), 16000),
+        _history_travel=(420, 460, 450, 470),
+    )
+    assert win._history_lookahead(600, -1) == 2400
+    assert win._history_lookahead(600, 1) == 1200
+    win._history_motion = (monotonic() - 0.5, 16000)
+    assert win._history_lookahead(600, -1) == 1200
+
+
+@pytest.mark.parametrize("cancel", ["none", "reverse", "session", "hidden"])
+def test_history_drain_rechecks_gesture_and_container(qtbot, cancel):
+    from PyQt5.QtWidgets import QWidget
+    from app.widgets.history_prefetch import continue_input
+
+    chat = QWidget()
+    qtbot.addWidget(chat)
+    chat.chat_container = QWidget(chat)
+    chat.chat_container._retained_handoff = True
+    chat._history_drag_full = True
+    chat._is_virtual_recycling = False
+    chat._history_motion = object()
+    chat._pending_lazy_cards = [object()]
+    chat._has_recent_user_scroll_input = lambda: True
+    chat._is_jump_in_flight = lambda: False
+    chat._is_lazy_render_page_active = lambda: True
+    chat._restore_placeholders_in_viewport = MagicMock()
+    continue_input(chat, -1, chat._history_motion)
+    qtbot.waitUntil(lambda: "_after_history_drain" in chat.__dict__)
+    chat._pending_lazy_cards.clear()
+    if cancel == "session":
+        chat.chat_container = QWidget(chat)
+    elif cancel == "reverse":
+        chat._history_motion = object()
+    elif cancel == "hidden":
+        chat._is_lazy_render_page_active = lambda: False
+    chat.__dict__.pop("_after_history_drain")()
+    if cancel == "none":
+        chat._restore_placeholders_in_viewport.assert_called_once_with(ahead=-1)
+    else:
+        chat._restore_placeholders_in_viewport.assert_not_called()
+
+
 def test_mixed_scroll_pins_settled_visible_reply_instead_of_estimate():
     """新上沿仍在估高，保留已经显示的正文位置。"""
     body = MagicMock()

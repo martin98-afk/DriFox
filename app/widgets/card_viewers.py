@@ -1574,6 +1574,16 @@ class CodeWebViewer(ServoView):
         # 为外层滚动预绘上下各半屏。
         rows = self.height()
         if (
+            self.__dict__.get("_stream_rows") and self._streaming and not self._is_history
+            and not self.__dict__.get("_has_charts") and not self.__dict__.get("_exporting_image")
+            and not self._paint_y and self._band_pending is None
+        ):
+            # 纯文字逐行增长时按物理行分配，额外空间不超过一 MiB。外层控件仍按真实行高裁切。
+            ratio = self.devicePixelRatioF()
+            stride = 4 * max(1, round(self.width() * ratio))
+            quantum = max(1, int(min(128, 1024 * 1024 // stride) / ratio))
+            rows = ((rows + quantum - 1) // quantum) * quantum
+        if (
             self.__dict__.get("_reserve_rows") and not self._streaming
             and not self.__dict__.get("_has_charts") and not self.__dict__.get("_exporting_image")
         ):
@@ -1611,6 +1621,7 @@ class CodeWebViewer(ServoView):
             self._scene_replay = bool(event.get("scene_replay") and self._retained_scene)
             self._frame_budget = bool(event.get("frame_budget") and self._scene_replay)
             self._script_batch = bool(event.get("script_batch") and self._frame_budget)
+            self._retained_handoff = bool(event.get("retained_handoff") and self._frame_budget)
             if self._frame_budget:
                 cover = self.page().__dict__.get("_history_cover")
                 if cover is not None and cover.__dict__.get("_reserve_rows"):
@@ -1810,12 +1821,16 @@ class CodeWebViewer(ServoView):
         self, pixels, width, height, first=0, end=None, generation=None, first_col=0, end_col=None, *, surface=None
     ):
         marker = self._band_pending
+        # 协议标记按 RGBA 比较，只规范化角点，不转换整幅画面。
+        corner = pixels[:4]
+        if self.__dict__.get("_native_rows") and pixels is self._frame_mapping and len(corner) == 4:
+            corner = corner[2::-1] + corner[3:]
         if marker is None:
             # 合成线程偶尔会把新 DOM 画进上一拍的短画布，末行已被裁掉。
             # 已收到开合高度时保留完整旧帧，等新尺寸到达再替换。
             target = self.__dict__.get("_confirmed_toggle_height")
             probe = self.__dict__.get("_fold_probe_timer")
-            tag = pixels[:4] if probe is not None and probe.isActive() else b""
+            tag = corner if probe is not None and probe.isActive() else b""
             stamped = len(tag) == 4 and tag[0] == 213 and tag[1] >= 192 and tag[2] >= 192 and tag[3] == 255
             layout_height = (tag[1] - 192) * 64 + tag[2] - 192 if stamped else None
             if (
@@ -1836,7 +1851,7 @@ class CodeWebViewer(ServoView):
                 return
             # presented 之后宿主可以复写共享映射。必须先读角点，且仅接受本帧写入的标记。
             history_stamp = self.__dict__.get("_history_stamp")
-            history_hit = history_stamp and surface is None and pixels[:4] == history_stamp
+            history_hit = history_stamp and surface is None and corner == history_stamp
             super()._present_frame(
                 pixels, width, height, first, end, generation, first_col=first_col, end_col=end_col, surface=surface
             )
@@ -1871,7 +1886,7 @@ class CodeWebViewer(ServoView):
                 return
             self._commit_band(pixels, width, height, generation, surface, False)
             return
-        # 共享映射始终保留完整 RGBA，pipe 回退也提供完整帧。
+        # 共享映射始终保留完整像素，pipe 回退也提供完整帧。
         # ⚠️ 只有 `first == 0`（脏行从帧顶开始）时 pixels[:4] 才是左上角像素。
         # 增量帧只重写 [first, end) 行，顶部是上一帧残留 —— 拿它比标记会把
         # 旧像素误认成「标记帧」，随后又把真正的新帧当中间态丢弃，_paint_y
@@ -1880,7 +1895,7 @@ class CodeWebViewer(ServoView):
         top_updated = first == 0 and end != 0 and first_col == 0 and end_col != 0
         if surface is not None:
             top_updated = len(pixels) == 4
-        marked = top_updated and pixels[:4] == marker
+        marked = top_updated and corner == marker
         if marked and surface is None and self.__dict__.get("_shared_canvas"):
             # 预测过头时保留旧图，按实际视口重新取帧。输入继续排队，直到坐标确认。
             self.runJavaScript("window._dfxBandMarker?.remove(); delete window._dfxBandMarker")
@@ -2090,6 +2105,7 @@ class CodeWebViewer(ServoView):
         self._console_prefix = secrets.token_hex(24) + ":"
         self._page._selected_text = ""
         self.__dict__.pop("_reset_installed", None)
+        self.__dict__.pop("_history_cleanup", None)
         # 只给顶层骨架打上本次导航的标记。沙箱 iframe 的 console 仍是独立对象。
         bootstrap = (
             "<script>(()=>{const emit=console.log.bind(console), prefix='" + self._console_prefix + "';"
@@ -2127,6 +2143,7 @@ class CodeWebViewer(ServoView):
         if self.__dict__.get("_canvas_visibility") is not None:
             self._canvas_visibility.detach()
         self._reset_plane()
+        self.__dict__.pop("_stream_rows", None)
         self.__dict__.pop("_history_stamp", None)
         self.__dict__.pop("_history_frame_verified", None)
         self.__dict__.pop("_reserve_rows", None)
@@ -2165,7 +2182,8 @@ class CodeWebViewer(ServoView):
                     define = ""
                     if not self.__dict__.get("_reset_installed"):
                         define = "window._dfxResetSlot=function(){" + _RESET_CONTENT_FOR_REUSE_JS + "};"
-                    self.page().runJavaScript(define + "window._dfxResetSlot();")
+                    cleanup = self.__dict__.pop("_history_cleanup", "")
+                    self.page().runJavaScript(cleanup + define + "window._dfxResetSlot();")
                     self._reset_installed = True
                 else:
                     self.page().runJavaScript(_RESET_CONTENT_FOR_REUSE_JS)
@@ -3143,7 +3161,8 @@ class CodeWebViewer(ServoView):
         self._is_js_ready = True
         self.__dict__.pop("_reset_installed", None)
         if self.__dict__.get("_frame_budget"):
-            self.page().runJavaScript("window._dfxFrameBudget=true;")
+            motion = "window._dfxMotion=matchMedia('(prefers-reduced-motion: reduce)');" if self.__dict__.get("_retained_handoff") else ""
+            self.page().runJavaScript("window._dfxFrameBudget=true;" + motion)
         if self._canvas_visibility is not None:
             self._canvas_visibility.schedule()
         # 崩溃/上下文丢失自愈成功的唯一确认点（contentReady 已到）。
@@ -7210,7 +7229,7 @@ class CodeWebViewer(ServoView):
                     }}
                     st.reasoning = !!reasoning;
                     st.buf += text;
-                    if (matchMedia('(prefers-reduced-motion: reduce)').matches) {{
+                    if ((window._dfxMotion || matchMedia('(prefers-reduced-motion: reduce)')).matches) {{
                         window._v2LiveFlush();
                         reportHeightDebounced();
                         return true;
@@ -11013,7 +11032,7 @@ class CodeWebViewer(ServoView):
         )
 
     def _defer_history_text(self, block, ctx) -> bool:
-        """单条长历史的 Markdown 在渲染池转换，线程只读文本快照，不接触 Qt 和卡片缓存。"""
+        """长历史和流式末段的 Markdown 在渲染池转换，线程只读文本快照，不接触 Qt 和卡片缓存。"""
         from app.widgets.render.block_render import block_key
 
         # 扩展渲染器可能访问 Qt，只派发普通 Markdown。
@@ -11023,7 +11042,9 @@ class CodeWebViewer(ServoView):
         _, key = block_key(block, ctx, True)
         if self._block_cache.get(key) is not None:
             return False
-        stamp = (self._render_seq, ctx, key)
+        # 收尾紧接着清流式缓存，沿用独立的负序号，复用卡片或再次发送才作废。
+        seq = self._render_seq if self._is_history else self._final_render_seq
+        stamp = (seq, ctx, key)
         if pending := self.__dict__.get("_history_text_job"):
             if pending[0] == stamp:
                 return True
@@ -11032,17 +11053,18 @@ class CodeWebViewer(ServoView):
             return False
         # 首屏建卡和后台 Markdown 同时争用 GIL 会连成一次长停顿。
         # 先让 Qt 完成本轮布局与绘制，再从最新的块源派发，切走后由可见性门控接管。
-        timer = self.__dict__.get("_history_text_timer")
-        if timer is None:
-            timer = self._history_text_timer = QTimer(self)
-            timer.setSingleShot(True)
-            timer.timeout.connect(self._perform_update)
-        if self.__dict__.get("_history_text_scheduled") != stamp:
-            self._history_text_scheduled = stamp
-            timer.start(12)
-            return True
-        if timer.isActive():
-            return True
+        if self._is_history:
+            timer = self.__dict__.get("_history_text_timer")
+            if timer is None:
+                timer = self._history_text_timer = QTimer(self)
+                timer.setSingleShot(True)
+                timer.timeout.connect(self._perform_update)
+            if self.__dict__.get("_history_text_scheduled") != stamp:
+                self._history_text_scheduled = stamp
+                timer.start(12)
+                return True
+            if timer.isActive():
+                return True
         try:
             future = _RENDER_POOL.submit(render_block, {"type": "text", "text": block["text"]}, ctx, True)
         except RuntimeError:
@@ -11067,17 +11089,22 @@ class CodeWebViewer(ServoView):
             return
         stamp, _ = self.__dict__.pop("_history_text_job")
         seq, ctx, key = stamp
-        if seq != self._render_seq or self._streaming or not self._is_history or not self._render_v2:
+        if seq < 0:
+            if seq != self._final_render_seq or not self._final_render_pending or self._is_history:
+                return
+        elif seq != self._render_seq or not self._is_history:
+            return
+        if self._streaming or not self._render_v2:
             return
         # 上下文变化时由正常渲染入口重新派发。即使原块就地修改也只能命中相同指纹。
         if self._v2_render_ctx() == ctx:
             try:
                 result = future.result()
                 if result.key != key:
-                    raise ValueError("历史块指纹不一致")
+                    raise ValueError("长正文块指纹不一致")
                 self._block_cache.put(key, result)
             except Exception:
-                logger.exception("历史正文后台转换失败，本次回退到同步渲染")
+                logger.exception("长正文后台转换失败，本次回退到同步渲染")
                 self._history_text_failed = stamp
         self._perform_update()
 
@@ -11149,9 +11176,11 @@ class CodeWebViewer(ServoView):
             self._block_cache.clear()
             self._v2_last = None
         if (
-            not self._streaming and self._is_history and len(blocks) == 1
-            and blocks[0].get("type") == "text" and len(blocks[0].get("text") or "") >= 12000
-            and self._defer_history_text(blocks[0], ctx)
+            not self._streaming
+            and (len(blocks) == 1 if self._is_history else self._final_render_pending)
+            and blocks[-1].get("type") == "text"
+            and len(blocks[-1].get("text") or "") >= 12000
+            and self._defer_history_text(blocks[-1], ctx)
         ):
             return True
         # 内容整体替换 / 主题 / 字体等旧信号同样触发全量重落地
@@ -11528,6 +11557,12 @@ class CodeWebViewer(ServoView):
                 f"revealProse(_finished,_shownAtFinish,'content-placeholder',{final_key});"
                 "}"
             )
+        if self.__dict__.get("_retained_handoff") and self._streaming:
+            if _has_patch_ops or force_full or not plain_prose or _pending_tail is not None or groups_js is not None:
+                if self.__dict__.pop("_stream_rows", None):
+                    self._resize_page()
+            elif live_delta and not self._is_history and not self.__dict__.get("_has_charts"):
+                self._stream_rows = True
         script = "".join(js)
         self._perf_bump("perf.payload_bytes", len(script))
         _t_payload = time.perf_counter()
@@ -12312,6 +12347,8 @@ class CodeWebViewer(ServoView):
                 仍全部同步执行。
         """
         self._streaming = False
+        if self.__dict__.pop("_stream_rows", None):
+            self._resize_page()
         self.__dict__.pop("_chart_prefix", None)
         self._svg_progress(0)
         # [T-014] 埋点落日志：源码运行（_diag_trace_enabled）时输出本卡扫描放大比，

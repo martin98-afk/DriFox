@@ -1,6 +1,6 @@
 """桌面基础控件。业务自定义的样式优先，控件只刷新自己仍在使用的默认样式。"""
 
-from PyQt5.QtCore import QRectF, QSize, Qt, QTimer, QUrl, pyqtSignal
+from PyQt5.QtCore import QRectF, QSize, Qt, QTimer, QUrl, QVariantAnimation, pyqtSignal
 from PyQt5.QtGui import QColor, QDesktopServices, QPainter, QPen
 from PyQt5.QtWidgets import (
     QAbstractButton,
@@ -290,7 +290,9 @@ class SwitchButton(QAbstractButton):
         self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         self.label = QLabel(self)
         self.label.setAttribute(Qt.WA_TransparentForMouseEvents)
-        self.toggled.connect(self._updateText)
+        self._position = 0.0
+        self._slide = None
+        self.toggled.connect(self._sync_state)
         self.toggled.connect(self.checkedChanged)
         self._updateText()
 
@@ -298,10 +300,43 @@ class SwitchButton(QAbstractButton):
         super().setChecked(checked)
         # 设置页回显会屏蔽 toggled 信号，标签仍需同步。
         if self.signalsBlocked():
-            self._updateText()
+            self._sync_state()
+
+    def _sync_state(self):
+        from app.utils.motion import Animations, retarget
+
+        self._updateText()
+        target = float(self.isChecked())
+        # 批量回填时不创建动画，点击时仅更新轨道，状态和信号即时生效。
+        if self.signalsBlocked() or not self.isVisible() or not Animations.motion_enabled():
+            self._settle()
+            return
+        if self._slide is None:
+            self._slide = QVariantAnimation(self)
+            self._slide.valueChanged.connect(self._set_position)
+        if not retarget(
+            self._slide, self._position, target,
+            duration=Animations.HOVER_MS, curve=Animations.EASE_HOVER, epsilon=1 / 255,
+        ):
+            self._set_position(target)
+
+    def _set_position(self, value):
+        self._position = value
+        self.update(0, 0, 44, self.height())
+
+    def _settle(self):
+        if self._slide is not None:
+            self._slide.stop()
+        self._set_position(float(self.isChecked()))
+
+    def hideEvent(self, event):
+        self._settle()
+        super().hideEvent(event)
 
     def _updateText(self):
         text = self._on if self.isChecked() else self._off
+        if self.label.text() == text and self.label.isHidden() == (not text):
+            return
         self.label.setText(text)
         self.label.adjustSize()
         self.label.move(50, max(0, (self.height() - self.label.height()) // 2))
@@ -325,21 +360,33 @@ class SwitchButton(QAbstractButton):
         self.label.move(50, max(0, (self.height() - self.label.height()) // 2))
 
     def paintEvent(self, event):
-        from app.utils.design_tokens import Colors
+        from app.utils.design_tokens import Colors, qcolor_from_token
 
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
         if not self.isEnabled():
             painter.setOpacity(0.45)
-        on = self.isChecked()
+
+        progress = self._position
         y = (self.height() - 20) / 2
-        color = QColor(Colors.INFO if on else Colors.TEXT_SECONDARY)
-        painter.setPen(QPen(color, 1))
-        painter.setBrush(color if on else QColor(128, 128, 128, 25))
-        painter.drawRoundedRect(QRectF(1, y, 40, 20), 10, 10)
+        track = QRectF(1, y, 40, 20)
+        accent = qcolor_from_token(Colors.INFO)
+        neutral = qcolor_from_token(Colors.TEXT_SECONDARY)
+        painter.setPen(QPen(neutral, 1))
+        painter.setBrush(QColor(128, 128, 128, 25))
+        painter.drawRoundedRect(track, 10, 10)
+        if progress:
+            accent.setAlphaF(progress)
+            painter.setPen(QPen(accent, 1))
+            painter.setBrush(accent)
+            painter.drawRoundedRect(track, 10, 10)
         painter.setPen(Qt.NoPen)
-        painter.setBrush(QColor("white") if on else color)
-        painter.drawEllipse(QRectF(24 if on else 5, y + 4, 12, 12))
+        thumb = QRectF(5 + 19 * progress, y + 4, 12, 12)
+        painter.setBrush(neutral)
+        painter.drawEllipse(thumb)
+        if progress:
+            painter.setBrush(QColor(255, 255, 255, round(255 * progress)))
+            painter.drawEllipse(thumb)
 
 
 class ScrollArea(QScrollArea):

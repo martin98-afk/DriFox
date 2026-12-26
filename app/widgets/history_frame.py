@@ -56,7 +56,7 @@ class HistoryFrame:
         height = round(view.height() * ratio)
         if (
             image.isNull() or image.sizeInBytes() > 6 * 1024 * 1024
-            or image.format() != QImage.Format_RGBA8888_Premultiplied
+            or image.format() not in (QImage.Format_RGBA8888_Premultiplied, QImage.Format_ARGB32_Premultiplied)
             or image.devicePixelRatioF() != ratio
             or image.width() != round(view.width() * ratio)
             or not 0 < height <= image.height()
@@ -72,6 +72,7 @@ class HistoryFrame:
     def __init__(self, image, text, *, replay=False, rows=None):
         self.ratio = image.devicePixelRatioF()
         self.size = image.size()
+        self.image_format = image.format()
         # 压缩时直接借用原图的有效行，不复制或保留后台分配的余量。
         if rows is not None:
             if not 0 < rows <= image.height():
@@ -82,7 +83,7 @@ class HistoryFrame:
         pixels = image.constBits()
         pixels.setsize(image.bytesPerLine() * self.size.height())
         self.data = (
-            RasterScene(memoryview(pixels), image.width(), self.size.height())
+            RasterScene(memoryview(pixels), image.width(), self.size.height(), self.image_format)
             if replay else codec.compress(memoryview(pixels), level=1)
         )
 
@@ -116,6 +117,6 @@ class HistoryFrame:
             image.setDevicePixelRatio(self.ratio)
             return image
         data = codec.decompress(self.data)
-        image = QImage(data, self.size.width(), self.size.height(), QImage.Format_RGBA8888_Premultiplied)
+        image = QImage(data, self.size.width(), self.size.height(), self.image_format)
         image.setDevicePixelRatio(self.ratio)
         return image

@@ -17,11 +17,11 @@ import difflib
 import hashlib
 import fnmatch
 import importlib.util
+import io
 import json
 import threading
 import os
 import re
-from uuid import uuid4
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
@@ -184,7 +184,9 @@ def _looks_like_image(data: bytes, ext: str) -> bool:
     magics = _IMAGE_MAGICS.get(ext)
     if not magics:
         return False
-    return any(data[off : off + len(m)] == m for off, m in magics)
+    # WebP 是 RIFF 容器，两个标记必须同时存在。GIF 的两种版本号则是互斥选项。
+    matches = (data.startswith(m, off) for off, m in magics)
+    return all(matches) if ext == ".webp" else any(matches)
 _MAX_GREP_CONTENT_LENGTH = 15000
 
 # 无命中上限的 grep 是否走线程池并行扫描。实测并行 72.55ms vs 串行 59.28ms
@@ -366,36 +368,23 @@ def _compile_grep_pattern(pattern: str) -> re.Pattern:
     return re.compile(pattern)
 
 
-def _file_fingerprint(path: Path, tool_ctx: dict | None = None, ref: str | None = None) -> str:
-    """Return a compact content fingerprint for the exact read/grep snapshot."""
-    try:
-        if tool_ctx is not None and ref:
-            store, owner = _edit_engine.state(tool_ctx)
-            raw = store.find(owner, path, ref).raw
-            return hashlib.blake2s(raw, digest_size=2).hexdigest()
-        if path.stat().st_size > _edit_engine.MAX_BYTES:
-            return ""
-        return hashlib.blake2s(path.read_bytes(), digest_size=2).hexdigest()
-    except OSError:
-        return ""
+def _snapshot_bytes(path: Path) -> bytes | None:
+    """快照、预览与短指纹共用同一版字节，超出上限的文件按行读取。"""
+    size = path.stat().st_size
+    if size > _edit_engine.MAX_BYTES:
+        return None
+    with path.open("rb") as stream:
+        raw = stream.read(size + 1)
+    if len(raw) > size:
+        return None
+    return raw
+
+
+def _fingerprint(raw: bytes | None) -> str:
+    return hashlib.blake2s(raw, digest_size=2).hexdigest() if raw is not None else ""
 
 
 # ========== read ==========
-
-
-def _issue_ref(tool_ctx, full_path: Path, startline: int, end_idx: int):
-    """为本次读到的行区间签发快照引用；超大或非 UTF-8 文件只读不签。"""
-    try:
-        if full_path.stat().st_size > _edit_engine.MAX_BYTES:
-            return None
-        raw = full_path.read_bytes()
-        if _edit_engine.decode(raw) is None:
-            return None
-    except (OSError, UnicodeDecodeError, ValueError):
-        return None
-    engine, owner = _edit_engine.state(tool_ctx)
-    return engine.issue(owner, full_path, raw, [(startline, end_idx)])
-
 
 
 _READ_SCHEMA = {
@@ -487,7 +476,7 @@ def _read_impl(tool_ctx, **kwargs):
                 return ToolResult(False, error=f"结构读取需要合法 UTF-8：{exc}")
             spans = _read_engine.symbols(text, full_path.suffix)
             if mode == "outline":
-                body = _read_engine.outline(text, full_path.suffix)
+                body = _read_engine.outline(text, full_path.suffix, spans=spans)
                 visible = [(a, b) for a, b, _ in spans]
             else:
                 names = kwargs.get("symbols") or []
@@ -501,7 +490,10 @@ def _read_impl(tool_ctx, **kwargs):
                     return ToolResult(
                         False, error=f"symbols 未找到：{', '.join(missing)}。先用 mode=outline 校正名称{suffix}"
                     )
-                body = _read_engine.read_symbols(text, full_path.suffix, names)
+                try:
+                    body = _read_engine.read_symbols(text, full_path.suffix, names, spans=spans)
+                except ValueError as exc:
+                    return ToolResult(False, error=str(exc))
                 visible = [index[name] for name in names]
             ref = engine.issue(owner, full_path, raw, visible)
             tag = f" [ref={ref}]" if ref else ""
@@ -513,7 +505,19 @@ def _read_impl(tool_ctx, **kwargs):
         if read_end < startline:
             return ToolResult(False, error="endline 必须大于或等于 startline")
         _record_mtime(tool_ctx, full_path)
-        with open(full_path, "r", encoding="utf-8", errors="replace") as f:
+        raw = _snapshot_bytes(full_path)
+        editable = False
+        if raw is None:
+            stream = full_path.open("r", encoding="utf-8-sig", errors="replace")
+        else:
+            try:
+                # 引用需要整份文本合法。预览只解码目标页，避免 StringIO 复制整份宽字符文本。
+                _edit_engine.decode(raw)
+                editable = True
+            except ValueError:
+                pass
+            stream = io.TextIOWrapper(io.BytesIO(raw), encoding="utf-8-sig", errors="replace")
+        with stream as f:
             content_slice = list(islice(f, startline - 1, read_end))
             has_more = bool(f.read(1))
         if not content_slice:
@@ -522,9 +526,9 @@ def _read_impl(tool_ctx, **kwargs):
         end_idx = startline + len(content_slice) - 1
         total_lines = f"{end_idx}+" if has_more else str(end_idx)
         page = f"has_more=true next_startline={end_idx + 1}" if has_more else "has_more=false"
-        ref = _issue_ref(tool_ctx, full_path, startline, end_idx)
+        ref = engine.issue(owner, full_path, raw, [(startline, end_idx)]) if editable else None
         tag = f" [ref={ref}]" if ref else ""
-        fingerprint = _file_fingerprint(full_path, tool_ctx, ref)
+        fingerprint = _fingerprint(raw) if ref else ""
         fingerprint_tag = f"#{fingerprint}" if fingerprint else ""
         header = f"#File: {display}{fingerprint_tag}{tag} (Lines {startline}-{end_idx} of {total_lines}) {page}"
         if show_line_numbers:
@@ -567,23 +571,19 @@ _WRITE_SCHEMA = {
 def _write_impl(tool_ctx, **kwargs):
     workdir = Path(tool_ctx["workdir"]) if tool_ctx.get("workdir") else None
     path = kwargs.get("path", "")
-    content = kwargs.get("content", "")
+    content = kwargs.get("content")
     try:
         full_path = check_restricted_write(workdir, _resolve(workdir, path))
-        # 外部修改检测 + 旧内容（diff 计算用）
-        check = _check_modified(tool_ctx, workdir, full_path, path)
-        if check:
-            return check
-        old_content = ""
-        try:
-            if full_path.exists():
-                old_content = full_path.read_text(encoding="utf-8", newline="")
-        except Exception:
-            old_content = ""
+        # 校验、写入前比对及 diff 均使用锁内读取的同一版原文。
+        if not isinstance(content, str) or "\0" in content:
+            return ToolResult(False, error="content 必须是不含 NUL 的字符串")
         with _edit_engine.lock(full_path):
+            check = _check_modified(tool_ctx, workdir, full_path, path)
+            if check:
+                return check
             raw_before = full_path.read_bytes() if full_path.exists() else None
-            if _edit_engine.decode(old_content.encode("utf-8")) is not None:
-                _edit_engine._validate(full_path, old_content, content)
+            old_content = _edit_engine.decode(raw_before) if raw_before else ""
+            _edit_engine._validate(full_path, old_content, content)
             payload = _edit_engine._decode_write(content, raw_before)
             _edit_engine._write(full_path, raw_before, payload)
             _edit_engine.verify_payload(tool_ctx, full_path, payload)
@@ -788,7 +788,9 @@ def _edit_impl(tool_ctx, **kwargs):
         # 原始字节留作原子写的 expected：提交前再比对一次，兜住「读取后到落盘前」
         # 的外部改动（旧 write_text 直接覆写，无此窗口保护）。
         raw_bytes = full_path.read_bytes()
-        old_content = raw_bytes.decode("utf-8", errors="replace")
+        old_content = _edit_engine.decode(raw_bytes)
+        if type(replace_all) is not bool or not isinstance(new_string, str) or "\0" in new_string:
+            return ToolResult(False, error="replaceAll 必须为布尔值，newString 必须是不含 NUL 的字符串")
         # 直配失败时按文件行尾风格归一化 oldString/newString 后重试
         pair = _normalize_eol_pair(old_content, old_string, new_string)
         old_used, new_used = pair if pair is not None else (old_string, new_string)
@@ -808,12 +810,12 @@ def _edit_impl(tool_ctx, **kwargs):
         new_content = old_content.replace(old_used, new_used, -1 if replace_all else 1)
         if new_content == old_content:
             return ToolResult(False, error="无有效修改")
-        _edit_engine._validate(full_path, old_content.lstrip("\ufeff"), new_content.lstrip("\ufeff"))
-        # 原子写（mkstemp→write→fsync→比对 expected→os.replace）：其他进程不会读到
-        # 中间态。BOM 由 U+FEFF 字符往返保留，行尾由 bytes 解码/编码原样保持。
-        payload = new_content.encode("utf-8")
-        _edit_engine._write(full_path, expected=raw_bytes, data=payload)
-        _edit_engine.verify_payload(tool_ctx, full_path, payload)
+        _edit_engine._validate(full_path, old_content, new_content)
+        encoding = "utf-8-sig" if raw_bytes.startswith(b"\xef\xbb\xbf") else "utf-8"
+        payload = new_content.encode(encoding)
+        with _edit_engine.lock(full_path):
+            _edit_engine._write(full_path, expected=raw_bytes, data=payload)
+            _edit_engine.verify_payload(tool_ctx, full_path, payload)
         _record_mtime(tool_ctx, full_path)
         diff_lines = _unified_diff_fast(
             old_content.splitlines(), new_content.splitlines(),
@@ -874,10 +876,9 @@ def _multi_edit_impl(tool_ctx, **kwargs):
     语义（2026-11-08 重构，修复「部分失败静默写入」与「流式替换锚点漂移」）：
     - 全有或全无：任何一条失败（未找到 / 不唯一 / oldString 为空）→ 整体不写盘
     - 基于原文定位：所有 oldString 在原文上查找并要求唯一；两两区间重叠 → 整体
-      拒绝并报出冲突序号；按 start 倒序拼接，消除流式替换的锚点漂移
+      拒绝并报出冲突序号。按原文区间一次拼接，消除流式替换的锚点漂移
     - 原子写：临时文件 + os.replace，其他进程不会读到中间态
-    - 落盘前自校验：所有 newString 必须原样出现、所有 oldString 不得残留
-      —— 任一不过整体不写
+    - 落盘前检测语法、只读属性及原始字节是否变化，失败时不覆盖
 
     EOL 归一化语义（`_normalize_eol_pair`，保留）：归一化**只影响匹配**；匹配
     成功时写入的 newString 是归一化后的版本（与文件主导行尾一致）。即用户给
@@ -890,8 +891,6 @@ def _multi_edit_impl(tool_ctx, **kwargs):
     workdir = Path(tool_ctx["workdir"]) if tool_ctx.get("workdir") else None
     path = kwargs.get("path", "")
     edits = kwargs.get("edits", [])
-    cleanup_note = ""  # tmp 清理结果说明；必须在 try 之前初始化——try 前段
-    # （_resolve/read/_check_modified/定位/自校验）任何异常都会走 except 并引用它
     try:
         full_path = check_restricted_write(workdir, _resolve(workdir, path))
         if not full_path.exists():
@@ -909,17 +908,23 @@ def _multi_edit_impl(tool_ctx, **kwargs):
         # UTF-8 BOM 兼容：按 utf-8 读时首字符是 U+FEFF，会混进 diff 与
         # oldString 匹配。读时剥离，写回时按原样补回。
         file_has_bom = raw_bytes.startswith(b"\xef\xbb\xbf")
-        old_content = raw_bytes.decode("utf-8-sig" if file_has_bom else "utf-8")
+        old_content = _edit_engine.decode(raw_bytes)
 
         # ── 第一步：全部 edit 在原文上定位（全有或全无：任何失败整体拒绝）──
         errors = []
-        prepared = []  # (序号, start, end, old_s, new_s)
+        prepared = []  # (start, end, new_s, 序号)
         for i, edit in enumerate(edits or []):
             # 键名兼容：camelCase（schema 声明）/ 全小写 / snake_case
             # （上游某些参数规范化路径会把嵌套 dict 键折叠为全小写，历史 bug 免疫）
             old_s = edit.get("oldString") or edit.get("oldstring") or edit.get("old_string") or ""
-            new_s = edit.get("newString") or edit.get("newstring") or edit.get("new_string") or ""
-            if not old_s:
+            new_s = edit.get("newString", edit.get("newstring", edit.get("new_string")))
+            if not isinstance(new_s, str) or "\0" in new_s:
+                errors.append(f"Edit #{i + 1}: 必须提供不含 NUL 的 newString，删除请显式传空串")
+                continue
+            if edit.get("identifier", False) is not False or edit.get("replaceAll", False) is not False:
+                errors.append(f"Edit #{i + 1}: identifier 和 replaceAll 需要先 read 或 grep 获取 ref")
+                continue
+            if not isinstance(old_s, str) or not old_s:
                 # 空串 in 任意内容恒真，会把 replace("", x, 1) 伪装成成功——必须显式失败
                 errors.append(f"Edit #{i + 1}: oldString 为空（键名或内容缺失）")
                 continue
@@ -942,7 +947,7 @@ def _multi_edit_impl(tool_ctx, **kwargs):
                     "请扩大上下文保唯一，或拆成多次单条 edit。"
                 )
                 continue
-            prepared.append((i, start, start + len(old_s), old_s, new_s))
+            prepared.append((start, start + len(old_s), new_s, i + 1))
 
         if errors:
             return ToolResult(
@@ -951,73 +956,19 @@ def _multi_edit_impl(tool_ctx, **kwargs):
                 + "\n".join(errors),
             )
 
-        # ── 第二步：区间重叠拒绝 ──
-        prepared.sort(key=lambda x: x[1])
-        for a, b in zip(prepared, prepared[1:]):
-            if b[1] < a[2]:
-                return ToolResult(
-                    False,
-                    error=(
-                        f"批量编辑未执行：Edit #{a[0] + 1}（[{a[1]}, {a[2]})）与 "
-                        f"Edit #{b[0] + 1}（[{b[1]}, {b[2]})）区间重叠，无法安全应用。"
-                        "请拆分或扩大各自上下文。"
-                    ),
-                )
-
-        # ── 第三步：按 start 倒序拼接（原文定位，无漂移）──
-        current = old_content
-        for _i, start, end, _old_s, new_s in reversed(prepared):
-            current = current[:start] + new_s + current[end:]
-
-        # ── 第四步：落盘前自校验（任何不过 → 整体不写）──
-        # 残留用「次数守恒」判定而非裸 `old_s in current`：newString 以 oldString
-        # 为前缀时（如 "alpha = 1" → "alpha = 11"），裸 in 必误报。守恒式 =
-        # 替换后 old_s 的出现次数应恰好等于各 newString 注入的子串次数总和
-        # （原文的 1 处已被替换消除）。
-        for i, _start, _end, old_s, _new_s in prepared:
-            injected_total = sum(ns.count(old_s) for _i2, _s2, _e2, _o2, ns in prepared)
-            after = current.count(old_s)
-            if after != injected_total:
-                errors.append(
-                    f"Edit #{i + 1}: 替换未完全生效（oldString 出现次数应为 {injected_total}，实际 {after}）"
-                )
-        for i, _start, _end, _old_s, new_s in prepared:
-            if new_s and new_s not in current:
-                errors.append(f"Edit #{i + 1}: newString 未出现在结果中（替换丢失）")
-        if errors:
-            return ToolResult(
-                False,
-                error="自校验失败（整体未写盘，文件保持原样）：\n" + "\n".join(errors),
-            )
-
-        # ── 第五步：原子写（tmp + os.replace）──
-        # tmp 名含 pid + 随机段：多进程同时编辑同一文件不会互相覆盖对方的 tmp。
-        # try/finally 保证只读/权限/磁盘满/os.replace 失败时 tmp 必被清理，
-        # 不在目标目录残留「看起来像源文件」的完整副本。
+        # 跨拼接点可能再次形成 oldString，不能用全文计数来验证局部替换。
+        # 按原文坐标校验区间后一次拼接，复用带版本检查的原子写。
         try:
+            current = _edit_engine._render(old_content, _edit_engine._ordered(prepared))
+            if current == old_content:
+                return ToolResult(False, error="无有效修改")
             span_note = _edit_engine._validate(full_path, old_content, current)
         except ValueError as exc:
             return ToolResult(False, error=f"自校验失败（整体未写盘）：{exc}")
-        tmp_path = full_path.with_name(
-            f"{full_path.name}.{os.getpid()}.{uuid4().hex[:8]}.tmp-multiedit"
-        )
-        try:
-            tmp_path.write_text(
-                current,
-                encoding="utf-8-sig" if file_has_bom else "utf-8",
-                newline="",
-            )
-            os.replace(tmp_path, full_path)
-            if tool_ctx.get("verify_write"):
-                payload = current.encode("utf-8-sig" if file_has_bom else "utf-8")
-                _edit_engine.verify_payload(tool_ctx, full_path, payload)
-        finally:
-            if tmp_path.exists():
-                try:
-                    os.remove(tmp_path)
-                    cleanup_note = "临时文件已清理"
-                except OSError as cleanup_err:
-                    cleanup_note = f"临时文件清理失败：{cleanup_err}"
+        payload = current.encode("utf-8-sig" if file_has_bom else "utf-8")
+        with _edit_engine.lock(full_path):
+            _edit_engine._write(full_path, expected=raw_bytes, data=payload)
+            _edit_engine.verify_payload(tool_ctx, full_path, payload)
         _record_mtime(tool_ctx, full_path)
         diff_lines = list(
             difflib.unified_diff(
@@ -1030,8 +981,6 @@ def _multi_edit_impl(tool_ctx, **kwargs):
         content = f"已批量编辑 {display}（{len(edits)} 处全部成功）"
         if span_note:
             content += f"\n⚠️ {span_note}"
-        if cleanup_note:
-            content += f"\nℹ️ {cleanup_note}"
         return ToolResult(True, content=content, diff=diff_str, data=_write_proof(tool_ctx))
     except UnicodeDecodeError as e:
         return ToolResult(
@@ -1040,10 +989,7 @@ def _multi_edit_impl(tool_ctx, **kwargs):
             "旧实现会静默把坏字节替换为 U+FFFD 再写回（数据损坏），现已改为报错。",
         )
     except Exception as e:
-        msg = f"MultiEdit error: {str(e)}"
-        if cleanup_note:
-            msg += f"\nℹ️ {cleanup_note}"
-        return ToolResult(False, error=msg)
+        return ToolResult(False, error=f"MultiEdit error: {e}")
 
 # ========== grep ==========
 
@@ -1101,12 +1047,9 @@ def _grep_window(line, pattern):
     return ("…" if start else "") + line[start:end] + ("…" if end < len(line) else ""), start, end
 
 
-def _grep_ref(ctx, fp, block, pattern):
+def _grep_ref(ctx, fp, block, pattern, raw):
     """只签发已展示的命中，不包含上下文；重新校对磁盘与预览，防止并发改写。"""
     try:
-        if fp.stat().st_size > _edit_engine.MAX_BYTES:
-            return None
-        raw = fp.read_bytes()
         rows = _edit_engine.lines(_edit_engine.decode(raw))
     except (OSError, ValueError):
         return None
@@ -1150,7 +1093,7 @@ def _grep_file(file_path: Path, display: str, pattern: re.Pattern, context: int,
     trailing_end = 0
     omitted = False
     try:
-        with file_path.open(encoding="utf-8", errors="replace") as stream:
+        with file_path.open(encoding="utf-8-sig", errors="replace") as stream:
             rows = _literal_rows(stream, needle) if needle else enumerate(stream, 1)
             for number, raw in rows:
                 line = raw.rstrip("\n")
@@ -1231,7 +1174,9 @@ def _grep_impl(tool_ctx, **kwargs):
 
         def search_file(fp, remaining=None):
             display = _display_path(workdir, fp, path if single_file else str(fp))
-            return (*_grep_file(fp, display, pattern, context, files_only, remaining, needle), fp, display)
+            # 预览已满且未设命中上限时，只需确认后续文件有无命中，仍精确统计文件数。
+            count_only = files_only or (limit is None and not room)
+            return (*_grep_file(fp, display, pattern, context, count_only, remaining, needle), fp, display)
 
         def results():
             if limit is None and not single_file and _GREP_PARALLEL:
@@ -1260,13 +1205,22 @@ def _grep_impl(tool_ctx, **kwargs):
         for hits, block, omitted, fp, display in results():
             if hits:
                 count += 1
-                fingerprint = _file_fingerprint(fp) if not files_only else ""
+                if not room:
+                    truncated = True
+                    if limit is not None:
+                        break
+                    continue
+                try:
+                    raw = None if files_only else _snapshot_bytes(fp)
+                except OSError:
+                    raw = None
+                fingerprint = _fingerprint(raw)
                 if fingerprint:
                     first_line, separator, remainder = block.partition("\n")
                     block = f"{first_line}#{fingerprint}{separator}{remainder}"
                 # 预留截断提示，绝不为被裁掉的命中签发权限。
-                if not files_only and len(block) + 20 + len(marker) + len(cut_marker) <= room and len(refs) < 128:
-                    ref = _grep_ref(tool_ctx, fp, block, pattern)
+                if raw is not None and len(block) + 20 + len(marker) + len(cut_marker) <= room and len(refs) < 128:
+                    ref = _grep_ref(tool_ctx, fp, block, pattern, raw)
                     if ref:
                         refs[display] = ref
                         first_line, separator, remainder = block.partition("\n")
@@ -1346,7 +1300,9 @@ def _list_impl(tool_ctx, **kwargs):
         if not target.is_dir():
             return ToolResult(False, error=f"Not a directory: {path}")
         display = _display_path(workdir, target, path)
-        items = sorted(target.iterdir(), key=lambda p: (p.is_file(), p.name.casefold(), p.name))
+        # DirEntry 复用目录枚举提供的类型信息，排序和当前页展示不再对每项单独 stat。
+        with os.scandir(target) as iterator:
+            items = sorted(iterator, key=lambda p: (p.is_file(), p.name.casefold(), p.name))
         entries = (("[DIR] " if p.is_dir() else "") + p.name for p in items)
         return _path_page(entries, f"目录: {display}", kwargs, structured=tool_ctx.get("structured_result"))
     except Exception as e:
@@ -1522,7 +1478,8 @@ def _scan_repo_impl(tool_ctx, **kwargs):
             if depth == depth_limit:
                 continue
             try:
-                entries = sorted(folder.iterdir(), key=lambda p: (p.name.casefold(), p.name))
+                with os.scandir(folder) as iterator:
+                    entries = sorted(iterator, key=lambda p: (p.name.casefold(), p.name))
             except OSError:
                 continue
             for entry in entries:
@@ -1532,9 +1489,10 @@ def _scan_repo_impl(tool_ctx, **kwargs):
                 if len(lines) > budget:
                     lines.append("… 达到 max_entries，请指定子目录继续扫描")
                     return ToolResult(True, content="\n".join(lines))
-                lines.append(entry.relative_to(target).as_posix() + ("/" if directory else ""))
+                entry_path = Path(entry.path)
+                lines.append(entry_path.relative_to(target).as_posix() + ("/" if directory else ""))
                 if directory and depth + 1 < depth_limit and not entry.is_symlink() and not entry.is_junction():
-                    pending.append((entry, depth + 1))
+                    pending.append((entry_path, depth + 1))
         return ToolResult(True, content="\n".join(lines))
     except Exception as e:
         return ToolResult(False, error=f"ScanRepo error: {str(e)}")
@@ -1793,7 +1751,7 @@ def register(registry):
         "glob", _GLOB_SCHEMA, impl=_glob_impl,
         danger="safe", icon="Search", cn_name="匹配",
         group=GROUP_READ, description="通配符查找文件",
-        aliases=["Glob", "LS", "ListFiles", "list_files"],
+        aliases=["Glob", "ListFiles", "list_files"],
         render_mode="inline",
         preview=_make_file_preview("glob"),
         summarize=_make_file_summarize("glob"),

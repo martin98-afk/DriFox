@@ -10,7 +10,7 @@ from tests.ui.test_history_first_paint import _reset_to_empty_session, _seed_his
 
 
 @pytest.mark.ui
-def test_reply_panels_and_session_composer(ui_app, qtbot, monkeypatch, ui_capture, tmp_path):
+def test_reply_panels_and_session_composer(ui_app, qtbot, monkeypatch, ui_capture, tmp_path, request):
     from PyQt5.QtWidgets import QLabel
 
     from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
@@ -23,6 +23,10 @@ def test_reply_panels_and_session_composer(ui_app, qtbot, monkeypatch, ui_captur
     monkeypatch.setattr(Animations, "motion_enabled", staticmethod(lambda: True))
     monkeypatch.setattr(app_state, "_state_file", lambda: tmp_path / "reply-state.json")
     monkeypatch.setattr(app_state, "_cache", {})
+    # 窄窗口下成果行的最小高度低于自然高度，覆盖动画解除裁剪时的最后一帧。
+    original_size = tm.size()
+    request.addfinalizer(lambda: tm.resize(original_size))
+    tm.resize(1080, 570)
     prior_mode = theme_mode.current_mode()
     theme_mode.set_mode("dark", save=False)
     _reset_to_empty_session(mw)

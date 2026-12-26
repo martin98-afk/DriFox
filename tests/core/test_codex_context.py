@@ -554,7 +554,7 @@ def test_worker_passes_measured_checkpoint_to_next_turn(settings, monkeypatch):
     settings.update(codex_effective_percent=61, codex_auto_compact_limit=36)
     session = ChatSession(messages=[user("old"), reply(" foo" * 3600), user("task"), *group(0, 3000)])
     builder = ContextBudgetAllocator(SimpleNamespace(get_agent_system_prompt=lambda *a, **kw: "rules"))
-    summaries, requests, errors = [], [], []
+    summaries, requests, errors, activity = [], [], [], []
 
     def stream(config, messages, **kwargs):
         if "最大输出" in config:
@@ -585,12 +585,16 @@ def test_worker_passes_measured_checkpoint_to_next_turn(settings, monkeypatch):
         monkeypatch.setattr(worker, "_consume_stream_via_sink", consume)
         monkeypatch.setattr(worker, "_chat_transport", SimpleNamespace(create_stream=stream), raising=False)
         worker.context_checkpoint.connect(session.install_context_checkpoint)
+        worker.context_activity.connect(activity.append)
         worker.finished_with_messages.connect(session.set_messages)
         worker.error_occurred.connect(errors.append)
         worker.run()
         assert not errors
 
     send()
+    assert [item["kind"] for item in activity] == ["running", "model"]
+    assert session.messages[-1]["_context_activity"] == activity[1:]
+    assert activity[1]["messages"] > 0 and activity[1]["before"] > activity[1]["after"]
     assert session.compaction_cache["prompt_usage"]["tokens"] == 1300
     session.add_user_message("continue")
     send()
@@ -599,6 +603,7 @@ def test_worker_passes_measured_checkpoint_to_next_turn(settings, monkeypatch):
     session.add_user_message("more")
     send(with_usage=False)
     assert len(summaries) == 1 and "prompt_usage" not in session.compaction_cache
+    assert len(activity) == 2 and "_context_activity" not in session.messages[-1]
 
 
 @pytest.mark.parametrize("responses", [False, True])
@@ -757,3 +762,55 @@ def test_resummarization_preserves_provenance_and_excludes_quoted_directives(set
     mod = import_module("plugins.system-context.context_tiers.codex_compact")
     evidence = mod._evidence([user("~~~\n禁止引用示例\n~~~\n更正：只读", params={"x": ["f", "必须发布"]})], set(), 300)
     assert "更正：只读" in evidence and "示例" not in evidence and "发布" not in evidence
+
+
+@pytest.mark.parametrize("enabled, expected", [(True, ["running", "fallback"]), (False, ["local"])])
+def test_context_activity_failed_segment_and_disabled_model(settings, monkeypatch, enabled, expected):
+    import queue
+    from types import SimpleNamespace
+
+    from tests.core.test_retry_interject_abort import _make_worker, _SignalStub
+
+    settings.update(codex_model_summary=enabled)
+    worker = _make_worker(None, queue.Queue(), monkeypatch)
+    worker.llm_config = CONFIG
+    worker.context_activity = _SignalStub()
+    worker.context_checkpoint = _SignalStub()
+    worker._emit_compaction_status = lambda state: None
+    worker._serialize_for_api = lambda msgs: SimpleNamespace(messages=wire(msgs)[1])
+    worker._chat_transport.create_stream = lambda *a, **kw: iter([])
+    parts = iter(["PRIVATE PARTIAL", ""])
+    monkeypatch.setattr("app.core.context.request.collect_summary", lambda *a, **kw: next(parts))
+    raw = [SYSTEM, user("old"), reply(" foo" * 9000), user("current")]
+    worker._make_api_call(raw)
+    worker._make_api_call(raw)
+    events = [event for event, in worker.context_activity.emitted]
+    assert [e["kind"] for e in events] == expected
+    assert "PRIVATE" not in str(events) and "PRIVATE" not in str(worker._request_context.cache)
+    assert worker._context_display_sequence([reply("answer")], "final")[0]["_context_activity"] == events[-1:]
+    assert "_context_activity" not in worker._context_display_sequence([reply("next")], "final")[0]
+
+
+def test_handoff_activity_requires_injected_document(monkeypatch):
+    from unittest.mock import Mock
+
+    from app.core.conversation.backend import ChatBackend
+    from app.core.conversation.chat_session import ChatSession
+    from app.core.hooks.hook_manager import HookExecutionResult
+
+    plugin = import_module("plugins.system-handoff.hooks.inject_handoff")
+    monkeypatch.setattr(plugin, "_clear_active", lambda _: None)
+    backend = Mock()
+    backend._build_session_context.return_value = {}
+    session = ChatSession()
+    handoff = {"source_session_id": "previous", "content": "check BUILD-839"}
+    output = plugin.hook("SessionStart", {
+        "session_id": session.session_id, "handoff": dict(handoff, target_session_id=session.session_id)
+    })
+    backend._hook_manager.trigger_event.return_value = [
+        HookExecutionResult(True, "ordinary hook"), HookExecutionResult(False, output),
+        HookExecutionResult(True, output),
+    ]
+    ChatBackend.trigger_session_start_hook(backend, session, handoff=handoff)
+    restored = ChatSession.from_dict(session.to_dict())
+    assert [m.get("_handoff_received") for m in restored.messages] == [None, True]

@@ -1177,7 +1177,9 @@ def _block_key(b: Dict[str, Any]) -> str:
     fp = b.get("_fp")
     if fp:
         return fp
-    if b["type"] == "tool":
+    if b["type"] == "context_activity":
+        raw = repr(b.get("event"))
+    elif b["type"] == "tool":
         raw = repr((b.get("name"), b.get("args_raw"), b.get("result"), b.get("diff"), b.get("success")))
     elif b["type"] == "tool_streaming":
         raw = repr((b["tool_call_id"], b["name"], b["preview"], b["char_count"], b["add_lines"], b["del_lines"]))
@@ -3564,7 +3566,7 @@ class MarkdownBlockViewer(QWidget):
         rendered = []
         for block in source:
             kind = block["type"]
-            if kind == "tool_streaming":
+            if kind in ("tool_streaming", "context_activity"):
                 parsed = [block]
             else:
                 tid = block.get("tool_call_id") if kind == "tool_result" else None
@@ -3613,12 +3615,14 @@ class MarkdownBlockViewer(QWidget):
         from app.plugins.contracts.message_layout import describe_group
         from app.widgets.render_helpers import _keep_in_content_tools
 
-        if not any(b["type"] in ("think", "tool", "tool_streaming") for b in blocks):
+        if not any(b["type"] in ("think", "tool", "tool_streaming", "context_activity") for b in blocks):
             return _slot_items(blocks)
         keep = _keep_in_content_tools()
         kinds = []
         for block in blocks:
-            if block["type"] == "think":
+            if block["type"] == "context_activity":
+                kind = "context_activity"
+            elif block["type"] == "think":
                 kind = "reasoning"
             elif block["type"] in ("tool", "tool_streaming") and block.get("name") not in keep:
                 kind = "tool"
@@ -3648,6 +3652,10 @@ class MarkdownBlockViewer(QWidget):
     @staticmethod
 
     def _build_block_widget(b: Dict[str, Any]) -> QWidget:
+        if b["type"] == "context_activity":
+            from app.core.conversation.message_content import content_to_markdown
+
+            return RichTextLabel(content_to_markdown([b]))
         if b["type"] == "group":
             return CompactActivityGroup(b)
         if b["type"] == "think":

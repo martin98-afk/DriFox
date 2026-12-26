@@ -481,3 +481,14 @@ def test_session_plugins_only_import_public_sdk():
                 for module in modules:
                     if module.split(".")[0] == "app":
                         assert module == "app.plugins.sdk", f"{path}:{node.lineno} 引用了内部模块 {module}"
+
+
+def test_timer_rejects_invalid_supplied_delay_even_with_valid_interval(monkeypatch):
+    mod = _load_tool()
+    fake = _FakeScheduler()
+    monkeypatch.setattr(mod, "_resolve_scheduler", lambda: fake)
+    for value in (True, 1.5, "inf", "1.5", 0):
+        for other in ({}, {"interval_minutes": 5}):
+            result = mod._timer_impl(_CTX, action="create", prompt="test", delay_seconds=value, **other)
+            assert not result.success
+    assert not fake.added

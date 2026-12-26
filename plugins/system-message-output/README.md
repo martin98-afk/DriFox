@@ -10,6 +10,12 @@
 
 流式输出时，展开的分组默认跟随最新工具和思考。向上滚动可停留在正在阅读的位置，回到底部后恢复跟随。
 
+## 上下文处理
+
+「聚焦总结」和「简洁」把上下文处理放在执行过程里。生成模型摘要时显示一行动态提示，分段请求共用该行。结束后同一行显示实际采用的模型摘要、本地摘录或回退结果。工具输出缩短时显示减少的字符数，交接记录在目标会话收到后展示。点击网页视图中的记录可查看处理说明。历史用量是压缩步骤的估算值，和服务端返回的整次请求用量口径不同。
+
+重放已经生效的摘要不会增加记录。历史记录随下一条助手消息保存，只存类别和计量，不保存摘要正文、工具正文或错误原文。操作次数仅统计工具。取消时未完成的摘要在当前卡片上标为中断。
+
 ## 为列表添加一种方式
 
 在 UI 插件的 `ui/__init__.py` 中注册，manifest 声明 `components.ui: true`。方式 ID 须唯一，`original` 是宿主回退方式的保留 ID。
@@ -36,7 +42,7 @@ def register_ui(registry):
 
 注册时可传 `summary=describe`。`describe(items)` 接收该组的只读元组，元素提供 `kind`、`name`、`state`（工具为 `running` / `done` / `failed`）和 `target`。`target` 是本次分组内按相同路径字符串分配的匿名编号，可能为 `None`；不可跨组使用，也不能反查路径。回调返回非空纯文本，不返回 HTML；失败提示由宿主另行追加。未提供回调、返回无效值或抛异常时保留通用分类计数。内置简洁方式按调用次数展示前两类动作，同票取首次发生顺序。
 
-输入 `kinds` 按消息顺序排列（`reasoning`、`tool`、`body`、`blank`）。策略只返回 `(起点, 终点, 默认展开)`，区间左闭右开，升序且不能重叠。注册参数 `css` 可选，用于定义摘要按钮的外观；宿主负责键盘交互和稳定节点。注册不会自动选中方式。插件卸载后，注册表按 `plugin_name` 清理方式，新消息自动回退到原始展示。
+输入 `kinds` 按消息顺序排列（`reasoning`、`tool`、`context_activity`、`body`、`blank`）。策略只返回 `(起点, 终点, 默认展开)`，区间左闭右开，升序且不能重叠。注册参数 `css` 可选，用于定义摘要按钮的外观；宿主负责键盘交互和稳定节点。注册不会自动选中方式。插件卸载后，注册表按 `plugin_name` 清理方式，新消息自动回退到原始展示。
 
 ## 自定义助手正文视图
 
@@ -83,6 +89,7 @@ def register_ui(registry):
 |---|---|
 | `text` | `text`、`phase`（`unknown`、`process`、`final`、`stop_continuation`） |
 | `reasoning` | `content` |
+| `context_activity` | `event`（操作类别与计量）、`phase` 为 `process` |
 | `tool_streaming` | `tool_call_id`、`name`、`preview`、`completed`、`char_count`、`add_lines`、`del_lines` |
 | `tool_result` | `tool_call_id`、`name`、`arguments`、`result`、`success`，以及存在时的 `diff`、`echarts` |
 | `custom`、图片 | 自定义类型的 `custom_type`、`data`，或对应的图片展示字段 |

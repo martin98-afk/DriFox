@@ -37,6 +37,7 @@ def layout_items(kinds, blocks):
 _VIEW_FIELDS = {
     "text": ("text",),
     "reasoning": ("content",),
+    "context_activity": ("event",),
     "tool_streaming": ("name", "tool_call_id", "preview", "char_count", "completed", "add_lines", "del_lines"),
     "tool_result": ("name", "tool_call_id", "arguments", "result", "success", "diff", "echarts"),
     "custom": ("custom_type", "data"),

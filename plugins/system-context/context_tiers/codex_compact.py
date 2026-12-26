@@ -568,6 +568,7 @@ class CodexCompactTier:
             "kept_count": len(tail) + len(fixed) + len(users),
             "summary_count": int(bool(body or evidence)),
             "evidence_tokens": estimate_tokens(evidence) if evidence else 0,
+            "summary_method": ("model" if view.summary_text else "local") if body else "window",
             "note": f"会话压缩 · {kind}",
         }
         checkpoint = {

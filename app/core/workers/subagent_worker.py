@@ -1435,7 +1435,9 @@ class SubAgentExecutor(QThread):
         # 全扫（纯文字任务此前 100% 为无效功），返回原引用零拷贝。True/None
         # 一律走拷贝路径——None 不在此快筛，直通只认「明确无图」；拿不准
         # 回退拷贝，绝不把 image_ref 发给 provider（红线）。
-        if self._api_cache_has_vision_refs is False:
+        if self._api_cache_has_vision_refs is False and (
+            messages is self._api_messages_cache or not self._scan_vision_refs(messages)
+        ):
             return messages
         # [E4] 物化耗时打点（守卫同 serialize）。
         _diag_t0 = time.perf_counter() if _diag_trace_enabled() else 0.0
@@ -1581,7 +1583,11 @@ class SubAgentExecutor(QThread):
             projected = ctx.project(messages, config, tools, summarize)
             if self._is_cancelled:
                 return "", [], ""
-            api_messages = self._serialize_for_api(projected, config).messages
+            # 投影没有改写输入时才能复用增量缓存。裁剪、摘要和过滤结果单独序列化。
+            if projected is messages and self._api_messages_cache is not None:
+                api_messages = self._api_messages_cache
+            else:
+                api_messages = self._serialize_for_api(projected, config).messages
         else:
             self.__dict__.pop("_request_context", None)
         if api_messages is None:

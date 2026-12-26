@@ -14,6 +14,7 @@ from app.core.engines.ui.engine import UIEngine
 class _Signals(QObject):
     entered = pyqtSignal()
     content = pyqtSignal(str)
+    activity = pyqtSignal(dict)
     finished = pyqtSignal(str)
     messages = pyqtSignal(list)
     error = pyqtSignal(str)
@@ -28,7 +29,7 @@ def engine(monkeypatch):
     result._backend.hook_manager.trigger_event.return_value = []
     result._backend._build_worktree_context_dict.return_value = {}
     monkeypatch.setattr(result._adapter, "build_messages", lambda session, *a, **kw: [session.session_id])
-    monkeypatch.setattr(result, "get_session_tools_schema", lambda sid: [])
+    monkeypatch.setattr(result, "get_session_tools_schema", lambda sid, llm_config=None: [])
     monkeypatch.setattr(result.conversation_executor, "execute", Mock(return_value=True))
     return result
 
@@ -86,7 +87,7 @@ def test_presend_interrupt_then_send_in_new_session(engine, monkeypatch, qapp, a
 
 def test_queued_old_worker_callbacks_do_not_reach_new_reply(engine, monkeypatch, qapp):
     events = []
-    for name in ("content_received", "messages_updated", "stream_finished", "error"):
+    for name in ("content_received", "messages_updated", "stream_finished", "error", "context_activity"):
         engine.set_callback(name, lambda data, key=name: events.append((key, data)))
     monkeypatch.setattr(engine, "_trigger_post_assistant_message", lambda *a, **kw: None)
     assert engine.send_message("old")
@@ -94,6 +95,7 @@ def test_queued_old_worker_callbacks_do_not_reach_new_reply(engine, monkeypatch,
     signals = _Signals()
     for signal, key, payload in (
         (signals.content, "content_received", "old"),
+        (signals.activity, "context_activity", {"kind": "running"}),
         (signals.messages, "messages_updated", [{"role": "assistant"}]),
         (signals.error, "error", "old error"),
         (signals.finished, "finished", "old done"),
@@ -126,6 +128,17 @@ def test_error_hook_keeps_originating_session_and_user_text(engine, monkeypatch)
     event = engine._backend.hook_manager.trigger_event.call_args
     assert event.kwargs["context"]["session_id"] == "first"
     assert event.kwargs["current_message"] == "original"
+
+
+def test_context_activity_only_reaches_original_session(engine):
+    events = []
+    engine.set_callback("context_activity", events.append)
+    assert engine._start_worker([], {"model": "test"}, [])
+    deliver = engine.conversation_executor.execute.call_args.kwargs["callbacks"]["context_activity"]
+    deliver({"kind": "running"})
+    engine._session_manager.get_current_session.return_value = Mock(session_id="second")
+    deliver({"kind": "model"})
+    assert events == [{"kind": "running"}]
 
 
 def test_late_usage_cannot_overwrite_new_session_ring(engine):

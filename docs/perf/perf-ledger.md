@@ -11,6 +11,12 @@
 
 ## 一、实施台账（2026-11-19 性能批）
 
+### 2026-12-26 · 第十一阶段的画布直读、常驻卡停放与快滚交接
+
+当前默认 `native/bin/drifox-servo-host` 为已签名并逐字节核对的第十阶段。第九阶段保留在宿主的 `target/stage9/`。第十一阶段测试时将 `DRIFOX_SERVO_HOST` 指向 `target/stage11/drifox-servo-host`，取消变量重启即恢复。两版是 macOS 调试构建，未启用 GStreamer。
+
+客户端在创建共享页时申请 `native_rows`。仅当本次映射事件明确同时返回 `canvas` 和 `native_rows`，Qt 才以小端预乘 BGRA 接收原生行，历史行带保留原格式。截图和管道仍为 RGBA。宿主报告 `ready.retained_handoff` 后，连续滚动的前瞻同时跟踪最近四次实际路程和交接反馈。可见占位建卡也允许一次队列清空后续取。相邻问答共用布局事务，原始排版与逐帧揭示由 Servo 处理。停放相邻常驻卡前核对快照额度、尺寸、内容代次及高度。纯正文可预留少量行，收尾归还。完整口径、原始数值和回退见[第十一阶段采样](stage11-results.md)。
+
 ### 2026-12-26 · 第十阶段候选版的快滚、帧调度和离屏内存
 
 默认 `native/bin/drifox-servo-host` 已替换并校验为第九阶段。上版保留在宿主的 `target/stage8/`。第十阶段只作为候选，通过 `DRIFOX_SERVO_HOST` 指向宿主的 `target/stage10/drifox-servo-host` 并重启测试。取消该变量并重启即可回到第九阶段。两版是 macOS 调试构建，未启用 GStreamer。

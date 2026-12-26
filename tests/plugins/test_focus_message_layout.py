@@ -203,3 +203,58 @@ def test_stop_hook_live_phases_match_session_messages(qapp):
     assert phases == ["process", "final", "stop_continuation", "stop_continuation"]
     saved = worker.finished_with_messages.emitted[-1][0]
     assert [msg["_output_phase"] for msg in saved if msg["role"] == "assistant"] == phases
+
+
+def test_context_activity_live_replay_and_render(focus, qtbot):
+    from app.core.conversation.message_content import group_messages_for_display, to_api_message
+    from app.widgets.markdown_block_viewer import MarkdownBlockViewer
+    from app.widgets.message_card import MessageCard
+    from app.widgets.render.blocks import RenderCtx
+    from app.widgets.render.message_render import render_message
+    from app.widgets.ui_helpers import render_batch_to_assistant_card
+
+    card = MessageCard(role="assistant")
+    qtbot.addWidget(card)
+    card._output_mode = focus
+    card.update_context_activity({"kind": "tools", "chars": 3500})
+    card.update_context_activity({"kind": "running"})
+    ctx = RenderCtx(streaming=True, compact=True, inline_groups=True)
+    before = render_message(card._content_data, ctx)
+    assert "正在压缩上下文" in before.content[-1].html
+    card.update_context_activity({"kind": "fallback", "before": 5100, "after": 2300, "secret": "private"})
+    after = render_message(card._content_data, ctx, previous=before)
+    assert len(after.content) == 2 and before.content[0] is after.content[0]
+    assert "本地摘录" in after.content[-1].html and "private" not in str(after)
+    assert "5,100 → 2,300" in after.content[-1].html and "<details" in after.content[-1].html
+    assert all(r.home == "tool" and r.kind == "context_activity" for r in after.content)
+    assert focus.layout(tuple(r.kind for r in after.content), streaming=True) == ((0, 2, True),)
+    events = [b["event"] for b in card._content_data]
+    card.append_text("最终答复", output_phase="final")
+    card.finish_streaming()
+    msg = {"role": "assistant", "content": "最终答复", "_output_phase": "final", "_context_activity": events}
+    assert to_api_message(msg) == to_api_message({"role": "assistant", "content": "最终答复"})
+    replay = MessageCard(role="assistant")
+    qtbot.addWidget(replay)
+    replay._output_mode = focus
+    render_batch_to_assistant_card(replay, group_messages_for_display([msg])[0], immediate_render=False)
+    assert replay._content_data == card._content_data
+    viewer = MarkdownBlockViewer(replay)
+    viewer._streaming = False
+    items = viewer._planned_items(replay._content_data)
+    assert len(items) == 2 and items[0][1]["type"] == "group" and not items[0][1]["opened"]
+    assert "工具调用" not in items[0][1]["label"] and "最终答复" in items[1][1]["html"]
+    group = viewer._build_block_widget(items[0][1])
+    qtbot.addWidget(group)
+    group.header.click()
+    assert "本地摘录" in group._widgets[-1].text()
+
+
+def test_cancel_summary_settles_row(focus, qtbot):
+    from app.widgets.message_card import MessageCard
+
+    card = MessageCard(role="assistant")
+    card._output_mode = focus
+    qtbot.addWidget(card)
+    card.update_context_activity({"kind": "running"})
+    card.finish_streaming(force_dock_off=True)
+    assert [b["event"]["kind"] for b in card._content_data] == ["interrupted"]

@@ -1,7 +1,7 @@
 def grouped_runs(kinds, *, streaming):
     start = None
     for index, kind in enumerate(kinds):
-        if kind in ('reasoning', 'tool'):
+        if kind in ('reasoning', 'tool', 'context_activity'):
             if start is None:
                 start = index
         elif kind != 'blank' and start is not None:
@@ -12,6 +12,23 @@ def grouped_runs(kinds, *, streaming):
 
 
 CSS = '''
+.dfx-context-activity { color:var(--text-secondary); font-size:.88em; margin:0; padding:0 10px; }
+.dfx-context-activity > summary { cursor:pointer; display:flex; align-items:center; gap:10px; min-height:32px; }
+.dfx-context-activity > summary > span { width:16px; flex:none; text-align:center; color:var(--accent); }
+.dfx-context-activity > summary::after { content:''; width:6px; height:6px; border:solid currentColor;
+ border-width:0 1.5px 1.5px 0; transform:rotate(45deg); opacity:.72; }
+.dfx-context-activity[open] > summary::after { transform:rotate(225deg); }
+.dfx-context-activity > div { margin:2px 0 8px 26px; line-height:1.6; }
+.dfx-context-activity[data-state=running] > summary { color:var(--accent); }
+.dfx-context-activity[data-state=running] > summary > span {
+ font-size:0; height:12px; background:repeating-linear-gradient(90deg,currentColor 0 2px,transparent 2px 4px);
+ animation:dfx-context-pulse .9s ease-in-out infinite alternate; }
+@keyframes dfx-context-pulse { from { opacity:.6; transform:scaleY(.4); } to { opacity:1; transform:scaleY(1); } }
+@media(prefers-reduced-motion:reduce){.dfx-context-activity[data-state=running] > summary > span {animation:none;}}
+.dfx-context-activity[data-state=fallback] > summary > span,
+.dfx-context-activity[data-state=interrupted] > summary > span { color:#a46110; font-weight:bold; }
+html.chart-dark .dfx-context-activity[data-state=fallback] > summary > span,
+html.chart-dark .dfx-context-activity[data-state=interrupted] > summary > span { color:#f2b569; }
 #content-placeholder > .dfx-group-button { appearance:none; display:flex; align-items:center; width:100%;
  background:transparent; border:0; outline:none; text-align:left; font:inherit; font-size:.82em;
  /* 行高与组内内容行同一度量：padding 4px×2 + 22px 图标槽 = 30px 行高，

@@ -24,7 +24,8 @@ _strips = WeakValueDictionary()
 
 
 class RasterScene:
-    def __init__(self, pixels, width, height):
+    def __init__(self, pixels, width, height, image_format=QImage.Format_RGBA8888_Premultiplied):
+        self.image_format = image_format
         stride = width * 4
         self.commands = []
         self.length = 0
@@ -44,7 +45,7 @@ class RasterScene:
         return self.length
 
     def decode(self, size):
-        image = QImage(size, QImage.Format_RGBA8888_Premultiplied)
+        image = QImage(size, self.image_format)
         stride = image.bytesPerLine()
         bits = image.bits()
         bits.setsize(image.sizeInBytes())
@@ -61,7 +62,7 @@ class RasterScene:
             if end <= top:
                 continue
             data = codec.decompress(resource.data)
-            image = QImage(data, width, end - y, QImage.Format_RGBA8888_Premultiplied)
+            image = QImage(data, width, end - y, self.image_format)
             image.setDevicePixelRatio(ratio)
             painter.drawImage(QPointF(0, y / ratio), image)
 
