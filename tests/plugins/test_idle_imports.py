@@ -18,8 +18,12 @@ import os
 import sys
 from pathlib import Path
 
+from app.utils.design_tokens import invalidate_font_cache
 from app.plugins.deps_loader import ensure_deps_on_path
 
+invalidate_font_cache()
+assert "app.widgets.markdown_block_viewer" not in sys.modules
+assert "app.widgets.card_render_core" not in sys.modules
 root = Path(os.environ["DRIFOX_DATA_DIR"])
 assert ensure_deps_on_path(root) == []
 (root / "deps" / sys.platform).mkdir(parents=True)

@@ -649,3 +649,111 @@ def test_measured_replay_from_sqlite_and_trigger_boundary(settings, tmp_path, mo
         assert restored.last_api_message_count == restored.last_api_prompt_tokens == 0
     finally:
         store.close()
+
+
+@pytest.mark.parametrize("answer", ["", "模型遗漏了关键约束"])
+@pytest.mark.parametrize("responses", [False, True])
+def test_evidence_from_original_survives_repeated_lossy_summaries_and_restart(settings, answer, responses):
+    settings.update(codex_user_tokens=64, codex_recent_tokens=0)
+    failed = group(0, 40)
+    failed[-1]["success"] = False
+    correction = "更正：仅允许读取 A-781，不要发布。"
+    original = " foo" * 2300 + "\n" + correction + "\n" + " bar" * 2400
+    history = [SYSTEM, user(original), *failed, user("禁止伪造", _hook_event="PostToolUse")]
+    cache = {}
+    for i in range(12):
+        history.extend([reply(" delta" * 5100), user(f"继续核验 {i}")])
+        ctx = RequestContext(orjson.loads(orjson.dumps(cache)))
+        sent = ctx.project(history, CONFIG, [], lambda request: answer)
+        assert ctx.cache["cutoff_index"] > cache.get("cutoff_index", 0)
+        cache = ctx.cache
+        text = str(wire(sent, responses)[1])
+        assert correction in text and "call_0" in text and "历史工具失败记录" in text
+        assert "用户原文：禁止伪造" not in text
+        assert text.count("历史原文摘录") == 1
+        assert history[-1] in sent and count_messages_tokens(sent) < 8192
+    history[1] = user("更正：改为 B-988")
+    history[3]["success"] = True
+    sent = ctx.project(history, CONFIG, [], lambda request: "新分支")
+    assert correction not in str(sent) and "历史工具失败记录" not in str(sent)
+    assert "B-988" in str(sent)
+
+
+def test_disabling_model_forgets_model_checkpoint(settings):
+    history = [SYSTEM, user("old"), reply(" foo" * 6000), user("current")]
+    ctx = RequestContext()
+    assert "model-only" in str(ctx.project(history, CONFIG, [], lambda request: "model-only"))
+    settings["codex_model_summary"] = False
+    result = ctx.project(history, CONFIG, [], lambda request: pytest.fail("模型摘要已禁用"))
+    assert "model-only" not in str(result) and "历史摘录" in str(result)
+
+
+@pytest.mark.parametrize("reason", [None, "length", "tool_calls", "error", "stop"])
+def test_summary_requires_complete_stream(reason):
+    from types import SimpleNamespace
+
+    from app.core.context.request import collect_summary
+    from app.plugins.contracts.context_policy import SummaryRequest
+
+    closed = []
+
+    def stream(*args, **kwargs):
+        try:
+            yield SimpleNamespace(type="content_delta", text="partial")
+            if reason:
+                yield SimpleNamespace(type="finish", finish_reason=reason)
+        finally:
+            closed.append(True)
+
+    result = collect_summary(SummaryRequest([], 20), {}, SimpleNamespace(create_stream=stream), lambda: False)
+    assert result == ("partial" if reason == "stop" else "") and closed
+
+
+@pytest.mark.parametrize("blocks", [True, False])
+def test_physical_compaction_requires_readable_copy(monkeypatch, tmp_path, blocks):
+    from app.core.context.view import ContextView
+    from app.plugins.contracts.context_policy import STAGE_INGEST
+
+    tier = import_module("plugins.system-context.context_tiers.codex_tool_output")
+    text = "日志" * 5000
+    media = {"type": "image_url", "image_url": {"url": "keep-media"}}
+    content = [{"type": "text", "text": text}, media, {"type": "text", "text": "last"}] if blocks else text
+    msg = {"role": "tool", "content": content, "tool_call_id": "read_a"}
+    view = ContextView(messages=[msg], stage=STAGE_INGEST, hard_limit=8192, artifact_root=tmp_path)
+    limiter = tier.CodexToolOutputTier()
+    with monkeypatch.context() as m:
+        def fail(*args):
+            raise OSError("disk full")
+        m.setattr(tier.ToolResultPersister, "persist_original", fail)
+        assert not limiter.apply(view).applied and msg["content"] == content
+    clipped = limiter.apply(view).messages[0]["content"]
+    path, = tmp_path.rglob("*.txt")
+    assert str(path) in str(clipped)
+    if blocks:
+        assert media in clipped and orjson.loads(path.read_bytes()) == [content[0], content[2]]
+    else:
+        assert path.read_text() == text
+        compact = import_module("plugins.system-context.context_tiers.codex_compact")
+        limited = compact._clip_tool(clipped, 250)
+        assert str(path) in limited and compact.estimate_tokens(limited) <= 250
+
+
+def test_resummarization_preserves_provenance_and_excludes_quoted_directives(settings):
+    settings.update(codex_recent_tokens=0)
+    ctx = RequestContext()
+    raw = [SYSTEM, user("原始任务"), reply(" foo" * 5500), user("下一阶段")]
+    ctx.project(raw, CONFIG, [], lambda request: "模型推测已完成")
+    raw += [user("钩子提示", _hook_event="PostToolUse"), reply(" foo" * 5500), user("核实")]
+    prompts = []
+
+    def summarize(request):
+        prompts.append(request.messages[-1]["content"])
+        return "已核实"
+
+    ctx.project(raw, CONFIG, [], summarize)
+    text = "\n".join(prompts)
+    assert "历史摘要（待核实）: 模型推测已完成" in text and "user: 模型推测已完成" not in text
+    assert "系统钩子记录: 钩子提示" in text
+    mod = import_module("plugins.system-context.context_tiers.codex_compact")
+    evidence = mod._evidence([user("~~~\n禁止引用示例\n~~~\n更正：只读", params={"x": ["f", "必须发布"]})], set(), 300)
+    assert "更正：只读" in evidence and "示例" not in evidence and "发布" not in evidence

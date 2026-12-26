@@ -1,6 +1,7 @@
 """可控的本机 SSE 端点。按收到的实际工具结果推进，禁止从模型自述推断成功。"""
 
 import json
+import subprocess
 import threading
 import time
 from contextlib import contextmanager
@@ -24,8 +25,10 @@ class Scenario:
         self.faults = []
         self.failure = ""
         self.resume = False
-        self.process = None
+        self.process: subprocess.Popen[str] | None = None
         self.recovered = False
+        self.fallback_seen = False
+        self.partial_step = None
 
     def reply(self, body):
         self.requests += 1
@@ -33,10 +36,20 @@ class Scenario:
         n = self.step
         if not body.get("tools") and self.kind == "compact":
             self.summaries += 1
+            if self.partial_step is None:
+                self.partial_step = n
+            if self.partial_step == n:
+                return "partial_summary"
             original = json.dumps(msgs)
             keep = [token for token in ("done-781", marker(self.count - 1)) if token in original]
             return {"content": "checkpoint-781 " + " ".join(keep)}
 
+        if self.kind == "compact":
+            history = json.dumps(msgs, ensure_ascii=False)
+            require("unverified-781" not in history, "断流摘要污染后续请求")
+            if n == self.partial_step:
+                require("历史摘录" in history, f"第 {n} 步摘要失败后没有回退到本地摘录")
+                self.fallback_seen = True
         tools = [m for m in msgs if m.get("role") == "tool"]
         if self.resume:
             history = json.dumps(msgs)
@@ -55,7 +68,11 @@ class Scenario:
             require(tools and tools[-1].get("tool_call_id") == f"call_{n - 1}", f"缺失工具结果 {n - 1}")
             expected = 0 if self.kind == "stall" else n - 1
             require(marker(expected) in str(tools[-1]["content"]), f"工具结果内容错误 {n - 1}")
-        if self.kind == "fault" and n not in self.faults and n in (self.count // 4, self.count // 2, self.count * 3 // 4):
+        if (
+            self.kind == "fault"
+            and n not in self.faults
+            and n in (self.count // 4, self.count // 2, self.count * 3 // 4)
+        ):
             self.faults.append(n)
             return "disconnect" if n == self.count // 2 else "503"
         if self.kind == "timeout" and n == 1:
@@ -64,21 +81,38 @@ class Scenario:
             if self.kind == "kill":
                 # 此时请求已经包含最后一个结果。给 Qt 已排队的持久化事件留出时间。
                 time.sleep(0.5)
+                if self.process is None:
+                    raise RuntimeError("未绑定被测进程")
                 self.process.kill()
                 return "disconnect"
             return {"content": "done-781"}
         index = 0 if self.kind == "stall" else n
         args = {"tool_name": "read", "arguments": {"path": f"r{index}.txt"}}
         self.step += 1
-        return {"tool_calls": [{"index": 0, "id": f"call_{n}", "type": "function",
-                                "function": {"name": "tool_execute", "arguments": json.dumps(args)}}]}
+        return {
+            "tool_calls": [
+                {
+                    "index": 0,
+                    "id": f"call_{n}",
+                    "type": "function",
+                    "function": {"name": "tool_execute", "arguments": json.dumps(args)},
+                }
+            ]
+        }
+
+
+class LoopbackServer(ThreadingHTTPServer):
+    scenario: Scenario
+    url: str
 
 
 class Handler(BaseHTTPRequestHandler):
-    def log_message(self, *args):
+    def log_message(self, format, *args):
         pass
 
     def do_POST(self):
+        if not isinstance(self.server, LoopbackServer):
+            raise RuntimeError("未绑定模拟端点")
         scenario = self.server.scenario
         try:
             response = scenario.reply(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
@@ -99,17 +133,28 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
+        partial = response == "partial_summary"
+        if partial:
+            response = {"content": "unverified-781"}
         finish = "tool_calls" if "tool_calls" in response else "stop"
         for delta, reason in [({"role": "assistant", **response}, None), ({}, finish)]:
-            data = {"id": "test", "model": "local-test", "object": "chat.completion.chunk", "created": 1,
-                    "choices": [{"index": 0, "delta": delta, "finish_reason": reason}]}
+            data = {
+                "id": "test",
+                "model": "local-test",
+                "object": "chat.completion.chunk",
+                "created": 1,
+                "choices": [{"index": 0, "delta": delta, "finish_reason": reason}],
+            }
             self.wfile.write(b"data: " + json.dumps(data).encode() + b"\n\n")
+            if partial:
+                self.close_connection = True
+                return
         self.wfile.write(b"data: [DONE]\n\n")
 
 
 @contextmanager
 def endpoint():
-    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+    with LoopbackServer(("127.0.0.1", 0), Handler) as server:
         server.url = f"http://127.0.0.1:{server.server_port}/v1"
         thread = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
         thread.start()

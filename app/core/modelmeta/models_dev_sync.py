@@ -77,16 +77,38 @@ def _get_cache_path() -> Path:
     return _default_cache_path()
 
 
+def _share_cached_capabilities(cache: dict) -> None:
+    """恢复在线解析时的共享关系。跨服务商同名模型的合并结果必须保持独立。"""
+    flat = cache.get("model_capabilities")
+    providers = cache.get("model_capabilities_partitioned")
+    if not isinstance(flat, dict) or not isinstance(providers, dict):
+        return
+    unique = {}
+    for partition in providers.values():
+        if isinstance(partition, dict):
+            for name, caps in partition.items():
+                unique[name] = caps if name not in unique else None
+    for name, caps in unique.items():
+        if isinstance(caps, dict) and flat.get(name) == caps:
+            flat[name] = caps
+
+
 def _load_cache(cache_path: Optional[Path] = None) -> Optional[Dict[str, Any]]:
     """读取本地缓存。不存在或解析失败返回 None。"""
     path = cache_path or _get_cache_path()
     if not path.exists():
         return None
     try:
-        with path.open("r", encoding="utf-8") as f:
-            cache = json.load(f)
+        import msgspec
+
+        raw = path.read_bytes()
+        try:
+            cache = msgspec.json.decode(raw)
+        except msgspec.DecodeError:
+            cache = json.loads(raw.decode("utf-8"))
         if not isinstance(cache, dict):
             return None
+        _share_cached_capabilities(cache)
         return cache
     except Exception as e:
         logger.warning(f"[models.dev] 读取缓存失败: {e}")
@@ -555,6 +577,15 @@ _RefreshCallback = Callable[[Optional[DynamicModelsResult]], None]
 _REFRESH_INFLIGHT: Optional[list[_RefreshCallback]] = None
 
 
+def join_pending_refresh(on_done: _RefreshCallback) -> bool:
+    """订阅已启动的目录刷新，避免窗口在此期间重读即将过期的文件。"""
+    with _REFRESH_LOCK:
+        if _REFRESH_INFLIGHT is None:
+            return False
+        _REFRESH_INFLIGHT.append(on_done)
+        return True
+
+
 def refresh_dynamic_models_async(
     force: bool = False,
     on_done: Optional[_RefreshCallback] = None,
@@ -575,13 +606,6 @@ def refresh_dynamic_models_async(
     返回 True 表示本次实际启动了刷新线程，False 表示已有在途刷新被忽略。
     """
     global _REFRESH_INFLIGHT
-    with _REFRESH_LOCK:
-        if _REFRESH_INFLIGHT is not None:
-            if join_if_busy and on_done is not None:
-                _REFRESH_INFLIGHT.append(on_done)
-            return False
-        callbacks = [on_done] if on_done is not None else []
-        _REFRESH_INFLIGHT = callbacks
 
     def _worker() -> None:
         global _dynamic_models_cache, _REFRESH_INFLIGHT
@@ -601,12 +625,19 @@ def refresh_dynamic_models_async(
             except Exception:
                 logger.exception("[models.dev] 刷新完成回调异常")
 
-    try:
-        threading.Thread(target=_worker, daemon=True).start()
-    except Exception:
-        with _REFRESH_LOCK:
+    with _REFRESH_LOCK:
+        if _REFRESH_INFLIGHT is not None:
+            if join_if_busy and on_done is not None:
+                _REFRESH_INFLIGHT.append(on_done)
+            return False
+        callbacks = [on_done] if on_done is not None else []
+        _REFRESH_INFLIGHT = callbacks
+        # 线程成功启动后再放行订阅者，避免启动失败时丢掉其他窗口的回调。
+        try:
+            threading.Thread(target=_worker, daemon=True).start()
+        except Exception:
             _REFRESH_INFLIGHT = None
-        raise
+            raise
     return True
 
 

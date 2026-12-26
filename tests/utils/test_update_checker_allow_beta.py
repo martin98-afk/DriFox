@@ -111,3 +111,32 @@ def test_prerelease_current_version_forces_beta_check(qapp, monkeypatch):
     # 直接验证：预发布版 + allow_beta_update=False → allow_beta 应为 True
     allow_beta = c.cfg.allow_beta_update.value or _is_prerelease(c.current_version)
     assert allow_beta is True, "b3 用户即使关闭 beta 开关也应自动拉 beta 列表"
+
+
+def test_worker_uses_sync_http_with_proxy_and_emits_once(monkeypatch, qapp):
+    import httpx
+
+    from app.utils import update_proxy
+
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        return httpx.Response(200, json=[DRAFT, BETA])
+
+    monkeypatch.setattr(update_proxy, "httpx_kwargs", lambda: {"transport": httpx.MockTransport(respond)})
+    checker = AsyncUpdateChecker()
+    checker.repo = "fake/repo"
+    checker.allow_beta = True
+    results, errors = [], []
+    checker.check_finished.connect(results.append)
+    checker.error.connect(errors.append)
+    for platform in ("github", "gitcode"):
+        checker.platform = platform
+        checker.run()
+    assert results == [BETA, BETA] and not errors
+    assert [r.url.host for r in requests] == ["api.github.com", "gitcode.com"]
+    assert all(r.url.path.endswith("/releases") and r.url.params["per_page"] == "10" for r in requests)
+    checker.platform = "unsupported"
+    checker.run()
+    assert results == [BETA, BETA, None] and len(errors) == 1

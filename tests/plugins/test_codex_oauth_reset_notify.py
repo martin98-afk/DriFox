@@ -157,3 +157,18 @@ def test_notify_degrades_when_capability_unavailable(monkeypatch):
     monkeypatch.setattr(sdk, "caps_for", lambda *a, **k: None)
     mod = _load()
     assert mod._notify_desktop("Codex 重置公告", "x") is False
+
+
+def test_feed_network_error_uses_original_client(env, monkeypatch):
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("connection failed")
+
+    def original(url, *, headers):
+        assert url == env._TIBO_FEED_URL and set(headers) == {"Accept", "User-Agent"}
+        return 200, env._test_fake.payload
+
+    monkeypatch.setattr(env._test_fake, "request_json", unavailable)
+    monkeypatch.setattr(env._test_fake, "http_json", original, raising=False)
+    monkeypatch.setattr(env, "_usage", lambda: env._test_fake)
+    env._check_tibo_reset()
+    assert json.loads(env._test_state_file.read_text(encoding="utf-8"))["seen"] == ["1"]

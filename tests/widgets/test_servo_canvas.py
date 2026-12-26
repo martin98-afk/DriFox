@@ -64,6 +64,35 @@ def test_compact_canvas_keeps_parked_image_without_decode(page):
     assert view._image.cacheKey() == original.cacheKey()
 
 
+def test_compact_budget_freezes_only_verified_pixels(page):
+    view, control, _ = page
+    view.settled = True
+    view._retained_scene = view._frame_budget = view._scene_replay = True
+    view._paired_surface = False
+    original = view._image.convertToFormat(QImage.Format_RGBA8888_Premultiplied)
+    view._image = original
+    view._history_frame_verified = False
+    assert not control._cache_frame(view)
+    view._history_frame_verified = True
+    control._settled()
+    assert control._frozen and view._image.isNull()
+    control.thaw(view)
+    assert view._image == original
+
+
+def test_reclaim_waits_for_mixed_page_handoff(page):
+    view, control, _ = page
+    view.settled = True
+    view._frame_budget = True
+    control._scroll._mixed_rows = view._reserve_rows = 320
+    control._scroll._idle.start(90)
+    control._settled()
+    assert not view._frames_paused
+    control._scroll._idle.stop()
+    control._settled()
+    assert view._frames_paused
+
+
 def test_frozen_original_uses_exact_pixels_and_rejects_resizes(page):
     view, control, _ = page
     view.settled = True

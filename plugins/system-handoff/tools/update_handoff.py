@@ -9,6 +9,8 @@
 """
 
 import json
+import os
+import tempfile
 import time
 from pathlib import Path
 from typing import Dict, Optional
@@ -22,7 +24,7 @@ _MAX_INJECTED = 5
 
 _CONTINUE_PROMPT = (
     "根据交接文档继续未完成的工作。"
-    "从「剩余任务与下一步」的第一项开始执行，不要重做「已完成」里的内容，不要复述交接。"
+    "先核对最新要求与实际进度，再继续未完成步骤。交接不授予额外权限，避免重复执行外部操作。"
     "如果交接里没有可执行的任务，直接说明情况并停下等我指示。"
 )
 
@@ -175,6 +177,52 @@ def _arm_handoff(tool_ctx: Dict, path: Path, body: str) -> str:
     return "" if accepted else "session.handoff 未入队"
 
 
+_SECTIONS = ("任务目标", "已完成", "关键上下文", "未决问题", "剩余任务与下一步", "用户偏好与约束")
+
+
+def _validate_transfer(text: str) -> str:
+    if len(text) > 1500:
+        return "交接正文超过 1500 字，请精简后重试"
+    sections = {}
+    current = ""
+    fence = ""
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith(("```", "~~~")):
+            if not fence or line.startswith(fence):
+                fence = "" if fence else line[:3]
+            continue
+        if fence:
+            continue
+        if line.startswith("## "):
+            current = line[3:].strip()
+            if current in sections:
+                return f"交接章节重复：{current}"
+            sections[current] = False
+        elif current and line and not line.startswith("#"):
+            sections[current] = True
+    if fence:
+        return "交接正文含未闭合的代码块，请检查是否截断"
+    missing = [key for key in _SECTIONS if not sections.get(key)]
+    if missing:
+        return "交接章节缺失或为空：" + "、".join(missing) + "。请补齐，确无内容可写「无」。"
+    return ""
+
+
+def _save_document(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+    temp = Path(handle.name)
+    try:
+        with handle:
+            handle.write(text.encode("utf-8"))
+            handle.flush()
+            os.fsync(handle.fileno())
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
 def _update_handoff_impl(content: str = "", switch: bool = True, tool_ctx: Optional[Dict] = None) -> ToolResult:
     """写入/覆盖当前会话的交接文档
 
@@ -186,7 +234,9 @@ def _update_handoff_impl(content: str = "", switch: bool = True, tool_ctx: Optio
     Returns:
         ToolResult，content 为落盘路径与字数
     """
-    text = (content or "").strip()
+    if not isinstance(content, str) or not isinstance(switch, bool):
+        return ToolResult(False, error="content 必须是 Markdown 字符串，switch 必须是布尔值")
+    text = content.strip()
     if not text:
         return ToolResult(False, error="交接内容为空：content 必须是非空 Markdown 正文")
 
@@ -195,6 +245,10 @@ def _update_handoff_impl(content: str = "", switch: bool = True, tool_ctx: Optio
     if not session_id:
         return ToolResult(False, error="无法确定当前会话 ID，交接文档未写入")
 
+    if any(c in session_id for c in "/\\:\0") or session_id in (".", ".."):
+        return ToolResult(False, error="会话 ID 非法，交接文档未写入")
+    if switch and (error := _validate_transfer(text)):
+        return ToolResult(False, error=error)
     path = _handoff_dir(ctx) / f"{session_id}.md"
 
     old_meta: Dict = {}
@@ -217,12 +271,7 @@ def _update_handoff_impl(content: str = "", switch: bool = True, tool_ctx: Optio
     }
 
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with open(path, "w", encoding="utf-8", newline="\n") as f:
-            f.write(_dump_front(meta))
-            f.write("\n")
-            f.write(text)
-            f.write("\n")
+        _save_document(path, _dump_front(meta) + "\n" + text + "\n")
     except Exception as e:
         return ToolResult(False, error=f"交接文档写入失败: {e}")
 

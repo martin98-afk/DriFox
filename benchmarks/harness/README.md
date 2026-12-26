@@ -2,6 +2,8 @@
 
 同一题单、同一 prompt、同一判分器，只换 harness，用来回答「同一模型下，不同 agent harness 的完成率差多少」。
 
+长期运行、压缩质量与交接验收见 [可靠性测试说明](RELIABILITY.md)。
+
 ## 数据与判分
 
 - 题源：Exercism `exercises/practice`（本地 `tmp/exercism-python`，143 题，筛出有测试、无第三方依赖、测试数 ≥3 的 55 题）

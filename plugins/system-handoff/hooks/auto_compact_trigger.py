@@ -10,7 +10,7 @@
 没触发压缩的窗口突然开始写交接文档。
 
 防重入：入队时在 `<app_data>/plugin_data/system-handoff/active/<key>.json`
-写一条带 ts 的标记（key = session_id，缺失时退窗口 id）。补写期间、以及模型
+写一条带 ts 的标记（key = session_id，缺失时不自动交接）。补写期间、以及模型
 没按指引调用 update_handoff 时，TTL 内不会重复入队（否则每轮工具调用都会刷）。
 不用 state.kv：那是窗口级且依赖 host 解析，多窗口下会写到别的窗口去。
 
@@ -20,9 +20,11 @@
 
 import json
 import time
+from threading import Lock
 from pathlib import Path
 
 _ACTIVE_TTL_S = 600
+_MARKER_LOCK = Lock()
 
 _COMPACT_PROMPT = (
     "请更新当前会话的交接文档，然后切到新会话继续。"
@@ -56,13 +58,8 @@ def _active_dir() -> Path | None:
     return Path(str(base)) / "plugin_data" / "system-handoff" / "active"
 
 def _marker_key(context: dict) -> str:
-    """防重入键：按会话隔离；会话 id 缺失时退窗口 id（同窗口多会话共享一条标记）"""
-    sid = str((context or {}).get("session_id") or "").strip()
-    if sid:
-        key = sid
-    else:
-        wid = str((context or {}).get("window_id") or "").strip()
-        key = f"window-{wid}" if wid else ""
+    """防重入键按会话隔离。"""
+    key = str((context or {}).get("session_id") or "").strip()
     # 键要当文件名用：会话 id 理论上安全，但外部来源不做假设，非法字符一律替换
     return "".join(c if (c.isalnum() or c in "._-") else "_" for c in key)
 
@@ -84,21 +81,25 @@ def _is_active(base: Path | None, key: str) -> bool:
         pass
     return False
 
-def _mark_active(base: Path | None, key: str) -> None:
+def _mark_active(base: Path | None, key: str) -> bool:
     if base is None or not key:
-        return
+        return False
     try:
         base.mkdir(parents=True, exist_ok=True)
         (base / f"{key}.json").write_text(
             json.dumps({"ts": time.time(), "stage": "prompting"}, ensure_ascii=False),
             encoding="utf-8",
         )
-    except Exception:
-        pass
+        return True
+    except OSError:
+        return False
+
 
 def hook(event: str, context: dict, threshold: float = 0.7) -> str:
     """超过阈值时登记补写提示；始终返回空串或提示文本（不向工具结果追加内容）"""
     context = context or {}
+    if not str(context.get("session_id") or "").strip() or context.get("tool_name_native") == "update_handoff":
+        return ""
     # 子智能体不参与：交接是会话级动作，触发只会污染父会话的交接文档
     if str(context.get("current_role") or "") == "subagent" or context.get("is_subagent_call"):
         return ""
@@ -131,13 +132,15 @@ def hook(event: str, context: dict, threshold: float = 0.7) -> str:
                 pass
         return ""
 
-    # token_count 来自与圆环同源的只读投影。Codex 会先压缩，只有投影后仍越过
-    # 交接线才会到达此处，因此不会抢在会话内压缩前切换会话。
+    # 主 worker 优先传本次请求的投影或服务端用量，其他调用方回退到圆环快照。
     key = _marker_key(context)
     base = _active_dir()
-    if _is_active(base, key):
-        return ""  # 交接进行中（或补写提示已发），不重复触发
-    _mark_active(base, key)
+    with _MARKER_LOCK:
+        if _is_active(base, key):
+            return ""
+        if not _mark_active(base, key):
+            # 存储不可用时无法可靠防重，也无法保证接下来能写交接文档。
+            return ""
 
     wid = str(context.get("window_id") or "").strip()
     sid = str(context.get("session_id") or "").strip()
@@ -149,7 +152,7 @@ def hook(event: str, context: dict, threshold: float = 0.7) -> str:
         # 必须带 window_id + expected_session_id：不带就落到活跃窗口/窗口当前
         # 会话（多窗口串窗、单窗口切会话串会话）。
         try:
-            kwargs = {"ephemeral": True}
+            kwargs: dict = {"ephemeral": True}
             if wid:
                 kwargs["window_id"] = wid
             if sid:

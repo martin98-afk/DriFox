@@ -14,7 +14,7 @@ import main
 def direct_launch(monkeypatch):
     argv = [main.__file__, "--safe-mode", "路径 有空格"]
     monkeypatch.setattr(sys, "argv", argv)
-    monkeypatch.setattr(sys, "orig_argv", ["python", "-X", "dev", *argv])
+    monkeypatch.setattr(sys, "orig_argv", ["python", "-X", "utf8", *argv])
     monkeypatch.setattr(sys, "gettrace", lambda: None)
     # 只把模拟环境交给 Mock，断言失败时也不会输出真实环境变量。
     replace = Mock()
@@ -27,7 +27,7 @@ def test_direct_launch_replaces_once_and_drops_injected_defaults(direct_launch):
     direct_launch.assert_called_once()
     executable, argv, env = direct_launch.call_args.args
     assert executable == sys.executable
-    assert argv == [sys.executable, "-X", "dev", *sys.argv]
+    assert argv == [sys.executable, "-X", "utf8", *sys.argv]
     assert "MallocSpaceEfficient" not in main.os.environ
     for key in ("MallocSpaceEfficient", "DRIFOX_BUNDLE_MALLOC_DEFAULT"):
         assert env[key] == "1"
@@ -74,3 +74,36 @@ def test_exec_failure_keeps_original_environment(direct_launch):
         main._configure_macos_allocator()
     assert "MallocSpaceEfficient" not in main.os.environ
     assert "DRIFOX_BUNDLE_MALLOC_DEFAULT" not in main.os.environ
+
+
+def test_regular_interpreter_uses_system_malloc_only_in_main_process(direct_launch, monkeypatch):
+    monkeypatch.setattr(sys, "flags", SimpleNamespace(dev_mode=False, ignore_environment=False))
+    monkeypatch.setattr(sys, "abiflags", "", raising=False)
+    monkeypatch.delattr(sys, "gettotalrefcount", raising=False)
+    main._configure_macos_allocator()
+    env = direct_launch.call_args.args[2]
+    assert env["PYTHONMALLOC"] == "malloc"
+    assert env["DRIFOX_PYTHON_MALLOC_DEFAULT"] == "1"
+    main.os.environ.update(env)
+    main._configure_macos_allocator()
+    assert main.os.environ == {}
+    direct_launch.assert_called_once()
+
+
+@pytest.mark.parametrize("value", ["malloc", "pymalloc", "debug", ""])
+def test_preserves_explicit_python_allocator(direct_launch, value):
+    main.os.environ["PYTHONMALLOC"] = value
+    main._configure_macos_allocator()
+    env = direct_launch.call_args.args[2]
+    assert "DRIFOX_PYTHON_MALLOC_DEFAULT" not in env
+    main.os.environ.update(env)
+    main._configure_macos_allocator()
+    assert main.os.environ == {"PYTHONMALLOC": value}
+
+
+@pytest.mark.parametrize("abi,dev,ignore", [("t", False, False), ("", True, False), ("", False, True)])
+def test_respects_special_interpreter_modes(direct_launch, monkeypatch, abi, dev, ignore):
+    monkeypatch.setattr(sys, "flags", SimpleNamespace(dev_mode=dev, ignore_environment=ignore))
+    monkeypatch.setattr(sys, "abiflags", abi, raising=False)
+    main._configure_macos_allocator()
+    assert "PYTHONMALLOC" not in direct_launch.call_args.args[2]

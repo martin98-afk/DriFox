@@ -330,22 +330,22 @@ class ModelRefreshService(QObject):
         网关路由缺失）会把整家误判红，故按价格升序多备几个候选，探测侧
         依次回退、命中即停。候选必须来自「模型列表」（网关按模型路由，
         列表外模型会 404 误报）。无价格数据 / 插件未声明 models_dev_id /
-        无列表 → 回退「模型名称」（行为不变）。只读 models.dev 本地缓存
-        （allow_network=False，毫秒级，任意线程安全）。
+        无列表 → 回退「模型名称」（行为不变）。所有服务商共用 models.dev 内存索引，
+        未预热时只读本地文件，不触发网络请求。
         """
         current = str(info.get("模型名称", "") or "").strip()
         models = info.get(KEY_MODELS)
         if not isinstance(models, list) or not models:
             return [current] if current else []
         try:
-            from app.core.modelmeta.models_dev_sync import load_dynamic_models
+            from app.core.modelmeta.models_dev_sync import get_dynamic_models
             from app.plugins.registries.provider_registry import ProviderRegistry
 
             p = ProviderRegistry.get_instance().get(str(info.get("provider_name", "") or ""))
             dev_id = str(getattr(p, "models_dev_id", "") or "") if p is not None else ""
             if not dev_id:
                 return [current] if current else []
-            result = load_dynamic_models(allow_network=False)
+            result = get_dynamic_models()
             partitioned = getattr(result, "model_capabilities_partitioned", None) or {}
             per_provider = partitioned.get(dev_id) or {}
             priced: List[Tuple[float, int, str]] = []

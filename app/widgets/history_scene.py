@@ -101,10 +101,18 @@ def reserve_mixed_rows(chat, viewport):
             views.append(view)
     # 按本窗口已实际排版的短页决定预留行数。更长的正文仍按需要增长。
     watch._mixed_rows = min(448, max((view.height() for view in views), default=0))
+    if watch._mixed_rows and chat.chat_container.__dict__.get("_frame_budget"):
+        # 在边界上收到物理输入时未必有 Move 事件，容量仍须归还。
+        watch._idle.start(90)
     for view in views:
         view._reserve_rows = watch._mixed_rows
         if not view._frames_paused:
             view._resize_page()
+        elif view.__dict__.get("_frame_budget") and len(views) <= 8:
+            # 快滚已经开始，成组恢复已验收的短页，避免后续跨卡逐页扩容。
+            control = view.__dict__.get("_canvas_visibility")
+            if control is not None and control.has_snapshot():
+                control.resume()
 
 
 def _retire(window, index, message):

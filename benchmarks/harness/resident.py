@@ -41,8 +41,13 @@ def run(directory, seconds, count, output):
     work = directory / "work"
     prepare(work, count)
     os.chdir(work)
-    os.environ.update(DRIFOX_DATA_DIR=str(data), QT_QPA_PLATFORM="offscreen", DRIFOX_NO_CODEBUDDY_REFRESH="1",
-                      DRIFOX_SERVO_SWEEP="0", NO_PROXY="127.0.0.1,localhost")
+    os.environ.update(
+        DRIFOX_DATA_DIR=str(data),
+        QT_QPA_PLATFORM="offscreen",
+        DRIFOX_NO_CODEBUDDY_REFRESH="1",
+        DRIFOX_SERVO_SWEEP="0",
+        NO_PROXY="127.0.0.1,localhost",
+    )
     from loguru import logger
     from PyQt5.QtCore import QCoreApplication, QEvent
     from PyQt5.QtWidgets import QApplication
@@ -55,17 +60,30 @@ def run(directory, seconds, count, output):
     app = QApplication([])
     process = psutil.Process()
     with endpoint() as server:
-        backend = _init_headless_backend(str(work), model_override="local-test", api_base_override=server.url,
-                                         api_key_override="local-test")
-        require(backend is not None, "后端初始化失败")
+        backend = _init_headless_backend(
+            str(work), model_override="local-test", api_base_override=server.url, api_key_override="local-test"
+        )
+        if backend is None:
+            raise RuntimeError("后端初始化失败")
         storage = backend.get_session_storage()
+        full_messages = getattr(storage, "get_full_messages", None)
+        if not callable(full_messages):
+            raise RuntimeError("当前存储不支持读取完整历史")
         start = time.monotonic()
         iteration = 0
         while time.monotonic() - start < seconds or not iteration:
             before = time.monotonic()
             server.scenario = Scenario("resident", count)
-            args = SimpleNamespace(oneshot="task-781", output_schema=None, output=io.StringIO(), resume=None,
-                                   fork=None, json=False, jsonl=True, workdir=str(work))
+            args = SimpleNamespace(
+                oneshot="task-781",
+                output_schema=None,
+                output=io.StringIO(),
+                resume=None,
+                fork=None,
+                json=False,
+                jsonl=True,
+                workdir=str(work),
+            )
             status = run_oneshot(backend, args)
             events = [json.loads(line) for line in args.output.getvalue().splitlines()]
             sid = check_events(events, server.scenario)
@@ -73,23 +91,28 @@ def run(directory, seconds, count, output):
             while backend.session_removal_busy(sid):
                 app.processEvents()
                 time.sleep(0.01)
-            verify_history(storage.get_full_messages(sid), count)
+            verify_history(full_messages(sid), count)
             backend.create_session(trigger_hook=False)
             sessions = backend.get_all_sessions()
             old = next(i for i, session in enumerate(sessions) if session.session_id == sid)
             require(backend.delete_session(old) and storage.delete(sid), "无法释放已完成的会话")
             app.processEvents()
-            QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
             iteration += 1
             elapsed = time.monotonic() - start
-            record = dict(iteration=iteration, elapsed_s=round(elapsed, 3), latency_s=round(time.monotonic()-before, 3),
-                          calls=iteration*count, **sample(process))
+            record = dict(
+                iteration=iteration,
+                elapsed_s=round(elapsed, 3),
+                latency_s=round(time.monotonic() - before, 3),
+                calls=iteration * count,
+                **sample(process),
+            )
             print(json.dumps(record), file=output, flush=True)
             # 保持每秒最多一个任务，同时处理 Qt 的延迟回收。
             while time.monotonic() - before < 1 and time.monotonic() - start < seconds:
                 app.processEvents()
                 time.sleep(0.05)
-        print(json.dumps({"finished_s": round(time.monotonic()-start, 3)}), file=output, flush=True)
+        print(json.dumps({"finished_s": round(time.monotonic() - start, 3)}), file=output, flush=True)
 
 
 if __name__ == "__main__":

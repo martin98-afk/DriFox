@@ -41,20 +41,16 @@ def invalidate_font_cache() -> None:
     _cached_font_size_base = 14
     # markdown 渲染结果缓存：工具块的 <pre> 内联了全局字体（render_helpers）
     # 与字号，缓存 key 不含这两项 → 不清则切字体后工具输出仍是旧字体。
-    try:
-        from app.widgets.card_render_core import _render_markdown_to_html_cached_impl
-
-        _render_markdown_to_html_cached_impl.cache_clear()
-    except Exception:
-        pass
-    try:
-        from app.widgets.markdown_block_viewer import _HTML_PREFIX_CACHE, _TEXT_BLOCK_CACHE
-
-        _HTML_PREFIX_CACHE.clear()
-        _TEXT_BLOCK_CACHE.clear()
-    except Exception:
-        # 渲染器尚未导入（早期启动）或环境无 Qt：静默跳过，不影响字体缓存语义
-        pass
+    # 尚未加载的渲染器没有缓存。不要为了清空缓存而初始化另一套渲染器。
+    core = sys.modules.get("app.widgets.card_render_core")
+    render = getattr(core, "_render_markdown_to_html_cached_impl", None)
+    if render is not None:
+        render.cache_clear()
+    viewer = sys.modules.get("app.widgets.markdown_block_viewer")
+    for name in ("_HTML_PREFIX_CACHE", "_TEXT_BLOCK_CACHE"):
+        cache = getattr(viewer, name, None)
+        if cache is not None:
+            cache.clear()
 
 
 def system_font_family() -> str:

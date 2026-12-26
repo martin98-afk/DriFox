@@ -863,6 +863,11 @@ class AsyncUpdateChecker(QThread):
         self._token = value
 
     async def fetch_github(self):
+        import asyncio
+
+        return await asyncio.to_thread(self._fetch_github)
+
+    def _fetch_github(self):
         headers = {
             "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28"
@@ -877,8 +882,8 @@ class AsyncUpdateChecker(QThread):
 
         # 检查更新始终直连 API 域（加速前缀只作用于下载）；
         # 但 direct/prefix 模式需显式 trust_env=False 以屏蔽环境变量代理
-        async with httpx.AsyncClient(timeout=10.0, **update_proxy.httpx_kwargs()) as client:
-            resp = await client.get(url, headers=headers)
+        with httpx.Client(timeout=10.0, **update_proxy.httpx_kwargs()) as client:
+            resp = client.get(url, headers=headers)
             if resp.status_code == 200:
                 release = self._pick_release(resp.json())
                 # 惰性格式化：release 是完整 release 对象（含 body 全文，实测单条
@@ -908,6 +913,11 @@ class AsyncUpdateChecker(QThread):
         return None
 
     async def fetch_gitcode(self):
+        import asyncio
+
+        return await asyncio.to_thread(self._fetch_gitcode)
+
+    def _fetch_gitcode(self):
         headers = {"Authorization": self.token} if self.token else {}
         # Beta 模式拉列表取最新（含 prerelease）；latest 接口恒不返回预发布版
         if self.allow_beta:
@@ -916,8 +926,8 @@ class AsyncUpdateChecker(QThread):
             url = f"https://gitcode.com/api/v5/repos/{self.repo}/releases/latest"
         import httpx  # [PERF] 延迟导入
 
-        async with httpx.AsyncClient(timeout=10.0, **update_proxy.httpx_kwargs()) as client:
-            resp = await client.get(url, headers=headers)
+        with httpx.Client(timeout=10.0, **update_proxy.httpx_kwargs()) as client:
+            resp = client.get(url, headers=headers)
             if resp.status_code == 200:
                 return self._pick_release(resp.json())
             else:
@@ -925,22 +935,17 @@ class AsyncUpdateChecker(QThread):
                 return None
 
     def run(self):
-        import asyncio  # [PERF] 延迟导入：仅更新检查路径需要
-
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-
+        # 已在独立 QThread 中，单次检查复用同步传输栈，无需再创建事件循环。
+        result = None
         try:
             if self.platform == "github":
-                result = loop.run_until_complete(self.fetch_github())
+                result = self._fetch_github()
             elif self.platform == "gitcode":
-                result = loop.run_until_complete(self.fetch_gitcode())
+                result = self._fetch_gitcode()
             else:
-                result = None
                 self.error.emit("不支持的平台")
         except Exception as e:
             self.error.emit(str(e))
-            result = None
         finally:
             self.check_finished.emit(result)
 

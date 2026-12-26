@@ -64,6 +64,7 @@ def collect_summary(
     config: dict,
     transport: Any,
     cancelled: Callable[[], bool],
+    stream_guard: Callable | None = None,
     **options: Any,
 ) -> str:
     """复用本轮协议、模型与连接，不启工具，不把摘要流混入聊天正文。"""
@@ -73,10 +74,11 @@ def collect_summary(
 
     def create_and_consume() -> str:
         stream = transport.create_stream(params, request.messages, tools=None, api_messages=request.messages, **options)
+        events = stream_guard(stream) if stream_guard else stream
         try:
             parts = []
             finished = False
-            for event in stream:
+            for event in events:
                 if cancelled():
                     return ""
                 if event.type in ("error", "tool_call_begin", "tool_call_done"):
@@ -91,7 +93,7 @@ def collect_summary(
                 raise RuntimeError("摘要流提前结束")
             return "".join(parts).strip()
         finally:
-            close = getattr(stream, "close", None)
+            close = getattr(events, "close", None)
             if callable(close):
                 close()
 

@@ -456,6 +456,7 @@ class ToolExecutor:
         current_message_text: Optional[str] = None,
         hook_messages: Optional[List[Dict]] = None,
         session_id: str = "",
+        projected_usage: tuple[int, int] | None = None,
     ) -> None:
         """触发 PostToolUse hook（统一方法，减少重复代码）
 
@@ -563,7 +564,8 @@ class ToolExecutor:
                             break
 
         # ====== 注入上下文使用量信息（供 auto-compact hook 检测）======
-        token_count, token_limit = self._get_context_usage_info(local_session_id)
+        # worker 的本次请求已完成压缩，优先使用其服务端计量或投影估算，避免 UI 尚未更新时误交接。
+        token_count, token_limit = projected_usage or self._get_context_usage_info(local_session_id)
         context["token_count"] = token_count
         context["token_limit"] = token_limit
         if token_count > 0 and token_limit > 0:
@@ -1077,6 +1079,7 @@ class ToolExecutor:
             return self._execute_mcp_tool(
                 tool_name, args, trigger_hooks=trigger_hooks, current_message_text=None, hook_messages=hook_messages,
                 expected=expected,
+                projected_usage=(hook_context or {}).get("_projected_usage"),
                 session_id=local_session_id,
             )
 
@@ -1139,6 +1142,7 @@ class ToolExecutor:
                 self._trigger_post_tool_use(
                     tool_name, args, result, enabled=trigger_hooks, current_message_text=current_message_text,
                     hook_messages=hook_messages,
+                    projected_usage=(hook_context or {}).get("_projected_usage"),
                     session_id=local_session_id,
                 )
                 # 子调用的结构化副本只对应原文。Hook 替换正文后不得再返回旧数据。
@@ -1427,6 +1431,7 @@ class ToolExecutor:
     def _execute_mcp_tool(
         self, tool_name: str, args: dict, trigger_hooks: bool = True, current_message_text: Optional[str] = None,
         hook_messages: Optional[List[Dict]] = None, expected=None, session_id: str = "",
+        projected_usage: tuple[int, int] | None = None,
     ) -> ToolResult:
         """执行 MCP 工具调用"""
         # 执行前检查 ToolExecutor 有效性
@@ -1489,6 +1494,7 @@ class ToolExecutor:
             enabled=trigger_hooks,
             current_message_text=current_message_text,
             hook_messages=hook_messages,
+            projected_usage=projected_usage,
             session_id=session_id,
         )
 

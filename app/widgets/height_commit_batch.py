@@ -173,6 +173,10 @@ class HeightCommitBatch:
                         # 不解除的话卡片 min=max=占位高度，与内容的差被布局压给
                         # 气泡 + 页脚（页脚模型胶囊拉伸成竖条的画面畸变）
                         write_viewer_height(card, height)
+                        # 混排首帧的子控件已改高，父卡还可能持有上一拍的占位尺寸。
+                        # 先从内到外传播，再统一激活列表，避免露出被截断的正文。
+                        if viewer.__dict__.get("_frame_budget") and viewer.__dict__.get("_reserve_rows"):
+                            self._activate_card_layouts(viewer.parentWidget())
                         if viewer.__dict__.get("_confirmed_toggle_height") == height:
                             self._activate_card_layouts(viewer.parentWidget())
                             if follow:

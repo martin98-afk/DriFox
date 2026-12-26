@@ -14,8 +14,6 @@ def seed_history(chat):
 
     def advance(remaining, retries=45):
         window = owner()
-        if window is not None and not sip.isdeleted(window) and window.chat_container.__dict__.get("_frame_budget"):
-            print("预建调度", retries, remaining, window._rendered_card_count, window._loading_session, len(window._pending_lazy_cards), window._is_jump_in_flight(),window._is_view_at_bottom(),window._history_first_paint_gate().is_waiting, window._viewport_batch_range(), flush=True)
         if (
             window is None
             or sip.isdeleted(window)
@@ -72,7 +70,12 @@ def seed_history(chat):
                 # 保留一张独立的估高槽，避免首次滚轮在替换同拍又切开整段历史。
                 window._expand_history_at(idx - 1)
                 anchor = window.chat_layout.indexOf(ph)
-            window._restore_pending_placeholder_batches([(idx, anchor)])
+            # 已通过首屏、交互和配额检查。复用正常懒队列，跳过新消息的合并等待。
+            window._seeding_history = window.chat_container.__dict__.get("_frame_budget", False)
+            try:
+                window._restore_pending_placeholder_batches([(idx, anchor)])
+            finally:
+                window.__dict__.pop("_seeding_history", None)
             webpage = batches[idx][0].get("role") == "assistant"
             remaining -= int(webpage)
             if remaining:

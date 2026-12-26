@@ -68,3 +68,40 @@ def test_default_policy_stall_limit(monkeypatch):
     assert policy.should_continue(state) is LoopDecision.CONTINUE
     state.unchanged_tool_rounds = 9
     assert policy.should_continue(state) is LoopDecision.STOP
+
+
+def test_stream_sink_releases_last_response_without_gc(monkeypatch):
+    from types import SimpleNamespace
+    from weakref import ref
+
+    class Response:
+        pass
+
+    w = worker()
+    response = Response()
+    prior = ref(response)
+    sink = SimpleNamespace(consume=lambda events, ctx: (False, False))
+    monkeypatch.setattr(w, "_get_stream_sink", lambda transport: sink)
+    w._consume_stream_via_sink(response)
+    del response
+    assert prior() is None
+
+
+def test_post_tool_hook_uses_current_request_not_stale_ui():
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from app.core.tools.tool_executor import ToolExecutor
+
+    captured = []
+    hooks = SimpleNamespace(trigger_event=lambda event, **kw: captured.append(kw["context"]))
+    executor = MagicMock(
+        _backend=SimpleNamespace(session_manager=None, hook_manager=hooks),
+        _resolve_session_workdir=lambda sid: "",
+        _get_context_usage_info=lambda sid: (99, 100),
+    )
+    for usage in [(30, 100), None]:
+        ToolExecutor._trigger_post_tool_use(
+            executor, "read", {}, session_id="s1", current_message_text="", projected_usage=usage
+        )
+    assert [entry["token_ratio"] for entry in captured] == [0.30, 0.99]

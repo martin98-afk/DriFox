@@ -118,7 +118,11 @@ def test_dual_consumers_single_projection(clean_store):
     llm = {"model": "gpt-4o", "max_tokens": 8000}
     # 消费方 1（hooks 侧）：worker 线程口径
     used, budget = snapshot_usage_for_hooks(backend, session=session, llm_config=llm)
-    assert used > 0 and budget == 200000
+    from app.core.context.budget import resolve_context_budget
+    from app.plugins.registries.context_policy_registry import ContextPolicyRegistry
+
+    expected = resolve_context_budget(llm) if ContextPolicyRegistry.get_instance().projects_requests() else 200000
+    assert used > 0 and budget == expected
     first_calls = backend.calls["snapshot"]
     assert first_calls >= 1
     # 消费方 2（UI 侧）：同状态同键 → 命中统一 store，不再真算
@@ -129,6 +133,7 @@ def test_dual_consumers_single_projection(clean_store):
         api_message_count=session.last_api_message_count,
         from_api=session.last_api_prompt_from_usage,
     )
+    assert snap["budget_tokens"] == budget
     assert snap["used_tokens"] == used, "UI 侧命中应与 hooks 侧同一份产物"
     assert backend.calls["snapshot"] == first_calls, "同键 UI 取用不得再触发全量投影"
     # 反向再取 hooks：仍命中（LRU 位刷新，不重算）

@@ -52,6 +52,7 @@ def _make_scan_window(scroll_value=0, viewport_h=200):
     scroll_area.resize(400, viewport_h)
     scroll_area.show()
     win.chat_scroll_area = scroll_area
+    win.chat_container = container
     win.chat_layout = layout
     win._virtual_scroll_timer = MagicMock()
     return win, layout, container

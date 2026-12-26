@@ -8,6 +8,20 @@ from pathlib import Path
 _ROOT = Path(__file__).resolve().parents[2]
 
 
+_VALID = """## 任务目标
+X
+## 已完成
+已修改 foo.py
+## 关键上下文
+版本 1
+## 未决问题
+无
+## 剩余任务与下一步
+验证 foo.py
+## 用户偏好与约束
+不要发布"""
+
+
 def _load_tool():
     p = _ROOT / "plugins" / "system-handoff" / "tools" / "update_handoff.py"
     spec = importlib.util.spec_from_file_location("handoff_tool_under_test", p)
@@ -42,7 +56,7 @@ def test_switch_true_enqueues_one_handoff_without_pending_file(tmp_path, monkeyp
     monkeypatch.setattr(mod, "caps_for", caps)
 
     res = mod._update_handoff_impl(
-        "## 任务目标\nX",
+        _VALID,
         switch=True,
         tool_ctx={"workdir": str(tmp_path), "session_id": "s1", "env": {"app_data_dir": str(tmp_path)}},
     )
@@ -122,7 +136,7 @@ def test_send_text_carries_source_title(tmp_path, monkeypatch):
         return orig(cap_id)
 
     monkeypatch.setattr(mod, "caps_for", _call)
-    mod._update_handoff_impl("## 任务目标\\nX", switch=True, tool_ctx={"workdir": str(tmp_path), "session_id": "s1"})
+    mod._update_handoff_impl(_VALID, switch=True, tool_ctx={"workdir": str(tmp_path), "session_id": "s1"})
     assert sent and "继续完成「修复登录 bug」会话的交接任务" in sent[0]
 
 def test_prefers_tool_pool_over_global_caps(tmp_path, monkeypatch):
@@ -152,7 +166,7 @@ def test_prefers_tool_pool_over_global_caps(tmp_path, monkeypatch):
 
     monkeypatch.setattr(mod, "caps_for", _boom)
     res = mod._update_handoff_impl(
-        "## 任务目标\nX",
+        _VALID,
         switch=True,
         tool_ctx={
             "workdir": str(tmp_path),
@@ -184,7 +198,7 @@ def test_enqueue_rejected_keeps_turn_and_reports(tmp_path, monkeypatch):
     caps = _RejectingCaps()
     monkeypatch.setattr(mod, "caps_for", caps)
     res = mod._update_handoff_impl(
-        "## 任务目标\nX",
+        _VALID,
         switch=True,
         tool_ctx={"workdir": str(tmp_path), "session_id": "s1", "env": {"app_data_dir": str(tmp_path)}},
     )
@@ -194,3 +208,27 @@ def test_enqueue_rejected_keeps_turn_and_reports(tmp_path, monkeypatch):
     assert "session.handoff" in str(res.data.get("handoff_switch_error"))
     assert "切会话失败" in str(res.content)
     assert caps.actions == []
+
+
+def test_invalid_or_failed_transfer_preserves_last_document(tmp_path, monkeypatch):
+    mod = _load_tool()
+    caps = _Caps()
+    monkeypatch.setattr(mod, "caps_for", caps)
+    ctx = {"workdir": str(tmp_path), "session_id": "s1"}
+    assert mod._update_handoff_impl(_VALID, switch=False, tool_ctx=ctx).success
+    path = tmp_path / ".drifox/handoff/s1.md"
+    original = path.read_bytes()
+    for text in ("## 任务目标\nX", _VALID.replace("不要发布", ""), _VALID * 30, _VALID + "\n## 已完成\nX"):
+        result = mod._update_handoff_impl(text, tool_ctx=ctx)
+        assert not result.success and not result.end_turn and result.error
+    assert not mod._update_handoff_impl(_VALID, tool_ctx=dict(ctx, session_id="../other")).success
+    assert not mod._update_handoff_impl(_VALID, switch="false", tool_ctx=ctx).success
+
+    def fail(*args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(mod.os, "fsync", fail)
+    result = mod._update_handoff_impl(_VALID.replace("X", "Y"), tool_ctx=ctx)
+    assert not result.success and not result.end_turn
+    assert path.read_bytes() == original and list(path.parent.iterdir()) == [path]
+    assert not caps.actions

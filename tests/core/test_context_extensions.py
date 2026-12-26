@@ -366,14 +366,16 @@ def test_log_excerpt_can_move_after_join_and_persist_order(registry, monkeypatch
     assert page._can_move("ingest", order(), 0, 1)
     page._action("move:tool_excerpt:1")
     assert order() == (others[0], "tool_excerpt", *others[1:])
-    for pos in (5, 0, 3):
+    for pos in (len(others), 2, 0):
         expected = (*others[:pos], "tool_excerpt", *others[pos:])
         page._action("reorder:" + "|".join(expected))
         assert order() == expected
         assert page._message == ""
+    # 使用日志样例，先提取再限长，避免动态限额先消费同一条消息。
+    page._sample_choice = "tier:tool_excerpt"
     preview = page._project_sample(registry.describe("ingest", page.draft))
     assert tuple(m["id"] for m in preview["metrics"]) == order()
-    assert preview["metrics"][3]["changed"] == 1
+    assert preview["metrics"][order().index("tool_excerpt")]["changed"] == 1
 
     monkeypatch.setattr(PluginConfigStore, "_path", lambda self, name: tmp_path / name / "config.json")
     page._action("apply")

@@ -16,6 +16,8 @@ def _configure_macos_allocator() -> None:
     if os.environ.pop("DRIFOX_BUNDLE_MALLOC_DEFAULT", None) == "1":
         if os.environ.get("MallocSpaceEfficient") == "1":
             del os.environ["MallocSpaceEfficient"]
+        if os.environ.pop("DRIFOX_PYTHON_MALLOC_DEFAULT", None) == "1" and os.environ.get("PYTHONMALLOC") == "malloc":
+            del os.environ["PYTHONMALLOC"]
         return
     if (
         "MallocSpaceEfficient" in os.environ
@@ -36,6 +38,17 @@ def _configure_macos_allocator() -> None:
         elif not option.startswith("-") or option.startswith(("-c", "-m")):
             return
     env = {**os.environ, "MallocSpaceEfficient": "1", "DRIFOX_BUNDLE_MALLOC_DEFAULT": "1"}
+    # 常规 CPython 的小对象也交由系统分配，避免两套分配器各自保留空闲页。
+    # 自由线程构建依赖 mimalloc，调试构建和开发模式保留解释器自己的检查。
+    if (
+        sys.implementation.name == "cpython"
+        and "t" not in getattr(sys, "abiflags", "")
+        and not hasattr(sys, "gettotalrefcount")
+        and not sys.flags.dev_mode
+        and not sys.flags.ignore_environment
+        and "PYTHONMALLOC" not in env
+    ):
+        env.update(PYTHONMALLOC="malloc", DRIFOX_PYTHON_MALLOC_DEFAULT="1")
     try:
         os.execve(sys.executable, [sys.executable, *sys.orig_argv[1:]], env)
     except OSError as exc:

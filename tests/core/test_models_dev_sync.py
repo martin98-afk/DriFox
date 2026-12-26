@@ -917,3 +917,67 @@ def test_refresh_dynamic_models_async_singleton_dedup(monkeypatch, tmp_path: Pat
     assert started3 is True
     # 等第三次完成，避免后台线程在 teardown 清理状态时仍在运行
     time.sleep(0.8)
+
+
+def test_window_joins_startup_refresh_and_receives_same_catalog(monkeypatch):
+    started, resume, done = threading.Event(), threading.Event(), threading.Event()
+    result = sync.DynamicModelsResult({"provider": ["test"]}, {})
+    received = []
+
+    def load(**kwargs):
+        started.set()
+        assert resume.wait(5)
+        return result
+
+    def broken_callback(data):
+        raise RuntimeError("window closed")
+
+    def notify(data):
+        received.append(data)
+        done.set()
+
+    monkeypatch.setattr(sync, "load_dynamic_models", load)
+    assert not sync.join_pending_refresh(notify)
+    assert sync.refresh_dynamic_models_async(on_done=broken_callback)
+    try:
+        assert started.wait(5)
+        assert not sync.refresh_dynamic_models_async(force=True, on_done=received.append)
+        assert sync.join_pending_refresh(received.append)
+        assert not sync.refresh_dynamic_models_async(on_done=notify, join_if_busy=True)
+    finally:
+        resume.set()
+    assert done.wait(5)
+    assert received == [result, result]
+    assert sync.get_dynamic_models() is received[0] is received[1] is result
+    assert sync._REFRESH_INFLIGHT is None
+
+
+def test_failed_thread_start_permits_retry(monkeypatch):
+    def fail(_thread):
+        raise RuntimeError("cannot start thread")
+
+    monkeypatch.setattr(threading.Thread, "start", fail)
+    with pytest.raises(RuntimeError, match="cannot start"):
+        sync.refresh_dynamic_models_async()
+    assert sync._REFRESH_INFLIGHT is None
+
+
+def test_cache_sharing_keeps_provider_overrides_independent(tmp_path):
+    path = tmp_path / "cache.json"
+    shared = {"context_limit": 1024, "cost": {"input": 1.0}}
+    other = {"context_limit": 512}
+    cache = {
+        "model_capabilities": {"one": shared, "both": shared, "different": other},
+        "model_capabilities_partitioned": {
+            "first": {"one": shared, "both": shared, "different": shared},
+            "second": {"both": other},
+        },
+    }
+    sync._save_cache(cache, path)
+    loaded = sync._load_cache(path)
+    assert loaded == cache
+    flat = loaded["model_capabilities"]
+    first = loaded["model_capabilities_partitioned"]["first"]
+    assert flat["one"] is first["one"]
+    assert flat["both"] is not first["both"]
+    assert flat["different"] == other

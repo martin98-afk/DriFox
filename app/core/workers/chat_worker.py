@@ -2368,6 +2368,15 @@ class OpenAIChatWorker(QThread):
         except Exception:
             pass
 
+    def _guard_summary_stream(self, response: Any):
+        """独占摘要流直到关闭。取消和超时必须能唤醒与主请求相同的底层阻塞读。"""
+        with self._stream_lock:
+            self._current_response = response
+        try:
+            yield from self._guarded_stream_iter(response)
+        finally:
+            self._finish_stream_response(response)
+
     def _guarded_stream_iter(self, response: Any):
         """包裹流式迭代：暴露「是否处在底层 read」状态，并吸收取消引发的读异常。"""
         # 取证用：崩溃 dump 里的线程名常与代码直觉不符（见 crash_handler），
@@ -3127,6 +3136,7 @@ class OpenAIChatWorker(QThread):
                 self._last_usage = None
                 self._state.session.last_usage = None
                 self._last_context_token_count = 0
+                self._projected_usage = None
                 # 单次 LLM 调用计时（含重试与流式处理）。先清零：若本次未走
                 # API 调用就构建消息，不会误用上一轮的耗时。
                 self._last_llm_elapsed_ms = 0.0
@@ -3201,6 +3211,7 @@ class OpenAIChatWorker(QThread):
                     except (ValueError, TypeError, RuntimeError):
                         ctx_count = 0
                 self._last_context_token_count = ctx_count
+                self._projected_usage = (ctx_count, budget) if ctx_count > 0 and budget > 0 else None
                 if ctx_count > 0 and budget > 0:
                     self.context_updated.emit(ctx_count, budget, from_api)
                 # ==============================================
@@ -4567,9 +4578,26 @@ class OpenAIChatWorker(QThread):
         self._clear_pending_response_state()
         self._emit_with_callback("error_occurred", self.error_occurred, f"[{code}] {reason}")
 
+    def _lifetime_limit(self) -> float:
+        default_lifetime = self.DEFAULT_WORKER_LIFETIME_S
+        try:
+            lifetime_s = float(self.MAX_WORKER_LIFETIME_S)
+        except Exception as exc:
+            logger.warning(
+                f"[WorkerLifetime] MAX_WORKER_LIFETIME_S 读取异常（{exc!r}），回退默认 {default_lifetime}"
+            )
+            lifetime_s = default_lifetime
+        if not math.isfinite(lifetime_s) or lifetime_s < 0:
+            logger.warning(
+                f"[WorkerLifetime] MAX_WORKER_LIFETIME_S={lifetime_s!r} 非法（0=关闭，正数=秒数），"
+                f"回退默认 {default_lifetime}"
+            )
+            lifetime_s = default_lifetime
+        return lifetime_s
+
     def _lifetime_expired(self) -> bool:
         started = self.__dict__.get("_run_started_at")
-        limit = self.MAX_WORKER_LIFETIME_S
+        limit = self._lifetime_limit()
         return started is not None and limit > 0 and time.monotonic() - started > limit
 
     def _stop_if_over_limit(self, messages: list) -> bool:
@@ -4588,20 +4616,7 @@ class OpenAIChatWorker(QThread):
         **两个开关互不干扰、各自独立判定**：阈值 0 = 关闭该限制；负数 = 非法回退默认。
         属性缺失（__new__ 测试桩未跑 run）视为未超限。
         """
-        default_lifetime = self.DEFAULT_WORKER_LIFETIME_S
-        try:
-            lifetime_s = float(self.MAX_WORKER_LIFETIME_S)
-        except Exception as exc:
-            logger.warning(
-                f"[WorkerLifetime] MAX_WORKER_LIFETIME_S 读取异常（{exc!r}），回退默认 {default_lifetime}"
-            )
-            lifetime_s = default_lifetime
-        if not math.isfinite(lifetime_s) or lifetime_s < 0:
-            logger.warning(
-                f"[WorkerLifetime] MAX_WORKER_LIFETIME_S={lifetime_s!r} 非法（0=关闭，正数=秒数），"
-                f"回退默认 {default_lifetime}"
-            )
-            lifetime_s = default_lifetime
+        lifetime_s = self._lifetime_limit()
         if lifetime_s == 0:
             lifetime_s = None  # 0（含回退到默认 0）= 显式关闭寿命检查，None 与「关闭」区分开便于条件包裹
         started = getattr(self, "_run_started_at", None)
@@ -4718,6 +4733,7 @@ class OpenAIChatWorker(QThread):
                     self.llm_config,
                     transport,
                     lambda: self._is_cancelled or self._lifetime_expired(),
+                    stream_guard=self._guard_summary_stream,
                     auth_headers=self._build_auth_headers(),
                 )
 
@@ -6022,6 +6038,7 @@ class OpenAIChatWorker(QThread):
                 trigger_hooks=trigger_hooks,
                 hook_context={
                     **extra,
+                    "_projected_usage": self.__dict__.get("_projected_usage"),
                     "_session_events": getattr(self, "_session_events", None),
                     "_cancelled": lambda: self._is_cancelled or self._tool_execution_cancelled,
                     "current_role": "primary",

@@ -58,7 +58,7 @@ _DIRECTIVE = re.compile(
 
 
 def _evidence(messages: list[dict], protected: set[int], limit: int) -> str:
-    """按新旧顺序从本次原文重新选完整行，拒绝从附件、钩子、工具正文和旧摘要提取用户约束。"""
+    """从近到远在用户正文中选完整行，排除附件参数、钩子、工具正文和旧摘要。"""
     label = "【历史原文摘录，按时间排列，可能已被修订】\n"
     remaining = limit - estimate_tokens(label)
     selected = []
@@ -100,20 +100,26 @@ def _evidence(messages: list[dict], protected: set[int], limit: int) -> str:
 def _clip_tool(text: str, limit: int) -> str:
     # 第二次收紧工具组时，优先保留原文回读路径。检查点重放使用同一算法。
     match = _REFERENCE.search(text)
-    if not match or estimate_tokens(text) <= limit:
+    if not match:
         return _clip(text, limit)
+    if estimate_tokens(text) <= limit:
+        return text
     marker = match.group()
     if estimate_tokens(marker) > limit:
         return _clip(text, limit)
-    return _clip(text[:match.start()] + text[match.end():], limit, marker)
+    return _clip_edges(text[:match.start()] + text[match.end():], limit, marker)
 
 
-def _clip(text: str, limit: int, marker: str = "\n…\n") -> str:
+def _clip(text: str, limit: int) -> str:
     """在实际分词估算下保留首尾，标记也计入限额。"""
     if limit <= 0:
         return ""
-    if marker == "\n…\n" and estimate_tokens(text) <= limit:
+    if estimate_tokens(text) <= limit:
         return text
+    return _clip_edges(text, limit, "\n…\n")
+
+
+def _clip_edges(text: str, limit: int, marker: str) -> str:
     lo, hi = 0, len(text)
     best = marker if estimate_tokens(marker) <= limit else ""
     while lo < hi:
@@ -133,11 +139,17 @@ def _transcript(messages: list[dict]) -> str:
         if _pinned(msg):
             continue
         role = msg.get("role")
-        if role == "tool":
-            role = f"tool({msg.get('name', '')})"
         content = _visible(msg)
         if msg.get("_compaction_summary"):
+            # 历史替换为兼容协议使用 user 角色，再次摘要时必须恢复其真实来源。
+            role = "历史摘要（待核实）"
             content = content[msg.get("_excerpt_length", 0):]
+        elif msg.get("_hook_event"):
+            role = "系统钩子记录"
+        elif role == "tool":
+            role = f"tool({msg.get('name', '')})"
+            if msg.get("success") is False:
+                role += "[失败]"
         if content:
             lines.append(f"{role}: {content}")
         for call in msg.get("tool_calls") or ():

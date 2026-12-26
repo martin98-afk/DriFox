@@ -54,6 +54,7 @@ class _ScrollWatch(QObject):
     def _settled(self):
         self._sweep.stop()
         self._checked_mix = self._mixed_rows = False
+        self.__dict__.pop("_frame_cost", None)
         for member in list(self.members):
             if not sip.isdeleted(member):
                 member._sync(settled=True)

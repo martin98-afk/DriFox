@@ -195,3 +195,28 @@ def test_guide_only_for_primary():
     mod = _load_hook("inject_handoff_guide.py")
     assert "update_handoff" in mod.hook("BuildSystemPrompt", {"current_role": "primary"})
     assert mod.hook("BuildSystemPrompt", {"current_role": "subagent"}) == ""
+
+
+def test_parallel_tools_trigger_single_handoff(monkeypatch, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    mod = _load_hook("auto_compact_trigger.py")
+    sent = []
+    sdk, caps = _caps_with_data_dir(tmp_path, sent)
+    monkeypatch.setattr(sdk, "caps_for", caps)
+    ctx = {"token_count": 95, "token_limit": 100, "session_id": "s1", "window_id": "w1"}
+    assert not mod.hook("PostToolUse", dict(ctx, session_id=""))
+    assert not mod.hook("PostToolUse", dict(ctx, tool_name_native="update_handoff"))
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        hints = list(pool.map(lambda _: mod.hook("PostToolUse", ctx), range(32)))
+    assert sum(map(bool, hints)) == len(sent) == 1
+
+
+def test_no_automatic_transfer_without_marker_storage(monkeypatch, tmp_path):
+    mod = _load_hook("auto_compact_trigger.py")
+    sent = []
+    sdk, caps = _caps_with_data_dir(tmp_path, sent)
+    monkeypatch.setattr(sdk, "caps_for", caps)
+    monkeypatch.setattr(mod, "_active_dir", lambda: None)
+    ctx = {"token_count": 95, "token_limit": 100, "session_id": "s1", "window_id": "w1"}
+    assert not mod.hook("PostToolUse", ctx) and not sent

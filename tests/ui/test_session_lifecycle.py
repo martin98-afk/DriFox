@@ -231,7 +231,19 @@ def test_handoff_tool_targets_only_created_session(flow, monkeypatch, tmp_path):
     token = activate_tool_context(ctx)
     try:
         assert not submit(source_session_id=b, title="wrong", content="wrong", text="wrong")
-        result = _load_tool()._update_handoff_impl("only-in-new-session", switch=True, tool_ctx=ctx)
+        body = """## 任务目标
+only-in-new-session
+## 已完成
+已修改 foo.py
+## 关键上下文
+版本 1
+## 未决问题
+无
+## 剩余任务与下一步
+验证 foo.py
+## 用户偏好与约束
+不要发布"""
+        result = _load_tool()._update_handoff_impl(body, switch=True, tool_ctx=ctx)
         assert result.end_turn, result.content
     finally:
         reset_tool_context(token)

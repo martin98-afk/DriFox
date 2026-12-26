@@ -12,6 +12,7 @@ import tempfile
 import time
 from contextlib import closing
 from pathlib import Path
+from typing import Any
 
 from benchmarks.harness.local_model import Scenario, check_events, endpoint, require
 from benchmarks.harness.resident import prepare
@@ -41,8 +42,15 @@ def environment(data):
 
 
 def cli_case(folder, kind, rounds):
-    count = {"default": 3, "small": 3, "stall": 12, "timeout": 5, "rounds": 6,
-             "compact": max(60, rounds), "kill": min(rounds, 30)}.get(kind, rounds)
+    count = {
+        "default": 3,
+        "small": 3,
+        "stall": 12,
+        "timeout": 5,
+        "rounds": 6,
+        "compact": max(60, rounds),
+        "kill": min(rounds, 30),
+    }.get(kind, rounds)
     data = folder / "data"
     work = folder / "work"
     prepare(work, count)
@@ -61,12 +69,34 @@ def cli_case(folder, kind, rounds):
         server.scenario = scenario
 
         def invoke(sid=None):
-            cmd = [sys.executable, str(ROOT / "cli.py"), "chat", "-w", str(work), "-z", "-", "--jsonl",
-                   "--model", "local-test", "--api-base", server.url, "--api-key", "local-test"]
+            cmd = [
+                sys.executable,
+                str(ROOT / "cli.py"),
+                "chat",
+                "-w",
+                str(work),
+                "-z",
+                "-",
+                "--jsonl",
+                "--model",
+                "local-test",
+                "--api-base",
+                server.url,
+                "--api-key",
+                "local-test",
+            ]
             if sid:
                 cmd.extend(("--resume", sid))
-            with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                  text=True, encoding="utf-8", cwd=work, env=env) as proc:
+            with subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                cwd=work,
+                env=env,
+            ) as proc:
                 scenario.process = proc
                 try:
                     out, err = proc.communicate("resume-781" if sid else "task-781", timeout=240)
@@ -77,8 +107,13 @@ def cli_case(folder, kind, rounds):
             events = [json.loads(line) for line in out.splitlines()]
             require(events, err[-1000:])
             if kind == "small":
-                require(proc.returncode == 1 and scenario.requests == 0 and events[-1]["type"] == "turn.failed"
-                        and "上下文超限" in events[-1]["error"], events[-1])
+                require(
+                    proc.returncode == 1
+                    and scenario.requests == 0
+                    and events[-1]["type"] == "turn.failed"
+                    and "上下文超限" in events[-1]["error"],
+                    events[-1],
+                )
                 return None
             killed = kind == "kill" and not sid
             if killed:
@@ -99,21 +134,41 @@ def cli_case(folder, kind, rounds):
             require(invoke(sid) == sid and scenario.recovered, "会话恢复失败")
         require(not scenario.failure, scenario.failure)
     if kind == "compact":
-        require(scenario.summaries >= 2, "未实际触发多次摘要")
+        require(scenario.summaries >= 3, "未实际触发多次摘要")
+        require(scenario.fallback_seen, "摘要断流后未实际使用本地摘录")
     if kind == "fault":
         require(len(scenario.faults) == 3, "未注入全部网络故障")
     if sid:
         # 从新进程读原始记录，避免当前进程缓存掩盖丢失的写入。
         check = subprocess.run(
-            [sys.executable, "-m", "benchmarks.harness.resident", "verify", sid,
-             str(1 if kind == "timeout" else scenario.step), kind],
-            cwd=work, env=env, text=True, encoding="utf-8", capture_output=True, timeout=30,
+            [
+                sys.executable,
+                "-m",
+                "benchmarks.harness.resident",
+                "verify",
+                sid,
+                str(1 if kind == "timeout" else scenario.step),
+                kind,
+            ],
+            cwd=work,
+            env=env,
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+            timeout=30,
         )
         require(check.returncode == 0, check.stderr[-1000:])
     integrity(data)
-    return dict(calls=1 if kind == "timeout" else scenario.step, requests=scenario.requests,
-                summaries=scenario.summaries, injected_at=scenario.faults, recovered=scenario.recovered,
-                expected_failure=reason or ("context" if kind == "small" else None))
+    return dict(
+        calls=1 if kind == "timeout" else scenario.step,
+        requests=scenario.requests,
+        summaries=scenario.summaries,
+        local_fallback=scenario.fallback_seen,
+        summary_disconnect_step=scenario.partial_step,
+        injected_at=scenario.faults,
+        recovered=scenario.recovered,
+        expected_failure=reason or ("context" if kind == "small" else None),
+    )
 
 
 def integrity(data):
@@ -124,9 +179,14 @@ def integrity(data):
 def summarize(samples, seconds):
     require(samples, "无资源采样")
     stable = [s for s in samples if s["elapsed_s"] >= min(300, seconds / 4)]
-    result = dict(samples=len(samples), calls=samples[-1]["calls"], final=samples[-1],
-                  rss_peak_mib=max(s["rss_mib"] for s in samples), rss_mib_per_hour=None,
-                  p95_s=sorted(s["latency_s"] for s in samples)[math.ceil(len(samples)*0.95)-1])
+    result: dict[str, Any] = dict(
+        samples=len(samples),
+        calls=samples[-1]["calls"],
+        final=samples[-1],
+        rss_peak_mib=max(s["rss_mib"] for s in samples),
+        rss_mib_per_hour=None,
+        p95_s=sorted(s["latency_s"] for s in samples)[math.ceil(len(samples) * 0.95) - 1],
+    )
     violations = []
     if len(stable) >= 20:
         size = min(60, len(stable) // 4)
@@ -178,7 +238,7 @@ def run_case(kind, output, rounds, seconds):
     with tempfile.TemporaryDirectory(prefix="drifox-reliability-") as tmp:
         folder = Path(tmp).resolve()
         result = resident_case(folder, seconds, output) if kind == "resident" else cli_case(folder, kind, rounds)
-    return dict(case=kind, passed=not result.get("violations"), wall_s=round(time.monotonic()-start, 3), **result)
+    return dict(case=kind, passed=not result.get("violations"), wall_s=round(time.monotonic() - start, 3), **result)
 
 
 def main():
@@ -192,11 +252,21 @@ def main():
     seconds = DURATIONS[args.profile] if args.seconds is None else args.seconds
     if seconds < 1 or args.rounds < 8:
         parser.error("seconds 至少 1，rounds 至少 8")
+    if args.out:
+        args.out.mkdir(parents=True, exist_ok=True)
     output = Path(tempfile.mkdtemp(prefix="drifox-report-", dir=args.out))
     print(output, flush=True)
     cases = list(dict.fromkeys(args.case or CASES))
-    report = dict(cases=cases, profile=args.profile if args.seconds is None else "custom", seconds=seconds,
-                  rounds=args.rounds, python=sys.version, platform=sys.platform, results=[], passed=False)
+    report: dict[str, Any] = dict(
+        cases=cases,
+        profile=args.profile if args.seconds is None else "custom",
+        seconds=seconds,
+        rounds=args.rounds,
+        python=sys.version,
+        platform=sys.platform,
+        results=[],
+        passed=False,
+    )
     path = output / "report.json"
 
     def checkpoint():

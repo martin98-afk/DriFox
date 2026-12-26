@@ -249,6 +249,37 @@ def test_away_flag_set_when_scroll_up_then_cleared_at_bottom():
     assert win._user_intentionally_away_from_bottom is False
 
 
+def test_mixed_scroll_pins_settled_visible_reply_instead_of_estimate():
+    """新上沿仍在估高，保留已经显示的正文位置。"""
+    body = MagicMock()
+    body._frame_budget = True
+    body._servo_scroll_watch = MagicMock(_mixed_rows=385)
+    pending, visible = MagicMock(), MagicMock()
+    for item, y in ((pending, 300), (visible, 595)):
+        item.parentWidget.return_value = body
+        item.y.return_value = y
+        item.height.return_value = 295
+        item.role = "assistant"
+        item._streaming = False
+        item.viewer._frame_budget = True
+        item.viewer._image.isNull.return_value = False
+        item.viewer.visibleRegion().isEmpty.return_value = False
+    pending.is_layout_height_settled.return_value = False
+    visible.is_layout_height_settled.return_value = True
+    win = _make_window(
+        chat_container=body,
+        _history_motion=(1, 15000),
+        _scroll_anchor_candidates=[pending, visible],
+        _viewport_reading_anchor=(pending, -100),
+    )
+    win.chat_scroll_area.verticalScrollBar().value.return_value = 400
+    win.chat_scroll_area.viewport().height.return_value = 600
+    win._capture_scroll_reading_anchor()
+    assert win._viewport_reading_anchor == (visible, 195)
+    pending.removeEventFilter.assert_called_once_with(win)
+    visible.installEventFilter.assert_called_once_with(win)
+
+
 def test_user_scroll_refreshes_reading_anchor():
     """实际滚动值落地后记录当前可见消息，供后续异步布局变化保位。"""
     capture = MagicMock()

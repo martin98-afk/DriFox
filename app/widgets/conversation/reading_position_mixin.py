@@ -18,6 +18,36 @@ class ReadingPositionMixin:
         top = bar.value()
         bottom = top + self.chat_scroll_area.viewport().height()
         reading = self.__dict__.get("_viewport_reading_anchor")
+        # 混排上滚优先稳住已经排完、仍在视口里的回复。刚进入上沿的
+        # 估高卡可能继续缩短，不能把它的高度误差传给下面的可读文字。
+        body = self.__dict__.get("chat_container")
+        motion = self.__dict__.get("_history_motion")
+        if (
+            motion and motion[1] > 0 and not prefer_bottom and top > 0
+            and body is not None and body.__dict__.get("_frame_budget")
+            and getattr(body.__dict__.get("_servo_scroll_watch"), "_mixed_rows", 0)
+            and not self.__dict__.get("_jump_token")
+        ):
+            for card in reversed(self.__dict__.get("_scroll_anchor_candidates") or ()):
+                if (
+                    not self._is_widget_alive(card) or card.parentWidget() is not body
+                    or card.role != "assistant" or not card.isVisible()
+                    or card.y() >= bottom or card.y() + card.height() <= top
+                    or not card.is_layout_height_settled() or card._streaming
+                ):
+                    continue
+                view = card.viewer
+                if (
+                    view is None or not view.__dict__.get("_frame_budget")
+                    or view.page().__dict__.get("_history_cover") is not None
+                    or view._image.isNull() or view.visibleRegion().isEmpty()
+                ):
+                    continue
+                if reading is None or reading[0] is not card:
+                    self._forget_reading_offset()
+                    card.installEventFilter(self)
+                self._viewport_reading_anchor = (card, card.y() - top)
+                return
         if reading is not None:
             card = reading[0]
             try:

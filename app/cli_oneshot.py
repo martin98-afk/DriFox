@@ -139,9 +139,10 @@ def run_oneshot(backend, args):
     failure = {}
     if error:
         # Qt 的错误信号沿用 str 契约，结构化原因仅识别引擎保留的前缀。
-        code, sep, _ = error.partition("] ")
-        if sep and code in ("[timeout", "[budget_exhausted", "[loop_stalled"):
-            failure["reason"] = code[1:]
+        for code in ("timeout", "budget_exhausted", "loop_stalled"):
+            if error.startswith(f"[{code}] "):
+                failure["reason"] = code
+                break
         event("turn.failed", error=error, **failure)
     else:
         event("turn.completed", content=final)

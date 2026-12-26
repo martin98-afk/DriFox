@@ -83,6 +83,29 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
         waiting_steps = []
         visible_samples = visible_blank = 0
         waiting_pixels = 0
+        shifts = []
+
+        def trace_anchor():
+            a = chat.__dict__.get("_viewport_reading_anchor")
+            return (bar.value(), bar.maximum(), a and (a[0]._message_index, a[0].y(), a[1]),
+                    [(i, c[0].y(), c[0].height(), c[0].is_layout_height_settled(),
+                      c[0].viewer and c[0].viewer.__dict__.get("_frame_budget"))
+                     for i, c in enumerate(chat._batch_cards) if c and c[0].role == "assistant"
+                     and abs(c[0].y() - bar.value()) < 700])
+
+        def anchors():
+            positions = {}
+            for i, batch in enumerate(chat._batch_cards):
+                if not batch or batch[0].role != "assistant":
+                    continue
+                card = batch[0]
+                viewer = card.viewer
+                if viewer is None or viewer._image.isNull() or viewer.visibleRegion().isEmpty():
+                    continue
+                if viewer.page().__dict__.get("_history_cover") is not None:
+                    continue
+                positions[i] = (id(card), viewer.height(), viewer.mapTo(viewport, QPoint()).y())
+            return positions
 
         if probe:
             dismiss = HistoryCardCover.dismiss
@@ -144,7 +167,18 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
         for dy in [step] * 120 + [-step] * 135:
             before = time.perf_counter()
             _wheel(chat, dy)
+            pinned = anchors() if probe == "all" else None
+            prev_trace = trace_anchor() if pinned else None
             qtbot.wait(16)
+            if pinned:
+                # 不计滚轮本身的位移。只看仍然可见且尺寸未变的同一张已验收卡。
+                for index, (identity, height, y) in anchors().items():
+                    old = pinned.get(index)
+                    if old and old[:2] == (identity, height):
+                        shifts.append(abs(y - old[2]))
+                        if shifts[-1] > 1:
+                            print("锚点漂移", len(gaps) + 1, index, old[2], y, height, bar.value(), bar.maximum(),
+                                  chat._viewport_batch_range(), prev_trace, trace_anchor(), flush=True)
             gaps.append((time.perf_counter() - before) * 1000)
             offsets.append(bar.maximum() - bar.value())
             if probe == "trace" and os.getenv("DRIFOX_CANVAS_TIMELINE") and len(gaps) <= 90:
@@ -208,6 +242,9 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
             waiting_steps=waiting_steps if probe else None,
             blank_ticks=blank_ticks if probe else None,
             scene_checks=len(checked_scenes) if probe == "all" else None,
+            anchor_samples=len(shifts) if probe == "all" else None,
+            anchor_shifts=sum(delta > 1 for delta in shifts) if probe == "all" else None,
+            max_shift=max(shifts, default=0) if probe == "all" else None,
             compared=len(comparisons) if probe else None,
             different=comparisons.count(False) if probe else None,
             tick_p95_ms=p95(gaps),

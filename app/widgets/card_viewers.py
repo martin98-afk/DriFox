@@ -2093,7 +2093,6 @@ class CodeWebViewer(ServoView):
         bootstrap = (
             "<script>(()=>{const emit=console.log.bind(console), prefix='" + self._console_prefix + "';"
             f"window._dfxGeometryEpoch={self._geometry_epoch};"
-            f"window._dfxFrameBudget={str(bool(self.__dict__.get('_frame_budget'))).lower()};"
             "console.log=(...args)=>{if(typeof args[0]==='string' && args[0].startsWith('pywebview_'))"
             " emit(prefix+args[0]); else emit(...args);};"
             "document.addEventListener('selectionchange',()=>emit(prefix+'selection:'+String(getSelection())));"
@@ -3138,6 +3137,9 @@ class CodeWebViewer(ServoView):
         self.__dict__.pop("_band_motion", None)
         self._paint_y = 0
         self._is_js_ready = True
+        self.__dict__.pop("_reset_installed", None)
+        if self.__dict__.get("_frame_budget"):
+            self.page().runJavaScript("window._dfxFrameBudget=true;")
         if self._canvas_visibility is not None:
             self._canvas_visibility.schedule()
         # 崩溃/上下文丢失自愈成功的唯一确认点（contentReady 已到）。

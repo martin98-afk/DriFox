@@ -8255,12 +8255,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         """各窗口共用模块级目录。若后台仍在加载，订阅同一轮结果，不额外持有旧目录。"""
         from weakref import ref
 
-        from app.core.modelmeta.models_dev_sync import get_dynamic_models, refresh_dynamic_models_async
-
-        cached = get_dynamic_models()
-        if cached.provider_models or cached.model_capabilities:
-            self._models_dev_ready.emit(cached)
-            return
+        from app.core.modelmeta.models_dev_sync import (
+            get_dynamic_models,
+            join_pending_refresh,
+            refresh_dynamic_models_async,
+        )
 
         window = ref(self)
 
@@ -8272,6 +8271,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 except RuntimeError:
                     pass  # Qt 窗口已销毁
 
+        if join_pending_refresh(_on_done):
+            return
+        cached = get_dynamic_models()
+        if cached.provider_models or cached.model_capabilities:
+            self._models_dev_ready.emit(cached)
+            return
         refresh_dynamic_models_async(on_done=_on_done, join_if_busy=True)
 
     @pyqtSlot(object)
@@ -18329,7 +18334,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 self._pending_lazy_cards.append(widget)
             if not self._lazy_batch_timer_active:
                 self._lazy_batch_timer_active = True
-                delay = 0 if self._loading_session or self._has_recent_user_scroll_input() else 200
+                immediate = self._loading_session or self.__dict__.get("_seeding_history") or self._has_recent_user_scroll_input()
+                delay = 0 if immediate else 200
                 QTimer.singleShot(delay, self._process_next_lazy_batch)
 
     def _archive_history_session(self, index: int):
@@ -21959,6 +21965,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return  # 手势结束的零位移事件不能释放刚建好的阅读锚点
         self._mark_user_scroll_input()
         self.__dict__.pop("_history_seed_token", None)
+        bar = self.chat_scroll_area.verticalScrollBar()
         if not pixel.isNull() and getattr(self.__dict__.get("chat_container"), "_servo_paired_surface", False):
             # 从真实输入预估下个网页可用之前还会跨过的距离，不把落高补偿计作滚动。
             now = time.monotonic()
@@ -21967,7 +21974,18 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             sample = dy / (dt if 0.008 <= dt <= 0.1 else 0.020)
             speed = sample if speed * dy <= 0 or dt > 0.1 else speed * 0.6 + sample * 0.4
             self._history_motion = (now, speed)
-        bar = self.chat_scroll_area.verticalScrollBar()
+            if (
+                self.chat_container.__dict__.get("_frame_budget")
+                and (bar.value() > bar.minimum() if dy > 0 else bar.value() < bar.maximum())
+                and self.__dict__.get("_history_drag_full")
+                and not self.__dict__.get("_thumb_dragging")
+                and abs(speed) * 0.24 > 2 * self.chat_scroll_area.viewport().height()
+            ):
+                watch = self.chat_container.__dict__.get("_servo_scroll_watch")
+                if watch is not None and not watch.__dict__.get("_checked_mix"):
+                    from app.widgets.history_scene import reserve_mixed_rows
+
+                    reserve_mixed_rows(self, self._viewport_batch_range())
         if dy > 0 and bar.maximum() > bar.minimum():
             # 触控板第一步常只有 1–3px。即使重排暂时把滑块钳到底，也保留上滚意图。
             self._history_wheel_up = True

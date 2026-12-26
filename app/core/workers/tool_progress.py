@@ -28,7 +28,7 @@ class ToolProgress:
     def record(self, results):
         try:
             current = tuple(sorted(self._digest(result) for result in results))
-        except (TypeError, AttributeError, UnicodeError):
+        except TypeError, AttributeError, UnicodeError:
             # 插件的非 JSON 对象不能可靠比较，不阻塞正常结果持久化。
             current = ()
         self.rounds = self.rounds + 1 if current and current == self._previous else int(bool(current))

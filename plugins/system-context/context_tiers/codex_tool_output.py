@@ -137,7 +137,7 @@ class CodexToolOutputTier:
                                 continue
                             if isinstance(content, str):
                                 text = truncate_middle(content, tokens, path)
-                            else:
+                            elif isinstance(text, list):
                                 text.append({"type": "text", "text": f"（完整内容：{path}，可用 read 分段读取）"})
                         msg = {**msg, "content": text, "_context_ingested": True}
                         changed += 1
