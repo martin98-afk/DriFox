@@ -112,15 +112,18 @@ def test_pinned_project_only_has_direct_new_chat(qtbot, monkeypatch):
 
     button = """document.querySelector('.label [aria-label="新建置顶会话"]')"""
     qtbot.waitUntil(lambda: js(f"!!{button}") is True)
-    assert js(f"{button}.getBoundingClientRect().width") > 0
+    # 标题操作只在悬停或焦点进入后显示，不能依赖离屏指针的初始位置。
+    page.run_js(f"{button}.closest('.label').querySelector('.section-toggle').focus()")
+    qtbot.waitUntil(lambda: js(f"{button}.getBoundingClientRect().width") > 0)
     assert js("getComputedStyle(document.querySelector('.current')).backgroundImage") == "none"
     page.run_js(f"{button}.click()")
-    qtbot.waitUntil(lambda: js("!!document.querySelector('.draft')") is True)
+    # 空白草稿仅保留首次保存时要置顶的标记，不提前插入历史行。
+    qtbot.waitUntil(lambda: js("state.pinnedDraft") == "new")
     assert draft == [("DriFox", "new")]
     assert not records[0].get("pinned")
-    assert js("list.items[1].id") == "new"
-    page.run_js("document.querySelector('.draft .tool').click()")
-    qtbot.waitUntil(lambda: js("!!document.querySelector('.draft')") is False)
+    assert js("!list.items.some(row => row.id === 'new') && !document.querySelector('.draft')")
+    page.run_js("act('cancel_draft_pin', {session_id:'new'})")
+    qtbot.waitUntil(lambda: js("state.pinnedDraft") == "")
     assert not draft
 
     assert page.rpc_mark_read(["old"], False)["ok"]
@@ -128,6 +131,14 @@ def test_pinned_project_only_has_direct_new_chat(qtbot, monkeypatch):
     assert not page.rpc_mark_read(["unknown"], False)["ok"]
     assert page.rpc_mark_read(["old"])["ok"]
     assert not page._history_rows()[0]["unread"]
+
+    page.run_js(f"{button}.click()")
+    qtbot.waitUntil(lambda: js("state.pinnedDraft") == "new")
+    records.insert(0, {"session_id": "new", "project": "DriFox", "title": "首条消息", "pinned": True})
+    draft.clear()
+    page.refresh()
+    qtbot.waitUntil(lambda: js("state.pinnedDraft === '' && stateRowById.get('new')?.pinned"))
+    assert js("list.items.filter(row => row.id === 'new' && row.zone === 'pins').length") == 1
 
 
 @pytest.mark.skipif(servo_host_path() is None, reason="需要本地 Servo 宿主")

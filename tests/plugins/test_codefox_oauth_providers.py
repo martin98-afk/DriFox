@@ -136,6 +136,70 @@ def test_authorization_failure_does_not_raise(tmp_path, monkeypatch):
     assert plugin._EXTRA_HEADERS["Authorization"]({"API_KEY": "unknown"}) == ""
 
 
+# ── Kimi 套餐用量：access_token 失败时回退 API_KEY 直查 ───────────────
+
+
+def test_kimi_usage_falls_back_to_raw_api_key_when_refresh_fails(tmp_path, monkeypatch):
+    plugin = _load("kimi_coding_oauth")
+    oa = _pin_cache(plugin, tmp_path)
+    monkeypatch.setattr(oa, "request_json", lambda url, **kwargs: (400, {"error": "invalid_grant"}))
+
+    calls = []
+    fake_result = {"rolling": {"percent": 51, "reset_sec": 900}, "weekly": None, "monthly": None}
+
+    def _fake_fetch(config, access_token=None):
+        calls.append(access_token)
+        return fake_result if access_token is None else None
+
+    monkeypatch.setattr(plugin._usage(), "fetch_kimi_usages", _fake_fetch)
+    assert plugin._fetch_usage({"API_KEY": "rt-no-cache"}) == fake_result
+    assert calls == [None]
+
+
+def test_kimi_usage_prefers_access_token_without_refetching(tmp_path, monkeypatch):
+    plugin = _load("kimi_coding_oauth")
+    oa = _pin_cache(plugin, tmp_path)
+    oa.cache_put("kimi_coding", "rt-ok", access_token="at-ok", refresh_token="rt-ok", expires_at=time.time() + 3600)
+
+    calls = []
+    fake_result = {"rolling": {"percent": 20, "reset_sec": 600}, "weekly": None, "monthly": None}
+
+    def _fake_fetch(config, access_token=None):
+        calls.append(access_token)
+        return fake_result
+
+    monkeypatch.setattr(plugin._usage(), "fetch_kimi_usages", _fake_fetch)
+    assert plugin._fetch_usage({"API_KEY": "rt-ok"}) == fake_result
+    assert calls == ["at-ok"]
+
+
+def test_kimi_usage_falls_back_when_access_token_query_fails(tmp_path, monkeypatch):
+    plugin = _load("kimi_coding_oauth")
+    oa = _pin_cache(plugin, tmp_path)
+    oa.cache_put("kimi_coding", "rt-ok", access_token="at-ok", refresh_token="rt-ok", expires_at=time.time() + 3600)
+
+    calls = []
+    fake_result = {"rolling": None, "weekly": {"percent": 40, "reset_sec": 600}, "monthly": None}
+
+    def _fake_fetch(config, access_token=None):
+        calls.append(access_token)
+        return None if access_token is not None else fake_result
+
+    monkeypatch.setattr(plugin._usage(), "fetch_kimi_usages", _fake_fetch)
+    assert plugin._fetch_usage({"API_KEY": "rt-ok"}) == fake_result
+    assert calls == ["at-ok", None]
+
+
+def test_kimi_usage_returns_none_and_logs_when_all_fail(tmp_path, monkeypatch):
+    plugin = _load("kimi_coding_oauth")
+    oa = _pin_cache(plugin, tmp_path)
+    monkeypatch.setattr(oa, "request_json", lambda url, **kwargs: (400, {"error": "invalid_grant"}))
+    monkeypatch.setattr(plugin._usage(), "fetch_kimi_usages", lambda config, access_token=None: None)
+
+    assert plugin._fetch_usage({"API_KEY": "rt-bad"}) is None
+    assert plugin._fetch_usage({"API_KEY": ""}) is None
+
+
 # ── 登录（设备码）───────────────────────────────────────────────
 
 

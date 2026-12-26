@@ -244,6 +244,9 @@ def _studio_api() -> str:
         "页面为 PyQt5 QWidget，接受 parent=None。保留生成入口、closed 信号、show_card、set_context_provider 和主题刷新。",
         "主题颜色从上下文 colors 或 theme_manager.get_current_colors() 取，使用 theme_manager.is_light_theme() 判断主题。",
         "Web 页面保留生成的 webui 桥。页面 build 用 self.emit 发送状态，JS 用 drifox.on 接收，drifox.rpc 调用 rpc_ 方法。",
+        "长列表可用 ui=web-list 创建示例。用稳定键和定高滚动容器，排序或筛选改变时 list.update，原位更新用 list.patch。",
+        "新模板的 emit_rows 按 ID 合并连续版本的完整行。忽略旧版本，缺口取快照。挂起重建时从 Python 恢复。",
+        "复用行的事件从当前节点读取 ID，测试快滚后点击、离屏行更新和切回。旧插件先核对自带 webui 的方法。",
         "",
     ]
     for method in _Entries._keys:
@@ -572,8 +575,8 @@ class UITrial:
             raise ValueError("工作区已有插件，请直接修改已有副本")
         script = self._resource("ui-plugin-creator/scripts/scaffold_ui.py")
         helpers = runpy.run_path(str(script))
-        if position not in helpers["POSITIONS"] or mode not in ("native", "web"):
-            raise ValueError("请指定有效的 position 和 ui 类型 native 或 web")
+        if position not in helpers["POSITIONS"] or mode not in helpers.get("UI_MODES", ("native", "web")):
+            raise ValueError("请指定有效的 position 和 ui 类型 native、web 或 web-list")
         if self._target(name).exists() or PluginManager.get_instance().get_plugin(name):
             raise ValueError("插件名已占用，请另取名称")
         helpers["scaffold"](self.work / name, title.strip(), position, mode)

@@ -412,6 +412,10 @@ Servo 的普通网页在内容溢出时显示可拖动的横向或纵向滑块�
 
 ### 插件 WebView
 
+通过 `plugin_workspace` 用 `{"action":"guide","components":["ui"],"ui":"web-list"}` 获取[混合插件性能指南](../../plugins/system-skills/skills/ui-plugin-creator/references/webview-performance.md)。创建时把 `ui` 设为 `web-list` 可生成[长列表模板](../../plugins/system-skills/skills/ui-plugin-creator/assets/web_list/)，其中包含按版本合并行变化、按键更新可见行和重建后恢复的例子。普通 `web` 模板也携带更新的 `webui`。两者都只复制资源到新草稿，已有插件保留自己的副本。
+
+在源码工作区可运行 `QT_QPA_PLATFORM=offscreen python -m pytest -q tests/plugins/test_webui_list_template.py` 检查模板。历史会话侧栏的[对照记录](../perf/perf-ledger.md#history-web-list)说明了如何区分宿主耗时、选中同步和滚动脚本开销。
+
 Servo 0.8 的插件视图支持中文输入法、触控笔与多点触摸、网页表单控件以及系统主题。页面可使用 WebGL、WebGPU、WebCrypto 和 Brotli 压缩流。设备相关功能需要运行平台提供对应驱动和系统服务。
 
 - `page().setUserContent(scripts, styles, remote=False)` 替换该视图下次导航时注入的脚本和样式。默认作用于本地页，HTTP(S) 页通过 `remote=True` 单独配置。传入空列表清除注入内容。

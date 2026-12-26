@@ -242,16 +242,36 @@ def _fetch_models(config):
 
 
 def _fetch_usage(config):
-    """套餐用量钩子：GET {base}/usages（OAuth access_token）。"""
+    """套餐用量钩子：优先 OAuth access_token，失败回退 API_KEY 直查。
+
+    /usages 对 refresh_token 本身（Bearer）同样放行；跨机云同步配置时 OAuth 缓存
+    不随配置同步，可能出现「刷新会话失效（400）但配置里 refresh_token 的 JWT 仍有效」，
+    直接放弃会导致聊天正常而套餐圆环一直空白。
+    """
+    from loguru import logger
+
+    config = config or {}
+    if not str(config.get("API_KEY", "") or "").strip():
+        return None
     oa = _usage()
-    api_key = str((config or {}).get("API_KEY", "") or "").strip()
+    api_key = str(config.get("API_KEY", "") or "").strip()
+    access = ""
     try:
-        access = _get_access({"API_KEY": api_key})
-    except Exception:
-        return None
-    if not access:
-        return None
-    return oa.fetch_kimi_usages(config, access_token=access)
+        access = _get_access({"API_KEY": api_key}) or ""
+    except Exception as e:
+        logger.warning(f"[Kimi Coding OAuth] 用量查询刷新令牌失败：{e}，尝试 API_KEY 直查")
+
+    if access:
+        result = oa.fetch_kimi_usages(config, access_token=access)
+        if result is not None:
+            return result
+
+    # access_token 换取失败，或持 access_token 查询失败（如 401 / 解析不到用量）→
+    # 不传 access_token，由 fetch_kimi_usages 拿 config["API_KEY"] 直查。
+    result = oa.fetch_kimi_usages(config)
+    if result is None:
+        logger.warning("[Kimi Coding OAuth] 套餐用量查询失败（API_KEY 直查也未取到有效数据），请尝试重新登录")
+    return result
 
 
 _USAGE_MOD = None

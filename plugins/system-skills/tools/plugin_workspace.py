@@ -38,7 +38,11 @@ def register(registry):
                     },
                     "title": {"type": "string", "description": "作品名称"},
                     "position": {"type": "string", "enum": ["left", "right", "full", "bottom", "completion", "window"]},
-                    "ui": {"type": "string", "enum": ["native", "web"]},
+                    "ui": {
+                        "type": "string",
+                        "enum": ["native", "web", "web-list"],
+                        "description": "原生界面用 native，WebView 用 web，长列表或高频行更新用 web-list",
+                    },
                 },
                 "required": ["action"],
             },

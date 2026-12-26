@@ -7,6 +7,10 @@ description: UI（界面组件）开发指南——文件位置、最小模板�
 > 🟡 **UI 插件开发请调用 `ui-plugin-creator` 技能。**
 > 此处仅提供架构参考与双技能桥接信息。
 
+### WebView 混合插件
+
+普通页面创建时选 `"ui":"web"`。长列表选 `"ui":"web-list"` 可生成带定高虚拟滚动、按 ID 合并行更新和版本恢复的可运行示例。用 `plugin_workspace` 查询 `{"action":"guide","components":["ui"],"ui":"web-list"}`，可查看首开、状态同步、回收、滚动和验证方法。续作保留原草稿，先核对现有桥接方法。
+
 ### 文件位置
 
 ```

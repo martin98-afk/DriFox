@@ -94,6 +94,7 @@ class PoolSpec:
 # 这些入口可以建立跨回合的连接或异步工作，旧闭包须随登记失效。
 _EVENT_CAPABILITIES = frozenset(
     {
+        "input.subscribe",
         "stream.subscribe",
         "stream.errors",
         "session.lifecycle",
@@ -124,6 +125,11 @@ _GUARDED_ACTIONS = frozenset(
         "branch.refresh",
         "tool.unregister",
         "mcp.register",
+        "ui.clipboard.write",
+        "ui.url.open",
+        "ui.settings.open",
+        "ui.settings.close",
+        "ui.card.show",
         "ui.exclusive",
         "ui.diff.review",
         "ui.artifacts.show",

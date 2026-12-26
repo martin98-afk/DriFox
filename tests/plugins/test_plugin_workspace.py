@@ -119,6 +119,10 @@ def test_workspace_real_tool_without_shell(deployed, tmp_path, monkeypatch):
     created = registry.get("my_tool")
     assert created and created.impl and created.impl(tool_ctx={}).content == "工具已运行"
     assert not call(action="create", name="../bad", components=["tools"]).success
+    web = {"components": ["ui"], "ui": "web-list"}
+    assert "emit_rows" in call(action="guide", **web).content
+    assert call(action="create", name="task-list", **web).success
+    assert call(action="check", name="task-list").success
     assert call(action="create", name="quick-note", components=["ui"]).success
     assert not call(action="create", name="quick-note", components=["tools"]).success
     assert "quick-note" in call(action="list").content

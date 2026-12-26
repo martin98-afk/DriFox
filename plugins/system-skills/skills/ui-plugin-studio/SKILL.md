@@ -29,12 +29,14 @@ allowed-tools: Read, Write, Edit, question
 
 每次先读 work/request.json，把 id 这个整数加一，再用写文件工具完整覆盖它，UTF-8 JSON，最多 8 KB。下面的编号仅作示意。每次写完读任务根的 reply.json，核对 id 相同且 ok 为 true 才继续。重复 id 会被忽略。找不到匹配回执时请用户回到对应作品，不扫描其他目录或重复提交。
 
-1. 仅新建时写 `{"id":1,"action":"create","name":"my-widget","title":"作品名","position":"right","ui":"native"}`。name 用未占用的小写英文短名，可带数字、短横线。position 可选 left、right、bottom、full、completion、window。原生用 native，复杂图形或交互可用 web。修改、续作和修复直接使用 work 下已有的插件副本，跳过 create。
+1. 仅新建时写 `{"id":1,"action":"create","name":"my-widget","title":"作品名","position":"right","ui":"native"}`。name 用未占用的小写英文短名，可带数字、短横线。position 可选 left、right、bottom、full、completion、window。原生用 native，复杂图形或交互可用 web。API.md 支持 web-list 时，长列表可选这个带增量刷新的模板。修改、续作和修复直接使用 work 下已有的插件副本，跳过 create。
 2. 动手时写 `{"id":2,"action":"progress","message":"正在实现的具体效果","decision":"用户刚选的方向"}`，没做选择就省略 decision。旧版仍能操作。
 3. 在 work/插件名 下替换示例功能。保留生成的 ui/__init__.py 入口。原生写 ui/page.py，基于 PyQt5 和公开 app.plugins.sdk。Web 保留自带 webui 桥，改 ui/view.js、ui/view.css 和 ui/page.py。适配深浅色、窄宽布局、键盘和重复显示。自绘内容要在明暗背景下都看得清，发光效果需要有足够对比度的底色。原生绘制用 try/finally 结束 QPainter，QPainterPath.addRoundedRect 的矩形用 QRectF。禁止 QFW 及其依赖和回退。只交付 UI，清单最小授权。试用期不接入真实账户，按 preview 标记使用明确标注的示例数据。
 4. 确认可交互后写 `{"id":3,"action":"stage","hint":"点哪个按钮会看到什么","changes":"本版改动"}`。首次可省略 changes，多入口加 entry。不要提交未改的示例。宿主检查并在灵感位加载，禁止直接写 ready.json、覆盖正式插件或代替用户确认安装。
 
 ## 验证闭环
+
+Web 混合页面按 API.md 和草稿内自带的桥接接口开发。高频操作只传变更数据。复用行的按钮读取当前 ID。试用提示写明可验证的操作，例如快滚后勾选一项，滚走再回来看勾选是否保留。页面握手仅说明加载成功，不能据此判断滚动流畅度。
 
 reply.json 仅表示已收件。读任务根目录 result.json，仅当 revision 和本次 reply.json 的 revision 相同且 ok 为 true 才能说本版已加载。没有结果时引导用户打开对应试用，不循环等待。失败仅修工作副本并用新 id 再提交。成功后请用户试一个动作，继续修改前再读 result.json 的 choice，保留用户点选的效果。
 

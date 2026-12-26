@@ -81,3 +81,51 @@ def test_history_sidebar_interactions(qtbot, monkeypatch, layout, size):
     assert min(times) >= 0
     assert js("state.rows === initialRows")
     print(f"{size} 条，选中往返中位数 {median(times):.2f} ms，最大 {max(times):.2f} ms")
+
+    if layout == "merged":
+        for step in (11, 72, 187):
+            _scroll_round_trip(page, js, qtbot, step)
+
+
+def _scroll_round_trip(page, js, qtbot, step):
+    """只在测试文档中统计滚动期间的元素创建，逐帧验证视口两端命中行。"""
+    page.run_js(
+        """
+        (() => {
+            const step = STEP;
+            const create = document.createElement;
+            let made = 0, gaps = 0, frame = 0;
+            const intervals = [];
+            let stamp = performance.now();
+            document.createElement = function(...args) {
+                made++;
+                return create.apply(this, args);
+            };
+            function tick() {
+                const now = performance.now();
+                intervals.push(now - stamp);
+                stamp = now;
+                const rect = host.getBoundingClientRect();
+                const covered = y => document.elementFromPoint(rect.left + 62, y)?.closest('.list-item');
+                if (!covered(rect.top + 6) || !covered(rect.bottom - 6)) gaps++;
+                host.scrollTop = Math.min(frame, 120 - frame) * step;
+                if (++frame <= 120) {
+                    requestAnimationFrame(tick);
+                } else {
+                    document.createElement = create;
+                    window.scrollProbe = {step, made, gaps, intervals};
+                }
+            }
+            requestAnimationFrame(tick);
+        })()
+    """.replace("STEP", str(step))
+    )
+    qtbot.waitUntil(lambda: js("window.scrollProbe?.step") == step, timeout=15000)
+    result = js("window.scrollProbe")
+    assert result["gaps"] == 0
+    intervals = sorted(result["intervals"][1:])
+    assert len(intervals) == 120
+    print(
+        f"滚动 {step}px/步，createElement {result['made']} 次，"
+        f"rAF 间隔中位数 {median(intervals):.2f} ms，P95 {intervals[113]:.2f} ms"
+    )

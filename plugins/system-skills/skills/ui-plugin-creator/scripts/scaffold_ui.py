@@ -7,6 +7,7 @@ import shutil
 from pathlib import Path
 
 ASSETS = Path(__file__).resolve().parents[1] / "assets"
+UI_MODES = ("native", "web", "web-list")
 POSITIONS = ("left", "right", "bottom", "full", "completion", "window")
 
 
@@ -51,11 +52,13 @@ def scaffold(root: Path, title: str, position: str, ui: str) -> None:
     page = root / "ui"
     page.mkdir()
     (page / "__init__.py").write_bytes(registration(name, title, position).encode())
-    shutil.copyfile(ASSETS / f"starter_{ui}.py", page / "page.py")
-    if ui == "web":
+    template = ASSETS / "web_list" if ui == "web-list" else ASSETS
+    starter = "page.py" if ui == "web-list" else f"starter_{ui}.py"
+    shutil.copyfile(template / starter, page / "page.py")
+    if ui in ("web", "web-list"):
         shutil.copytree(ASSETS / "webui", page / "webui", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
         for asset in ("view.js", "view.css"):
-            shutil.copyfile(ASSETS / asset, page / asset)
+            shutil.copyfile(template / asset, page / asset)
 
     manifest = {
         "name": name,
@@ -77,7 +80,7 @@ def main() -> None:
     parser.add_argument("directory", type=Path, help="不存在的插件目录，例如 /tmp/quick-notes")
     parser.add_argument("--title", required=True)
     parser.add_argument("--position", choices=POSITIONS, required=True)
-    parser.add_argument("--ui", choices=("native", "web"), default="native")
+    parser.add_argument("--ui", choices=UI_MODES, default="native")
     args = parser.parse_args()
     try:
         scaffold(args.directory, args.title.strip(), args.position, args.ui)

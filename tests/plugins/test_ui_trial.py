@@ -306,3 +306,44 @@ def test_restore_delete_and_erase_do_not_touch_live_plugin(project):
     UITrial.recover(key, erase=True)
     assert UITrial.deleted() == [] and not restored.folder.exists()
     assert (live / "ui/__init__.py").read_bytes() == original
+
+
+def test_create_web_list_in_studio(project, qtbot):
+    import json
+
+    from app.widgets.servo_view import servo_host_path
+
+    if servo_host_path() is None:
+        pytest.skip("需要本地 Servo 宿主")
+    _, parent, _, _ = project
+    trial = UITrial()
+    try:
+        request = {
+            "id": 1,
+            "action": "create",
+            "name": "sample-tasks",
+            "title": "任务",
+            "position": "right",
+            "ui": "web-list",
+        }
+        write(trial.work / "request.json", json.dumps(request))
+        trial.accept_request()
+        assert json.loads((trial.folder / "reply.json").read_bytes())["ok"]
+        parent.resize(350, 480)
+        parent.show()
+        page = trial.load(parent)
+        qtbot.waitUntil(lambda: page._ready, timeout=10000)
+
+        def has_button():
+            results = []
+            page.view.page().runJavaScript("!!document.querySelector('.list-item button')", results.append)
+            qtbot.waitUntil(lambda: bool(results))
+            return results[0]
+
+        qtbot.waitUntil(has_button)
+        page.run_js("document.querySelector('.list-item button').click()")
+        qtbot.waitUntil(lambda: page._rows["0"]["done"])
+        trial.mark_ready()
+        assert trial.ready and not trial.installed
+    finally:
+        trial.close()

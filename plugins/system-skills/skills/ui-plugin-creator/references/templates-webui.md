@@ -6,8 +6,9 @@ description: Web 页面应用模式——把插件界面用 HTML/CSS/JS 写，�
 > 资源包：`assets/webui/`（6 个文件，约 60KB）。**复制到你插件的 `ui/webui/`**，
 > 之后它就是你的代码，随便改。
 >
-> 只依赖 `app.plugins.sdk` 的稳定契约面（`WebView` + 设计令牌），不 import 主程序
-> 内部模块 —— 主程序重构不会波及你的插件。
+> 只依赖 PyQt5 和公开 `app.plugins.sdk`。`WebView` 属临时接口，发布前需在目标版本验证。
+
+长列表可直接生成 `web-list` 模板，普通页面保留 `web`。参见[混合插件性能指南](webview-performance.md)，覆盖首开、同轮更新、快滚与文档恢复。
 
 ## 0. 什么时候选这条路线
 
@@ -224,8 +225,7 @@ def rpc_list(self, keyword="") -> dict: ...   # drifox.rpc('list', {...}) 的落
 self.emit("data", payload)                    # 推给页面
 ```
 
-**事件名必须是固定词表**，不要拼 `item:123` 这种动态名 —— 桥接按名字去重、同轮次
-只保留最后一份 payload。动态数据合并成一个列表 payload 批量给。
+使用固定事件名。`emit` 同轮同名只保留最后一份快照。新模板可调用 `self.emit_rows("edits", base=old, rev=new, rows={row_id: row})` 按 ID 合并连续版本，单个 ID 发送完整行。客户端先检查版本和来源，再应用变更，详见[性能指南](webview-performance.md)。
 
 ## 4. 长列表：必须用 `kit.list`
 
@@ -239,7 +239,8 @@ const list = kit.list(host, {
     },
     virtualThreshold: 200,            // 超过自动转虚拟滚动
 });
-list.update(rows);                    // 数据更新
+list.update(rows);                    // 首次、排序、筛选、增删。行高变化可传第二个参数
+// 单行原位替换时用 list.patch(index, nextRow)，换键或越界返回 false
 list.isVirtual();                     // 当前是否虚拟
 list.scrollToIndex(50);
 ```
@@ -268,6 +269,8 @@ const list = kit.list(host, {
 ```
 
 若筛选词变化影响高亮或截断，应更新可见 ``[data-fit]`` 节点的 query，或使用独立展示修订号。不要让 `revision` 在普通数据刷新时变化。头部、工具栏和页脚应复用节点。
+
+同结构行可选用 `recycleKey(item, node)`。新建行只传 item，回收候选还会传 node。实现时检查焦点等交互状态，禁止按钮闭包捕获旧行。完整示例见 `assets/web_list/view.js`。已有插件要核对其自带的 `kit.list` 版本。
 
 ## 4.2 浮动卡、主题图标与宿主关闭状态
 
@@ -323,7 +326,7 @@ Qt 菜单图标用 SDK 的 `get_icon(name)`，不要直接构造固定 `:/icons/
 
 ```bash
 # 端到端验证资源包本身（不依赖宿主主窗口）
-python tools/verify_webui_assets.py
+QT_QPA_PLATFORM=offscreen python -m pytest -q tests/plugins/test_webui_list_template.py
 ```
 
 页面 JS 的 `console.log` 会走宿主日志。卡住时先确认：

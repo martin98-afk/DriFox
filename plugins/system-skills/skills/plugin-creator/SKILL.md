@@ -23,7 +23,7 @@ allowed-tools: plugin_workspace, tool_search, tool_execute, Read, Write, Edit, q
 1. 用一句话确认用途，已有明确要求就直接做。只在答案会影响成品时用 question 问一个问题，技术选型和目录由你处理。
 2. 先调用 plugin_workspace。未出现在工具列表时，用 tool_search 按工具名查询，通过 tool_execute 调用。缺少工具时说明需要启用内置技能库的制作工具。不要让用户找仓库。
 3. 用 `{"action":"guide"}` 查看组件名和入口。按需查一种组件，例如 `{"action":"guide","components":["tools"]}`。返回的是本版本随包说明。只使用文档明确的公开 API。
-4. 新建时调用 `{"action":"create","name":"text-helper","title":"文字小助手","components":["tools","commands"]}`。只在它返回的绝对目录完成各个功能。含 ui 的组合可选 position 和 ui，原生填 native，网页填 web。其他组件的入口由你按说明实现。
+4. 新建时调用 `{"action":"create","name":"text-helper","title":"文字小助手","components":["tools","commands"]}`。只在它返回的绝对目录完成各个功能。含 ui 的组合可选 position 和 ui，原生填 native，网页填 web，虚拟长列表可填 web-list。其他组件的入口由你按说明实现。
 5. 续作用 `{"action":"list"}` 找草稿，按同一短名继续。不得重建覆盖。修改已安装 UI 作品优先从插件扩展的「修改已有插件」进入，其他插件只修改指定的工作副本。
 6. 用 `{"action":"check","name":"text-helper"}` 检查，按返回的文件名与原因修复再查。修改后须重新检查。检查不会导入草稿。
 
@@ -41,6 +41,7 @@ allowed-tools: plugin_workspace, tool_search, tool_execute, Read, Write, Edit, q
 | "启动动画""启动开场" | 独立进程绘制 | references/components/startup-animation.md |
 | "做个主题""改配色""换区域放视频背景""主题带音乐" | Themes | references/components/themes.md |
 | "做 UI 卡片""浮动卡""顶部 tab 注册自定义列表" | UI | → 调用 ui-plugin-creator 技能 |
+| WebView 混合插件首开、滚动或高频刷新卡顿 | 混合 UI 性能 | `plugin_workspace` 用 `{"action":"guide","components":["ui"],"ui":"web-list"}` 查随包示例与验收方法 |
 | "界面用 HTML/JS 写""内嵌网页""接 xterm/播放器/图表库" | 混合 UI | references/hybrid-web-ui.md |
 | "替换整个对话区/模块级改宿主布局" | UI 模块级替换 | references/components/ui-modules.md |
 | "加个工具""工具发现/延迟加载""工具结果视图""PTC 并行" | Tools | references/components/tools.md |

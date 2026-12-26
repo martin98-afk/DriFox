@@ -50,6 +50,7 @@ description: plugin.json 字段定义、校验规则、E1 配置契约（config_
 | `dependencies` | object | 无 | 插件间依赖 + 第三方 pip 依赖声明（见下节） |
 | `icon` | object | 无 | `{"light": "icon.svg", "dark": "icon_dark.svg"}` |
 | `config_schema` | object | 无 | E1 配置契约，见下节 |
+| `config_keys` | string[] | 无 | 自绘设置页的自管配置键，使用非空名称，不生成自动表单 |
 | `api_version` | int | `1` | 插件 API 契约版本。`>= 2` 时 `capabilities` 缺失按空清单处理（从严） |
 | `capabilities` | string[] | 无 | 能力池声明，见下节 |
 | `task_limits` | object | 宿主上限 | 各通道按插件收紧并发 `max_concurrency`、未交付总数 `max_outstanding`、时限 `timeout_ms`（最多一天）和计算输入输出 `max_compute_bytes`，均为正整数 |
@@ -243,6 +244,7 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | `session.title.commit` | 带守卫地提交会话标题（落库 + 首存团队元数据 + 跨窗口 UI 刷新） | ui |
 | `session.focus` | 激活指定窗口并切换到指定 `session_id` | ui |
 | `input.read` | 输入框文本与附件列表 | **ui** |
+| `input.subscribe` | 订阅输入框编辑和补全事件 | **ui** |
 | `input.write` | 写入输入框文本 | **ui** |
 | `agent.read` | agent 列表/提示词/管理器 | ui, tool |
 | `subagent.run` | 派生子智能体 | tool |
@@ -266,6 +268,9 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | `mcp.call` / `mcp.register` / `lsp.query` | MCP 调用 / 注册进程内 MCP server（gateway，接入方式见 components/mcp.md）/ LSP 查询 | tool / **ui** |
 | `net.http` | 通用 HTTP(S) 请求（数据外发）：宿主统一超时 / 重定向 / 系统证书链，仅 `http(s)`，响应体限 10MB；自带代理或镜像重试的请求不要用它 | ui, tool |
 | `ui.notify` `ui.card.show` `ui.card.hide` | 弹 InfoBar / 显示浮动卡 / 隐藏浮动卡 | ui |
+| `ui.clipboard.write` | 写入系统剪贴板文本 | ui |
+| `ui.url.open` | 用系统浏览器打开 HTTP 或 HTTPS 链接 | ui |
+| `ui.settings.open` `ui.settings.close` | 打开本插件设置或关闭当前显示的本插件设置 | ui |
 | `ui.artifacts.show` | 向消息卡片成果栏推成果条目（image/video/html/text/file）；工具侧常规通道是 `ToolResult.artifacts` 免声明字段 | ui, tool |
 | `ui.exclusive` `ui.dialog` `ui.events` | 独占 UI 模式 / 文件与确认对话框 / UI 事件总线；`ui.events` 含全局对话报错 `conversation_error` 事件（payload: window_id/session_id/provider/model/message/error_type/timestamp），全局监听插件用它收所有窗口的事件 | ui |
 | `conversation.activity` | 跨窗口对话活动通知栈，提供 `subscribe(callback)` 与 `snapshot(limit)`，以及 `states()`、`subscribe_states(callback)`，事件包含流、工具、提问、授权、完成、错误和会话切换 | ui |
@@ -281,7 +286,7 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | `plugin.entries` | 侧栏分组、激活、方位与固定状态 | ui |
 | `plugin.enable` | 启停其他插件并刷新界面，高权限，拒绝禁用自身 | ui |
 | `plugin.reload_components` | 插件启停后的全组件补载/补卸载（含 plugin_changed 广播，宿主侧封装） | ui |
-| `plugin.config.read` / `plugin.config.write` | 读写**本插件自己**的配置项（取值链 env → 存储值 → schema 默认由宿主实现；write 仅 `config_schema` 已声明字段） | ui, tool / **ui** |
+| `plugin.config.read` / `plugin.config.write` | 读写**本插件自己**的配置项（取值链 env → 存储值 → schema 默认由宿主实现；write 限 `config_schema` 字段或 `config_keys` 声明的自管键） | ui, tool / **ui** |
 | `plugin.deps` | 查询本插件依赖安装状态（缺失清单 / 环境问题）；装依赖仍由市场流程负责 | ui, tool |
 | `command.read` / `command.reload` | 命令列表 / 命令热重载 | ui |
 | `sync.register` | 注册本地目录进入云同步监控（目录内容打包备份到云端，数据外发） | ui |

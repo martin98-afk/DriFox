@@ -96,6 +96,7 @@ description: SDK 稳定符号 API 参考——可导入符号的签名与用途�
 | `scale_font_size` | `(size: int) -> int` | 按用户字号设置缩放字体尺寸（最小 8px）。 |
 | `scale_icon_size` | `(size: int) -> int` | 图标大小随系统字体缩放 |
 | `get_ui_font_size` | `() -> int` | 获取当前配置的基础字体大小（未缩放） |
+| `refresh_field_styles` | `(root)` | 换主题后刷新容器下的输入框、文本框、数值框和下拉框样式，包括同为深色或浅色的主题互切 |
 | `apply_font_size_to_widget` | `(widget, base_size: int = 14)` | 递归设置 widget 及其所有子控件的字体像素大小 |
 | `global_font_family` | `() -> str` | 当前界面字体族名（用户设置优先，缺省用系统字体）。 |
 | `Animations` | `()` | 动画时间与缓动 Token — 克制使用，仅关键处动效 |

@@ -11,7 +11,7 @@
 3. **帧内合并** —— 同一事件循环轮次内的多条事件合成**一次** `runJavaScript`。
    高频推送逐条下发会把帧队列打爆，合并后每轮最多一次。
 
-事件按名字去重、保留最后一份 payload。所以事件名用**固定词表**，不要拼
+emit 按名字保留最后一份快照，emit_rows 单独合并同一版本链的行。所以事件名用**固定词表**，不要拼
 `item:123` 这类动态名 —— 动态数据合并成一个列表 payload 批量给。
 """
 
@@ -24,6 +24,7 @@ from PyQt5.QtCore import QObject, QTimer, pyqtSlot
 from loguru import logger
 
 CHANNEL_OBJECT = "webui"
+
 
 class WebUIBridge(QObject):
     """JS ↔ Python 通道。方法名与 `kit_js` 里的 `drifox` 对应。"""
@@ -67,6 +68,15 @@ class WebUIBridge(QObject):
         self._queue[event] = payload
         if self._ready:
             self._flush.start()
+
+    def emit_rows(self, event: str, *, base: int, rev: int, rows: dict[str, Any]) -> None:
+        """同轮连续版本保留最早基线，每个键使用最后一个完整行值。缺口交给页面恢复。"""
+        pending = self._queue.get(event)
+        if isinstance(pending, dict) and pending.get("rev") == base and "rows" in pending:
+            pending["rows"].update(rows)
+            pending["rev"] = rev
+            return
+        self.emit(event, {"base": base, "rev": rev, "rows": dict(rows)})
 
     def reset(self) -> None:
         """view 重建后调用：握手状态作废，排队事件等新页面 ready 再发"""

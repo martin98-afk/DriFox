@@ -1,0 +1,18 @@
+#root { display: flex; flex-direction: column; padding: 10px; gap: 8px; }
+header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+strong { min-width: 0; overflow-wrap: anywhere; }
+.muted { flex: none; }
+.tasks { flex: 1; min-height: 0; overflow: auto; }
+.tasks .list-item { flex: none; padding: 0; }
+.tasks .list-item.virtual { border: 0; }
+.tasks button {
+    display: flex; align-items: center; gap: 10px; width: 100%; padding: 10px;
+    background: transparent; color: inherit; border: 0; font: inherit; cursor: pointer;
+}
+.tasks button:focus-visible { outline-offset: -3px; }
+.tasks .title { min-width: 0; overflow: hidden; white-space: nowrap; }
+.tasks .mark {
+    flex: none; display: grid; place-items: center; width: 1.25em; height: 1.25em;
+    border: 1px solid var(--text-secondary); border-radius: 6px;
+}
+.tasks .selected .mark { color: var(--switch-knob); background: var(--accent); border-color: var(--accent); }

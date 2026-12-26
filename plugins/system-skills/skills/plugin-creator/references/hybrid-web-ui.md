@@ -9,6 +9,10 @@ description: 混合 UI 插件开发流程——QWidget 壳 + 宿主 SDK WebView�
 > 参考实现：`drifox-plugins2/plugins/music-studio`（工作台浮动卡）、`plugins/terminal`（工作台页签 + 工具）。
 > 纯 Qt 控件插件看 `ui-plugin-creator/references/templates-cards.md`，本文只讲混合形态多出来的那几层。
 
+## 首开、长列表和跨端刷新
+
+新建普通页面可直接使用 `web` 模板。虚拟列表用 `web-list`，保留生成的桥即可，跳过下文的手工装配步骤。安装版通过 `plugin_workspace` 查询 `{"action":"guide","components":["ui"],"ui":"web-list"}`。同一份[性能指南](../../ui-plugin-creator/references/webview-performance.md)也适用于自行搭桥的插件，先确认版本、合并语义、文档生命周期和重新同步策略。
+
 ## 0. 何时选这条路线
 
 | 判据 | 走混合 | 走纯 Qt |

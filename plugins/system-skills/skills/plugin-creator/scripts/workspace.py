@@ -63,7 +63,7 @@ def _create(dest: Path, keys: list[str], title: str, position: str, ui: str) -> 
         root = Path(tmp) / dest.name
         if "ui" in keys:
             helpers = runpy.run_path(str(PACKAGE.parent / "ui-plugin-creator/scripts/scaffold_ui.py"))
-            if position not in helpers["POSITIONS"] or ui not in ("native", "web"):
+            if position not in helpers["POSITIONS"] or ui not in helpers["UI_MODES"]:
                 raise ValueError("无效的 UI 入口")
             helpers["scaffold"](root, title, position, ui)
         for key in keys:
@@ -151,6 +151,9 @@ def workspace(
         keys = _components(components)
         if len(keys) != 1:
             raise ValueError("每次查询一种组件")
+        if keys[0] == "ui" and ui == "web-list":
+            guide = PACKAGE.parent / "ui-plugin-creator/references/webview-performance.md"
+            return guide.read_text(encoding="utf-8")
         return _guide(keys[0])
     if action == "list":
         existing = (

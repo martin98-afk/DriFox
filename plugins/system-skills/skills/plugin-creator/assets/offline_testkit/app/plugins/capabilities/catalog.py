@@ -140,6 +140,7 @@ CATALOG: Dict[str, CapabilitySpec] = {
         ),
         # ── 输入框 ──
         _spec("input.read", _M, "输入框文本与附件列表", _UI),
+        _spec("input.subscribe", _M, "订阅输入框编辑和补全事件", _UI),
         _spec("input.write", _M, "写入输入框文本", _UI),
         # ── 智能体 ──
         _spec("agent.read", _L, "agent 列表/提示词/管理器", _BOTH, ["get_agent_manager", "get_agent_prompt"]),
@@ -241,6 +242,10 @@ CATALOG: Dict[str, CapabilitySpec] = {
         ),
         # ── 界面 ──
         _spec("ui.notify", _L, "弹 InfoBar 通知（kind=success/warning/error/info，duration 毫秒）", _UI, ["notify"]),
+        _spec("ui.clipboard.write", _M, "写入系统剪贴板文本", _UI),
+        _spec("ui.url.open", _M, "使用系统浏览器打开 HTTP 或 HTTPS 链接", _UI),
+        _spec("ui.settings.open", _L, "打开本插件的独立设置页或插件设置详情页签", _UI),
+        _spec("ui.settings.close", _L, "关闭当前显示本插件的设置页", _UI),
         _spec("ui.card.show", _L, "显示浮动卡", _UI),
         _spec("ui.card.hide", _L, "隐藏浮动卡", _UI, ["hide_card"]),
         _spec("ui.exclusive", _M, "独占 UI 模式", _UI, ["enter_exclusive_ui_mode", "exit_exclusive_ui_mode"]),
@@ -308,13 +313,13 @@ CATALOG: Dict[str, CapabilitySpec] = {
         _spec(
             "plugin.config.read",
             _L,
-            "读本插件自己的配置项（manifest config_schema 声明值；不传 key 返回全部）",
+            "读本插件自己的配置项，省略键名返回全部生效值",
             _BOTH,
         ),
         _spec(
             "plugin.config.write",
             _M,
-            "写本插件自己的配置项（仅 config_schema 已声明字段，容器重建由宿主广播）",
+            "写本插件自己的配置项（仅 config_schema 字段或 config_keys 声明的自管键）",
             _UI,
         ),
         _spec("plugin.trial", _H, "插件扩展专用的 UI 试制区和确认安装", _UI),
