@@ -4,8 +4,9 @@ import json
 import os
 import secrets
 import time
-from types import SimpleNamespace
+from concurrent.futures import ThreadPoolExecutor
 from importlib import import_module
+from types import SimpleNamespace
 
 import pytest
 
@@ -125,7 +126,8 @@ def test_selection_live(lab, case, arm, order, monkeypatch, live_transport, qapp
     agent = selection.SelectionAgent("T", "session-A", task, "precise" if arm == "rank" else arm, config)
     lab.ctx["_session_events"].selection = agent
     start = time.monotonic()
-    result = lab.call("tool_search", queries=[query], top_k=1)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        result = pool.submit(lab.call, "tool_search", queries=[query], top_k=1).result()
     elapsed = round(time.monotonic() - start, 2)
     assert result.success and not lab.calls
     text = result.content
@@ -151,15 +153,16 @@ def test_selection_live(lab, case, arm, order, monkeypatch, live_transport, qapp
 
 
 @pytest.mark.skipif(os.getenv("DRIFOX_SELECTION_LIVE") != "1", reason="需显式开启付费模型评测")
-def test_live_selection_worker(lab, monkeypatch, tmp_path, send_model, qapp, live_transport):
+@pytest.mark.parametrize("strategy", ["auto", "precise"])
+def test_live_selection_worker(lab, monkeypatch, tmp_path, send_model, qapp, live_transport, strategy):
     from app.utils.config import Settings
 
     config, usage = live_transport
-    Settings.get_instance().tool_selection = SimpleNamespace(value="precise")
+    Settings.get_instance().tool_selection = SimpleNamespace(value=strategy)
 
     def request(history, schemas, target, value, system):
         return send_model(history, schemas, system)
 
     _run(lab, monkeypatch, tmp_path, 1000, request, case="selector", worker_config=config)
     assert usage
-    print("CHILD", len(usage), sum(u["prompt_tokens"] + u["completion_tokens"] for u in usage))
+    print("CHILD", strategy, len(usage), sum(u["prompt_tokens"] + u["completion_tokens"] for u in usage))

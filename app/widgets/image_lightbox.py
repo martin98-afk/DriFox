@@ -3,20 +3,23 @@
 import math
 
 from PyQt5.QtCore import QEvent, QPointF, QRectF, Qt, QTimer, pyqtSlot
-from PyQt5.QtGui import QColor, QImage, QPainter, QPainterPath, QPen, QPixmap
+from PyQt5.QtGui import QColor, QImage, QPainter, QPixmap
 from PyQt5.QtWidgets import QApplication, QDialog, QToolButton
 
+from app.ui.config import Theme
+from app.utils.app_icon import AppIcon
 from app.utils.utils import get_unified_font
 from app.widgets.composer_buttons import HoverMotion
 from app.widgets.image_gallery import PreviewRead
 
 
 class _NavButton(QToolButton):
-    """预览图左右的上一张 / 下一张圆形箭头按钮（矢量自绘）。"""
+    """预览图左右的上一张 / 下一张圆形箭头按钮。"""
 
     def __init__(self, parent, direction: int, tooltip: str):
         super().__init__(parent)
         self._direction = direction
+        self.setIcon(AppIcon.CHEVRON_RIGHT_MED.icon(Theme.DARK))
         self._hover = HoverMotion(self)
         self.setFixedSize(44, 44)
         self.setCursor(Qt.PointingHandCursor)
@@ -34,26 +37,12 @@ class _NavButton(QToolButton):
         p.setPen(Qt.NoPen)
         p.setBrush(QColor(0, 0, 0, 132 + round(64 * hover)))
         p.drawEllipse(rect)
-        cx, cy = rect.center().x() + self._direction * 2 * hover, rect.center().y()
-        half_w, half_h = 5.5, 9.5
-        if self._direction < 0:
-            points = (
-                QPointF(cx + half_w, cy - half_h),
-                QPointF(cx - half_w, cy),
-                QPointF(cx + half_w, cy + half_h),
-            )
-        else:
-            points = (
-                QPointF(cx - half_w, cy - half_h),
-                QPointF(cx + half_w, cy),
-                QPointF(cx - half_w, cy + half_h),
-            )
-        path = QPainterPath(points[0])
-        path.lineTo(points[1])
-        path.lineTo(points[2])
-        p.setBrush(Qt.NoBrush)
-        p.setPen(QPen(QColor(255, 255, 255, 240), 2.4, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-        p.drawPath(path)
+        # 左右共用同一个字形。先镜像坐标，再沿翻页方向轻移。
+        p.translate(rect.center())
+        p.scale(self._direction, 1)
+        p.translate(2 * hover, 0)
+        p.setOpacity(0.94)
+        self.icon().paint(p, -13, -13, 26, 26)
 
 
 class ImageLightbox(QDialog):

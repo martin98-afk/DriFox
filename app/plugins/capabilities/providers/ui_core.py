@@ -417,10 +417,11 @@ def _window_workbench(host: Any, ctx: Any):
     """打开 / 刷新右侧工作台页，管理插件自绘的动态工作台页签。
 
     - open/page/refresh：插件登记页（register_workbench_tab）的既有语义
-    - open_tab(tab_id, title, widget, activate=True, on_close=None)：
+    - open_tab(tab_id, title, widget, activate=True, on_close=None, opener_tab_id='')：
       在工作台打开插件自己的动态页签（一个 tab = 一个独立 widget）。
       已存在同名 tab 时只激活并更新标题（忽略新传入的 widget）；
       on_close 用于关闭前确认（返回 False 取消关闭）。
+      opener_tab_id 指定本插件创建新页的来源页签，关闭新页时优先返回。
     - close_tab(tab_id)：关闭自己的动态页签
     - update_tab(tab_id, title=...)：更新页签标题（可更新本插件名下的卡片页签）
     """
@@ -451,12 +452,18 @@ def _window_workbench(host: Any, ctx: Any):
             fn()
 
     def open_tab(
-        tab_id: str, title: str, widget: Any = None, *, activate: bool = True, on_close: Any = None
+        tab_id: str,
+        title: str,
+        widget: Any = None,
+        *,
+        activate: bool = True,
+        on_close: Any = None,
+        opener_tab_id: str = "",
     ) -> bool:
         from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
 
         return UIPluginRegistry.get_instance().open_workbench_plugin_tab(
-            ctx.plugin, tab_id, title, widget, activate=activate, on_close=on_close
+            ctx.plugin, tab_id, title, widget, activate=activate, on_close=on_close, opener_tab_id=opener_tab_id
         )
 
     def close_tab(tab_id: str) -> bool:

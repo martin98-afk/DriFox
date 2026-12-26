@@ -4301,6 +4301,7 @@ class UIPluginRegistry:
         *,
         activate: bool = True,
         on_close: Any = None,
+        opener_tab_id: str = "",
     ) -> bool:
         """在工作台打开/激活插件自己的动态页签（window.workbench.open_tab）
 
@@ -4373,6 +4374,7 @@ class UIPluginRegistry:
             activate=activate,
             on_close=close_cb,
             plugin_name=plugin_name,
+            opener_id=self._plugin_tab_key(plugin_name, opener_tab_id) if opener_tab_id else None,
         )
         self._plugin_tabs_mounted.add(key)
         if activate:

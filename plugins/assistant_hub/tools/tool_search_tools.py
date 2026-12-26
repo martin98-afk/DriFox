@@ -299,7 +299,9 @@ def _ranked_page(ctx, schemas, steps, denied, in_team, discover, skip, page, siz
         rankings.append(ranked)
         scores.append(relevance)
 
+    preferred = []
     if select:
+
         def shortlist(step, keys, relevance, limit):
             # 与普通搜索共用可见性检查，经验只给权重，不传历史任务、参数和结果。
             rows = []
@@ -333,15 +335,21 @@ def _ranked_page(ctx, schemas, steps, denied, in_team, discover, skip, page, siz
             for i, ranked in enumerate(rankings):
                 rows.extend(shortlist(i + 1, ranked, scores[i], max(1, 8 // len(steps))))
             selected = select(steps, rows, recall, page=page, discover=discover)
-            for step, kind, name in selected:
+            if selected is None:
+                ctx["selection_uncertain"] = True
+            for step, kind, name in selected or ():
                 key = kind, name
-                if kind == "tool" and not resolve(key) or kind != "tool" and key not in items:
+                if (kind == "tool" and not resolve(key)) or (kind != "tool" and key not in items):
                     continue
+                preferred.append(step)
                 # 放在分页前，后续翻页仍沿用同一轮的选择。去重由原来的 seen 统一处理。
                 rankings[step - 1].insert(0, key)
         except Exception as exc:
             logger.debug(f"[tool_search] 保留本地候选 {type(exc).__name__}")
     rankings = [(i + 1, iter(ranked)) for i, ranked in enumerate(rankings)]
+    if preferred and not discover:
+        # search 的 queries 可以是同一目标的多种表述，优先把选中的候选展开为完整定义。
+        rankings.sort(key=lambda pair: preferred.index(pair[0]) if pair[0] in preferred else len(preferred))
     start = (page - 1) * size
     results = []
     seen = set()
@@ -712,7 +720,9 @@ def _search_impl(tool_ctx=None, **kw):
     hint = "" if discover or not (queries or candidates) else _offline_hint(services, queries + tool_names, denied)
     detail_count = len(results)
     more = False
+    caution = ""
     if queries:
+        search_ctx = dict(tool_ctx or {})
         steps = CapabilityIndex.intents(queries) if discover else queries
         if len(steps) > 8:
             return ToolResult(False, error="拆分后超过 8 步，请分批搜索。")
@@ -720,7 +730,7 @@ def _search_impl(tool_ctx=None, **kw):
             top_k = max(top_k, len(steps))
         try:
             matches, more, advice = _ranked_page(
-                tool_ctx or {},
+                search_ctx,
                 mcp_schemas,
                 steps,
                 denied,
@@ -733,8 +743,11 @@ def _search_impl(tool_ctx=None, **kw):
             )
         except ValueError as exc:
             return ToolResult(False, error=str(exc))
+        if matches and search_ctx.get("selection_uncertain"):
+            caution = "子代理未确认匹配。以下仅为本地候选，请核对用途和参数后再决定。\n"
         if discover:
-            return _discover_result(matches, more, page, steps, advice)
+            output = _discover_result(matches, more, page, steps, advice)
+            return ToolResult(True, content=caution + output.content) if caution else output
         results.extend(schema for _, _, schema in matches)
         if matches:
             detail_count += 1
@@ -744,7 +757,15 @@ def _search_impl(tool_ctx=None, **kw):
             if steps:
                 matches, more, advice = _ranked_page(
                     {**(tool_ctx or {}), "select_candidates": None},
-                    mcp_schemas, steps, denied, in_team, True, set(), 1, min(top_k, 3), None
+                    mcp_schemas,
+                    steps,
+                    denied,
+                    in_team,
+                    True,
+                    set(),
+                    1,
+                    min(top_k, 3),
+                    None,
                 )
                 if matches:
                     output = _discover_result(matches, more, 1, steps, advice)
@@ -759,7 +780,7 @@ def _search_impl(tool_ctx=None, **kw):
             content="没有找到匹配的工具。可用 queries 换中英文关键词或用 tool_names 精确查找。" + hint,
         )
 
-    header = "已列工具直接调用，其余用 tool_execute。用 tool_names 单查定义，大型定义按路径展开。"
+    header = caution + "已列工具直接调用，其余用 tool_execute。用 tool_names 单查定义，大型定义按路径展开。"
     sections = [header, hint] if hint else [header]
     used = len(header) + len(hint)
     deferred = []

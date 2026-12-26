@@ -118,9 +118,14 @@ def _run(lab, monkeypatch, tmp_path, size, request, *, case="normal", arm="after
             # 只用参数契约区分历史查询与实时读取，不把目标工具名透露给主模型。
             decoy = lab.reg.get("catalog_00000")
             decoy.description = description
-            decoy.schema["function"].update(description=description, parameters={
-                "type":"object","properties":{"date":{"type":"string","description":"historical date only, no live data"}},
-                "required":["date"]})
+            decoy.schema["function"].update(
+                description=description,
+                parameters={
+                    "type": "object",
+                    "properties": {"date": {"type": "string", "description": "historical date only, no live data"}},
+                    "required": ["date"],
+                },
+            )
         lab.add(target, description, read)
         if case == "group":
             lab.reg.get(target).group = "光谱仪校准回执"

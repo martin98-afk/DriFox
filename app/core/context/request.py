@@ -113,14 +113,19 @@ def collect_summary(
     except Exception as exc:
         if cancelled():
             return ""
-        logger.warning(f"[Context] 摘要请求失败，类别={summary_failure_reason(exc)}")
+        logger.warning(f"[Context] 隔离模型请求失败，类别={summary_failure_reason(exc)}")
         return ""
 
 
 @contextmanager
 def isolated_completion(
-    config: dict, session_id: str, cancelled: Callable, stream_guard: Callable | None = None,
-    *, timeout: float = 120.0, attempts: int = 3,
+    config: dict,
+    session_id: str,
+    cancelled: Callable,
+    stream_guard: Callable | None = None,
+    *,
+    timeout: float = 120.0,
+    attempts: int = 3,
 ):
     """摘要和只读选择子代理共用隔离传输。无工具，按目标配置独立建连及鉴权。"""
     from app.core.modelmeta.provider_profile import resolve_extra_headers
@@ -131,13 +136,13 @@ def isolated_completion(
 
     url = str(config.get("API_URL") or "").strip()
     if not url:
-        raise ValueError("未配置摘要模型地址")
+        raise ValueError("未配置独立模型地址")
     adapter = ModelAdapterRegistry.get_instance().resolve(config)
     target = resolve_transport_target(config, adapter.protocol_flags(config) if adapter else None)
     if target is None or isinstance(target, str):
         transport = TransportRegistry.get_instance().resolve(target)
         if transport is None or (target and transport.id != target):
-            raise ValueError("缺少摘要模型协议")
+            raise ValueError("缺少独立模型协议")
     else:
         transport = target
     key = str(config.get("API_KEY") or "").strip()

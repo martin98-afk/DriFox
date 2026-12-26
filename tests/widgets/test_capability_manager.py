@@ -322,3 +322,24 @@ def test_overview_keeps_learning_off_the_two_switches():
     assert all(token not in quick for token in ("ca-note", "readHistory", "info.last", "学习记录"))
     assert "button('',openLearning,'ca-tile')" in script
     assert "results:'学习成果',process:'学习过程',records:'执行记录'" in script
+
+
+def test_selection_strategy_and_model_writes_are_validated():
+    cfg = SimpleNamespace(
+        tool_selection=SimpleNamespace(value="auto"),
+        tool_selection_model=SimpleNamespace(value=""),
+        llm_saved_providers=SimpleNamespace(value={"p": {"模型名称": "small", "API_KEY": "private"}}),
+        set=lambda item, value, save: setattr(item, "value", value),
+    )
+    panel = SimpleNamespace(cfg=cfg, _reload=MagicMock())
+    update = page.CapabilityPage.write_value
+    for mode in ("fast", "auto", "precise", "deep"):
+        update(panel, "tool_selection", mode)
+        assert cfg.tool_selection.value == mode
+    update(panel, "tool_selection", "invalid")
+    assert cfg.tool_selection.value == "deep"
+    update(panel, "tool_selection_model", "p||small")
+    update(panel, "tool_selection_model", "other||unknown")
+    assert cfg.tool_selection_model.value == "p||small"
+    update(panel, "tool_selection_model", "")
+    assert not cfg.tool_selection_model.value

@@ -6,6 +6,7 @@ import json
 import threading
 import time
 from dataclasses import dataclass, field
+from itertools import islice
 
 from loguru import logger
 
@@ -63,13 +64,17 @@ def _complete(config, sid, messages, cancelled, timeout):
     from app.core.context.pipeline import ContextPipeline
     from app.core.context.request import isolated_completion
     from app.core.infra.token_estimator import count_messages_tokens
+    from app.core.modelmeta.model_capabilities import resolve_max_output_tokens
     from app.plugins.contracts.context_policy import SummaryRequest
 
     safe = ContextPipeline().filter_request(messages, config, projected=True)
-    if count_messages_tokens(safe, model=config.get("模型名称") or "gpt-4") + 512 > resolve_context_budget(config):
+    limit = min(512, resolve_max_output_tokens(config))
+    if limit <= 0 or count_messages_tokens(
+        safe, model=config.get("模型名称") or "gpt-4"
+    ) + limit > resolve_context_budget(config):
         return ""
     with isolated_completion(config, sid, cancelled, timeout=timeout, attempts=1) as generate:
-        return generate(SummaryRequest(safe, 512))
+        return generate(SummaryRequest(safe, limit))
 
 
 def _bounded_call(config, sid, messages, cancelled, deadline):
@@ -114,8 +119,6 @@ def _brief(row, index, failed):
     if fn["name"] in failed:
         record["previous_failure"] = True
     args = {}
-    from itertools import islice
-
     for key in dict.fromkeys([*required[:8], *islice(fields, 8)]):
         if len(args) >= 8:
             break
@@ -134,7 +137,7 @@ def _decision(text, available):
     if len(text) > 2048:
         raise ValueError
     data = json.loads(text)
-    if not isinstance(data, dict):
+    if not isinstance(data, dict) or set(data).difference(("pick", "search")):
         raise ValueError
     ids = data.get("pick", [])
     if not isinstance(ids, list) or any(type(i) is not int or not 1 <= i <= available for i in ids):
@@ -146,7 +149,7 @@ def _decision(text, available):
 class SelectionAgent:
     turn: str
     sid: str
-    task: str
+    task: str = field(repr=False)
     mode: str
     config: dict = field(repr=False)
     requests: int = 0
@@ -168,6 +171,8 @@ class SelectionAgent:
         """rows 由实时权限过滤后的索引产生。返回 (步骤, 类型, 原名)，不接收模型提供的名称。"""
         if self.mode not in _LIMITS or cancelled() or not self.lock.acquire(blocking=False):
             return ()
+        started = time.monotonic()
+        before = self.requests
         try:
             key = (tuple(steps), discover)
             if key in self.cache:
@@ -179,7 +184,10 @@ class SelectionAgent:
                 if len(rows) == 1 or rows[0][4] > 1.4 * rows[1][4] > 0:
                     return ()
             rounds, total, seconds = _LIMITS[self.mode]
-            deadline = time.monotonic() + seconds
+            # 首屏为空时必须先改写再比较，允许两次推理共用精准模式的等待预算。
+            if self.mode == "auto" and not rows:
+                seconds = _LIMITS["precise"][2]
+            deadline = started + seconds
 
             def stopped():
                 return cancelled() or time.monotonic() >= deadline
@@ -229,7 +237,7 @@ class SelectionAgent:
                         seen.add(query)
                         if not stopped():
                             rows.extend(recall(step, query.strip()))
-                    if rows:
+                    if any((row[0], row[1], row[2]["name"]) not in pool for row in rows):
                         continue
                     if not ids:
                         return ()
@@ -239,7 +247,8 @@ class SelectionAgent:
                     item = keys[i - 1]
                     chosen.setdefault(item[0], item)
                 if not chosen:
-                    return ()
+                    # 明确弃选有别于超时、格式错误等本地降级。
+                    return None if rows and not queries else ()
                 if self.mode == "deep" and not draft and n + 1 < rounds and self.requests < total:
                     draft = ids
                     continue
@@ -253,7 +262,12 @@ class SelectionAgent:
             logger.debug(f"[ToolSelection] 回退本地排序 {type(exc).__name__}")
             return ()
         finally:
+            count = self.requests - before
             self.lock.release()
+            if count:
+                logger.debug(
+                    f"[ToolSelection] mode={self.mode} requests={count} elapsed={time.monotonic() - started:.2f}s"
+                )
 
 
 def bind(events, worker):

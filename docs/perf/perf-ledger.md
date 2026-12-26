@@ -189,7 +189,11 @@ macOS，PyQt5 离屏，使用本地 Servo。保存各功能修改前的源码，
 
 ### 2026-12-26 · 第十五阶段的稳定行、首帧和工具图片预览
 
-本机默认 `native/bin/drifox-servo-host` 为已签名并逐字节核对的第十四阶段，旧版保留在宿主的 `target/stage13/`。第十五阶段候选在宿主的 `target/stage15/drifox-servo-host`，仅测试时指定 `DRIFOX_SERVO_HOST`。客户端同时检测 `ready.incremental_canvas` 和 `ready.settled_canvas`，对离屏紧凑页的同代首帧最多等待一次。详见[实测与限制](stage15-results.md)。
+本机默认 `native/bin/drifox-servo-host` 已原子替换为第十五阶段，签名验证通过，与宿主的 `target/stage15/drifox-servo-host` 逐字节相同。第十四阶段保留在 `target/stage14/drifox-servo-host`，可用 `DRIFOX_SERVO_HOST` 指向该文件回退测试。旧进程继续运行已加载的版本，完全退出后重开可统一切换。客户端同时检测 `ready.incremental_canvas` 和 `ready.settled_canvas`，对离屏紧凑页的同代首帧最多等待一次。完整报告见 Servo 仓库的 `docs/components/rendering-stage15.md` 和同名 JSON，本地副本为 `docs/perf/stage15-results.md`。
+
+macOS arm64、Qt 离屏 2 倍、五组交错测试。32 张卡的初次停放缺图从 5、3、0、0、0 变为五次均为 0。滚动常态内存中位数 309.05 → 308.63 MiB，采样峰值 476.32 → 476.74 MiB，滚动 CPU 370 → 350 ms 但仅两组更低。混排主窗口每步 640 像素的步间 P95 从 26.45 → 21.96 ms，流式 CPU 849 → 852 ms。纯中文 400 次追加及同步查询从 397.72 → 365.81 ms。新增轻量页 36 次有 2 次超过 10 MB，最高 11.682 MB。未验证原生桌面和 Windows、Linux 整机表现。
+
+安装后复测在 `tests/ui/test_servo_canvas_session.py` 中保留 `tick_p95_ms`，增加 `scroll.steps_by_motion`。按滚动条位置变化记录首程、返程、边界无位移与区间内无位移的步数和 P95，无样本时为 null。每步 640 像素的 255 次输入中，189 至 190 次已在边界。当前工作区三组交错复测的首程 P95 中位数 20.55 → 25.83 ms，返程 18.00 → 17.96 ms。上文固定副本的整体降幅未能复现，不能推断首程改善。分轮数据详见 Servo 第十五阶段报告的安装后复测。
 
 修复 read 工具缩略图在超长消息中没有加载及覆盖同路径图片后仍显示旧内容。外层 Qt 滚动不保证触发页面内的懒加载，所以仅对工具预览主动取图，用文件修改时间区分缓存，点击仍打开原始文件。文件被替换且刻意保留修改时间时无法保证刷新。完全重启客户端后生效。复测用 `QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q tests/widgets/test_read_image_result.py`。
 
@@ -2118,7 +2122,7 @@ macOS、Python 3.14.6、Qt offscreen。在同一工作树按旧、新、新、�
 
 复测用 `QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -qs tests/perf/test_navigation_latency.py`。在单独的离屏进程运行 `.venv/bin/python benchmarks/bench_scene_fluency.py --scenes startup_input`，避免影响其他场景。结果不代表原生桌面帧率。
 
-## 2026-12-26 文件逐键筛选、选模转场与原图标注
+## 2026-12-26 文件逐键筛选、选模转场、原图标注与历史首屏
 
 ### 交互边界
 
@@ -2126,6 +2130,10 @@ macOS、Python 3.14.6、Qt offscreen。在同一工作树按旧、新、新、�
 - 选模参数页沿用主题色、控件尺寸和减少动态效果开关。切换时列表保留在下层，输入框与菜单有自己的焦点，Esc 先收起菜单，再返回原查询。参数页退出前送出最后一笔修改。Servo 暂停时的 1 像素视口不改变下次打开时的表头和页脚尺寸。
 - 附件和画廊后台读取本地图片。连续切换时保留已显示帧，只追赶最新目标。旧请求无法在另一份草稿打开预览。读图失败不清除原图笔迹。画笔按新线段刷新，矩形与箭头同时覆盖新旧边界。标注栏按组换行，复制与落盘在原图像素坐标绘制。
 - 点击完成后后台合成、编码和写盘，等待期间可按 Esc 取消。只有仍有效的预览窗口才保留临时文件并替换或注入附件。取消不强行终止已经运行的解码或编码。失败保留笔迹，可再次保存。
+- 首次置底时立即跟随已提交的高度变化。此前在锚定结束与 150 ms 重试之间，屏外落高曾使六张卡往下跳 64 px 再复位。覆盖有、无锚定两种时序。主动翻页、向上滚动、跳转阅读时仍让用户决定位置。
+- 网页冷启动超过 1.5 秒时，普通短回复可先由 Qt 绘制单行摘要。只有当前历史消息、正文块和待展示文本三者一致才显示。工具、思考、富媒体和流式消息不走这条路径。该预览不改变 JS 就绪标志或真实排版回报，复杂内容仍可能等待。
+- 两至四个不需折行的普通短段落按段间距估高，尾部新卡和前文占位使用相同估算。合成六轮历史，刻意暂停新建网页直到首屏保护退出，约 1.58 秒抓图，随后放行网页再抓图。16 px 字号下两段短回复原先预留 262 px，现为 126 px，网页最终高度 126 px。两次抓图时六张可见问答卡的纵坐标与高度逐一相同。不同字号、视口和消息内容仍由网页实测高度校正。
+- 图片导出测试改为核对右键菜单弹出前后的实际页面高度。渲染看门狗发现子节点后会跳过读取高度，返回的 -1 不能用作布局判断。仍校验分段拼接、缩放、异步保存、出错后的还原与重试。浏览器测试结束时关掉自己创建的工作台首页，防止后续独立窗口测试关页时错把焦点交给它。
 
 ### 局部计时
 
@@ -2141,28 +2149,30 @@ macOS、Python 3.14.6、Qt offscreen。在同一工作树按旧、新、新、�
 | 点击保存至主线程返回 | 221.18 | 0.14 |
 | 保存至取得文件，含测试轮询等待 | 221.20 | 172.88 |
 
-切图总等待略有增加。旧图在此期间仍可见，主线程可处理反向切换和关闭。保存时间受图片复杂度、透明通道和磁盘影响。文件计时不含防抖后的绘制。选模基准另用真实 Servo 进程核对 640 项均可搜索，最后仅挂载 24 行，滚轮、键盘与鼠标点击对应同一份完整索引。
+切图总等待略有增加。旧图在此期间仍可见，主线程可处理反向切换和关闭。保存时间受图片复杂度、透明通道和磁盘影响。文件计时不含防抖后的绘制。另在 520 个合成文件上对照改前排序和筛选，2300 次查询的结果与顺序一致。选模基准另用真实 Servo 进程核对 640 项均可搜索，最后仅挂载 24 行，滚轮、键盘与鼠标点击对应同一份完整索引。
 
 ### 整窗复测
 
-同一工作树有多处同期改动，整窗结果不能归因于单项优化。主线程定时器设为 8 ms，间隔不等于帧率。前后分别运行同一条六场景命令，后两次运行的 P95 如下。首轮及复测均有后台任务，未控制系统负载。
+同一工作树有多处同期改动，整窗结果不能归因于单项优化。主线程定时器设为 8 ms，间隔不等于帧率。四次运行使用同一条六场景命令。第三次复测包含贴底修复和冷启动摘要。下表单位为毫秒。首轮及复测均有后台任务，未控制系统负载。
 
-| 场景 | 改前 P95 | 第一次复测 P95 | 第二次复测 P95 |
-| --- | ---: | ---: | ---: |
-| 首屏 | 17.5 | 9.9 | 9.1 |
-| 会话切换 | 39.5 | 12.2 | 14.5 |
-| 滚动 | 22.7 | 9.6 | 10.3 |
-| 流式回复 | 12.6 | 9.1 | 9.2 |
-| 历史加载 | 11.9 | 9.2 | 9.8 |
-| 调整布局 | 14.0 | 9.1 | 10.4 |
+| 场景 | 改前 P95 | 第一次复测 P95 | 第二次复测 P95 | 第三次复测 P95 |
+| --- | ---: | ---: | ---: | ---: |
+| 首屏 | 17.5 | 9.9 | 9.1 | 8.8 |
+| 会话切换 | 39.5 | 12.2 | 14.5 | 9.5 |
+| 滚动 | 22.7 | 9.6 | 10.3 | 9.1 |
+| 流式回复 | 12.6 | 9.1 | 9.2 | 9.0 |
+| 历史加载 | 11.9 | 9.2 | 9.8 | 9.1 |
+| 调整布局 | 14.0 | 9.1 | 10.4 | 9.0 |
 
-六场景合计达到 50 ms 的主线程间隔依次为 9、1、0 次。普通输入每键 P95 为 2.01、1.32、2.19 ms，@app 最慢一键为 34.99、8.20、15.94 ms。滚动场景末的主进程 RSS 采样为 219.5、211.0、277.9 MiB，流式场景末为 155.4、248.0、254.6 MiB。单点采样不代表驻留上限，未证实内存下降。高负载下曾出现长历史网页探针超时和首屏空卡，分组重跑通过。仍需在原生桌面合成下验证高负载和实物输入设备。
+六场景合计达到 50 ms 的主线程间隔依次为 9、1、0、0 次。普通输入每键 P95 为 2.01、1.32、2.19、0.80 ms，@app 最慢一键为 34.99、8.20、15.94、5.55 ms。滚动场景末的主进程 RSS 采样为 219.5、211.0、277.9、277.1 MiB，流式场景末为 155.4、248.0、254.6、296.6 MiB。单点采样不代表驻留上限，未证实内存下降。高负载下曾出现长历史网页探针超时和首屏空卡，分组重跑通过。仍需在原生桌面合成下验证高负载和实物输入设备。
 
 ~~~bash
 export QT_QPA_PLATFORM=offscreen DRIFOX_UI_VISIBLE=0
 .venv/bin/python -m pytest -qs tests/perf/test_{preview_interaction,picker_interaction,completion_latency}.py
 .venv/bin/python -m pytest -q tests/widgets/test_{mention_search_reuse,preview_responsiveness,picker_window,input_image_annotation}.py
+.venv/bin/python -m pytest -q tests/widgets/test_{history_text_preview,history_jump_chunked_load,main_widget_scroll_anchor}.py
 .venv/bin/python -m pytest -q -m ui tests/ui/test_{history_first_paint,screenshot_annotation}.py
+.venv/bin/python -m pytest -q -m ui tests/ui/test_{message_png_export,builtin_browser,browser_web_shell}.py
 .venv/bin/python benchmarks/bench_scene_fluency.py --scenes first_paint,switch,scroll,stream,history,layout --session-rounds 40 --stream-chars 48000 --rounds 2
 .venv/bin/python benchmarks/bench_typing.py --chars 260 --with-mention
 ~~~

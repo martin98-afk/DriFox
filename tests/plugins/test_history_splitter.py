@@ -3,7 +3,7 @@
 from importlib import import_module
 
 from PyQt5.QtCore import QEvent, QPointF, Qt
-from PyQt5.QtGui import QMouseEvent
+from PyQt5.QtGui import QImage, QMouseEvent
 from PyQt5.QtWidgets import QSplitter, QWidget
 import pytest
 
@@ -43,6 +43,33 @@ def test_splitter_preserves_title_and_time_pixels(qtbot, monkeypatch):
     rows = view._resize_columns[:2]
     assert rows[0][2] != rows[1][2]
     _assert_resize_pixels(qtbot, splitter, view, rows)
+
+
+def test_run_state_overlay_tracks_splitter_before_next_web_frame(qtbot, monkeypatch):
+    web = import_module("plugins.history-manager.ui.history_web_page")
+    monkeypatch.setattr(
+        web.HistoryPage, "_runtime_states", staticmethod(lambda *args: {"0": "streaming", "1": "question"})
+    )
+    splitter, page = _make_splitter(qtbot, monkeypatch, embedded=True)
+    overlay = page._run_state_overlay
+    qtbot.waitUntil(lambda: len(overlay._items) >= 2)
+
+    def right_strip():
+        ratio = overlay.devicePixelRatioF()
+        image = QImage(overlay.size() * ratio, QImage.Format_ARGB32_Premultiplied)
+        image.setDevicePixelRatio(ratio)
+        image.fill(Qt.transparent)
+        overlay.render(image)
+        width = round(64 * ratio)
+        return image.copy(image.width() - width, 0, width, image.height())
+
+    reference = right_strip()
+    assert any(reference.constBits().asstring(reference.sizeInBytes()))
+    # 同一个事件循环内多次反向拖动，旋转相位不变，右栏像素应完全一致。
+    for width in (394, 321, 295, 411, 340):
+        splitter.moveSplitter(width, 1)
+        assert overlay.width() == width
+        assert right_strip() == reference
 
 
 def test_embedded_search_tracks_right_edge(qtbot, monkeypatch):

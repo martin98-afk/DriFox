@@ -148,8 +148,8 @@ def test_window_workbench_open_close_update_tab(monkeypatch):
     monkeypatch.setattr(
         inst,
         "open_workbench_plugin_tab",
-        lambda plugin, tab_id, title, widget=None, *, activate=True, on_close=None: calls.append(
-            ("open", plugin, tab_id, title, widget, activate)
+        lambda plugin, tab_id, title, widget=None, *, activate=True, on_close=None, opener_tab_id="": calls.append(
+            ("open", plugin, tab_id, title, widget, activate, opener_tab_id)
         )
         or True,
     )
@@ -166,11 +166,11 @@ def test_window_workbench_open_close_update_tab(monkeypatch):
     pool = _pool({"window.workbench"}, monkeypatch, tm=_Tm())
     api = pool["window.workbench"]
     widget = object()
-    assert api["open_tab"]("t1", "标题", widget, activate=False) is True
+    assert api["open_tab"]("t1", "标题", widget, activate=False, opener_tab_id="origin") is True
     assert api["close_tab"]("t1") is True
     assert api["update_tab"]("t1", title="新标题") is True
     assert calls == [
-        ("open", "demo", "t1", "标题", widget, False),
+        ("open", "demo", "t1", "标题", widget, False, "origin"),
         ("close", "demo", "t1"),
         ("update", "demo", "t1", "新标题", None),
     ]

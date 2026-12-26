@@ -78,7 +78,8 @@ def test_message_png_export(qtbot, monkeypatch, tmp_path, bands, zoom):
         QApplication.sendEvent(view, QContextMenuEvent(QContextMenuEvent.Mouse, pos, view.mapToGlobal(pos)))
         qtbot.waitUntil(lambda: isinstance(QApplication.activePopupWidget(), QMenu))
         menu = QApplication.activePopupWidget()
-        assert int(view._run_js_sync(view._LIVE_WATCH_PROBE_JS).split("|")[-1]) > 0
+        # 看门狗找到工具子节点即短路，不再读取高度。导出需核对菜单弹出后真实布局未变。
+        assert view._run_js_sync("document.body.scrollHeight") == height > 0
         action = next(a for a in menu.actions() if a.text() == "导出")
         qtbot.mouseClick(menu, Qt.LeftButton, pos=menu.actionGeometry(action).center())
 

@@ -139,6 +139,30 @@ def test_overlay_clips_paint_to_scroll_viewport(overlay_mod, qapp, monkeypatch):
         overlay.hide()
         overlay.deleteLater()
 
+def test_resize_anchors_only_right_column_and_keeps_clip_in_sync(overlay_mod, qtbot):
+    overlay = overlay_mod.RunStateOverlay()
+    qtbot.addWidget(overlay)
+    overlay.resize(320, 100)
+    overlay.show()
+    items = [
+        {"kind": "running", "right": 18.5, "y": 5, "w": 14, "h": 14},
+        {"kind": "waiting", "x": 42, "y": 32, "w": 14, "h": 14},
+    ]
+    clip = {"x": 6, "y": 0, "right": 2, "h": 64}
+    overlay.set_items(items, clip)
+    for width in (410, 208, 344):
+        overlay.resize(width, 100)
+        assert overlay._items[0][1].right() == width - 18.5
+        assert overlay._items[1][1].left() == 42
+        assert overlay._clip.right() == width - 2
+        # 延迟到达的同一批坐标不能撤销本地跟随。
+        overlay.set_items(items, clip)
+        assert overlay._items[0][1].right() == width - 18.5
+    overlay.clear()
+    overlay.resize(400, 100)
+    assert not overlay._items and overlay._clip is None
+
+
 def test_rpc_run_state_rects_forwards_to_overlay(web_mod):
     seen = []
     clip = {"x": 0, "y": 40, "w": 200, "h": 300}

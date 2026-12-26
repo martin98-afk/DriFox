@@ -304,6 +304,30 @@ def query_history(limit: int = 200) -> List[dict]:
         return []
 
 
+def _recent_web_pages() -> List[dict]:
+    """开始页只读已有历史，不因展示推荐而建库或迁移表结构。"""
+    path = _db_path()
+    if not path.is_file():
+        return []
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.2)) as conn:
+        rows = conn.execute(
+            "SELECT url, title FROM history WHERE url LIKE 'https://%' OR url LIKE 'http://%' "
+            "ORDER BY visited_at DESC, rowid DESC LIMIT 24"
+        ).fetchall()
+    return [{"url": url, "title": title} for url, title in rows]
+
+
+def load_recent_web_pages(parent: QObject, on_done: Callable) -> None:
+    """借用浏览器查询线程池，开始页提前销毁时由 Qt 自动断开回调。"""
+    loader = AsyncDataLoader(parent)
+
+    def finish(rows):
+        loader.deleteLater()
+        on_done(rows)
+
+    loader.load("recent_web_pages", finish, on_error=lambda _error: finish([]))
+
+
 def query_bookmarks(limit: int = 500) -> List[dict]:
     """查询收藏（按创建时间倒序）"""
     _ensure_db()
@@ -455,6 +479,7 @@ class AsyncDataLoader(QObject):
     def load(self, query_name: str, on_done: Callable, *args, on_error: Callable | None = None, **kwargs):
         query = {
             "history": query_history,
+            "recent_web_pages": _recent_web_pages,
             "bookmarks": query_bookmarks,
             "downloads": query_downloads,
             "suggestions": query_suggestions,

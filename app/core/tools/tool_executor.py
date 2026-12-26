@@ -1360,18 +1360,28 @@ class ToolExecutor:
             child = bool((hook_context or {}).get("is_subagent_call"))
             denied = ctx["denied_tools"]
             ctx["allow_deferred"] = lambda name: can_discover(name, session_id, denied, child=child)
-        if is_search and not child and "subagent" not in denied:
+        if is_search and "subagent" not in ctx["denied_tools"]:
             supplied = hook_context or {}
             events = supplied.get("_session_events")
             selection = getattr(events, "selection", None)
-            if (selection and events.sid == session_id and not events.child and events.allowed_tools is None
-                    and supplied.get("_expected_entry") is None):
+            if (
+                selection
+                and events.sid == session_id
+                and not events.child
+                and not supplied.get("is_subagent_call")
+                and events.allowed_tools is None
+                and supplied.get("_expected_entry") is None
+            ):
                 cancelled = supplied.get("_cancelled")
 
                 def select(steps, rows, recall, *, page, discover):
                     def stopped():
-                        return (events.closed or events.selection is not selection or events.allowed_tools is not None
-                                or bool(cancelled and cancelled()))
+                        return (
+                            events.closed
+                            or events.selection is not selection
+                            or events.allowed_tools is not None
+                            or bool(cancelled and cancelled())
+                        )
 
                     return selection.choose(steps, rows, recall, page=page, discover=discover, cancelled=stopped)
 

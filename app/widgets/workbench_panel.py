@@ -70,6 +70,7 @@ from app.widgets.workbench_start_page import (
     WorkbenchStartPage,
     clear_prefs as _clear_start_prefs,
     load_prefs as _load_start_prefs,
+    remember_plugin,
     save_prefs as _save_start_prefs,
 )
 
@@ -347,6 +348,8 @@ class WorkbenchPanel(QWidget):
         # 页签顺序（tab_id 列表）= QStackedWidget 里 widget 的顺序：
         # 开始页 start-N / 插件页 page_id / 卡片页 card_id 共用同一命名空间
         self._tab_order: List[str] = []
+        # 只在创建时绑定来源。切换、重排、更新标题都不能改写这层关系。
+        self._tab_openers: Dict[str, str] = {}
         # per-对话标签页（window_id）独立的页签集合：
         # {scope: {"plugins": [page_id...], "has_start": bool}}，卡片页签由 registry 的 per-tab 投影另管
         self._scope_tabs: Dict[str, Dict[str, Any]] = {}
@@ -572,9 +575,17 @@ class WorkbenchPanel(QWidget):
             # wrapper 已被并发析构：Qt 侧条目自清，只走上方簿记收尾
             pass
 
-    def _finalize_tab_removal(self, removed_idx: int, *, user: bool = False) -> None:
-        """tab 移除后的选中收敛：空栈回落新开始页，否则选邻近 tab 并重建页签条"""
+    def _finalize_tab_removal(self, removed_id: str, removed_idx: int, *, user: bool = False) -> None:
+        """关闭当前页优先回到来源。后台关闭只修正索引，不改变选中页。"""
         self._slide.finish_now()
+        opener = self._tab_openers.pop(removed_id, None)
+        # 中间一层先被关闭，子页继承它的来源，不再指向将来同名的新页。
+        for child, parent in list(self._tab_openers.items()):
+            if parent == removed_id:
+                if opener is None:
+                    del self._tab_openers[child]
+                else:
+                    self._tab_openers[child] = opener
         if not self._tab_order:
             self.open_start_tab(activate=True)
             if user:
@@ -583,6 +594,8 @@ class WorkbenchPanel(QWidget):
         old_cur = self._logical_index
         if old_cur < 0:
             target = 0
+        elif removed_idx == old_cur and opener and opener in self._tab_order:
+            target = self._tab_order.index(opener)
         elif removed_idx == old_cur:
             target = min(removed_idx, len(self._tab_order) - 1)
         elif removed_idx < old_cur:
@@ -597,10 +610,26 @@ class WorkbenchPanel(QWidget):
         if user and not any(tid not in self._start_tabs for tid in self._tab_order):
             self.tabs_exhausted.emit()
 
-    def _append_tab(self, tab_id: str, widget: QWidget) -> None:
-        """把 widget 追加成页签（stack 尾部）"""
+    def _append_tab(self, tab_id: str, widget: QWidget, *, opener: Optional[str] = None) -> None:
+        """仅主动新建时绑定来源，恢复会话的后台挂载不改变原关系。"""
+        if opener and opener in self._tab_order:
+            self._tab_openers[tab_id] = opener
         self._tab_order.append(tab_id)
         self._stack.addWidget(widget)
+
+    def _replace_start_tab(self, start_id: str, tab_id: str, widget: QWidget) -> int:
+        """开始页原位加载内容，保留「＋」创建时的来源和位置。"""
+        self._slide.finish_now()
+        page = self._start_tabs.pop(start_id)
+        idx = self._tab_order.index(start_id)
+        self._tab_order[idx] = tab_id
+        opener = self._tab_openers.pop(start_id, None)
+        if opener:
+            self._tab_openers[tab_id] = opener
+        self._remove_widget_from_stack(page)
+        page.deleteLater()
+        self._stack.insertWidget(idx, widget)
+        return idx
 
     # ── 开始页 tab ──
 
@@ -629,7 +658,7 @@ class WorkbenchPanel(QWidget):
         page.prefsResetRequested.connect(self._on_start_page_prefs_reset)
         self._start_tabs[tab_id] = page
         self._slide.finish_now()
-        self._append_tab(tab_id, page)
+        self._append_tab(tab_id, page, opener=self.current_tab_id() if activate else None)
         page.set_entries(self._start_page_entries())
         self._rebuild_tab_bar()
         if activate:
@@ -659,6 +688,7 @@ class WorkbenchPanel(QWidget):
         if self._scope is not None:
             self._scope_tabs[self._scope] = self._snapshot_scope()
         self._scope = scope
+        self._tab_openers = {}
         if scope is None:
             return
         state = self._scope_tabs.get(scope)
@@ -667,6 +697,12 @@ class WorkbenchPanel(QWidget):
             state = {"plugins": [], "has_start": True}
             self._scope_tabs[scope] = state
         self._apply_scope_state(state)
+        # 卡片随后由 registry 逐个挂回；开始页重建后会获得新的 tab_id。
+        self._tab_openers = dict(state.get("openers", {}))
+        previous_start = state.get("start_id")
+        start = self.start_tab_id()
+        if previous_start and previous_start in self._tab_openers and start:
+            self._tab_openers[start] = self._tab_openers.pop(previous_start)
 
     def adopt_draft_scope(self, session_id: str) -> Optional[str]:
         """把当前草稿的全部在用页签留给新会话，返回需要同步迁移的旧键。"""
@@ -685,12 +721,15 @@ class WorkbenchPanel(QWidget):
         self._scope_tabs.pop(scope, None)
         if self._scope == scope:
             self._scope = None
+            self._tab_openers.clear()
 
     def _snapshot_scope(self) -> Dict[str, Any]:
         """当前页签集合快照（只收插件页与开始页；卡片页签归 registry 管理）"""
         return {
             "plugins": [tid for tid in self._tab_order if tid in self._plugin_widgets],
-            "has_start": any(tid in self._start_tabs for tid in self._tab_order),
+            "has_start": bool(self._start_tabs),
+            "start_id": self.start_tab_id(),
+            "openers": dict(self._tab_openers),
         }
 
     def _append_plugin_tab(self, page_id: str) -> bool:
@@ -818,6 +857,26 @@ class WorkbenchPanel(QWidget):
             except RuntimeError:
                 pass
 
+    def _activate_content_tab(self, index: int) -> None:
+        """只统计主动打开、切换的插件，不统计关闭后的落点、会话恢复和标题更新。"""
+        tab_id = self._tab_ids[index]
+        if tab_id in self._plugin_widgets:
+            remember_plugin("workbench:" + tab_id)
+        elif tab_id in self._card_tabs:
+            from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+            cards = UIPluginRegistry.get_instance().get_floating_cards()
+            owner = self._card_tabs[tab_id].get("plugin_name")
+            for card_id, info in cards.items():
+                meta = getattr(info, "metadata", None) or {}
+                if info.container != "right" or meta.get("hide_sidebar"):
+                    continue
+                # 浏览器等启动器每次都创建新的动态页签，按所属插件还原稳定入口。
+                if card_id == tab_id or (owner and info.plugin_name == owner and meta.get("launcher_command")):
+                    remember_plugin("card:" + card_id)
+                    break
+        self.set_current_tab(index, user=True)
+
     def _on_start_page_plugin_requested(self, kind: str, entry_id: str) -> None:
         """开始页里点了插件卡片 / 搜索结果：加载到当前开始页（或切到已开页签）"""
         self.user_content_requested.emit()
@@ -836,6 +895,7 @@ class WorkbenchPanel(QWidget):
         query = (query or "").strip()
         if not query:
             return
+        self.user_content_requested.emit()
         handled = False
         try:
             from app.core.commands.builtin_commands import FunctionCommandHandlers
@@ -854,12 +914,16 @@ class WorkbenchPanel(QWidget):
             from PyQt5.QtCore import QUrl
             from PyQt5.QtGui import QDesktopServices
 
-            QDesktopServices.openUrl(QUrl("https://www.bing.com/search?q=" + quote(query)))
+            url = QUrl(query)
+            if url.scheme() not in ("http", "https") or not url.host():
+                url = QUrl("https://www.bing.com/search?q=" + quote(query))
+            QDesktopServices.openUrl(url)
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[WorkbenchPanel] 打开系统浏览器搜索失败: {e}")
 
     def _on_start_page_prefs_changed(self, order: list, hidden: list) -> None:
         _save_start_prefs(list(order), list(hidden))
+        self._refresh_start_pages()
 
     def _on_start_page_prefs_reset(self) -> None:
         _clear_start_prefs()
@@ -894,7 +958,7 @@ class WorkbenchPanel(QWidget):
         if removed_idx < 0:
             self._rebuild_tab_bar()
             return
-        self._finalize_tab_removal(removed_idx, user=user)
+        self._finalize_tab_removal(page_id, removed_idx, user=user)
 
     def _rebuild_plugin_widget(self, page_id: str, info: Any) -> None:
         """原位重建插件页 widget（热重载 / 残缺 context 自愈）：保留 tab 位置"""
@@ -930,7 +994,7 @@ class WorkbenchPanel(QWidget):
             if activate:
                 idx = self._stack.indexOf(existing)
                 if idx >= 0:
-                    self.set_current_tab(idx, user=True)
+                    self._activate_content_tab(idx)
             return True
         widget = self._create_plugin_widget(info)
         if widget is None:
@@ -938,27 +1002,15 @@ class WorkbenchPanel(QWidget):
 
         cur_id = self.current_tab_id()
         if cur_id is not None and cur_id in self._start_tabs:
-            # 原位把当前开始页页签变身为插件页（同 index，tab 标题跟随）
-            self._slide.finish_now()
-            start_widget = self._start_tabs.pop(cur_id)
-            idx = self._stack.indexOf(start_widget)
-            if idx < 0:
-                idx = self._tab_order.index(cur_id) if cur_id in self._tab_order else len(self._tab_order) - 1
-            if cur_id in self._tab_order:
-                self._tab_order[self._tab_order.index(cur_id)] = page_id
-            else:
-                self._tab_order.insert(idx, page_id)
-            self._remove_widget_from_stack(start_widget)
-            start_widget.deleteLater()
-            self._stack.insertWidget(idx, widget)
+            idx = self._replace_start_tab(cur_id, page_id, widget)
             self._rebuild_tab_bar()
             if activate:
-                self.set_current_tab(idx, user=True)
+                self._activate_content_tab(idx)
         else:
-            self._append_tab(page_id, widget)
+            self._append_tab(page_id, widget, opener=cur_id if activate else None)
             self._rebuild_tab_bar()
             if activate:
-                self.set_current_tab(len(self._tab_order) - 1, user=True)
+                self._activate_content_tab(len(self._tab_order) - 1)
         return True
 
     # ── 动态卡片 tab（right 容器 UI 插件卡片） ──
@@ -967,6 +1019,7 @@ class WorkbenchPanel(QWidget):
         self, card_id: str, label: str, widget: QWidget, *,
         activate: bool = True, on_close: Optional[Callable[[], object]] = None,
         plugin_name: str = "", icon: Optional[QIcon] = None,
+        opener_id: Optional[str] = None,
     ) -> None:
         """打开/激活一张卡片 tab（已存在则仅激活；同 id 换新实例则替换页内容）
 
@@ -976,6 +1029,7 @@ class WorkbenchPanel(QWidget):
         本面板只负责挂载/摘除（摘除不销毁，重复打开零重建）。
 
         Args:
+            opener_id: 发起新页的页签，异步打开时它可能已在后台。
             on_close: 关闭回调（返回 False 则取消关闭）；插件卡默认通知 registry。
             plugin_name: 页签图标归属的插件名（动态插件页签用；空则按卡片 id 反查）。
             icon: 可选自定义页签图标（如浏览器网页 favicon）；空/None 时用插件图标。
@@ -1008,23 +1062,13 @@ class WorkbenchPanel(QWidget):
                 "plugin_name": plugin_name,
                 "icon": icon,
             }
-            cur_id = self.current_tab_id()
-            if activate and cur_id is not None and cur_id in self._start_tabs:
-                # 当前开始页原位加载卡片（与插件页同口径）
-                self._slide.finish_now()
-                start_widget = self._start_tabs.pop(cur_id)
-                idx = self._stack.indexOf(start_widget)
-                if idx < 0:
-                    idx = self._tab_order.index(cur_id) if cur_id in self._tab_order else len(self._tab_order) - 1
-                if cur_id in self._tab_order:
-                    self._tab_order[self._tab_order.index(cur_id)] = card_id
-                else:
-                    self._tab_order.insert(idx, card_id)
-                self._remove_widget_from_stack(start_widget)
-                start_widget.deleteLater()
-                self._stack.insertWidget(idx, widget)
+            # 显式来源优先于当前焦点，后台网页发起的链接也不占用用户正在看的开始页。
+            if opener_id not in self._tab_order:
+                opener_id = self.current_tab_id() if activate else None
+            if activate and opener_id and opener_id in self._start_tabs:
+                self._replace_start_tab(opener_id, card_id, widget)
             else:
-                self._append_tab(card_id, widget)
+                self._append_tab(card_id, widget, opener=opener_id)
         self._card_tabs[card_id]["on_close"] = on_close
         if plugin_name:
             self._card_tabs[card_id]["plugin_name"] = plugin_name
@@ -1035,7 +1079,7 @@ class WorkbenchPanel(QWidget):
             return
         idx = self._stack.indexOf(widget)
         if idx >= 0:
-            self.set_current_tab(idx, user=True)
+            self._activate_content_tab(idx)
 
     def close_card_tab(self, card_id: str, *, user: bool = False) -> bool:
         """关闭卡片 tab：从页签条与内容栈摘除（widget 不销毁，交还调用方）
@@ -1060,7 +1104,7 @@ class WorkbenchPanel(QWidget):
         if removed_idx < 0:
             self._rebuild_tab_bar()
             return True
-        self._finalize_tab_removal(removed_idx, user=user)
+        self._finalize_tab_removal(card_id, removed_idx, user=user)
         return True
 
     def _on_card_tab_close(self, card_id: str) -> None:
@@ -1097,7 +1141,7 @@ class WorkbenchPanel(QWidget):
         if removed_idx < 0:
             self._rebuild_tab_bar()
             return
-        self._finalize_tab_removal(removed_idx, user=user)
+        self._finalize_tab_removal(tab_id, removed_idx, user=user)
 
     def has_card_tab(self, card_id: str) -> bool:
         return card_id in self._card_tabs
@@ -1789,7 +1833,7 @@ class WorkbenchPanel(QWidget):
             if idx != self.current_tab() and tab_id not in self._start_tabs:
                 self.user_content_requested.emit()
             # user=True：用户主动切换才发射 current_tab_changed → 宿主写页签记忆
-            self.set_current_tab(idx, user=True)
+            self._activate_content_tab(idx)
 
     def _on_tab_double_clicked(self, tab_id: str) -> None:
         """双击页签：切换工作台撑满/退出撑满（单击已先切到该页签）。"""

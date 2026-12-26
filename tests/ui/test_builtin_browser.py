@@ -49,6 +49,77 @@ def test_browser_sidebar_and_navigation(ui_app, qtbot, tmp_path):
     second._close_card()
     qtbot.waitUntil(lambda: len(browser_window.browser_cards()) == 1)
     qtbot.waitUntil(lambda: _get_current_card() is card)
+    card._close_card()
+    qtbot.waitUntil(lambda: not browser_window.browser_cards())
+
+
+@pytest.mark.ui
+@pytest.mark.skipif(servo_host_path() is None, reason="需要本地 Servo 宿主")
+def test_workbench_recent_page_and_nonadjacent_browser_opener(ui_app, qtbot, monkeypatch, tmp_path, ui_capture):
+    from PyQt5.QtCore import QPoint, Qt
+    from PyQt5.QtTest import QTest
+
+    from app.widgets.servo_view import ServoView
+
+    qtbot.waitUntil(lambda: not ui_app["chat_window"]._initialization_in_progress, timeout=30000)
+    registry = UIPluginRegistry.get_instance()
+    if "browser" not in registry.get_floating_cards():
+        assert registry.load_plugin("system-browser", Path(__file__).resolve().parents[2] / "plugins/system-browser")
+    from ui_plugin_system_browser import browser_window, data
+    from ui_plugin_system_browser.control_server import _run_js_sync
+
+    monkeypatch.setattr(data, "data_dir", lambda: tmp_path)
+    target = "https://example.org/docs?chapter=2#overview"
+    data.record_history("https://docs.example.org/", "开发文档")
+    data.record_history("https://news.example.org/", "本周更新")
+    data.record_history(target, "工作台操作指南")
+    opened = []
+    original = ServoView.setUrl
+
+    def intercept(view, url):
+        if url.scheme() in {"http", "https"}:
+            opened.append(url.toString())
+        else:
+            original(view, url)
+
+    monkeypatch.setattr(ServoView, "setUrl", intercept)
+    window = ui_app["tm"]
+    panel = window.workbench_panel
+    first = browser_window.open_browser_tab()
+    assert first
+    origin = panel.current_tab_id()
+    other = browser_window.open_browser_tab()
+    assert other
+    try:
+        # 弹窗事件延迟到达时焦点可能已经移到另一个网页，仍按发出事件的卡片返回。
+        qtbot.waitUntil(other.isVisible)
+        first._current_view().openLinkRequested.emit("https://example.org/link")
+        child = browser_window._get_current_card()
+        assert child not in (first, other)
+        qtbot.waitUntil(child.isVisible)
+        child._close_card()
+        qtbot.waitUntil(lambda: panel.current_tab_id() == origin and first.isVisible())
+
+        start = panel.open_start_tab()
+        page = panel._start_tabs[start]
+        qtbot.waitUntil(lambda: page._ready and len(page._web_pages) == 3 and not page._push_pending, timeout=15000)
+        ui_capture(panel, "workbench-recent")
+        x, y = _run_js_sync(page._view, """(() => {
+            const row = document.querySelector('.recents .pop-item').getBoundingClientRect();
+            return [row.left + row.width/2, row.top + row.height/2];
+        })()""")
+        pos = page._view.mapTo(window, QPoint(round(x), round(y)))
+        qtbot.waitUntil(lambda: window.childAt(pos) is page._view.focusProxy())
+        QTest.mouseClick(window.windowHandle(), Qt.LeftButton, pos=pos)
+        qtbot.waitUntil(lambda: target in opened)
+        recent = browser_window._get_current_card()
+        assert recent not in (first, other)
+        qtbot.waitUntil(recent.isVisible)
+        panel._on_tab_close_requested(panel.current_tab_id())
+        qtbot.waitUntil(lambda: panel.current_tab_id() == origin and first.isVisible())
+    finally:
+        other._close_card()
+        first._close_card()
 
 
 @pytest.mark.ui
@@ -244,6 +315,9 @@ def test_video_link_keeps_workbench_non_native(ui_app, qtbot, monkeypatch):
     qtbot.waitUntil(lambda: active.childAt(center) is player)
     active._close_card()
     qtbot.waitUntil(lambda: _get_current_card() is card)
+    # 工作台由后续测试复用。主卡也要摘除，否则关掉新页时它会抢回当前页。
+    card._close_card()
+    qtbot.waitUntil(lambda: not browser_window.browser_cards())
 
 
 def _panel_text(card):

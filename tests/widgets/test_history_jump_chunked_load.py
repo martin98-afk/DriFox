@@ -426,6 +426,32 @@ def test_short_exchange_placeholder_fits_without_transient_scrollbar(qapp, monke
         assert estimate([dict(answer, **changed)]) > estimate([answer])
 
 
+def test_short_reply_reserves_paragraph_spacing_without_a_full_blank_line(qapp, monkeypatch):
+    from app.utils import design_tokens
+
+    monkeypatch.setattr(design_tokens, "get_ui_font_size", lambda: 16)
+    monkeypatch.setattr(design_tokens, "scale_font_size", lambda size: size)
+    win = _make_win()
+    viewport = QWidget()
+    viewport.resize(810, 600)
+    win.chat_scroll_area.viewport = lambda: viewport
+    reply = {"role": "assistant", "content": "第一段。\n\n第二段也是一行短回复。"}
+    estimate = win._estimate_batch_height
+    # 16 px 设置下，实测两段各一行的普通回复高 126 px。
+    assert abs(estimate([reply]) - 126) <= 4
+    for extra in (
+        {"tool_calls": [{}]},
+        {"reasoning_content": "更多内容"},
+        {"content": "标题\n\n# 正文"},
+        {"content": "标题\n\n" + "很长" * 24},
+        {"content": "标题\n\n\n正文"},
+        {"_image_attachments": ["a.png"]},
+    ):
+        assert estimate([dict(reply, **extra)]) > 160
+    viewport.resize(360, 600)
+    assert estimate([reply]) > 160
+
+
 def test_estimate_skips_folded_tool_result(qapp):
     """工具结果折叠进 #tool-section：不参与正文行数估算，也不拆分全文。
 

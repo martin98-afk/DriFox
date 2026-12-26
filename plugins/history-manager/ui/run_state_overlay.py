@@ -145,6 +145,9 @@ class RunStateOverlay(QWidget):
         self.setAttribute(Qt.WA_NoSystemBackground, True)
         self.setAutoFillBackground(False)
         self.setFocusPolicy(Qt.NoFocus)
+        self._placements: list[tuple[str, QRectF, float | None]] = []
+        self._viewport: QRectF | None = None
+        self._clip_right: float | None = None
         self._items: list[tuple[str, QRectF]] = []
         self._clip: QRectF | None = None
         self._phase = 0
@@ -164,12 +167,30 @@ class RunStateOverlay(QWidget):
             self._timer.stop()
 
     def set_items(self, items, clip=None) -> None:
-        """接收 JS 上报的可见圆点：[{kind, x, y, w, h}] 与滚动容器裁剪矩形。
+        """右栏传 right，成员行和旧页面传 x；裁剪框同样支持跟随右边缘。"""
+        self._placements = self._parse_items(items)
+        self._viewport, self._clip_right = self._parse_clip(clip)
+        self._layout_items()
+        self._sync_timer()
 
-        只对变化/新旧矩形区域 update；无变化零开销。
-        """
-        parsed = self._parse_items(items)
-        next_clip = self._parse_clip(clip)
+    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt 回调
+        super().resizeEvent(event)
+        if self._placements and event.size().width() != event.oldSize().width():
+            self._layout_items()
+
+    def _layout_items(self) -> None:
+        # 从当前宽度重新求坐标，晚到的旧视口上报也不会把圆环拉回旧位置。
+        width = self.width()
+        parsed = []
+        for kind, rect, right in self._placements:
+            if right is not None:
+                rect = QRectF(rect)
+                rect.moveRight(width - right)
+            parsed.append((kind, rect))
+        next_clip = self._viewport
+        if next_clip is not None and self._clip_right is not None:
+            next_clip = QRectF(next_clip)
+            next_clip.setRight(max(next_clip.left(), width - self._clip_right))
         if parsed == self._items and next_clip == self._clip:
             return
         old_items, old_clip = self._items, self._clip
@@ -179,7 +200,6 @@ class RunStateOverlay(QWidget):
             self._update_dot(rect, old_clip)
         for _kind, rect in parsed:
             self._update_dot(rect, next_clip)
-        self._sync_timer()
 
     def clear(self) -> None:
         self.set_items([])
@@ -200,8 +220,8 @@ class RunStateOverlay(QWidget):
         self._sync_timer()
 
     @staticmethod
-    def _parse_items(items) -> list[tuple[str, QRectF]]:
-        out: list[tuple[str, QRectF]] = []
+    def _parse_items(items) -> list[tuple[str, QRectF, float | None]]:
+        out: list[tuple[str, QRectF, float | None]] = []
         if not isinstance(items, (list, tuple)):
             return out
         for item in items:
@@ -211,27 +231,31 @@ class RunStateOverlay(QWidget):
             if kind not in ("running", "waiting"):
                 continue
             try:
-                x, y = float(item.get("x")), float(item.get("y"))
+                right = float(item["right"]) if "right" in item else None
+                x = float(item.get("x")) if right is None else 0.0
+                y = float(item.get("y"))
                 w, h = float(item.get("w")), float(item.get("h"))
             except (TypeError, ValueError):
                 continue
             if w <= 0.0 or h <= 0.0:
                 continue
-            out.append((kind, QRectF(x, y, w, h)))
+            out.append((kind, QRectF(x, y, w, h), right))
         return out
 
     @staticmethod
-    def _parse_clip(clip) -> QRectF | None:
+    def _parse_clip(clip) -> tuple[QRectF | None, float | None]:
         if not isinstance(clip, dict):
-            return None
+            return None, None
         try:
             x, y = float(clip.get("x")), float(clip.get("y"))
-            w, h = float(clip.get("w")), float(clip.get("h"))
+            right = float(clip["right"]) if "right" in clip else None
+            w = float(clip.get("w")) if right is None else 0.0
+            h = float(clip.get("h"))
         except (TypeError, ValueError):
-            return None
-        if w <= 0.0 or h <= 0.0:
-            return None
-        return QRectF(x, y, w, h)
+            return None, None
+        if (right is None and w <= 0.0) or h <= 0.0:
+            return None, None
+        return QRectF(x, y, w, h), right
 
     @staticmethod
     def _dirty_rect(rect: QRectF):

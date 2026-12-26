@@ -965,7 +965,7 @@ host.addEventListener('focusout', () => scheduleResizeColumns(0));
 
 // ── 运行状态圆点：动画交给 Qt 覆盖层播放预渲染帧（见 run_state_overlay.py）──
 // Servo 无合成器：Web 内 CSS 动画每帧整幅重绘回读、steps 低频又只有 2.5~5 帧/秒。
-// 这里只上报可见圆点的矩形（视口 CSS px = Qt 逻辑 px），动画在 Qt 侧 30fps 播放；
+// 右栏只上报距右缘的距离，Qt 拖动时即时定位；成员行的圆点在标题左侧，仍按 x 定位。
 // 首次上报成功后加 html.run-state-overlay，把 Web 侧静态兜底圆点藏掉。
 let runStateOverlayActive = false;
 let runStateOverlaySig = '';
@@ -987,7 +987,9 @@ function runStateOverlayState() {
             || r.right <= view.left || r.left >= view.right) continue;
         items.push({
             kind: node.classList.contains('waiting') ? 'waiting' : 'running',
-            x: Math.round(r.left * 100) / 100,
+            ...(node.closest('.chat-side')
+                ? {right: Math.round((window.innerWidth - r.right) * 100) / 100}
+                : {x: Math.round(r.left * 100) / 100}),
             y: Math.round(r.top * 100) / 100,
             w: Math.round(r.width * 100) / 100,
             h: Math.round(r.height * 100) / 100,
@@ -998,7 +1000,7 @@ function runStateOverlayState() {
         clip: {
             x: Math.round(view.left * 100) / 100,
             y: Math.round(view.top * 100) / 100,
-            w: Math.round(view.width * 100) / 100,
+            right: Math.round((window.innerWidth - view.right) * 100) / 100,
             h: Math.round(view.height * 100) / 100,
         },
     };

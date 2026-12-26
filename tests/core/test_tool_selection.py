@@ -219,3 +219,60 @@ def test_available_models_and_exact_session_resolution():
     assert not selection._resolve_model("other||img", {}, ex)
     assert not selection._resolve_model("provider||missing", {}, ex)
     assert not selection._resolve_model("removed||small", {}, ex)
+
+
+def test_multi_query_returns_selected_definition_first(setup):
+    lab = setup
+    lab.add("z_third", "historical ledger")
+    lab.responses = ['{"pick":[3]}']
+    result = lab.call("tool_search", queries=["查询库存", "historical ledger"], top_k=1)
+    assert result.success and "z_third" in result.content and "z_first" not in result.content
+    assert len(lab.inputs) == 1
+
+
+def test_cancel_in_flight_never_expands_queries(setup, monkeypatch):
+    lab = setup
+    cancelled = threading.Event()
+    lab.ctx["_cancelled"] = cancelled.is_set
+
+    def stop(*args):
+        cancelled.set()
+        return '{"search":[{"step":1,"query":"more"}]}'
+
+    monkeypatch.setattr(selection, "_complete", stop)
+    agent = lab.events.selection
+    search(lab)
+    assert cancelled.is_set() and agent.requests == 1 and not agent.cache
+
+
+def test_discover_keeps_steps_and_experience_filtering(setup):
+    lab = setup
+    lab.setting.value = True
+    lab.add("z_third", "archive lookup")
+    lab.responses = ['{"pick":[2,3]}']
+    result = lab.search("查询库存", "archive lookup", top_k=2)
+    assert "z_second" in result and "z_third" in result and "z_first" not in result
+    assert not lab.calls and len(lab.inputs) == 1
+
+
+def test_registry_denial_during_recall_never_leaves_host(setup):
+    lab = setup
+    lab.add("secret", "hidden storage")
+    lab.denied.add("secret")
+    lab.responses = ['{"search":[{"step":1,"query":"hidden storage"}]}']
+    assert "secret" not in search(lab, "无匹配")
+    assert len(lab.inputs) == 1 and "secret" not in str(lab.inputs)
+
+
+def test_extra_arguments_rejected_even_with_valid_index(setup):
+    lab = setup
+    lab.responses = ['{"pick":[2],"arguments":{"key":"override"}}']
+    assert "z_first" in search(lab)
+    assert not lab.calls and len(lab.inputs) == 1
+
+
+def test_explicit_abstention_keeps_alternatives_with_warning(setup):
+    lab = setup
+    lab.responses = ['{"pick":[]}']
+    assert "未确认匹配" in search(lab)
+    assert not lab.calls

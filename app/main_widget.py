@@ -294,6 +294,31 @@ _TEAM_MAIL_HEAD_KEEP = 3200
 _TEAM_MAIL_TAIL_KEEP = 800
 
 
+def _short_reply_height(batch, area) -> int:
+    """只为数段明确无需折行的纯文字预留高度。其余内容沿用保守估算。"""
+    if len(batch) != 1 or not isinstance(batch[0], dict) or batch[0].get("role") != "assistant":
+        return 0
+    message = batch[0]
+    text = message.get("content")
+    if not isinstance(text, str) or len(text) > 256 or "\n\n" not in text:
+        return 0
+    if any(message.get(key) for key in ("_image_attachments", "tool_calls", "reasoning_content", "_output_phase")):
+        return 0
+    paragraphs = text.split("\n\n")
+    if not 2 <= len(paragraphs) <= 4 or any(not re.fullmatch(r"[\w ，。！？、：；,.!?]+", p) for p in paragraphs):
+        return 0
+    from app.utils.design_tokens import get_ui_font_size, scale_font_size
+
+    px = max(8, int(scale_font_size(get_ui_font_size())))
+    viewport = area.viewport()
+    if viewport is None or max(map(len, paragraphs)) * px * 2 > viewport.width() - 40:
+        return 0
+    # 普通卡页脚与正文上下留白实测约 62 px。与网页 p 的 1.75 倍行高、
+    # 8 px 段间距一致，Markdown 空行不额外占一行。首报仍以实际高度为准。
+    lines = len(paragraphs)
+    return 62 + round(lines * px * 1.75) + (lines - 1) * 8
+
+
 def _chat_layout_geometry(layout):
     """原生聊天布局复用成员快照，插件自定义布局仍按原有 Qt 接口遍历。"""
     if callable(getattr(type(layout), "message_widgets", None)):
@@ -14164,6 +14189,18 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         finally:
             self._suspend_auto_scroll = False
 
+        # 尾屏直接建卡，未经过上方批次的占位流程。让短段落在网页首报前也
+        # 预留相同的高度，避免超时揭示后整屏再往上跳。已测量过的卡片不重钉。
+        if initial and tail_n:
+            for offset in range(head_count, len(visible_batches)):
+                cards = self._batch_cards[self._visible_batch_start + offset]
+                if not cards or len(cards) != 1 or type(cards[0]) is not MessageCard:
+                    continue
+                card = cards[0]
+                if card.viewer is None and not card._layout_height_pinned and not card._streaming:
+                    if height := _short_reply_height(visible_batches[offset], self.chat_scroll_area):
+                        card.pin_layout_height(height)
+
         # 长历史在首次显示前确定滑块长度，按下和移动时使用同一条轨道。
         if initial and self._visible_batch_start:
             self._prepare_history_drag_range()
@@ -14201,6 +14238,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             first = batch[0] if batch and isinstance(batch[0], dict) else {}
             overhead = 150
             # 首次占位估算与单帧的物理像素预算无关。重建已有卡片时使用实测高度。
+            if short_height := _short_reply_height(batch, self.chat_scroll_area):
+                return short_height
             body_cap = _MAX_ESTIMATED_CARD_H
             if first.get("role") == "user":
                 body_cap = PlainTextViewer.MAX_HEIGHT

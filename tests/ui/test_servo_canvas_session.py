@@ -217,7 +217,10 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
         initial = usage()
         start = time.perf_counter()
         step = int(os.getenv("DRIFOX_CANVAS_WHEEL", "96"))
+        # 固定步数在大步长下会提前到达边界。保留总指标，另看真正移动的首程与返程。
+        phases = {"outbound": [], "return": [], "edge": [], "stationary": []}
         for dy in [step] * 120 + [-step] * 135:
+            previous_y = bar.value()
             before = time.perf_counter()
             _wheel(chat, dy)
             pinned = anchors() if probe == "all" else None
@@ -232,7 +235,13 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
                             print("锚点漂移", len(gaps) + 1, index, old[2], y, height, bar.value(), bar.maximum(),
                                   chat._viewport_batch_range(), flush=True)
             gaps.append((time.perf_counter() - before) * 1000)
-            offsets.append(bar.maximum() - bar.value())
+            y, limit = bar.value(), bar.maximum()
+            if y != previous_y:
+                phase = "outbound" if len(gaps) <= 120 else "return"
+            else:
+                phase = "edge" if y in (0, limit) else "stationary"
+            phases[phase].append(gaps[-1])
+            offsets.append(limit - y)
             if probe in ("all", "trace") and os.getenv("DRIFOX_CANVAS_TIMELINE") and len(gaps) <= 90:
                 print("步进", len(gaps), chat._viewport_batch_range(), len(chat._pending_lazy_cards),
                       [(idx, bool(c[0].viewer), bool(c[0].viewer and c[0].viewer.__dict__.get("_history_frame_verified")),
@@ -301,6 +310,10 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
             compared=len(comparisons) if probe else None,
             different=comparisons.count(False) if probe else None,
             tick_p95_ms=p95(gaps),
+            steps_by_motion={
+                key: {"ticks": len(times), "p95_ms": p95(times) if times else None}
+                for key, times in phases.items()
+            },
             cpu_ms=elapsed(initial),
             mib=[statistics.median(v) for v in zip(*memory)],
         )

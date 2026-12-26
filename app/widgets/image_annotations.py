@@ -2,8 +2,7 @@
 """普通图片预览层上的草稿标注工具。所有笔迹均使用原图像素坐标。
 
 工具栏是贴在预览底部的浮动胶囊：左侧工具组（画笔/矩形/箭头/文字/平移），
-中间色板与线宽，右侧撤销与「完成 / 取消」。图标全部矢量自绘，避免主题
-着色随 qconfig 翻转后在深色胶囊上失去对比。
+中间色板与线宽，右侧撤销与「完成 / 取消」。深色胶囊固定使用共用图标的白色版本。
 """
 
 import math
@@ -27,6 +26,8 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
 )
 
+from app.ui.config import Theme
+from app.utils.app_icon import AppIcon
 from app.utils.design_tokens import ControlMetrics
 from app.widgets.composer_buttons import HoverMotion
 
@@ -61,112 +62,57 @@ QToolButton#imageAnnotateCancel:hover { background: rgba(255, 255, 255, 0.20); }
 """
 
 
-def _glyph_pen(painter: QPainter, rect: QRectF, color: QColor, checked: bool):
-    x, y, w, h = rect.x(), rect.y(), rect.width(), rect.height()
-    s = min(w, h)
-    ux, uy = 0.707, -0.707
-    vx, vy = 0.707, 0.707
-    ax, ay = x + w * 0.20, y + h * 0.80
-    bx, by = ax + ux * s * 0.13 + vx * s * 0.074, ay + uy * s * 0.13 + vy * s * 0.074
-    cx, cy = ax + ux * s * 0.13 - vx * s * 0.074, ay + uy * s * 0.13 - vy * s * 0.074
-    dx, dy = bx + ux * s * 0.43, by + uy * s * 0.43
-    ex, ey = cx + ux * s * 0.43, cy + uy * s * 0.43
-    nub = QPainterPath(QPointF(ax, ay))
-    nub.lineTo(bx, by)
-    nub.lineTo(cx, cy)
-    nub.closeSubpath()
-    painter.setPen(Qt.NoPen)
-    painter.setBrush(color)
-    painter.drawPath(nub)
-    painter.setPen(QPen(color, max(1.3, s * 0.055), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-    painter.setBrush(Qt.NoBrush)
-    body = QPainterPath(QPointF(bx, by))
-    body.lineTo(dx, dy)
-    body.lineTo(ex, ey)
-    body.lineTo(cx, cy)
-    body.closeSubpath()
-    painter.drawPath(body)
+def _tool_icon(icon: AppIcon, size: int = 20):
+    """胶囊始终是深色，沿用主界面图标的白色资源。"""
+    image = icon.icon(Theme.DARK)
+
+    def glyph(painter: QPainter, rect: QRectF, color: QColor, checked: bool):
+        painter.setOpacity(color.alphaF())
+        x, y = rect.center().x() - size / 2, rect.center().y() - size / 2
+        image.paint(painter, round(x), round(y), size, size)
+
+    return glyph
 
 
-def _glyph_rect(painter: QPainter, rect: QRectF, color: QColor, checked: bool):
-    x, y, w, h = rect.x(), rect.y(), rect.width(), rect.height()
-    painter.setPen(QPen(color, max(1.5, w * 0.08), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-    painter.setBrush(Qt.NoBrush)
-    painter.drawRoundedRect(QRectF(x + w * 0.24, y + h * 0.27, w * 0.52, h * 0.46), w * 0.08, w * 0.08)
+def _outline(path: QPainterPath):
+    """标注专用图形沿用 Lucide 的 24 格坐标、2 格描边和圆头。"""
+
+    def glyph(painter: QPainter, rect: QRectF, color: QColor, checked: bool):
+        painter.translate(rect.center() - QPointF(10, 10))
+        painter.scale(20 / 24, 20 / 24)
+        painter.setPen(QPen(color, 2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        painter.setBrush(Qt.NoBrush)
+        painter.drawPath(path)
+
+    return glyph
 
 
-def _glyph_arrow(painter: QPainter, rect: QRectF, color: QColor, checked: bool):
-    x, y, w, h = rect.x(), rect.y(), rect.width(), rect.height()
-    painter.setPen(QPen(color, max(1.5, w * 0.08), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-    start = QPointF(x + w * 0.30, y + h * 0.70)
-    tip = QPointF(x + w * 0.72, y + h * 0.28)
-    painter.drawLine(start, tip)
-    painter.drawLine(tip, QPointF(x + w * 0.50, y + h * 0.28))
-    painter.drawLine(tip, QPointF(x + w * 0.72, y + h * 0.50))
+def _rectangle_icon():
+    path = QPainterPath()
+    path.addRoundedRect(QRectF(2.5, 4, 19, 16), 2.5, 2.5)
+    return _outline(path)
 
 
-def _glyph_text(painter: QPainter, rect: QRectF, color: QColor, checked: bool):
-    font = QFont(painter.font())
-    font.setPixelSize(max(8, round(rect.height() * 0.62)))
-    font.setBold(True)
-    painter.setFont(font)
-    painter.setPen(color)
-    painter.drawText(rect, Qt.AlignCenter, "T")
+def _arrow_icon():
+    path = QPainterPath(QPointF(4, 20))
+    path.lineTo(20, 4)
+    path.moveTo(8, 4)
+    path.lineTo(20, 4)
+    path.lineTo(20, 16)
+    return _outline(path)
 
 
-def _glyph_pan(painter: QPainter, rect: QRectF, color: QColor, checked: bool):
-    center = rect.center()
-    arm = min(rect.width(), rect.height()) * 0.31
-    painter.setPen(QPen(color, max(1.4, rect.width() * 0.07), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-    for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-        end = QPointF(center.x() + dx * arm, center.y() + dy * arm)
-        painter.drawLine(center, end)
-        if dx:
-            painter.drawLine(end, QPointF(end.x() - dx * arm * 0.34, end.y() - arm * 0.24))
-            painter.drawLine(end, QPointF(end.x() - dx * arm * 0.34, end.y() + arm * 0.24))
-        else:
-            painter.drawLine(end, QPointF(end.x() - arm * 0.24, end.y() - dy * arm * 0.34))
-            painter.drawLine(end, QPointF(end.x() + arm * 0.24, end.y() - dy * arm * 0.34))
-
-
-def _glyph_undo(painter: QPainter, rect: QRectF, color: QColor, checked: bool):
-    x, y, w, h = rect.x(), rect.y(), rect.width(), rect.height()
-    s = min(w, h)
-    path = QPainterPath(QPointF(x + w * 0.70, y + h * 0.24))
-    path.lineTo(x + w * 0.70, y + h * 0.44)
-    path.quadTo(x + w * 0.70, y + h * 0.64, x + w * 0.50, y + h * 0.64)
-    path.lineTo(x + w * 0.44, y + h * 0.64)
-    painter.setPen(QPen(color, max(1.6, s * 0.085), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-    painter.setBrush(Qt.NoBrush)
-    painter.drawPath(path)
-    head = QPainterPath(QPointF(x + w * 0.24, y + h * 0.64))
-    head.lineTo(x + w * 0.44, y + h * 0.53)
-    head.lineTo(x + w * 0.44, y + h * 0.75)
-    head.closeSubpath()
-    painter.setPen(Qt.NoPen)
-    painter.setBrush(color)
-    painter.drawPath(head)
-
-
-def _glyph_copy(painter: QPainter, rect: QRectF, color: QColor, checked: bool):
-    x, y, w, h = rect.x(), rect.y(), rect.width(), rect.height()
-    painter.setPen(QPen(color, max(1.4, w * 0.07), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-    painter.setBrush(Qt.NoBrush)
-    back = QPainterPath(QPointF(x + w * 0.28, y + h * 0.62))
-    back.lineTo(x + w * 0.28, y + h * 0.26)
-    back.lineTo(x + w * 0.62, y + h * 0.26)
-    back.lineTo(x + w * 0.62, y + h * 0.34)
-    painter.drawPath(back)
-    painter.drawRoundedRect(QRectF(x + w * 0.38, y + h * 0.36, w * 0.34, h * 0.40), w * 0.05, w * 0.05)
-
-
-def _glyph_check(painter: QPainter, rect: QRectF, color: QColor, checked: bool):
-    x, y, w, h = rect.x(), rect.y(), rect.width(), rect.height()
-    painter.setPen(QPen(color, max(1.7, w * 0.09), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-    path = QPainterPath(QPointF(x + w * 0.28, y + h * 0.52))
-    path.lineTo(x + w * 0.44, y + h * 0.68)
-    path.lineTo(x + w * 0.72, y + h * 0.34)
-    painter.drawPath(path)
+def _pan_icon():
+    path = QPainterPath()
+    for x, y in ((1, 0), (0, 1), (-1, 0), (0, -1)):
+        path.moveTo(12 + 6.5 * x - 3.5 * y, 12 + 6.5 * y + 3.5 * x)
+        path.lineTo(12 + 10 * x, 12 + 10 * y)
+        path.lineTo(12 + 6.5 * x + 3.5 * y, 12 + 6.5 * y - 3.5 * x)
+    path.moveTo(2, 12)
+    path.lineTo(22, 12)
+    path.moveTo(12, 2)
+    path.lineTo(12, 22)
+    return _outline(path)
 
 
 def _swatch_glyph(value: str):
@@ -185,14 +131,9 @@ def _swatch_glyph(value: str):
 
 def _width_glyph(width: float):
     def glyph(painter: QPainter, rect: QRectF, color: QColor, checked: bool):
-        radius = max(2.0, width * 1.4)
-        if checked:
-            painter.setPen(QPen(QColor(255, 255, 255, 232), 1.6))
-            painter.setBrush(Qt.NoBrush)
-            painter.drawEllipse(rect.center(), radius + 3.4, radius + 3.4)
-        painter.setPen(Qt.NoPen)
-        painter.setBrush(QColor(255, 255, 255, 236))
-        painter.drawEllipse(rect.center(), radius, radius)
+        center = rect.center()
+        painter.setPen(QPen(color, width, Qt.SolidLine, Qt.RoundCap))
+        painter.drawLine(center - QPointF(6, 0), center + QPointF(6, 0))
 
     return glyph
 
@@ -221,14 +162,14 @@ class _GlyphButton(QToolButton):
         rect = QRectF(self.rect()).adjusted(1.5, 1.5, -1.5, -1.5)
         radius = ControlMetrics.RADIUS
         if self.isChecked() and self._chip:
-            painter.setPen(QPen(QColor(255, 255, 255, 72), 1))
-            painter.setBrush(QColor(255, 255, 255, 44))
+            painter.setPen(QPen(QColor(110, 179, 255, 108), 1))
+            painter.setBrush(QColor(10, 132, 255, 58))
             painter.drawRoundedRect(rect, radius, radius)
         elif self._hover.progress and self.isEnabled():
             painter.setPen(Qt.NoPen)
             painter.setBrush(QColor(255, 255, 255, round(26 * self._hover.progress)))
             painter.drawRoundedRect(rect, radius, radius)
-        color = QColor(255, 255, 255, 236 if self.isEnabled() else 88)
+        color = QColor(255, 255, 255, 244 if self.isEnabled() else 88)
         self._glyph(painter, rect, color, self.isChecked())
 
 
@@ -336,11 +277,11 @@ class ImageAnnotations(QFrame):
         self.group = QButtonGroup(self)
         self.group.setExclusive(True)
         for mode, glyph, tip in (
-            ("pen", _glyph_pen, "画笔：拖动自由绘制"),
-            ("rect", _glyph_rect, "矩形：拖出选框"),
-            ("arrow", _glyph_arrow, "箭头：从起点拖向目标"),
-            ("text", _glyph_text, "文字：点击图片输入注释"),
-            ("pan", _glyph_pan, "平移：拖动查看图片"),
+            ("pen", _tool_icon(AppIcon.EDIT, 18), "画笔：拖动自由绘制"),
+            ("rect", _rectangle_icon(), "矩形：拖出选框"),
+            ("arrow", _arrow_icon(), "箭头：从起点拖向目标"),
+            ("text", _tool_icon(AppIcon.FONT), "文字：点击图片输入注释"),
+            ("pan", _pan_icon(), "平移：拖动查看图片"),
         ):
             button = _GlyphButton(self, glyph, size=34, tooltip=tip)
             button.setCheckable(True)
@@ -367,7 +308,7 @@ class ImageAnnotations(QFrame):
         self.width_group.setExclusive(True)
         for width in PEN_WIDTHS:
             button = _GlyphButton(
-                self, _width_glyph(width), size=30, tooltip=f"线宽 {width:g}", chip=False
+                self, _width_glyph(width), size=30, tooltip=f"线宽 {width:g}"
             )
             button.setCheckable(True)
             button.clicked.connect(lambda _=False, width=width: self.select_width(width))
@@ -376,12 +317,12 @@ class ImageAnnotations(QFrame):
 
         self._sep_widths = self._add_separator()
 
-        self.undo_button = _GlyphButton(self, _glyph_undo, size=34, tooltip="撤销（Cmd/Ctrl+Z）")
+        self.undo_button = _GlyphButton(self, _tool_icon(AppIcon.RETURN), size=34, tooltip="撤销（Cmd/Ctrl+Z）")
         self.undo_button.setShortcut(QKeySequence.Undo)
         self.undo_button.clicked.connect(self.undo)
 
         self.copy_button = _GlyphButton(
-            self, _glyph_copy, size=34, tooltip="复制图片到剪贴板（含标注；未标注则复制原图）"
+            self, _tool_icon(AppIcon.COPY, 18), size=34, tooltip="复制图片到剪贴板（含标注；未标注则复制原图）"
         )
         self.copy_button.clicked.connect(self.copy_to_clipboard)
 
@@ -721,12 +662,12 @@ class ImageAnnotations(QFrame):
         if clipboard is None:
             return
         clipboard.setPixmap(QPixmap.fromImage(self._compose(keep_pixel_ratio=True)))
-        self.copy_button.set_glyph(_glyph_check)
+        self.copy_button.set_glyph(_tool_icon(AppIcon.ACCEPT))
         QTimer.singleShot(1200, self._reset_copy_glyph)
 
     def _reset_copy_glyph(self):
         try:
-            self.copy_button.set_glyph(_glyph_copy)
+            self.copy_button.set_glyph(_tool_icon(AppIcon.COPY, 18))
         except RuntimeError:
             pass  # 预览已关闭，控件随之销毁
 
