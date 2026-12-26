@@ -58,7 +58,7 @@ class EngineFactory(Protocol):
 | 槽位常量 | 值 | 说明 |
 |---|---|---|
 | `ENGINE_SLOT_UI` | `"ui"` | 主程序 `ChatEngine`（app/core/engines/ui/engine.py） |
-| `ENGINE_SLOT_GATEWAY` | `"gateway"` | 主程序 `GatewayEngine`（app/core/engines/gateway/engine.py），平台网关侧对话引擎 |
+| `ENGINE_SLOT_GATEWAY` | `"gateway"` | 仅保留旧常量。IM 通过 `session.background` 复用宿主会话 |
 
 UI 引擎处理用户发送时，将 `send_message` 收到的 `_turn_id` 透传给 `ChatSession.add_user_message`。该字段随用户消息保存，供历史刻度、撤销和文件更改统计定位提问。没有传入标识时，会话会为新提问分配 UUID。旧消息和书签继续使用原有定位方式。
 
@@ -206,18 +206,11 @@ def register(registry):
 ### 5.2 多槽位
 
 `EngineRegistry` 按 `factory.id` 路由到不同 `create_engine_for_slot(slot, ...)`
-调用点。当前已开放两个槽位：
+调用点。当前宿主使用以下槽位：
 
 | 槽位 | 创建入口 | fallback 内置类 |
 |---|---|---|
 | `ui` | `ChatBackend._deferred_create_engines` / `IsolatedContext.create_chat_engine` | `app.core.engines.ui.ChatEngine` |
-| `gateway` | `GatewayEngine.get_instance()` (单例工厂化) | `app.core.engines.gateway.engine.GatewayEngine` |
-
-**单例语义保留**：`GatewayEngine.get_instance()` 仍返回进程级单例，但内部
-`create_engine_for_slot("gateway", GatewayEngine, ...)` 由 `EngineRegistry`
-接管工厂查找 —— 零插件时直接 `GatewayEngine(...)`，行为不变；
-注册了第三方工厂则产出第三方实例并赋给单例引用。
-
 未来新增槽位（如独立流式引擎）会在 `dialogue_engine.py` 加新常量 +
 `engine_registry.create_engine_for_slot` 多分支，插件按需切换 `factory.id`。
 
@@ -280,9 +273,7 @@ def register(registry):
 - 同槽位多插件竞争时按注册序（后者覆盖前者），无用户选择入口
 
 若未来需要选择 UI：挂载 `EngineSlotCard`（已从本版移除），实现
-`activate_source(slot, source)` 激活源过滤，并在三个创建入口
-（`backend._deferred_create_engines` / `IsolatedContext.create_chat_engine` /
-`GatewayEngine.get_instance`）消费 `Settings.engine_slot_<slot>`。
+`activate_source(slot, source)` 激活源过滤，并在会话引擎创建入口消费 `Settings.engine_slot_<slot>`。
 
 ---
 
@@ -392,7 +383,6 @@ SQLite 引擎实现 `SessionStreamCapability.append_stream_part(session_id, fiel
 | `app/core/engines/ui/engine.py` | 内置 `ChatEngine`（替换类的基类） |
 | `app/core/backend.py` | `ChatBackend._deferred_create_engines`（工厂化创建点之一） |
 | `app/core/local_service/isolated_context.py` | `IsolatedContext.create_chat_engine`（工厂化创建点之二） |
-| `app/core/engines/gateway/engine.py` | 内置 `GatewayEngine`（gateway 槽位替换类的基类 + 单例工厂化入口） |
 | `app/utils/config.py` | 引擎槽位相关 `ConfigItem` 预留（当前无选择 UI，见 §7） |
 | `app/plugins/kernel.py` | `KNOWN_COMPONENTS` / `COMPONENT_ORDER` 含 `engines` 登记 |
 | `app/plugins/contracts/engine_host.py` | `EngineHost` Protocol（`ctx["services"]` 19 键的语义锚点，含 `conversation_stack` / `get_provider_config`） |

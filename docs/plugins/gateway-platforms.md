@@ -1,56 +1,28 @@
-# Gateway 平台插件开发指南
+# IM 平台插件开发指南
 
-> 适用对象：第三方平台（Teams / Line / WhatsApp Business / 自研 IM 等）开发者。
-> 主程序 6 内置平台（wecom / dingtalk / telegram / discord / feishu / slack）已迁至
-> 社区仓 [`drifox-plugins2`](https://github.com/martin98-afk/drifox-plugins2)
-> 的 `plugins/gateway-<id>/`，本指南同样适用——只是入口仓库不同。
-
----
+平台适配器由各自的插件实现，`system-im` 通过能力池发布注册服务，并负责连接、入站消息路由和回复。平台插件只需要平台 SDK、配置与 IM 注册服务。
 
 ## 1. 插件结构
 
-第三方平台插件目录长这样（社区仓 `drifox-plugins2/plugins/gateway-teams/`
-或 user 根 `~/.drifox/plugins/gateway-teams/`）：
-
-```
-gateway-teams/
-├── .drifox-plugin/
-│   └── plugin.json        # 必填：name / version / components.gateways
-├── gateways/              # 必填：运行时组件目录
-│   └── teams.py           # 暴露 register(registry)，注册 GatewayPlatformDef
-├── deps/                  # 可选：vendor SDK（如 aiohttp / websockets）
-│   ├── teams_sdk/
-│   └── teams_sdk-1.2.3.dist-info/
-├── icon.svg               # 可选：设置卡图标（深色主题）
-├── icon_dark.svg          # 可选：浅色主题
-└── README.md
-```
-
-**`plugin.json` 最小模板**：
+在插件目录下放置 `.drifox-plugin/plugin.json` 和 `ui/__init__.py`。UI 入口可以只注册服务依赖。有自定义登录卡时，在同一 `register_ui` 里追加卡片注册即可。
 
 ```json
 {
   "name": "gateway-teams",
   "version": "1.0.0",
   "type": "user",
-  "components": {
-    "gateways": true
-  },
+  "api_version": 2,
+  "components": {"ui": true},
+  "capabilities": ["service.system-im:register_platform", "plugin.config.read", "plugin.config.write"],
   "config_schema": {
-    "title": "Microsoft Teams 配置",
+    "title": "Teams 配置",
     "fields": [
-      {"key": "tenant_id",     "label": "Tenant ID",   "type": "text",     "default": "", "env": "TEAMS_TENANT_ID"},
-      {"key": "bot_app_id",    "label": "Bot App ID",  "type": "text",     "default": ""},
-      {"key": "bot_app_secret","label": "App Secret",  "type": "password", "default": ""},
-      {"key": "enabled",       "label": "启用 Teams 网关", "type": "bool","default": false}
+      {"key":"enabled","label":"启用","type":"bool","default":false},
+      {"key":"token","label":"Token","type":"password","default":""}
     ]
   }
 }
 ```
-
-主程序（`PluginManager`）扫描 `gateways/` 目录（`runtime_component_loader` 硬编码
-组件名，**`components.gateways` 字段非必需**——目录存在即探到，声明仅为自描述）；
-看到 `config_schema` 即自动注册 `PluginConfigRegistry` + 渲染 `PluginConfigCard` 设置面板。
 
 ### config_schema 字段类型（通用契约，所有插件共用）
 
@@ -83,13 +55,13 @@ gateway-teams/
 | 字段 | 类型 | 必填 | 说明 |
 |---|---|---|---|
 | `platform_id` | `str` | ✅ | 平台唯一 ID（任意字符串，建议 `kebab-case`，与内置平台不冲突） |
-| `display_name` | `str` | ✅ | **仅作日志 tag**（`[PlatformManager] xxx adapter loaded`）；设置卡标题走 `config_schema.title` |
+| `display_name` | `str` | ✅ | IM 平台行显示名 |
 | `adapter_factory` | `() -> BasePlatformAdapter` | ✅ | 适配器工厂：无参调用，适配器在 `__init__` 里自己读插件配置 |
 | `check_requirements` | `() -> bool` | ⬜ | 缺省 `lambda: True`；SDK 缺失时返回 False 让 manager 跳过 |
 | `is_enabled` | `() -> bool` | ⬜ | 缺省 False。`start_all` / `get_status` 据此决定该平台是否参与连接 |
 | `set_enabled` | `(bool) -> None` | ⬜ | 写回启用状态（设置卡开关、`platform.control` 能力调它）；缺省 None 表示只读 |
 | `validate` | `() -> (bool, str)` | ⬜ | **adapter 加载/重建前**校验配置可用性（manager 启动装配与配置更新重建分支），非保存前校验 |
-| `ui_order` | `int` | ⬜ | 仅影响 `GatewayPlatformRegistry.list_platforms()` 排序（缺省 100）；**不影响设置卡顺序** |
+| `ui_order` | `int` | ⬜ | IM 平台列表排序，缺省 100 |
 | `icon_hint` | `str` | ⬜ | **保留字段，当前无消费方**。图标按插件根 `icon.svg`/`icon_dark.svg` 文件约定自动选，无字段参与 |
 | `source` | `str` | ⬜ | 注册来源（loader 自动填 `plugin:<name>`，手写注册可省略） |
 
@@ -97,78 +69,39 @@ gateway-teams/
 
 ---
 
-## 3. 最小可工作模板
+## 3. 注册平台
+
+以下入口假定同目录的 `adapter.py` 已实现 `TeamsAdapter`，构造时接收配置读取函数。也可直接复制[离线示例](../../plugins/system-skills/skills/plugin-creator/examples/config-schema-plugin/ui/__init__.py)。
 
 ```python
-# plugins/my-gateway/gateways/my_platform.py
-PLUGIN_NAME = "my-gateway"
+from app.plugins.sdk import GatewayPlatformDef, pool_for
+from .adapter import TeamsAdapter
 
-_CAPS: dict = {}
-
-
-def _cap(cap_id: str):
-    """取宿主能力（按 manifest capabilities 裁剪；后台线程无 ctx 也可用）。"""
-    cap = _CAPS.get(cap_id)
-    if cap is None:
-        from app.plugins.sdk import caps_for
-
-        cap = caps_for(cap_id, plugin=PLUGIN_NAME, surface="ui")
-        if cap is None:
-            return None
-        _CAPS[cap_id] = cap
-    return cap
+REGISTER = "service.system-im:register_platform"
 
 
-def _config() -> dict:
-    """读本插件配置（plugin.config.read 能力，一次取全量）。"""
-    reader = _cap("plugin.config.read")
-    values = (reader() if reader else {}) or {}
-    return {"enabled": bool(values.get("enabled")), "token": values.get("token") or ""}
+def register_ui(registry):
+    pool = pool_for(surface="ui")
 
-
-def _set_enabled(enabled: bool) -> None:
-    writer = _cap("plugin.config.write")
-    if writer is not None:
-        writer("enabled", bool(enabled))
-
-
-def _validate() -> tuple:
-    return bool(_config()["token"]), "Token 未配置"
-
-
-class MyAdapter(BasePlatformAdapter):
-    platform_id = "my-platform"   # registry 键
-    name = "My Platform"
-
-    def __init__(self) -> None:
-        super().__init__()
-        self._token = _config()["token"]
-
-    async def connect(self) -> bool: ...
-    async def disconnect(self) -> None: ...
-    async def send(self, chat_id, content, **kwargs): ...
-    async def get_chat_info(self, chat_id): ...
-
-
-def register(registry) -> None:
-    from app.plugins.contracts.gateway_platform import GatewayPlatformDef
-
-    registry.register(
-        GatewayPlatformDef(
-            platform_id="my-platform",
-            display_name="My Platform",
-            adapter_factory=MyAdapter,
-            check_requirements=lambda: True,
-            is_enabled=lambda: _config()["enabled"],
-            set_enabled=_set_enabled,
-            validate=_validate,
-            ui_order=99,
+    def attach(ready):
+        read = ready["plugin.config.read"]
+        write = ready["plugin.config.write"]
+        definition = GatewayPlatformDef(
+            platform_id="teams",
+            display_name="Teams",
+            adapter_factory=lambda: TeamsAdapter(read),
+            is_enabled=lambda: bool(read("enabled", False)),
+            set_enabled=lambda value: write("enabled", value),
+            validate=lambda: (bool(read("token")), "请配置 Token"),
         )
-    )
+        return ready[REGISTER]("gateway-teams", definition)
+
+    pool.inject([REGISTER, "plugin.config.read", "plugin.config.write"], attach)
 ```
 
-manifest 至少声明 `components.gateways` 与 `capabilities: ["plugin.config.read", "plugin.config.write"]`，
-配置字段写 `config_schema`（宿主渲染设置卡，插件自己也从同一份存储读）。
+适配器继承 `app.plugins.sdk.BasePlatformAdapter`，实现 `connect`、`disconnect`、`send`、`get_chat_info`。入站数据转成 `MessageEvent` 后调用 `await self.handle_message(event)`。首次握手收到的消息也要交付，避免被游标更新吞掉。发送操作返回 `SendResult`。
+
+`attach` 把注销函数交还给能力池。平台先加载时等待 IM，IM 重载时先断开旧实例再注册新定义。相同 ID 重复注册会失败。旧版 `gateways/<platform>.py` 和 `register(registry)` 仍由兼容路径读取，迁移时移除旧入口。
 
 ## 4. SDK deps 自包含指引
 
@@ -258,7 +191,7 @@ gateway-feishu 曾靠 `hasattr(client, "stop"/"close"/"_running")` 探测 SDK �
 4. **join 线程带超时**（防 SDK 卡死拖垮 stop 协程），join 后再清引用
 5. **connect 重入防御**：connect 开头若上一轮线程仍存活，先 `await self.disconnect()`
    再重连，防连接叠加
-6. 主程序侧配合（已内置）：`PlatformManager.stop_plugin_platforms` 无条件调度 stop
+6. IM 插件配合：`PlatformManager.stop_plugin_platforms` 无条件调度 stop
    （不查 `is_connected`——泄漏实例 `_running=False` 但连接活着，前置检查会跳过清理）；
    热重载路径 `_reload_gateways` 以 `wait=True` 等 stop 完成再 purge/rebuild，防双连接竞态
 
@@ -267,67 +200,9 @@ gateway-feishu 曾靠 `hasattr(client, "stop"/"close"/"_running")` 探测 SDK �
 
 ---
 
-## 5. 新增平台三步
+## 5. 验证
 
-**场景**：为 Microsoft Teams 写第三方平台插件。
-
-### 步骤 ①：建插件骨架
-
-在社区仓 `drifox-plugins2/plugins/` 下新建 `gateway-teams/`：
-
-```
-gateway-teams/
-├── .drifox-plugin/plugin.json   # 填 name/version/components.gateways/config_schema
-├── gateways/teams.py            # 写 TeamsAdapter + register（参考第 3 节模板）
-├── deps/                        # vendor teams-sdk 及其传递依赖
-├── icon.svg / icon_dark.svg     # 可选
-└── README.md                    # 平台说明 + 配置截图（可选）
-```
-
-### 步骤 ②：plugin.json 声明
-
-最小声明见第 1 节模板；`config_schema` 列出所有用户输入字段（key/label/type/
-default/env），主程序自动渲染设置卡 + `PluginConfigStore` 统一存储。
-
-### 步骤 ③：测试 + 发布
-
-- **本地调试**：把 `gateway-teams/` 软链/拷贝到 `~/.drifox/plugins/`，重启
-  DriFox 或等待 `watchfiles` 热重载；进入「设置 → 网关」看到 Teams 卡片即注册成功。
-- **E2E 测试模式**：`tests/plugins/gateways/test_e2e_third_party_platform.py`
-  给出 monkeypatch `_plugin_roots` + 临时插件目录构造验收链（4 测试 PASSED）；
-  写新平台时复用同款 fixture 即可。
-- **发布**：社区仓 PR（参考 `gateway-dingtalk/` 的 README + plugin.json 结构）；
-  主程序无需任何改动——`GatewayPlatformRegistry` 自动拾取新 def。
-
-### 验证清单
-
-- [ ] 临时 user 插件根扫到 `teams` def 且 `source == "plugin:gateway-teams"`
-- [ ] `PlatformManager._load_adapters` 注入 `mgr._adapters["teams"]`
-- [ ] 设置面板出现 Teams 卡片，字段与 `config_schema` 一致
-- [ ] 写入 `bot_app_secret` → 重启 → `_config()["bot_app_secret"]` 读出同值
-- [ ] SDK 缺失（`deps/` 删除）→ `check_requirements()` 返回 False → manager 跳过且日志记录
-
----
-
-## 6. 参考实现
-
-主程序契约层：
-
-- `app/plugins/contracts/gateway_platform.py` — `GatewayPlatformDef` 定义
-- `app/plugins/registries/gateway_platform_registry.py` — 进程级单例
-- `plugins/system-im/core/manager.py::_load_adapters` — registry 唯一消费方
-- `plugins/system-im/core/manager.py` — 启用/校验/装载全部走 def 回调（无配置结构）
-- `app/plugins/contracts/plugin_config.py` — E1 config_schema 解析
-
-社区仓参考实现：
-
-- `drifox-plugins2/plugins/gateway-dingtalk/` — Stream SDK + vendor deps 完整示例
-- `drifox-plugins2/plugins/gateway-telegram/` — polling/webhook 双模式示例
-- `drifox-plugins2/plugins/gateway-feishu/` — Event 订阅 + 长连接示例
-- `drifox-plugins2/plugins/codegraph-tools/tools/codegraph.py` — 同款 `deps/` 注入模式（工具插件）
-
-测试参考：
-
-- `tests/plugins/gateways/test_e2e_third_party_platform.py` — E2E 验收（monkeypatch + 临时根 + manager 拾取 + E1 配置链）
-- `tests/plugins/gateways/test_gateway_component_plumbing.py` — loader/reloader/kernel 单元
-- `tests/plugins/test_websearch_config_contract.py` — E1 config_schema 三级优先级样例
+- 分别先加载 IM、先加载平台。平台出现一次，卸载任一插件后旧实例断连，重新加载后只建立一条连接。
+- 用 `/status` 检查消息收发。用 `/model` 与 `/project` 切换后再发普通消息，检查目标会话的模型和工作目录。
+- 对支持流式回复的平台，失败时回落到普通消息，成功后避免再发第二份正文。
+- 旧接口和新接口的测试见 `tests/plugins/test_system_im_plugin.py`、`tests/plugins/test_plugin_creator_skills.py`、`tests/core/test_gateway_on_demand.py` 和 `tests/gateway/`。
