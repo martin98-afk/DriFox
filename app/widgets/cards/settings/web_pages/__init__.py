@@ -33,6 +33,10 @@ def _page_for_row(row_type: str):
         from . import models
 
         return models
+    if row_type == "update_hero":
+        from . import update_info
+
+        return update_info
     return None
 
 

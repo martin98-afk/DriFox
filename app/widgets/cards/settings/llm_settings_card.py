@@ -2556,6 +2556,20 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
     _NAV_WIDTH_MIN = 180
     _NAV_WIDTH_MAX = 208
     _FULLWINDOW_NAV_WIDTH = 240
+    # 右侧各分页的最大内容宽度（px）：行式配置页窄一些阅读更集中，
+    # 网格/两栏工作台宽一些才能舒展；超过后整页内容水平居中。
+    _PAGE_MAX_WIDTHS = {
+        "render": 680,
+        "update": 800,
+        "common": 880,
+        "security": 960,
+        "personal": 900,
+        "appearance": 1080,
+        "provider": 1080,
+        "context": 1200,
+        "plugins": 1120,
+    }
+    _DEFAULT_PAGE_MAX_WIDTH = 960
     # 插件分区指纹的类级默认：`__new__` 造的桩（测试 fixture）不跑 __init__，
     # QObject 未初始化时读实例属性会抛 RuntimeError 而非 AttributeError → 必须给默认值
     _plugin_cards_sig: tuple | None = None
@@ -2673,11 +2687,13 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         self._page_bar.setLayout(bar_layout)
         self._bar_layout = bar_layout
         pages_column = QWidget(self)
+        self._pages_column = pages_column
         pages_col_layout = QVBoxLayout(pages_column)
         pages_col_layout.setContentsMargins(0, 0, 0, 0)
         pages_col_layout.setSpacing(4)
         pages_col_layout.addWidget(self._page_bar)
         pages_col_layout.addWidget(self._pages_stack, 1)
+        pages_column.installEventFilter(self)
         body_layout.addWidget(pages_column, 1)
         content_layout.addWidget(body)
         # 插件页专用：锁住设置卡整体滚动，滚动只发生在左列表/右详情各自区内
@@ -2755,6 +2771,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         # 供应商/MCP/Hooks 列表均已迁 Servo，当前没有 Qt 手风琴卡
         self._list_cards = []
         self._apply_list_accordion()
+        self._sync_page_column_width()
 
     # ── 供应商页数据/动作（Servo 列表）───────────────────────
 
@@ -4859,21 +4876,42 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         self._on_motion_override_changed(value)
 
     def _build_update_page(self):
-        """版本更新页：开关与手动检查走 Servo 渲染，代理配置仍为 QWidget"""
+        """更新页：产品介绍版本横幅 + 原有开关/单选/代理配置结构"""
+        from app.plugins.version_gate import HOST_PLUGIN_API_VERSION
         from app.widgets.cards.settings.web_settings_page import SettingsWebPage
 
         update_layout = self._page_layouts["update"]
         update_layout.setSpacing(0)
 
-        # ── Servo 区块：自动检查 / Beta / 手动检查 ──
+        version = str(self.cfg.current_version or "").lstrip("v")
+        # 保留原有分页结构：开关（switch）、代理单选（radio labels）、测试按钮与
+        # 输入框都走既有 schema 渲染和 writers/actions，不换自定义控件。
+        # 只在顶部加一条「产品介绍 / 当前版本」横幅，并在开关组下方补发版日志入口。
         self.updateWebSection = SettingsWebPage(
             {
                 "sections": [
                     {
-                        # 页面标题已是「更新」，区块不再重复一层标题
                         "title": "",
                         "desc": "检查与安装新版本",
                         "rows": [
+                            {
+                                "type": "update_hero",
+                                "eyebrow": "SOFTWARE UPDATE",
+                                "title": f"DriFox {self.cfg.current_version}",
+                                "desc": "保持 DriFox 为最新版本，以获取修复与新功能。",
+                                "meta": f"当前版本 {version} · protocol {HOST_PLUGIN_API_VERSION}",
+                                "actions": [
+                                    {
+                                        "label": "发版日志",
+                                        "action": "open_changelog",
+                                    },
+                                    {
+                                        "label": "检查更新",
+                                        "action": "check_update",
+                                        "primary": True,
+                                    },
+                                ],
+                            },
                             {
                                 "type": "switch",
                                 "key": "auto_check_update",
@@ -4958,6 +4996,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             },
             actions={
                 "check_update": self._on_check_update_clicked,
+                "open_changelog": self._on_open_changelog,
                 "test_proxy_prefix": lambda: self._test_proxy("test_proxy_prefix", "prefix"),
                 "test_proxy_http": lambda: self._test_proxy("test_proxy_http", "http"),
             },
@@ -5093,6 +5132,54 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         checker = UpdateChecker(self.parent())
         checker.error.connect(self._on_update_error)
         checker.check_update()
+
+    def _on_open_changelog(self) -> None:
+        """弹窗展示发版日志内容（非打包环境优先读根目录 CHANGELOG.md）"""
+        import os
+
+        from PyQt5.QtWidgets import QDialog, QVBoxLayout, QTextBrowser
+
+        from app.ui import InfoBar, InfoBarPosition
+
+        cur = os.path.dirname(os.path.abspath(__file__))
+        for _ in range(8):
+            cand = os.path.join(cur, "CHANGELOG.md")
+            if os.path.isfile(cand):
+                candidates = [cand]
+                break
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                break
+            cur = parent
+        text = ""
+        for path in candidates:
+            if os.path.isfile(path):
+                try:
+                    with open(path, encoding="utf-8") as f:
+                        text = f.read()
+                except OSError:
+                    text = ""
+                if text:
+                    break
+        if not text:
+            InfoBar.info(
+                title="发版日志",
+                content=f"请到 GitHub Releases 查看：{getattr(self.cfg, 'github_repo', 'martin98-afk/DriFox')}",
+                position=InfoBarPosition.BOTTOM,
+                duration=3000,
+                parent=self.window() or self,
+            ).show()
+            return
+        dlg = QDialog(self.window() or self)
+        dlg.setWindowTitle("发版日志")
+        dlg.resize(760, 640)
+        lay = QVBoxLayout(dlg)
+        view = QTextBrowser(dlg)
+        view.setOpenExternalLinks(True)
+        view.setMarkdown(text)
+        lay.addWidget(view)
+        dlg.show()
+        self._changelog_dialog = dlg
 
     def _on_update_error(self, msg: str) -> None:
         """检查失败的用户提示（UpdateChecker 只发信号，不自弹）"""
@@ -5564,6 +5651,44 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         self._apply_page_surface(page)
         return page, layout
 
+    def _page_max_width(self, tab_id: str) -> int:
+        """当前分页的最大内容宽度（px）。"""
+        return int(
+            self._PAGE_MAX_WIDTHS.get(tab_id, self._DEFAULT_PAGE_MAX_WIDTH)
+            or self._DEFAULT_PAGE_MAX_WIDTH
+        )
+
+    def _sync_page_column_width(self) -> None:
+        """将页标题条和分页堆栈限制在当前页的最大宽度内并水平居中。
+
+        通过 pages_column 布局的左右 margin 对称补偿实现：不改动子控件尺寸策略
+        和父子关系，滚动区本身始终撑满 pages_column 剩余宽度，留白与底色一体。
+        """
+        col = self.__dict__.get("_pages_column")
+        if col is None:
+            return
+        lay = col.layout()
+        if lay is None:
+            return
+        try:
+            w = col.width()
+            if w <= 0:
+                return
+            m = lay.contentsMargins()
+            pad = max(0, (w - self._page_max_width(self.__dict__.get("_current_tab", ""))) // 2)
+            if (m.left(), m.right()) != (pad, pad):
+                lay.setContentsMargins(pad, m.top(), pad, m.bottom())
+        except RuntimeError:
+            pass
+
+    def eventFilter(self, obj, event):  # noqa: N802 - Qt 回调
+        if (
+            obj is self.__dict__.get("_pages_column")
+            and event.type() in (QEvent.Resize, QEvent.Show)
+        ):
+            self._sync_page_column_width()
+        return super().eventFilter(obj, event)
+
     def _set_active_page(self, tab_id: str):
         """切换左侧导航到指定分页"""
         if tab_id == self._current_tab == "plugins":
@@ -5584,6 +5709,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             # 在页面 showEvent 恢复 WebView 之前送入最新数据，避免先显示空列表。
             self.llmProviderCard._refresh_items()
         self._pages_stack.setCurrentWidget(self._ensure_page_container(tab_id))
+        self._sync_page_column_width()
         if tab_id == "appearance":
             from app.plugins.startup_animation import animation_options
 
@@ -5727,6 +5853,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             nav_frame.setFixedWidth(width)
         self._refresh_nav_back_icon()
         self._update_content_height_lock()
+        self._sync_page_column_width()
         self._apply_fullwidth_mode(self.__dict__.get("_current_tab", "personal"))
         if enabled:
             lock = self.__dict__.get("_content_height_lock")

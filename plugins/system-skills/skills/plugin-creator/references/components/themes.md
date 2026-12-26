@@ -289,11 +289,7 @@ colors:
 
 ## 使用
 
-```bash
-/theme amber
-```
-
-或在外观设置里点主题缩略图。默认主题写在 `~/.drifox/config.json` 的 `ui.theme`。
+在「设置 → 外观 → 主题风格」列表中点选该主题缩略图即可生效，用户当前主题 id 保存在应用数据目录的 `app.config` 中（`ui.theme`）。
 
 ## 校验
 

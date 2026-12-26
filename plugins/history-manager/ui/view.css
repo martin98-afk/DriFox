@@ -166,6 +166,15 @@ html, body { overflow: hidden; }
     align-items: center;
     gap: 1px;
 }
+#root .tree-body .label button[aria-label="新建项目"] {
+    width: 26px;
+    height: 26px;
+    border-radius: 8px;
+}
+#root .tree-body .label button[aria-label="新建项目"] svg {
+    width: 20px;
+    height: 20px;
+}
 #root .tree-body .label:hover .label-actions,
 #root .tree-body .label.pointer-hover .label-actions,
 #root .tree-body .label:focus-within .label-actions {

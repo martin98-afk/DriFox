@@ -770,10 +770,6 @@ function treeRows() {
         } else {
             const pins = id === 'pins';
             const section = customSection(id);
-            const draft = pins ? state.pinnedDraft : state.sectionDraft?.section === id && state.sectionDraft.id;
-            if (draft && !stateRowById.has(draft)) {
-                rows.push({kind:'draft', id:draft, title:pins ? '新建置顶会话' : '新对话'});
-            }
             const keys = mixed.get(id);
             if ((pins ? prefs.pinSort : section.sort) === 'manual') {
                 orderedKeys(keys, pins ? prefs.pinOrder : section.items);
@@ -1247,15 +1243,15 @@ function renderRow(node, item) {
             node.append(el('span','grow',item.title));
         }
         if (item.id === 'pins') {
+            const actions = el('div', 'label-actions');
             if (item.canSort) {
-                const actions = el('div', 'label-actions');
                 actions.append(control('置顶排序', 'sliders', e => pinSortMenu(e.currentTarget)));
-                node.append(actions);
             }
-            node.append(control('新建置顶会话', 'compose', () => act('new_pinned')));
+            actions.append(control('新建置顶会话', 'compose', () => act('new_pinned')));
+            node.append(actions);
         } else if (item.id === 'recent') {
             const actions = el('div', 'label-actions');
-            actions.append(control('最近会话选项','more',e => newMenu(e.currentTarget)),
+            actions.append(control('最近会话选项','sliders',e => newMenu(e.currentTarget)),
                 control('新建会话','compose',() => act('new_session')));
             node.append(actions);
         } else if (item.id === 'projects') {
@@ -1269,11 +1265,11 @@ function renderRow(node, item) {
             actions.append(control('筛选与整理项目','sliders', e => settingsMenu(e.currentTarget)),
                 prefs.layout === 'merged'
                     ? control('新建会话','plus',() => act('new_session'))
-                    : control('新建项目','plus',() => projectAction('pick_folder')));
+                    : control('新建项目','folder-plus',() => projectAction('pick_folder')));
             node.append(actions);
         } else if (item.section) {
             const actions = el('div', 'label-actions');
-            actions.append(control('分区选项', 'more', e => sectionMenu(e.currentTarget, item.id)),
+            actions.append(control('分区选项', 'sliders', e => sectionMenu(e.currentTarget, item.id)),
                 control('在分区中新建会话', 'compose', () => act('new_in_section', {section:item.id})));
             node.append(actions);
         }
@@ -2064,11 +2060,13 @@ function projectMenu(anchor,p) {
         {label:'聊天排序方式',icon:'sort',children:orderChoices(projectKey(p))},
         {label:state.filter === p ? '显示全部项目' : '仅看此项目', icon:'filter',
             action:() => filterProject(state.filter === p ? state.filterAll : p)},
-        {label:'编辑项目…',icon:'edit',action:() => projectAction('edit',p)},'-',
-        {label:state.finder?'在 Finder 中显示':'打开项目目录',icon:'folder',action:() => projectAction('open_folder',p)},
-        {label:'复制项目路径',icon:'copy',action:() => copyProjectPath(p)},
-        {label:'导出项目包',icon:'external',action:() => projectAction('export_archive',p)},'-',
-        {label:'归档聊天…',icon:'archive',action:() => projectAction('archive_chats',p)},'-',
+        {label:'编辑项目…',icon:'edit',action:() => projectAction('edit',p)},
+        {label:'更多操作',icon:'more-horizontal',children:[
+            {label:state.finder?'在 Finder 中显示':'打开项目目录',icon:'folder',action:() => projectAction('open_folder',p)},
+            {label:'复制项目路径',icon:'copy',action:() => copyProjectPath(p)},
+            {label:'导出项目包',icon:'external',action:() => projectAction('export_archive',p)},
+            {label:'归档聊天…',icon:'archive',action:() => projectAction('archive_chats',p)},
+        ]},'-',
         {label:'删除项目',icon:'trash',danger:true,action:() => projectAction('delete_project',p)},
     ]);
 }

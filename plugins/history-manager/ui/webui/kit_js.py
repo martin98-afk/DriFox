@@ -38,6 +38,7 @@ const ICONS = {
     refresh: '<path d="M13 8a5 5 0 1 1-1.6-3.7M13 3v3h-3"/>',
     pin: '<path d="M9.5 2.5l4 4-1.5 1.5-.8 3.2-4.9-4.9 3.2-.8zM6.3 9.7L2.5 13.5"/>',
     folder: '<path d="M2.5 4.5h4l1.5 1.5h5.5v6.5h-11z"/>',
+    'folder-plus': '<path d="M2.5 5a1 1 0 0 1 1-1h3.2l1.5 1.5h4.3a1 1 0 0 1 1 1v5.2a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1z"/><path d="M9.5 7.5v4M7.5 9.5h4"/>',
     file: '<path d="M4 2.5h5l3 3v8H4zM9 2.5v3h3"/>',
     more: '<circle cx="4" cy="8" r="1"/><circle cx="8" cy="8" r="1"/><circle cx="12" cy="8" r="1"/>',
     external: '<path d="M9.5 3h3.5v3.5M13 3L7.5 8.5M12 9.5v3.5H3.5V4.5H7"/>',

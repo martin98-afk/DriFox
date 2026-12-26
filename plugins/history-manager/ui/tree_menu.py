@@ -78,6 +78,7 @@ def _menu_style() -> str:
             {get_font_family_css()} {font_size_css(13)}
         }}
         QMenu::icon {{ left: 12px; width: 16px; height: 16px; }}
+        QMenu::indicator {{ width: 16px; height: 16px; }}
         QMenu::item {{ padding: 8px 24px 8px 38px; border-radius: 8px; color: {Colors.TEXT_PRIMARY}; }}
         QMenu::item:selected {{ background: {Colors.TAB_HOVER_BG}; }}
         QMenu::item:disabled {{ color: {Colors.TEXT_MUTED}; }}

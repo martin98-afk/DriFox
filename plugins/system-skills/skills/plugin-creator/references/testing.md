@@ -44,7 +44,7 @@ DriFox 使用 **watchfiles** 实现插件热更新：
 |---------|---------|------|
 | commands/*.md | 自动生效 | 1-3 秒 |
 | skills/*/SKILL.md | 自动生效 | 1-3 秒 |
-| themes/*.yaml | 用 `/theme <name>` 切换 | 即时 |
+| themes/*.yaml | 在「设置 → 外观 → 主题风格」重选该主题触发刷新（新增插件需先启用） | 即时 |
 | ui/ 卡片内容 | 自动重新加载 | 1-3 秒 |
 | tools/*.py / providers/*.py | 自动热生效（watcher 扫描） | 1-3 秒 |
 | hooks/*.py | 需重启 DriFox | — |
@@ -60,7 +60,7 @@ DriFox 使用 **watchfiles** 实现插件热更新：
    - Commands → 输入 /<command-name>
    - Agents → 输入 @<agent-name>
    - Skills → 触发场景让 AI 匹配
-   - Themes → 输入 /theme <name>
+   - Themes → 打开「设置 → 外观 → 主题风格」，点选对应主题缩略图
    - Tools → 验证注册、tool_search 搜索、tool_execute 中转和新会话调用，再卸载检查清理（详见 components/tools.md）
    - UI → 输入 /<card-id> 或查看消息流
 ④ 用 /plugin-marketplace 查看插件状态（已安装/启用/禁用）

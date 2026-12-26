@@ -120,7 +120,7 @@ your-plugin/
 | Hooks | `hooks: true` | DriFox 事件触发 |
 | MCP | `mcp: true` | DriFox 启动注入 |
 | LSP | `lsp: true` | DriFox 启动注入 |
-| Themes | `themes: true` | 用户 `/theme xx` |
+| Themes | `themes: true` | 设置 → 外观 → 主题风格中点选切换 |
 | Startup Animation | `startup_animation: true` | 用户启用并在外观页选中，下一次启动生效 |
 | UI | `ui: true` | 启动加载 + `/<card_id>` 命令 |
 | Tools | `tools: true` | AI 工具调用 |

@@ -398,7 +398,6 @@ class CommandItemWidget(CompletionRow):
         icon = {
             "branch": "分支",
             "clear": "brush-cleaning",
-            "compact": "scissors",
             "diff": "差异对比",
             "goal": "compass",
             "history": "历史对话",
