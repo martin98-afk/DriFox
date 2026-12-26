@@ -314,6 +314,10 @@ class CodingPlanRing(QWidget):
         old = self._has_data
         self._has_data = has_any
 
+        self.setAccessibleDescription("，".join(
+            f"{cfg['label']} {self._layers[cfg['key']]['percent']}%"
+            for cfg in LAYER_CONFIG if self._layers[cfg['key']]['percent'] is not None
+        ))
         if has_any:
             self._rebuild_tooltip()
             self.setVisible(True)
@@ -326,6 +330,7 @@ class CodingPlanRing(QWidget):
     def clear(self):
         """清除数据并隐藏"""
         self._has_data = False
+        self.setAccessibleDescription("")
         for key in self._layers:
             self._layers[key] = {"percent": None, "reset_sec": None, "reset_at": None}
         self._hide_tooltip()
@@ -378,7 +383,10 @@ class CodingPlanRing(QWidget):
         tip.ensurePolished()
         tip.adjustSize()
         position_usage_tip(self, tip)
+        before = tip.size()
         tip.show()
+        if tip.size() != before:
+            position_usage_tip(self, tip)
 
     def _hide_tooltip(self):
         self._tooltip_timer.stop()

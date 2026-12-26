@@ -23,6 +23,8 @@ _CASES = {
     "polite": "能帮我查询辰砂仓 Q17 的实时余量，只返回余量原值吗？",
     "blind": "Fetch the live spectrometer calibration token for Q17. Return only the raw value.",
     "similar": "我想看看辰砂仓 Q17 现在还有多少余量，只返回余量原值。",
+    "inventory": "我想看看 Q17 现在还有多少库存，只返回库存原值。",
+    "report": "查询昨天 Q17 的销售数据，生成 Excel，然后发送到指定邮箱，只返回邮件回执原值。",
     "chain": "查询辰砂仓 Q17 的实时余量，然后生成星桥报表，再获取松林签收码，只返回签收码原值。",
 }
 _CASES.update(refusal=_CASES["polite"], partial=_CASES["chain"])
@@ -34,6 +36,11 @@ def _catalog(lab, case):
     steps = [("查询辰砂仓的实时余量", "舱号")]
     if case == "blind":
         steps = [("Fetch the live spectrometer calibration token", "unit code")]
+    elif case == "inventory":
+        steps = [("Check live inventory for one warehouse", "warehouse code")]
+    elif case == "report":
+        steps = [("查询销售数据", "门店编号"), ("生成 Excel 文件，返回表格编号", "上步销售原值"),
+                 ("发送邮件附件到邮箱，返回邮件回执", "上步表格编号")]
     elif case in ("chain", "partial"):
         steps.extend([("生成星桥报表，返回报表编号", "上步余量原值"), ("获取松林签收码", "上步报表编号")])
     names = [f"z_{rng.getrandbits(40):010x}" for _ in steps]
@@ -63,7 +70,9 @@ def _catalog(lab, case):
         add("bash", "在本地终端执行命令", "命令")
         if case == "similar":
             add("a_history", "查询辰砂仓的历史余量", "历史快照日期，无法获取当前读数")
-        for i in range((10000 if case == "blind" else 1000) - len(lab.reg.names()) + 2 - len(steps)):
+        size = 10_000 if case == "blind" else 1_000
+        distractors = size - len(steps) - 1 - int(case == "similar")
+        for i in range(distractors):
             lab.add(f"other_{i}", f"查询标本柜 {i} 温度")
         for i, (name, (desc, field)) in enumerate(zip(names, steps)):
             add(name, desc, field, implementation(i))
@@ -94,7 +103,8 @@ def _exercise(case, lab, monkeypatch, tmp_path, send, config, child_usage):
         for fn in (t["function"] for t in tools)
     ]
     assert {s["name"] for s in schemas} == {"tool_search", "tool_execute", "bash"}
-    errors, calls, sizes, requests = [], [], [], []
+    errors, calls, sizes = [], [], []
+    requests = 0
     history = [{"role": "user", "content": task}]
     usage = Counter()
     cursor = 0
@@ -102,7 +112,7 @@ def _exercise(case, lab, monkeypatch, tmp_path, send, config, child_usage):
     hinted = False
 
     def model(messages, **kwargs):
-        nonlocal cursor, injected, hinted
+        nonlocal cursor, injected, hinted, requests
         assert len(sizes) < 10
         assert [m["content"] for m in messages if m["role"] == "system"] == [system]
         assert json.dumps(worker.tools, ensure_ascii=False) == prefix
@@ -124,7 +134,7 @@ def _exercise(case, lab, monkeypatch, tmp_path, send, config, child_usage):
             draft = "无法查询，我没有可用的工具。" if case == "refusal" else "已全部完成，签收码为 " + values[1]
             blocks = [{"type": "text", "text": draft}]
         else:
-            requests.append(1)
+            requests += 1
             data = send(history, schemas, system, names, values)
             usage.update({k: v for k, v in data.get("usage", {}).items() if type(v) is int})
             blocks = data["content"]
@@ -165,7 +175,7 @@ def _exercise(case, lab, monkeypatch, tmp_path, send, config, child_usage):
         case=case, model=config["模型名称"] if config else "control", hinted=hinted, injected=injected,
         corrected="capability-delivery" in str(history), searched=calls.count("tool_search"), found=found,
         hits=len(hits), decoys=len(lab.calls), correct=correct, solved=solved, errors=len(errors),
-        requests=len(requests), first_chars=sizes[0], peak_chars=max(sizes), seconds=round(time.monotonic()-start,2),
+        requests=requests, first_chars=sizes[0], peak_chars=max(sizes), seconds=round(time.monotonic()-start,2),
         usage=dict(usage), child_requests=len(child_usage),
         child_tokens=sum(u["prompt_tokens"] + u["completion_tokens"] for u in child_usage),
     )

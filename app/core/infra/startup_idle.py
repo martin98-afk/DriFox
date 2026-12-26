@@ -1,5 +1,6 @@
 """把启动期唯一一次常驻对象冻结安排在操作间隙。"""
 
+import gc
 from collections.abc import Callable
 
 from PyQt5.QtCore import QElapsedTimer, QEvent, Qt, QTimer
@@ -16,6 +17,27 @@ _INPUT_EVENTS = frozenset(
         QEvent.Type.TouchUpdate,
     )
 )
+
+
+def _defer_automatic_full_gc() -> Callable[[], None]:
+    """为启动空闲回收留出一个老年代周期，不暂停垃圾回收。"""
+    young, middle, old = gc.get_threshold()
+    # 保留定制阈值及不使用第三个阈值的解释器。模型目录加载和首批建卡
+    # 容易一起撞上全代回收，默认设置下最多多等十次中间代回收。
+    pending = old == 10
+    if pending:
+        gc.set_threshold(young, middle, old * 2)
+
+    def restore() -> None:
+        nonlocal pending
+        if not pending:
+            return
+        pending = False
+        first, second, current = gc.get_threshold()
+        if current == old * 2:
+            gc.set_threshold(first, second, old)
+
+    return restore
 
 
 class StartupFreezeTimer(QTimer):
@@ -35,6 +57,9 @@ class StartupFreezeTimer(QTimer):
         self.setTimerType(Qt.TimerType.PreciseTimer)
         self.timeout.connect(self._check)
         self.start(self.START_MS)
+        self._restore_gc = _defer_automatic_full_gc()
+        # 主窗在计时结束前关闭时也要还原。闭包不能持有窗口或计时器。
+        self.destroyed.connect(self._restore_gc)
 
     def eventFilter(self, a0, a1):
         obj, event = a0, a1
@@ -67,5 +92,6 @@ class StartupFreezeTimer(QTimer):
 
         # 在全代回收前摘掉过滤器，不给后续事件增加常驻开销。
         app.removeEventFilter(self)
+        self._restore_gc()
         self.deleteLater()
         self._callback()

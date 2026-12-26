@@ -2,7 +2,15 @@
 
 from PyQt5.QtCore import QEvent, QRect, QRectF, QSize, Qt, QVariantAnimation
 from PyQt5.QtGui import QIcon, QPainter, QPen
-from PyQt5.QtWidgets import QLineEdit, QListWidget, QSizePolicy, QStyle, QStyledItemDelegate, QStyleOptionViewItem, QToolTip
+from PyQt5.QtWidgets import (
+    QLineEdit,
+    QListWidget,
+    QSizePolicy,
+    QStyle,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
+    QToolTip,
+)
 
 from app.utils.design_tokens import Animations, Colors, ControlMetrics, qcolor_from_token, scale_font_size
 from app.utils.motion import retarget
@@ -57,8 +65,12 @@ class ChoiceSearch(QLineEdit):
 
     def _focus_to(self, target):
         if not retarget(
-            self._focus_anim, self._focus_level, target, epsilon=1 / 255,
-            duration=Animations.HOVER_MS if self.isVisible() else 0, curve=Animations.EASE_HOVER,
+            self._focus_anim,
+            self._focus_level,
+            target,
+            epsilon=1 / 255,
+            duration=Animations.HOVER_MS if self.isVisible() else 0,
+            curve=Animations.EASE_HOVER,
         ):
             self._set_level(target)
 
@@ -92,7 +104,9 @@ class ChoiceSearch(QLineEdit):
         self._lens.paint(painter, 9, (self.height() - 14) // 2, 14, 14)
         painter.setPen(qcolor_from_token(Colors.TEXT_SECONDARY))
         right = self.width() - (34 if self.text() else 10)
-        painter.drawText(QRect(0, 0, right, self.height()), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, self._count)
+        painter.drawText(
+            QRect(0, 0, right, self.height()), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, self._count
+        )
         painter.end()
         super().paintEvent(a0)
 
@@ -149,6 +163,7 @@ class ChoiceList(QListWidget):
         self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self._search_rows = None
+        self._last_filter = None
         self._index_connected = False
         self._mark_y = None
         self._slide = QVariantAnimation(self)
@@ -160,6 +175,7 @@ class ChoiceList(QListWidget):
 
     def _invalidate_search(self):
         self._search_rows = None
+        self._last_filter = None
 
     def set_names(self, names: list[str], icon: QIcon, checked: int = -1):
         """同图标的纯文字列表一次交给 Qt。搜索直接沿用输入数据，不逐行取回。"""
@@ -172,6 +188,7 @@ class ChoiceList(QListWidget):
             item.setData(self.checked_role, True)
         self._watch_rows()
         self._search_rows = [(name.casefold(), i == checked) for i, name in enumerate(names)]
+        self._last_filter = ""
 
     def _watch_rows(self):
         if not self._index_connected:
@@ -200,10 +217,13 @@ class ChoiceList(QListWidget):
         needle = query.strip().casefold()
         current = self.currentRow() if keep_current else -1
         first = checked = -1
+        previous = self._last_filter
         count = 0
         for index, (text, preferred) in enumerate(self._search_rows):
             hidden = needle not in text
-            if hidden != self.isRowHidden(index):
+            # 模型变动后重新读取可见性，连续输入只把变化的行交给 Qt。
+            was_hidden = self.isRowHidden(index) if previous is None else previous not in text
+            if hidden != was_hidden:
                 self.setRowHidden(index, hidden)
             if not hidden:
                 count += 1
@@ -211,6 +231,7 @@ class ChoiceList(QListWidget):
                     first = index
                 if preferred:
                     checked = index
+        self._last_filter = needle
         if current < 0 or self.isRowHidden(current):
             self.setCurrentRow(checked if checked >= 0 else first)
         self._snap_mark()

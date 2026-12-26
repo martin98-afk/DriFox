@@ -146,7 +146,7 @@ def test_chat_worker_missing_api_key_key_ok():
 
 
 def test_build_api_request_kwargs_empty_key_ok():
-    """_build_api_request_kwargs 空 key 正常组装（extra_body 不含 API_KEY，不抛异常）"""
+    """传输器空 key 正常组装（extra_body 不含 API_KEY，不抛异常）"""
     _get_app()
     worker = _make_worker(
         {
@@ -156,7 +156,11 @@ def test_build_api_request_kwargs_empty_key_ok():
             "认证方式": "none",
         }
     )
-    kwargs = worker._build_api_request_kwargs()
+    from importlib import import_module
+
+    transport = import_module("plugins.system-transports.transports.openai_chat").OpenAIChatTransport()
+    kwargs = transport.build_request_kwargs(worker.llm_config)
+    assert "API_KEY" not in kwargs["extra_body"]
     assert kwargs["model"] == "llama3"
     assert "API_KEY" not in kwargs
     assert "api_key" not in kwargs

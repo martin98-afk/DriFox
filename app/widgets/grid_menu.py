@@ -1,5 +1,6 @@
 """页面与插件共用的网格菜单。按钮只覆盖视口和缓冲区，键盘使用完整条目序号。"""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from PyQt5.QtCore import QRect, QRectF, QSize, Qt, QVariantAnimation
@@ -11,11 +12,12 @@ from app.utils.motion import Animations, retarget
 from app.utils.scroll_tuning import install_fast_wheel
 from app.utils.utils import get_icon, get_unified_font
 from app.widgets.rounded_menu import RoundedMenu
+from app.widgets.simple_hover_tooltip import install_hover_tooltip, set_initial_hover_text
 
 
 @dataclass
 class GridEntry:
-    icon: QIcon | None
+    icon: QIcon | Callable[[], QIcon | None] | None
     title: str
     key: object
     closable: bool = False
@@ -45,7 +47,10 @@ class _GridCell(QToolButton):
             self.setContextMenuPolicy(Qt.NoContextMenu)
             self.installEventFilter(menu)
 
-    def bind(self, entry, width, current):
+    def bind(self, entry, width, current, keyboard):
+        if self.entry is entry and self.width() == width and self.property("current") == current and self.keyboard == keyboard:
+            return
+        self.keyboard = keyboard
         if self.entry is not entry:
             # 按住后滚动复用格子，松手不能触发新条目。
             self.setDown(False)
@@ -54,13 +59,16 @@ class _GridCell(QToolButton):
             self.entry = entry
             self.setText(entry.title)
             self.setAccessibleName(entry.title)
-            self.setToolTip(entry.title)
+            set_initial_hover_text(self, entry.title)
             self.setProperty("pluginPayload" if self._stacked else "tabId", entry.key)
-            self.setIcon(entry.icon if entry.icon and not entry.icon.isNull() else get_icon("工具"))
+            if callable(entry.icon):
+                # 图标可能来自插件目录，只读取进入可见区的条目。缓存跟随本次弹窗。
+                entry.icon = entry.icon()
+            self.setIcon(entry.icon if entry.icon and not entry.icon.isNull() else self._menu._fallback_icon)
         self.setProperty("current", current)
         self.setFixedSize(width, self._menu.CELL_H)
         if entry.closable and self._close_button is None:
-            close = self._close_button = QPushButton(get_icon("关闭"), "", self)
+            close = self._close_button = QPushButton(self._menu._close_icon, "", self)
             close.setObjectName("pageGridClose")
             close.setFocusPolicy(Qt.NoFocus)
             close.setIconSize(QSize(12, 12))
@@ -68,7 +76,8 @@ class _GridCell(QToolButton):
             close.setCursor(Qt.PointingHandCursor)
             close.clicked.connect(self._close_page)
         if self._close_button:
-            self._close_button.setVisible(entry.closable)
+            if self._close_button.isHidden() == entry.closable:
+                self._close_button.setVisible(entry.closable)
             self._close_button.setAccessibleName("关闭" + entry.title)
             self._close_button.move(width - 20, 4)
         self.update()
@@ -93,6 +102,8 @@ class _GridCell(QToolButton):
             self._frame(target)
 
     def enterEvent(self, event):
+        if handler := install_hover_tooltip(self):
+            handler.eventFilter(self, event)
         super().enterEvent(event)
         self._hover(1.0)
 
@@ -140,8 +151,8 @@ class _GridCell(QToolButton):
             label = self.rect().adjusted(6, top + size + 5, -6, -top)
             alignment = Qt.AlignCenter
         else:
-            icon = QRect(9, (self.height() - size) // 2, size, size)
-            label = self.rect().adjusted(icon.right() + 6, 0, -23 if self.entry.closable else -7, 0)
+            icon = QRect(7, (self.height() - size) // 2, size, size)
+            label = self.rect().adjusted(icon.right() + 4, 0, -21 if self.entry.closable else -7, 0)
             alignment = Qt.AlignVCenter | Qt.AlignLeft
         self.icon().paint(painter, icon)
         painter.setPen(qcolor_from_token(Colors.TEXT_PRIMARY))
@@ -161,6 +172,8 @@ class GridMenu(RoundedMenu):
         self._keyboard = False
         self._cells = []
         self._start = 0
+        self._fallback_icon = get_icon("工具")
+        self._close_icon = get_icon("关闭") if not stacked else None
         self._cell_font = get_unified_font()
         self._cell_font.setPixelSize(scale_font_size(12 if stacked else 11))
         area = self._area = QScrollArea(panel)
@@ -169,29 +182,35 @@ class GridMenu(RoundedMenu):
         area.setFocusPolicy(Qt.NoFocus)
         area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         area.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        area.setStyleSheet("QScrollArea { background: transparent; border: none; }" + get_unified_scrollbar_style(6))
         install_fast_wheel(area)
+        area.verticalScrollBar().setStyleSheet(get_unified_scrollbar_style(6))
         self._content = QWidget()
-        self._content.setStyleSheet(f"background: {Colors.CARD_BG.format(alpha=255)};")
         grid = self._grid = QGridLayout(self._content)
         grid.setContentsMargins(0, 0, 0, 0)
         grid.setSpacing(self.GAP)
         grid.setAlignment(Qt.AlignLeft | Qt.AlignTop)
         area.setWidget(self._content)
+        # 透出外层圆角面板，避免系统的默认列表底色覆盖深色主题。
+        area.viewport().setAutoFillBackground(False)
+        self._content.setAutoFillBackground(False)
         area.verticalScrollBar().valueChanged.connect(self._sync_grid)
         return area
 
     def _size_grid(self, columns, width):
+        if getattr(self, "_cols", columns) != columns:
+            for slot, cell in enumerate(self._cells):
+                self._grid.addWidget(cell, slot // columns, slot % columns)
         self._cols = columns
         self._cell_width = width
         self._step = self.CELL_H + self.GAP
         rows = (len(self._entries) + columns - 1) // columns
         height = max(0, rows * self._step - self.GAP)
-        capacity = (self._limit // self._step + 4) * columns
+        # 弹窗首帧只显示完整行，滚轮仍按像素平移。
+        visible = (self._limit + self.GAP) // self._step
         count = len(self._entries)
-        self._capacity = count if count <= 36 else min(count, capacity)
+        self._capacity = count if count <= 36 else min(count, (visible + 3) * columns)
         self._content.setFixedHeight(height)
-        self._area.setFixedHeight(min(self._limit, height))
+        self._area.setFixedHeight(min(height, visible * self._step - self.GAP))
         self._sync_grid(self._area.verticalScrollBar().value(), force=True)
         return height > self._limit
 
@@ -215,12 +234,15 @@ class GridMenu(RoundedMenu):
             cell = self._cells[slot]
             if start + slot >= len(self._entries):
                 cell.hide()
+                cell.entry = None
+                cell.setProperty("pluginPayload" if self._stacked else "tabId", None)
                 continue
             entry = self._entries[start + slot]
-            cell.keyboard = self._keyboard and self._index == start + slot
-            cell.bind(entry, self._cell_width, entry.key == self._current)
-            cell.show()
-        self._grid.activate()
+            cell.bind(entry, self._cell_width, entry.key == self._current, self._keyboard and self._index == start + slot)
+            if cell.isHidden():
+                cell.show()
+        if self.isVisible():
+            self._grid.activate()
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -240,7 +262,7 @@ class GridMenu(RoundedMenu):
     def keyPressEvent(self, event):
         key = event.key()
         count = len(self._entries)
-        page = max(1, self._area.height() // self._step) * self._cols
+        page = max(1, (self._area.height() + self.GAP) // self._step) * self._cols
         moves = {
             Qt.Key_Right: 1, Qt.Key_Left: -1, Qt.Key_Down: self._cols, Qt.Key_Up: -self._cols,
             Qt.Key_PageDown: page, Qt.Key_PageUp: -page,

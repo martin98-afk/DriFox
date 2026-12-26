@@ -72,21 +72,9 @@ def _make_api_error(message: str) -> APIError:
 
 
 def _make_worker(fake_client, monkeypatch):
-    """构造最小可用的 ChatWorker（绕过 __init__），驱动 _make_api_call 重试路径。"""
-    worker = OpenAIChatWorker.__new__(OpenAIChatWorker)
-    worker.llm_config = {
-        "API_KEY": "test-key",
-        "API_URL": "https://api.openai.com/v1",
-        "模型名称": "gpt-4o",
-    }
-    worker._supports_vision = False
-    worker._api_messages_cache = None
-    worker._api_messages_built = False
-    worker._current_response = None
-    worker._partial_content_backup = None
-    worker.session_id = None
-    worker.tools = None
-    worker._is_cancelled = False
+    """构造最小可用的 ChatWorker，驱动 _make_api_call 重试路径。"""
+    cfg = {"API_KEY": "test-key", "API_URL": "https://example.invalid/v1", "模型名称": "gpt-4o"}
+    worker = OpenAIChatWorker(messages=[], session_messages=[], llm_config=cfg)
     worker.retry_resolved = _SignalStub()
     worker.retry_status = _SignalStub()
     worker._http_client = None

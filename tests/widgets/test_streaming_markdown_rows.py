@@ -56,3 +56,25 @@ def test_growing_table_retains_visible_rows_and_replaces_partial_row(qtbot, stre
     qtbot.waitUntil(lambda: js("document.querySelectorAll('tbody tr').length === 52 && !document.querySelector('.v2-live-text')") is True)
     assert js("document.querySelector('tbody tr:last-child td:last-child').textContent") == "完整"
     js("delete window.savedFirst")
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要 Servo 宿主")
+def test_growing_list_preserves_rows_and_drains_new_text(qtbot, stream_card):  # noqa: F811
+    card, js = stream_card
+    card.append_text("".join(f"- **检查** {i} 项描述\n" for i in range(60)) + "- 仍在")
+    count = "document.querySelectorAll('.v2-live-text > ul > li').length"
+    qtbot.waitUntil(lambda: js(f"{count} === 61 && !window._v2tw.buf.length") is True, timeout=8000)
+    js("window.savedItem = document.querySelector('.v2-live-text li')")
+    card.append_text("输入\n- 第二批" + "内容" * 140)
+    qtbot.waitUntil(lambda: js(count) == 62)
+    assert js("savedItem.isConnected && savedItem === document.querySelector('.v2-live-text li')")
+    card.append_text("已齐\n- 结")
+    qtbot.waitUntil(lambda: js(count) == 63)
+    card.append_text("束")
+    qtbot.waitUntil(lambda: js("document.querySelector('.v2-live-text > ul > li:last-child')?.textContent") == "结束")
+    assert js("document.querySelector('.v2-live-text li:nth-child(61)').textContent") == "仍在输入"
+    assert js("document.querySelector('.v2-live-text li:nth-child(62)').textContent") == "第二批" + "内容" * 140 + "已齐"
+    assert not js("window._v2tw.buf.length")
+    js("delete window.savedItem")
+    card.finish_streaming()
+    qtbot.waitUntil(lambda: js("document.querySelectorAll('ul > li').length === 63 && !document.querySelector('.v2-live-text')") is True)

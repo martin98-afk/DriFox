@@ -322,7 +322,7 @@ class ThemeMusicPlayer(QObject):
 
     def _on_media_status(self, status) -> None:
         """失效曲跳过；列表播完由 playlist 模式决定，无需干预"""
-        if self._player is None or status != self._player.InvalidMedia:
+        if self._player is None or status != self._player.MediaStatus.InvalidMedia:
             return
         # 全禁用态（有列表身份但无启用曲目）不属于「播放失败」：clear() 期间
         # 后端同步上报 InvalidMedia 时直接早退，保留身份供重新勾选恢复。

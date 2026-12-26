@@ -94,3 +94,30 @@ def test_hover_does_not_move_shortcuts_or_reflow_description(qapp, qtbot, monkey
     assert row._enter.accessibleName() == "回车选择"
     row.set_selected(False, animate=False)
     assert not row._enter.text() and not row._enter.accessibleName()
+
+
+def test_file_refine_only_repaints_changed_content(qtbot, monkeypatch):
+    from app.widgets.cards.floating import file_mention_card
+
+    row = file_mention_card.FileMentionItemWidget(
+        dict(type="file", name="demo.py", relative_path="src/demo.py"), "dem"
+    )
+    qtbot.addWidget(row)
+    row.resize(480, 36)
+    row.show()
+    calls = []
+    get_icon = file_mention_card.get_icon
+    monkeypatch.setattr(file_mention_card, "get_icon", lambda name: calls.append(name) or get_icon(name))
+    desc = row._desc_label
+    layout = desc._update_elided
+    monkeypatch.setattr(desc, "_update_elided", lambda: calls.append("layout") or layout())
+    row.update_data(row.item_data, "demo")
+    assert calls == []
+    assert row._path_label._hl_query == "demo"
+    row.refresh_theme()
+    assert "read" in calls
+    row.reuse(dict(type="dir", name="lib", relative_path="src/lib"), "src")
+    assert "folder" in calls
+    assert desc._hl_query == "src"
+    row.set_selected(True, animate=False)
+    assert row._hint_label.accessibleName() == "Tab 进入目录"

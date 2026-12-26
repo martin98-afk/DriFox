@@ -183,8 +183,9 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
     min-height: 48px;
     padding: 5px 12px;
     cursor: pointer;
-    transition: background-color var(--hover-ms) ease-out;
 }
+/* 全选只更新颜色。仅交互中的行创建过渡，避免整张表同时逐帧重绘。 */
+.model-row:hover, .model-row:focus-within { transition: background-color var(--hover-ms) ease-out; }
 .model-row + .model-row { border-top: 1px solid var(--border); }
 .model-row:hover { background: var(--hover); }
 .model-row[data-selected="true"] { background: var(--selected); }
@@ -200,6 +201,8 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
 }
 .model-check, .model-head-check {
     border-color: var(--text-muted);
+}
+.model-check:focus-visible, .model-row:hover .model-check, .model-head-check {
     transition: background-color var(--hover-ms) ease-out, border-color var(--hover-ms) ease-out;
 }
 .model-check:active, .model-head-check:active { background: var(--selected); }
@@ -553,7 +556,7 @@ function makeModels(row) {
     // 同一位置切换统计和批量操作，首选、清空时表头和列表不跳动。
     const status = el('div', 'models-status');
     status.appendChild(summary);
-    toolbar.appendChild(status);
+    toolbar.insertBefore(status, only);
     let addRow = null;
     if (row.add_action) {
         const addToggle = el('button', 'action small', '+ 添加');
@@ -744,7 +747,7 @@ function makeModels(row) {
 
     const columns = new Map();
     let head = null, attached = [];
-    const render = (keepSelection = false) => {
+    const render = ({keepSelection = false, reorderOnly = false} = {}) => {
         const rows = visible();
         visibleCount = rows.length;
         if (!keepSelection) {
@@ -780,7 +783,7 @@ function makeModels(row) {
                         sortKey = key;
                         sortDesc = false;
                     }
-                    render();
+                    render({reorderOnly: true});
                 });
                 return node;
             };
@@ -821,9 +824,14 @@ function makeModels(row) {
         for (const item of rows) {
             const cached = rowCache.get(item);
             if (cached) {
-                if (cached.name.getAttribute('data-query') !== keyword) cached.name.setAttribute('data-query', keyword);
+                if (!reorderOnly && cached.name.getAttribute('data-query') !== keyword) {
+                    cached.name.setAttribute('data-query', keyword);
+                }
                 if (cursor === cached.line) cursor = cursor.nextSibling;
-                else list.insertBefore(cached.line, cursor);
+                else if (cached.line.parentNode === list && typeof list.moveBefore === 'function') {
+                    // 同一列表排序时保留开关的焦点和状态。
+                    list.moveBefore(cached.line, cursor);
+                } else list.insertBefore(cached.line, cursor);
                 continue;
             }
             const line = el('div', 'model-row');
@@ -909,12 +917,17 @@ function makeModels(row) {
             control.addEventListener('click', () => {
                 item.enabled = control.getAttribute('aria-checked') === 'true';
                 line.dataset.enabled = String(item.enabled);
-                if (onlyEnabled || sortKey === 'enabled') render(true);
+                if (onlyEnabled || sortKey === 'enabled') render({keepSelection: true});
                 else updateSummary();
             });
             line.appendChild(control);
             rowCache.set(item, {line, name});
             list.insertBefore(line, cursor);
+        }
+        // 排序只调整原有行的顺序，列宽、文字、总高度均未变。避免在点击回调内强制整表排版。
+        if (reorderOnly) {
+            updateBatchBar();
+            return;
         }
         empty.hidden = rows.length !== 0;
         if (!rows.length) {

@@ -1,0 +1,300 @@
+"""模型请求经过真实传输插件和 SDK，只在底层模拟超时、断流、代理和服务端状态。"""
+
+import json
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from importlib import import_module
+
+import httpx
+import openai
+import pytest
+
+from app.core.context.request import collect_summary
+from app.core.services import tool_selection
+from app.core.workers.chat_worker import OpenAIChatWorker
+from app.core.workers.subagent_worker import SubAgentExecutor
+from app.plugins.contracts.context_policy import SummaryRequest
+from app.plugins.contracts.request_control import RequestControl, RequestDeadline, UploadTimeout
+from app.plugins.contracts.stream_sink import StreamInterruptedError
+from app.plugins.registries.stream_sink_registry import StreamSinkRegistry
+from app.plugins.registries.transport_registry import TransportRegistry
+
+PROTOCOLS = ("anthropic_messages", "openai_chat", "openai_responses")
+MESSAGES = [{"role": "user", "content": "问题"}]
+
+
+def config(protocol):
+    return {
+        "模型名称": "claude-sonnet-4-6" if protocol == "anthropic_messages" else "gpt-4o",
+        "API_URL": "https://example.invalid/v1",
+        "API_KEY": "unused",
+        "协议入口": "transport:" + protocol,
+        "context_limit": 32768,
+    }
+
+
+@pytest.fixture
+def protocols(monkeypatch, qapp):
+    transports = TransportRegistry()
+    sinks = StreamSinkRegistry()
+    monkeypatch.setattr(TransportRegistry, "get_instance", staticmethod(lambda: transports))
+    monkeypatch.setattr(StreamSinkRegistry, "get_instance", staticmethod(lambda: sinks))
+    for name in PROTOCOLS:
+        import_module("plugins.system-transports.transports." + name).register(transports)
+    import_module("plugins.system-stream-sinks.stream_sinks.openai_chat").register(sinks)
+    return transports
+
+
+def worker_for(cfg):
+    return OpenAIChatWorker(messages=[], session_messages=[], llm_config=cfg)
+
+
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+@pytest.mark.parametrize("caller", ("main", "subagent", "summary", "selection"))
+def test_write_timeouts_share_one_budget(protocols, monkeypatch, protocol, caller):
+    requests = []
+    cfg = config(protocol)
+
+    def send(_transport, request):
+        requests.append(request)
+        raise httpx.WriteTimeout("write timed out", request=request)
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", send)
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    if caller == "main":
+        worker = worker_for(cfg)
+        ui = []
+        worker.error_occurred.connect(ui.append)
+        try:
+            with pytest.raises((UploadTimeout, openai.APITimeoutError)) as caught:
+                worker._make_api_call(MESSAGES, use_cache=False)
+            worker._handle_error(caught.value)
+            assert len(ui) == 1 and "上传超时" in ui[0]
+        finally:
+            worker._close_http_client()
+    elif caller == "subagent":
+        agent = SubAgentExecutor(task_id="s", agent_name="build", task_description="test", llm_config=cfg, agent_manager=None)
+        try:
+            with pytest.raises((UploadTimeout, openai.APITimeoutError)):
+                agent._make_api_call(MESSAGES)
+        finally:
+            if agent._api_client:
+                agent._api_client.close()
+    elif caller == "summary":
+        assert collect_summary(SummaryRequest(MESSAGES, 128), cfg, protocols.resolve(protocol), lambda: False) == ""
+    else:
+        assert tool_selection._complete(cfg, "s", MESSAGES, lambda: False, 3.0) == ""
+        assert max(requests[0].extensions["timeout"].values()) <= 3.0
+    assert len(requests) == (1 if caller == "selection" else 2)
+
+
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+def test_upload_is_bounded_and_cancel_stops_replay(protocols, monkeypatch, protocol):
+    cfg = config(protocol)
+    worker = worker_for(cfg)
+    sent = []
+    text = "上传" * 8000
+
+    def send(_transport, request):
+        sent.append(request)
+        chunks = list(request.stream)
+        assert len(chunks) > 1 and max(map(len, chunks)) <= 16384
+        assert int(request.headers["content-length"]) == sum(map(len, chunks))
+        assert "transfer-encoding" not in request.headers
+        assert text.encode() in b"".join(chunks)
+        worker.cancel()
+        raise httpx.WriteTimeout("timed out", request=request)
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", send)
+    try:
+        assert worker._make_api_call([{"role": "user", "content": text}], use_cache=False) == (None, None)
+    finally:
+        worker._close_http_client()
+    assert len(sent) == 1
+
+
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+@pytest.mark.parametrize("stage", ("headers", "stream", "eof"))
+def test_no_replay_after_delivery_or_silent_truncation(protocols, monkeypatch, protocol, stage):
+    sent = []
+    worker = worker_for(config(protocol))
+    ui = []
+    worker.error_occurred.connect(ui.append)
+    data = {
+        "openai_chat": {"choices": [{"index": 0, "delta": {"content": "part"}}]},
+        "openai_responses": {"type": "response.output_text.delta", "delta": "part"},
+        "anthropic_messages": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "part"}},
+    }[protocol]
+
+    class Truncated(httpx.SyncByteStream):
+        def __iter__(self):
+            yield ("data: " + json.dumps(data) + "\n\n").encode()
+            if stage == "stream":
+                raise httpx.ReadTimeout("read timed out")
+
+    def send(_transport, request):
+        sent.append(request)
+        if stage == "headers":
+            raise httpx.ReadTimeout("read timed out", request=request)
+        return httpx.Response(200, stream=Truncated(), headers={"content-type": "text/event-stream"})
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", send)
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    try:
+        with pytest.raises((StreamInterruptedError, TimeoutError, openai.APITimeoutError, httpx.ReadTimeout)) as caught:
+            worker._make_api_call(MESSAGES, use_cache=False)
+        worker._handle_error(caught.value)
+        assert "连接中断" in ui[0] if stage == "eof" else "超时" in ui[0]
+        assert len(sent) == 1
+        assert collect_summary(SummaryRequest(MESSAGES, 128), config(protocol), protocols.resolve(protocol), lambda: False) == ""
+        assert len(sent) == 2
+    finally:
+        worker._close_http_client()
+
+
+@pytest.mark.parametrize(("status", "label", "count"), [(401,"认证失败",1),(429,"速率限制",3),(503,"服务繁忙",3),(0,"代理连接失败",3)])
+def test_anthropic_error_status_and_backoff(protocols, monkeypatch, status, label, count):
+    worker = worker_for(config("anthropic_messages"))
+    messages = []
+    sent = []
+    delays = []
+    worker.error_occurred.connect(messages.append)
+    worker.retry_status.connect(lambda *args: delays.append(args[-1]))
+
+    def send(_transport, request):
+        sent.append(request)
+        if not status:
+            raise httpx.ProxyError("offline")
+        return httpx.Response(status, json={"error": {"message": "failure"}}, headers={"Retry-After": "12"})
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", send)
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    try:
+        with pytest.raises((RuntimeError, httpx.ProxyError)) as caught:
+            worker._make_api_call(MESSAGES, use_cache=False)
+        worker._handle_error(caught.value)
+        assert len(sent) == count
+        assert messages[0].startswith(f"[{label}]")
+        if status == 429:
+            assert delays == [12, 12]
+    finally:
+        worker._close_http_client()
+
+
+def test_expired_selection_releases_slots_and_discards_late_output(monkeypatch):
+    release = threading.Event()
+    entered = threading.Barrier(5)
+    monkeypatch.setattr(tool_selection, "_SLOTS", threading.BoundedSemaphore(4))
+    monkeypatch.setattr(tool_selection, "_THREADS", threading.BoundedSemaphore(8))
+
+    def slow(_config, sid, messages, cancelled, timeout):
+        if sid == "new":
+            return "accepted"
+        entered.wait(timeout=3)
+        release.wait(5)
+        return "late"
+
+    def run(sid):
+        return tool_selection._bounded_call({}, sid, MESSAGES, lambda: False, time.monotonic() + 0.3)
+
+    monkeypatch.setattr(tool_selection, "_complete", slow)
+    with ThreadPoolExecutor(4) as executor:
+        try:
+            futures = [executor.submit(run, "old") for _ in range(4)]
+            entered.wait(timeout=3)
+            assert [f.result(timeout=2) for f in futures] == [""] * 4
+            assert run("new") == "accepted"
+        finally:
+            release.set()
+
+
+def test_deadline_is_shared_by_fallback_and_retry():
+    control = RequestControl(lambda: False, 3, 1)
+    with control.activate():
+        control.claim()
+        assert not control.can_retry(httpx.WriteTimeout("timeout"))
+        with pytest.raises(RequestDeadline):
+            control.claim()
+        control.deadline = time.monotonic() - 0.1
+        with pytest.raises(RequestDeadline):
+            control.remaining()
+
+
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+def test_cancel_before_headers_interrupts_socket_without_replay(protocols, monkeypatch, protocol):
+    """真实本地连接收完整个 POST 再取消，等待响应头的客户端应先断开。"""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    closed = threading.Event()
+    calls = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.connection.settimeout(4.0)
+            calls.append(self.rfile.read(int(self.headers["Content-Length"])))
+            worker.cancel()
+            try:
+                if not self.rfile.read(1):
+                    closed.set()
+            except ConnectionResetError:
+                closed.set()
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        cfg = config(protocol)
+        cfg["API_URL"] = f"http://127.0.0.1:{server.server_port}/v1"
+        worker = worker_for(cfg)
+        thread = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
+        thread.start()
+        try:
+            assert worker._make_api_call(MESSAGES, use_cache=False) == (None, None)
+            assert closed.wait(1.0)
+            assert len(calls) == 1
+        finally:
+            worker._close_http_client()
+            server.shutdown()
+            thread.join(1.0)
+
+
+def test_anthropic_auth_refresh_and_cache_fallback_share_cap(protocols, monkeypatch):
+    cfg = config("anthropic_messages")
+    worker = worker_for(cfg)
+    sent = []
+    statuses = iter([401, 400, 503])
+
+    def send(_transport, request):
+        sent.append((request.headers.get_list("authorization"), request.read()))
+        return httpx.Response(next(statuses), text="cache_control unsupported")
+
+    def refresh():
+        worker.llm_config["API_KEY"] = "refreshed"
+        return True
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", send)
+    monkeypatch.setattr(worker, "_retry_after_auth_error", refresh)
+    try:
+        with pytest.raises(RuntimeError, match="503"):
+            worker._make_api_call(MESSAGES, use_cache=False)
+        assert [headers for headers, _ in sent] == [["Bearer unused"], ["Bearer refreshed"], ["Bearer refreshed"]]
+        assert [b"cache_control" in body for _, body in sent] == [True, True, False]
+    finally:
+        worker._close_http_client()
+
+
+def test_cancelled_before_cache_fallback_does_not_send_twice(protocols, monkeypatch):
+    worker = worker_for(config("anthropic_messages"))
+    sent = []
+
+    def send(_transport, request):
+        sent.append(request)
+        worker.cancel()
+        return httpx.Response(400, text="cache_control unsupported")
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", send)
+    try:
+        assert worker._make_api_call(MESSAGES, use_cache=False) == (None, None)
+        assert len(sent) == 1
+    finally:
+        worker._close_http_client()

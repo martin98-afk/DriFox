@@ -89,8 +89,8 @@ body {
     border: 1px solid transparent;
     border-radius: var(--r-md);
     transition:
-        background .18s cubic-bezier(.33, 1, .68, 1),
-        border-color .18s cubic-bezier(.33, 1, .68, 1);
+        background-color var(--hover-ms) ease-out,
+        border-color var(--hover-ms) ease-out;
 }
 .row + .row { margin-top: 8px; }
 .section-body .row.group-next { border-bottom-left-radius: 0; border-bottom-right-radius: 0; }
@@ -107,7 +107,7 @@ body {
     padding-bottom: 7px;
     border-radius: var(--r-md);
 }
-.row:hover {
+.row:hover, .row:focus-within {
     background: var(--hover);
     border-color: var(--border);
 }
@@ -146,7 +146,7 @@ body {
     background: rgba(119, 127, 141, .46);
     cursor: pointer;
     flex: 0 0 auto;
-    transition: background .16s ease-out;
+    transition: background-color var(--hover-ms) ease-out;
 }
 .switch::after {
     content: "";
@@ -158,11 +158,21 @@ body {
     border-radius: 50%;
     background: white;
     box-shadow: 0 1px 2px rgba(0, 0, 0, .25);
-    transition: transform .16s ease-out;
+    transform-origin: left center;
+    transition: transform var(--hover-ms) ease-out;
+}
+/* 与原生开关相同，按下时只向内侧伸展，轨道和文字保持原位。 */
+.switch:not(:disabled):active::after { transform: scaleX(1.16); transition-duration: var(--press-ms); }
+.switch[aria-checked="true"]:not(:disabled):active::after {
+    transform: translateX(calc(var(--switch-w) - var(--switch-h))) scaleX(1.16);
 }
 .switch[aria-checked="true"] { background: var(--accent); }
-.switch[aria-checked="true"]::after { background: var(--switch-knob); transform: translateX(calc(var(--switch-w) - var(--switch-h))); }
+.switch[aria-checked="true"]::after {
+    background: var(--switch-knob); transform-origin: right center;
+    transform: translateX(calc(var(--switch-w) - var(--switch-h)));
+}
 .switch:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.switch:disabled { opacity: .45; cursor: default; }
 
 .action {
     min-height: 32px;
@@ -177,12 +187,14 @@ body {
     white-space: nowrap;
     cursor: pointer;
     transition:
-        background .16s cubic-bezier(.33, 1, .68, 1),
-        border-color .16s cubic-bezier(.33, 1, .68, 1),
-        transform .16s cubic-bezier(.33, 1, .68, 1);
+        background-color var(--hover-ms) ease-out,
+        border-color var(--hover-ms) ease-out,
+        transform var(--hover-ms) ease-out;
 }
-.action:hover { background: var(--hover); border-color: var(--border-strong); transform: translateY(-1px); }
-.action:active { transform: translateY(0) scale(.98); }
+.action:not(:disabled):hover { background: var(--hover); border-color: var(--border-strong); }
+.action:not(:disabled):active {
+    background: var(--selected); transform: scale(.98); transition-duration: var(--press-ms);
+}
 .action:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .action[disabled] { opacity: .45; cursor: default; transform: none; }
 /* 危险动作（清空备份这类不可撤销的操作）单独上色 */
@@ -921,7 +933,11 @@ body {
         transition-duration: .01ms !important;
         animation-duration: .01ms !important;
     }
-    .row:hover, .action:hover { transform: none; }
+    .row:hover, .action:not(:disabled):active { transform: none; }
+    .switch:not(:disabled):active::after { transform: none; }
+    .switch[aria-checked="true"]:not(:disabled):active::after {
+        transform: translateX(calc(var(--switch-w) - var(--switch-h)));
+    }
 }
 """
 
@@ -1040,6 +1056,12 @@ function estimateFit(entries) {
         e.estimate = lo;
     }
 }
+// 切换深浅色时复用布局和高亮。被筛掉的行在下次显示时再检查字体。
+function fitStyle(node) {
+    const s = getComputedStyle(node);
+    return [s.font, s.fontVariantNumeric, s.fontFeatureSettings, s.fontVariationSettings,
+        s.letterSpacing, s.wordSpacing, s.textTransform, s.whiteSpace, s.paddingLeft, s.paddingRight].join('|');
+}
 let fitRevision = 0;
 function fitAll(root, force = false) {
     if (!root) return;
@@ -1051,8 +1073,10 @@ function fitAll(root, force = false) {
         const full = node.getAttribute('data-full') || node.textContent || '';
         const query = (node.getAttribute('data-query') || '').trim();
         const previous = node.__lastFit;
-        const reuse = previous && previous.revision === fitRevision && previous.full === full &&
-            previous.width === node.clientWidth && previous.text === node.textContent;
+        const reuse = !force && previous && previous.full === full && previous.width === node.clientWidth &&
+            previous.text === node.textContent &&
+            (previous.revision === fitRevision || previous.style === fitStyle(node));
+        if (reuse) previous.revision = fitRevision;
         if (reuse && previous.query === query) continue;
         const index = query ? full.toLowerCase().indexOf(query.toLowerCase()) : -1;
         // 搜索结果保留命中前的上下文，不能从一个代理对的中间开始。
@@ -1107,7 +1131,8 @@ function fitAll(root, force = false) {
     }
     // 高度回报、折叠和父级布局会重复触发 ResizeObserver。只重测宽度或内容变化的项。
     for (const {node, full, query, start} of entries) {
-        node.__lastFit = {full, query, start, revision:fitRevision, width:node.clientWidth, text:node.textContent};
+        node.__lastFit = {full, query, start, revision:fitRevision, style:fitStyle(node),
+            width:node.clientWidth, text:node.textContent};
     }
 }
 
@@ -1205,6 +1230,7 @@ function makeSwitch(row, value, labelId) {
     box.type = 'button';
     box.dataset.key = row.key;
     box.setAttribute('role', 'switch');
+    box.disabled = !!row.disabled;
     box.setAttribute('aria-checked', value ? 'true' : 'false');
     box.setAttribute('aria-labelledby', labelId);
     box.addEventListener('click', () => {
@@ -1216,7 +1242,7 @@ function makeSwitch(row, value, labelId) {
     return box;
 }
 
-function makeSelect(row, value, labelId) {
+function makeSelect(row, value, labelId, actionButton = null) {
     const options = row.options || [];
     const wrap = el('div', 'dropdown');
     wrap.dataset.key = row.key;
@@ -1238,6 +1264,7 @@ function makeSelect(row, value, labelId) {
     const items = new Map();
     let selected = -1, step = 0;
     function setValue(next) {
+        if (actionButton) actionButton.disabled = next === row.button.disabledValue;
         const previous = items.get(selected);
         selected = options.findIndex(opt => opt.value === next);
         const opt = options[selected] || options[0];
@@ -1880,7 +1907,16 @@ function makeRow(row) {
 
     const ctrl = el('div', 'row-control');
     if (row.type === 'switch') ctrl.appendChild(makeSwitch(row, !!state.values[row.key], titleId));
-    else if (row.type === 'select') ctrl.appendChild(makeSelect(row, state.values[row.key], titleId));
+    else if (row.type === 'select') {
+        const button = row.button ? el('button', 'action small', row.button.label) : null;
+        ctrl.appendChild(makeSelect(row, state.values[row.key], titleId, button));
+        if (button) {
+            button.type = 'button';
+            button.dataset.action = row.button.action;
+            button.addEventListener('click', () => bridge && bridge.invoke(row.button.action));
+            ctrl.appendChild(button);
+        }
+    }
     else if (row.type === 'button') ctrl.appendChild(makeAction(row));
     else if (row.type === 'range') ctrl.appendChild(makeRange(row, state.values[row.key], titleId));
     else if (row.type === 'number') ctrl.appendChild(makeNumber(row, state.values[row.key], titleId));
@@ -1987,7 +2023,8 @@ window.__applyTheme = function (css, scheme) {
     if (changed) theme.textContent = css;
     if (modeChanged) document.documentElement.setAttribute('data-scheme', scheme);
     if (window.updatePersonal && state.values.profile) window.updatePersonal(state.values.profile);
-    fitAll(document.getElementById('root'), changed || modeChanged);
+    if (changed || modeChanged) fitRevision++;
+    fitAll(document.getElementById('root'));
     reportHeight();
 };
 // 插件组件列表：懒加载的细项回填

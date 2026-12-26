@@ -61,8 +61,9 @@ def test_review_button_dispatches_once_to_own_session(qtbot, rows, tmp_path, mon
     panel.more.click()
     assert panel.files.itemAtPosition(2, 0) and panel.files.itemAtPosition(3, 0) is None
     viewer = Mock()
-    monkeypatch.setattr(panel_module, "show_diff_viewer", viewer)
+    monkeypatch.setattr("app.widgets.ui_helpers.show_diff_viewer", viewer)
     panel.diff.click()
+    qtbot.waitUntil(lambda: viewer.call_count == 1)
     viewer.assert_called_once()
     assert "later round" not in viewer.call_args.args[1]
     with qtbot.waitSignal(panel.reviewReady):
@@ -225,15 +226,15 @@ def test_row_click_opens_single_file_diff(qtbot, rows, tmp_path, monkeypatch):
     panel = ui.FileChangesPanel(host)
     panel.set_changes(rows, host, "s")
     viewer = Mock()
-    monkeypatch.setattr(panel_module, "show_diff_viewer", viewer)
+    monkeypatch.setattr("app.widgets.ui_helpers.show_diff_viewer", viewer)
 
     row = panel.files.itemAtPosition(1, 0).widget()
     row.activated.emit(row._change)
-    assert viewer.call_count == 1
+    qtbot.waitUntil(lambda: viewer.call_count == 1)
     single = viewer.call_args.args[1]
     assert viewer.call_args.kwargs["title"] == Path(row._change["path"]).name
     panel.diff.click()
-    assert viewer.call_count == 2
+    qtbot.waitUntil(lambda: viewer.call_count == 2)
     assert len(viewer.call_args.args[1]) > len(single)
 
 

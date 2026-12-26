@@ -45,3 +45,35 @@ def test_font_options(settings_dom):  # noqa: F811
     assert results and all(r[4] for r in results)
     print(f"{len(families)} 种字体，首次建控件 / 展开 / 回填八次 / 挂载行数 {results[0][:4]}")
     print("预热后中位", [round(median(series), 3) for series in list(zip(*results[1:]))[:4]])
+
+
+def test_palette_switch_with_long_names(qtbot):
+    from app.widgets.cards.settings.web_settings_page import SettingsWebPage
+    from app.widgets.servo_view import servo_host_path
+    from tests.perf.test_chat_settings_render_cost import _evaluate
+
+    if servo_host_path() is None:
+        pytest.skip("需要本地 Servo 宿主")
+    models = [{"name": f"model-{i}-" + "long-name-" * 8, "enabled": True} for i in range(80)]
+    row = {"type": "models", "key": "models", "items": models}
+    page = SettingsWebPage({"sections": [{"rows": [row]}]}, values_provider=dict, writers={})
+    qtbot.addWidget(page)
+    page.resize(675, 460)
+    page.show()
+    qtbot.waitUntil(lambda: bool(page._view and page._committed_height), timeout=10000)
+    try:
+        samples = _evaluate(page._view, """(() => {
+            const css = document.getElementById('theme').textContent;
+            if (document.querySelectorAll('.model-name').length !== 80) return [];
+            return Array.from({length:7},(_,i)=>{
+                const start = performance.now();
+                window.__applyTheme(css + '#root .model-name{color:'+(i%2?'#123456':'#456789')+'}', 'light');
+                void document.body.offsetHeight;
+                return performance.now()-start;
+            });
+        })()""")
+        assert len(samples) == 7
+        print(f"80 行更换配色中位 {median(samples[1:]):.2f} ms")
+    finally:
+        page.hide()
+        page._view.shutdownRenderer()

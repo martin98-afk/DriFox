@@ -125,10 +125,7 @@ class AttachmentInputMixin:
         然后根据历史条目保存的路径列表重建 AttachmentChip。
         """
         self._clear_attachments()
-        for p in paths or []:
-            # 文件可能已被删除/移动，失效的不予恢复（chip 会标红提示）
-            if os.path.exists(p):
-                self._add_attachment(p)
+        self._add_attachments([p for p in paths or [] if os.path.exists(p)])
         self._rebuild_attachment_chips()
 
     def _on_history_mode_exited(self):
@@ -140,11 +137,7 @@ class AttachmentInputMixin:
 
     def _on_files_dropped(self, paths: list[str]):
         """文件拖入/粘贴 → 登记附件并重建芯片"""
-        added = False
-        for p in paths:
-            if self._add_attachment(p):
-                added = True
-        if added:
+        if self._add_attachments(paths):
             self._rebuild_attachment_chips()
 
     def _on_file_mention_confirmed(self, path: str):
@@ -195,6 +188,21 @@ class AttachmentInputMixin:
         if not path or path in self._attachments:
             return False
         self._attachments.append(path)
+        self._sync_input_draft_attachments()
+        return True
+
+    def _add_attachments(self, paths: list[str]) -> bool:
+        """保留首次出现的顺序，整批只向会话草稿复制一次路径列表。"""
+        if len(paths) == 1:
+            return self._add_attachment(paths[0])
+        seen = set(self._attachments)
+        before = len(seen)
+        for path in paths:
+            if path and path not in seen:
+                self._attachments.append(path)
+                seen.add(path)
+        if len(seen) == before:
+            return False
         self._sync_input_draft_attachments()
         return True
 

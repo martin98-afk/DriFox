@@ -581,7 +581,9 @@ class TrayManager(QObject):
             self._update_selection_visuals()
         logger.debug(f"窗口已从 TrayManager 注销: {window.windowTitle()}")
 
-    def notify_chat_completion(self, title: str, message: str, chat, session_id: str) -> bool:
+    def notify_chat_completion(
+        self, title: str, message: str, chat, session_id: str, *, allow_reply: bool = True
+    ) -> bool:
         """原生快捷回复不可用时，交由调用方发送普通托盘通知。"""
         if platform.system() != "Windows" or not self._tray_icon.isVisible():
             return False
@@ -590,7 +592,7 @@ class TrayManager(QObject):
                 from app.utils.windows_reply_toast import WindowsReplyToaster
 
                 self._reply_toaster = WindowsReplyToaster(self._chat_notification_activated.emit)
-            self._reply_toaster.show(title, message, chat._window_id, session_id)
+            self._reply_toaster.show(title, message, chat._window_id, session_id, allow_reply=allow_reply)
             return True
         except Exception as exc:
             logger.warning(f"快捷回复通知不可用，回退到托盘通知: {exc}")

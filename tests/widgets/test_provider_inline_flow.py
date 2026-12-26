@@ -502,7 +502,7 @@ def test_provider_page_frontend_contracts():
         assert token in mjs
     # 整行可点即切换勾选（非互斥），Shift 范围勾选
     assert "selectModelRow" in mjs
-    assert "line.dataset.selected = line.dataset.selected === 'true' ? 'false' : 'true';" in mjs
+    assert "setSelected(line, !selection.has(line))" in mjs
     assert "const multi = !!" not in mjs
     assert "rows) r.dataset.selected = 'false';" not in mjs
     assert "e.shiftKey" in mjs
@@ -535,7 +535,25 @@ function makeStub(tag) {
         contains(c) { return node.cls.split(' ').includes(c); },
     };
     Object.defineProperty(node, 'innerHTML', { get: () => '', set: () => {} });
-    node.appendChild = c => { node.children.push(c); c.parent = node; return c; };
+    Object.defineProperties(node, {
+        parentNode: {get: () => node.parent},
+        firstElementChild: {get: () => node.children[0] || null},
+        nextSibling: {get: () => node.parent?.children[node.parent.children.indexOf(node) + 1] || null},
+    });
+    node.remove = () => {
+        if (node.parent) node.parent.children.splice(node.parent.children.indexOf(node), 1);
+        node.parent = null;
+    };
+    node.insertBefore = (c, ref) => {
+        if (c === ref) return c;
+        c.remove();
+        const at = ref == null ? node.children.length : node.children.indexOf(ref);
+        if (at < 0) throw new Error('unknown reference node');
+        node.children.splice(at, 0, c);
+        c.parent = node;
+        return c;
+    };
+    node.appendChild = c => node.insertBefore(c, null);
     node.setAttribute = (k, v) => { node.attrs[k] = String(v); };
     node.getAttribute = k => (k in node.attrs ? node.attrs[k] : null);
     node.addEventListener = (ev, fn) => { (node.listeners[ev] || (node.listeners[ev] = [])).push(fn); };

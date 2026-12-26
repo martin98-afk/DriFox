@@ -6,6 +6,7 @@ from time import perf_counter
 import pytest
 
 from app.widgets.message_search import search_highlight_script
+from app.widgets.servo_view import servo_host_path
 from tests.widgets.test_message_search import search_page  # noqa: F401
 from tests.widgets.test_picker_window import page  # noqa: F401
 
@@ -15,17 +16,33 @@ pytestmark = pytest.mark.perf
 def test_find_jump_between_replies(search_page):  # noqa: F811
     load, js = search_page
     load("<p>" + "条目 <b>结果</b> " * 1200 + "</p>")
+    first = []
+    for _ in range(6):
+        js(search_highlight_script("", -1) + ";void document.body.offsetHeight")
+        first.append(
+            js(
+                "(()=>{const t=performance.now();const top="
+                + search_highlight_script("结果", 0)
+                + ";if (top===null) throw Error('未定位');return performance.now()-t})()"
+            )
+        )
+    print(f"首次标记并定位 1200 处匹配 中位 {median(first):.2f} ms  最大 {max(first):.2f} ms")
     js(search_highlight_script("结果", -1))
     for index in (0, -1):
         script = search_highlight_script("结果", index)
         samples = []
         for _ in range(10):
             js(search_highlight_script("结果", -1 if index == 0 else 0))
-            samples.append(js("(()=>{const t=performance.now();" + script + ";void document.body.offsetHeight;"
-                              "return performance.now()-t})()"))
+            samples.append(
+                js(
+                    "(()=>{const t=performance.now();" + script + ";void document.body.offsetHeight;"
+                    "return performance.now()-t})()"
+                )
+            )
         print(f"回复高亮 {index} 中位 {median(samples):.2f} ms  最大 {max(samples):.2f} ms")
 
 
+@pytest.mark.skipif(servo_host_path() is None, reason="需要本地 Servo 宿主")
 def test_picker_arrow_and_scroll(page):  # noqa: F811
     _, js = page
     for name, code in (
@@ -33,8 +50,10 @@ def test_picker_arrow_and_scroll(page):  # noqa: F811
         ("滚动", "list.scrollTop+=120;list.onscroll()"),
     ):
         js("input.value='model-';input.oninput()")
-        samples = [js("(()=>{const t=performance.now();" + code + ";void list.offsetHeight;"
-                      "return performance.now()-t})()") for _ in range(24)]
+        samples = [
+            js("(()=>{const t=performance.now();" + code + ";void list.offsetHeight;return performance.now()-t})()")
+            for _ in range(24)
+        ]
         print(f"选模{name} 中位 {median(samples):.2f} ms  最大 {max(samples):.2f} ms")
 
 
@@ -43,12 +62,18 @@ def test_model_cache_io(tmp_path):
 
     models = {
         f"模型-{i}": {
-            "input": 0.00113, "cost": {"input": 1.0, "output": 2.0, "cache_read": 0.3}, "name": f"模型-{i}",
-            "supports_vision": True, "note": "文本内容" * 40, "context": 123456,
+            "input": 0.00113,
+            "cost": {"input": 1.0, "output": 2.0, "cache_read": 0.3},
+            "name": f"模型-{i}",
+            "supports_vision": True,
+            "note": "文本内容" * 40,
+            "context": 123456,
         }
         for i in range(4000)
     }
-    data = dict(model_capabilities=models, model_capabilities_partitioned={"p": models}, provider_models={"p": list(models)})
+    data = dict(
+        model_capabilities=models, model_capabilities_partitioned={"p": models}, provider_models={"p": list(models)}
+    )
     path = tmp_path / "cache.json"
     samples = []
     for _ in range(12):
@@ -103,8 +128,7 @@ def test_pin_plugin(qapp, qtbot, monkeypatch):
     panel.set_mode("list", persist=False)
     panel.resize(250, 880)
     entries = [
-        dict(kind="card", key=str(i), title=f"示例 {i}", plugin_name=f"p{i}", priority=0, badge=None)
-        for i in range(20)
+        dict(kind="card", key=str(i), title=f"示例 {i}", plugin_name=f"p{i}", priority=0, badge=None) for i in range(20)
     ]
     snapshot = dict(pinned=[], entries=entries, system=entries, custom=[])
     monkeypatch.setattr(tab_panel, "_collect_sidebar_entries", lambda pm: snapshot)

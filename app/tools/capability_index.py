@@ -33,6 +33,7 @@ _CONCEPTS = (
     "文件 file files",
     "网页 网站 web website",
     "销售 sales",
+    "库存 存货 inventory",
     "数据 data",
     "汇总 统计 summarize aggregate",
     "分析 analysis analyze",

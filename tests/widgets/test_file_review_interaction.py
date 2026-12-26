@@ -1,0 +1,187 @@
+"""文件列表增量更新、跨会话切换和异步预览的竞态。"""
+
+from importlib import import_module
+from pathlib import Path
+from threading import Event, get_ident
+from unittest.mock import Mock
+
+import pytest
+from PyQt5.QtCore import Qt
+from PyQt5.QtWidgets import QWidget
+
+from app.widgets import file_undo_review, ui_helpers
+from app.widgets.diff_report_task import DiffReportQueue
+from app.widgets.diff_snapshot import SnapshotReport
+from tools.eol_guard import write_text_keep_eol
+
+panel_module = import_module("plugins.system-file-changes.ui.changes_panel")
+
+
+@pytest.fixture
+def owner(qtbot, tmp_path):
+    host = QWidget()
+    host._get_current_workdir = lambda: tmp_path
+    host._current_session_id = "test"
+    host._current_session_id_for_extras = lambda: host._current_session_id
+    host.FILE_SNAPSHOT_MAX_BYTES = 100000
+    qtbot.addWidget(host)
+    return host
+
+
+@pytest.fixture
+def changes(tmp_path):
+    rows = []
+    for index in range(3):
+        path, backup = tmp_path / f"part{index}.py", tmp_path / f"part{index}.bak"
+        write_text_keep_eol(path, f"working_{index}\n")
+        write_text_keep_eol(backup, "original\n")
+        write_text_keep_eol(backup.with_suffix(".after.bak"), f"snapshot_{index}\n")
+        op = dict(file_path=str(path), backup_path=str(backup))
+        rows.append(dict(path=str(path), additions=1, deletions=0, operations=[op]))
+    return rows
+
+
+@pytest.fixture
+def delayed(monkeypatch):
+    """把后台生成暂时挂起，断言 UI 线程在此期间仍能接收操作。"""
+    started, release = Event(), Event()
+    main_thread = get_ident()
+    calls = []
+
+    def delay(*args, **kwargs):
+        assert get_ident() != main_thread
+        calls.append((args, kwargs))
+        started.set()
+        assert release.wait(5)
+        return args[0]
+
+    monkeypatch.setattr(file_undo_review, "generate_diff_html", delay)
+    yield started, release, calls
+    release.set()
+
+
+@pytest.fixture
+def review(owner, changes, delayed, monkeypatch):
+    class Preview(QWidget):
+        def __init__(self, parent, root):
+            super().__init__(parent)
+            self.load_report = Mock()
+
+    monkeypatch.setattr(file_undo_review, "DiffReviewView", Preview)
+    return file_undo_review.FileUndoReview(owner, owner, [row["operations"][0] for row in changes])
+
+
+def test_fast_switch_only_loads_latest_file(qtbot, review, delayed):
+    started, release, calls = delayed
+    qtbot.waitUntil(started.is_set)
+    review.files.setCurrentRow(1)
+    review.files.setCurrentRow(2)
+    assert len(calls) == 1 and review.pages.currentWidget() is review.notice
+    release.set()
+    qtbot.waitUntil(lambda: review._running_preview is None)
+    review.preview.load_report.assert_called_once_with("working_2\n")
+    assert len(calls) == 2 and review.pages.currentWidget() is review.preview
+
+
+def test_stale_warning_survives_late_result(qtbot, review, delayed, changes):
+    started, release, _ = delayed
+    qtbot.waitUntil(started.is_set)
+    write_text_keep_eol(Path(changes[0]["path"]), "external change\n")
+    review.restore.click()
+    assert not review.closed and "已变化" in review.notice.text()
+    release.set()
+    qtbot.waitUntil(lambda: review._running_preview is None)
+    assert review.pages.currentWidget() is review.notice and "已变化" in review.notice.text()
+    review.preview.load_report.assert_not_called()
+
+
+def test_close_with_pending_selection_drops_both_previews(qtbot, review, delayed):
+    started, release, calls = delayed
+    qtbot.waitUntil(started.is_set)
+    review.files.setCurrentRow(2)
+    load = review.preview.load_report
+    with qtbot.waitSignal(review._running_preview.finished):
+        review.close_review()
+        release.set()
+    assert len(calls) == 1
+    load.assert_not_called()
+
+
+def test_keeps_updated_row_and_cancels_pending_batches(qtbot, monkeypatch, owner, changes):
+    panel = panel_module.FileChangesPanel(owner)
+    rows = [*changes, *[dict(changes[0], path=f"new{i}") for i in range(64)]]
+    panel.set_changes(rows, owner, "test")
+    row = panel.files.itemAt(0).widget()
+    # 每次检查预算都超时，确保测试在任何机器上都能截获中间帧。
+    ticks = iter(range(10000))
+    monkeypatch.setattr(panel_module, "perf_counter", lambda: next(ticks))
+    panel.more.click()
+    assert 3 < panel.files.count() < len(rows) and panel._row_timer.isActive()
+    rows = [dict(rows[0], additions=0, deletions=4, operations=changes[1]["operations"]), *rows[1:]]
+    panel.set_changes(rows, owner, "test")
+    panel.more.click()
+    assert panel.files.count() == 3 and not panel._row_timer.isActive()
+    assert panel.files.itemAt(0).widget() is row
+    assert row._added.isHidden() and row._removed.text() == "−4" and not row._removed.isHidden()
+    monkeypatch.setattr(panel, "_queue_diff", Mock())
+    with qtbot.waitSignal(row.activated) as result:
+        qtbot.keyClick(row, Qt.Key_Space)
+    assert result.args == [rows[0]]
+    panel.more.click()
+    panel.deactivate()
+    assert not panel._row_timer.isActive()
+    panel.set_changes(rows, owner, "test")
+    qtbot.waitUntil(lambda: panel.files.count() == len(rows))
+    panel.set_changes(changes[:2], owner, "test")
+    assert panel.files.count() == 2 and panel.more.isHidden()
+
+
+@pytest.mark.parametrize("cancel", ["switch", "deactivate", "none"])
+def test_open_diff_in_order_once_and_only_in_original_session(qtbot, monkeypatch, owner, changes, cancel):
+    started, release = Event(), Event()
+    original = ui_helpers.generate_multi_file_diff_html
+    main_thread = get_ident()
+
+    def generate(*args, **kwargs):
+        assert get_ident() != main_thread
+        started.set()
+        assert release.wait(5)
+        return original(*args, **kwargs)
+
+    viewer = Mock()
+    monkeypatch.setattr(ui_helpers, "generate_multi_file_diff_html", generate)
+    monkeypatch.setattr(ui_helpers, "show_diff_viewer", viewer)
+    panel = panel_module.FileChangesPanel(owner)
+    panel.set_changes(changes, owner, "test")
+    try:
+        row = panel.files.itemAt(0).widget()
+        qtbot.keyClick(row, Qt.Key_Return)
+        qtbot.waitUntil(started.is_set)
+        qtbot.keyClick(row, Qt.Key_Return)
+        panel.diff.click()
+        viewer.assert_not_called()
+        assert len(panel._reports._pending) == 2
+        if cancel == "switch":
+            owner._current_session_id = "other"
+        elif cancel == "deactivate":
+            panel.deactivate()
+    finally:
+        release.set()
+    qtbot.waitUntil(lambda: not panel._reports._pending)
+    if cancel == "none":
+        assert [c.kwargs["title"] for c in viewer.call_args_list] == ["part0.py", "差异审阅"]
+        first, second = [c.args[1] for c in viewer.call_args_list]
+        assert isinstance(first, SnapshotReport) and list(first.snapshots) == [changes[0]["path"]]
+        assert len(second.snapshots) == 3
+    else:
+        viewer.assert_not_called()
+
+
+def test_session_report_uses_disk_instead_of_after_snapshot(qtbot, monkeypatch, owner, changes):
+    viewer = Mock()
+    monkeypatch.setattr(ui_helpers, "show_diff_viewer", viewer)
+    queue = DiffReportQueue(owner)
+    queue.request(owner, "test", changes[0]["operations"], working_tree=True)
+    qtbot.waitUntil(lambda: bool(viewer.call_count))
+    html = viewer.call_args.args[1]
+    assert "working_0" in html and "snapshot_0" not in html and not isinstance(html, SnapshotReport)

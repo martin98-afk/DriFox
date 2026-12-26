@@ -12,7 +12,7 @@ import os
 import re
 import sys
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import lru_cache, partial
 
 # ── 模块级缓存：避免 paintEvent 中反复解析 rgba 字符串 ──
 from typing import Any, Dict, List, Optional
@@ -729,7 +729,7 @@ class _InsetHLine(QWidget):
         painter.end()
 
 class _PluginGridMenu(GridMenu):
-    """自定义插件弹窗：网格（图标 + 名称）+ 底部「创建自己的插件」。
+    """自定义插件弹窗：网格（图标 + 名称）+ 顶部「创建自己的插件」。
 
     列数按条目数收敛（2~3 列），每格 104×76；弹窗左缘对齐窗口左缘、从
     触发按钮下缘向下展开——弹窗与按钮同一条竖轴，点完按钮鼠标只往下移。
@@ -754,7 +754,11 @@ class _PluginGridMenu(GridMenu):
         self._on_pick = on_pick
         self._on_create = on_create
         self._on_context = on_context  # 网格条目右键菜单动作回调（payload, (动作, 参数)）
-        panel = QWidget(self)
+        # 先让 QMenu 接管空面板，避免 QWidgetAction 改父级时整组按钮重复应用样式。
+        panel = QWidget()
+        action = QWidgetAction(self)
+        action.setDefaultWidget(panel)
+        self.addAction(action)
         panel.setObjectName("pluginGridPanel")
         panel.setAttribute(Qt.WA_StyledBackground, True)
         outer = QVBoxLayout(panel)
@@ -794,9 +798,6 @@ class _PluginGridMenu(GridMenu):
         panel.setFixedWidth(
             cols * self.CELL_W + (cols - 1) * self.GAP + self.PAD * 2 + scrollbar_w
         )
-        action = QWidgetAction(self)
-        action.setDefaultWidget(panel)
-        self.addAction(action)
         self.setStyleSheet("QMenu { background: transparent; border: none; padding: 0; }")
         panel.setStyleSheet(
             f"#pluginGridPanel {{ background: {Colors.CARD_BG.format(alpha=255)};"
@@ -806,9 +807,13 @@ class _PluginGridMenu(GridMenu):
     def eventFilter(self, obj, event):
         """拦截网格格子的右键：父级 QMenu 收到右键会关闭整个弹窗"""
         if event.type() in (QEvent.MouseButtonPress, QEvent.MouseButtonRelease) and event.button() == Qt.RightButton:
-            if event.type() == QEvent.MouseButtonRelease:
+            if event.type() == QEvent.MouseButtonPress:
+                self._context_entry = obj.entry
+            else:
+                pressed = getattr(self, "_context_entry", None)
+                self._context_entry = None
                 payload = obj.property("pluginPayload")
-                if payload is not None:
+                if payload is not None and pressed is obj.entry:
                     self._show_cell_context(obj, payload, event.pos())
             return True
         return super().eventFilter(obj, event)
@@ -1958,6 +1963,7 @@ class TabItem(_SidebarRow):
             # 首次点击（对话进行中）：进入确认态
             self._confirming_close = True
             self._close_btn.setIcon(QIcon())  # 清除图标，文字占位
+            self._close_btn.setAccessibleName("确认关闭")
             self._close_btn.setText("确认关闭")
             # ⚠️ 必须显式透明背景 + TextOnly：局部 stylesheet 会覆盖界面控件
             # 全局样式（原背景半透明白），若只设 color 则 Qt 回退默认深色底 → 全黑；
@@ -1987,9 +1993,7 @@ class TabItem(_SidebarRow):
     def _cancel_close_confirm(self):
         """取消关闭确认态，恢复普通关闭按钮样式（移出按钮 / 超时触发）"""
         close_btn = self.__dict__.get("_close_btn")
-        if close_btn is None:
-            return
-        if not self._confirming_close:
+        if close_btn is None or not self._confirming_close:
             return
         self._confirming_close = False
         timer = self.__dict__.get("_close_timer")
@@ -1998,6 +2002,7 @@ class TabItem(_SidebarRow):
         close_btn.setEnabled(True)
         close_btn.setIcon(FIF.CLOSE)
         close_btn.setText("")
+        close_btn.setAccessibleName("关闭会话")
         close_btn.setFixedSize(self._ACTION_SIZE, self._ACTION_SIZE)
         # 还原 控件原有样式（不能 setStyleSheet("")，否则连全局样式一起清掉）
         close_btn.setStyleSheet(self.__dict__.get("_close_btn_orig_ss", ""))
@@ -2285,6 +2290,7 @@ class UIPluginRow(_SidebarRow):
         super().__init__(parent)
         self._title = title  # 存储标题（收起态行级 tooltip 由调用方按此标题挂）
         self._plugin_name = plugin_name  # 存储插件名，主题刷新时重新获取图标
+        self._entry_key: tuple[str, str, str, str, str | None] | None = None
         # 主题感知原始图标（get_icon 的 _ThemeIconEngine）。无 plugin_name 的
         # 行（如「插件扩展」入口）不能从插件配置重取，靠这份 QIcon 在明暗
         # 翻转时重新 pixmap 化——构造期 set_icon 已把 pixmap 固化进 QLabel，
@@ -2358,6 +2364,8 @@ class UIPluginRow(_SidebarRow):
         文本/样式，不重建行（签名短路不会因徽标变化失效）。
         紧凑态（侧栏折叠）下胶囊随标题一起隐藏：46px 窄条放不下。
         """
+        if self._badge_spec == badge:
+            return
         self._badge_spec = badge
         self._badge_text = badge.text if badge is not None and not badge.dot else ""
         if badge is None:
@@ -3016,7 +3024,11 @@ class TabPanel(QWidget):
 
         icon_paths = tuple(self._plugin_icon_path(pm, e[3]) for e in self._plugin_infos)
         signature = (tuple(system_infos), tuple(custom_infos), tuple(sorted(pinned)), icon_paths)
-        if signature == getattr(self, "_ui_plugins_signature", None) and self._plugin_rows_alive():
+        if (
+            signature == getattr(self, "_ui_plugins_signature", None)
+            and len(self._system_plugin_buttons) == len(system_infos)
+            and self._plugin_rows_alive()
+        ):
             self._apply_plugin_badges(badges)
             return
         self._ui_plugins_signature = signature
@@ -3380,7 +3392,10 @@ class TabPanel(QWidget):
         max_menu_h = above_h if use_above else below_h
         menu = _PluginGridMenu(
             anchor,
-            [(self._get_plugin_icon(pm, plugin_name), title, (kind, key, title, plugin_name)) for kind, key, title, plugin_name, _p in entries],
+            [
+                (partial(self._get_plugin_icon, pm, plugin_name), title, (kind, key, title, plugin_name))
+                for kind, key, title, plugin_name, _p in entries
+            ],
             self._activate_custom_plugin,
             self._on_create_plugin_clicked,
             self._on_custom_plugin_context,
@@ -3477,10 +3492,7 @@ class TabPanel(QWidget):
         """
         from PyQt5 import sip
 
-        rows = list(self._system_plugin_buttons)
-        if not rows:
-            return True
-        return not any(sip.isdeleted(row) for row in rows)
+        return not any(sip.isdeleted(row) for row in self._system_plugin_buttons)
 
     def _apply_plugin_badges(self, badges: dict) -> None:
         """把 metadata 声明的胶囊同步到现有行（不重建控件）

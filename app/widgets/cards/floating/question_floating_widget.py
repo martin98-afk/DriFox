@@ -26,7 +26,15 @@ from PyQt5.QtWidgets import (
 )
 
 from app.ui import ScrollArea
-from app.utils.design_tokens import CardStyles, Colors, ControlMetrics, font_size_css, qcolor_from_token, readable_text_on
+from app.utils.design_tokens import (
+    CardStyles,
+    Colors,
+    ControlMetrics,
+    font_size_css,
+    get_unified_scrollbar_style,
+    qcolor_from_token,
+    readable_text_on,
+)
 from app.utils.motion import Animations, retarget
 from app.utils.scroll_tuning import install_fast_wheel
 from app.utils.utils import get_font_family_css, get_icon, get_unified_font
@@ -205,8 +213,12 @@ class _AnswerSurface(QWidget):
         elif self._motion.state() and self._motion.endValue() == target:
             return
         if not retarget(
-            self._motion, self._strength, target,
-            duration=Animations.HOVER_MS, curve=Animations.EASE_HOVER, epsilon=1 / 255,
+            self._motion,
+            self._strength,
+            target,
+            duration=Animations.HOVER_MS,
+            curve=Animations.EASE_HOVER,
+            epsilon=1 / 255,
         ):
             self._set_strength(target)
 
@@ -337,7 +349,7 @@ class _OptionCheckCard(_AnswerOption):
 
 
 class _CustomInputCard(_AnswerSurface):
-    """输入自己的答案选项 — 输入框常驻显示，点击/聚焦即视为选中"""
+    """输入自己的答案选项 — 输入框常驻显示，点击或输入才选中"""
 
     PLACEHOLDER = "输入你的答案..."
     activated = pyqtSignal()  # 用户主动点击选中时触发
@@ -396,8 +408,6 @@ class _CustomInputCard(_AnswerSurface):
         self._text_edit = QTextEdit()
         self._text_edit.setPlaceholderText(self.PLACEHOLDER)
         self._text_edit.setFont(get_unified_font(10))
-        self._text_edit.setMaximumHeight(self.MAX_INPUT_HEIGHT)
-        self._text_edit.setMinimumHeight(self.MIN_INPUT_HEIGHT)
         self._text_edit.setFixedHeight(self.MIN_INPUT_HEIGHT)
         self._text_edit.setLineWrapMode(QTextEdit.WidgetWidth)
         # 兜底：即使 auto-grow 临时失效，垂直滚动条也能让用户看到溢出内容
@@ -493,8 +503,8 @@ class _CustomInputCard(_AnswerSurface):
                         total_lines += max(1, -(-n // chars_per_line))  # 向上取整
                 doc_height = total_lines * line_height
 
-        # padding：上下各 6px
-        total_height = doc_height + 12
+        # 同时计入 QSS 的上下内边距和描边。漏算边框会让空输入框也出现 2px 滚动范围。
+        total_height = doc_height + self._text_edit.height() - self._text_edit.viewport().height()
         new_height = max(self.MIN_INPUT_HEIGHT, min(self.MAX_INPUT_HEIGHT, total_height))
 
         if self._text_edit.height() != new_height:
@@ -530,17 +540,21 @@ class _CustomInputCard(_AnswerSurface):
     def _apply_style(self):
         self._title_label.setFont(get_unified_font(11, True))
         style_if_changed(self._title_label, f"color:{Colors.REALTIME_TEXT};background:transparent;")
-        style_if_changed(self._text_edit, f"""
+        style_if_changed(
+            self._text_edit,
+            f"""
             QTextEdit {{
                 background-color: {Colors.HOVER_BG};
                 color: {Colors.REALTIME_TEXT};
                 border: 1px solid {Colors.REALTIME_TAG_BORDER};
                 border-radius: 6px;
-                padding: 6px 0;
-                {get_font_family_css()} {font_size_css(10)}
+                padding: 3px 5px;
+                {get_font_family_css()} {font_size_css(13)}
             }}
             QTextEdit:focus {{ border-color: {Colors.REALTIME_ACCENT}; }}
-        """)
+        """,
+        )
+        style_if_changed(self._text_edit.verticalScrollBar(), get_unified_scrollbar_style(4))
         pal = self._text_edit.palette()
         pal.setColor(QPalette.Text, qcolor_from_token(Colors.REALTIME_TEXT))
         pal.setColor(QPalette.Base, qcolor_from_token(Colors.HOVER_BG))
@@ -755,8 +769,8 @@ class QuestionFloatingWidget(QWidget):
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
 
         main_layout = QVBoxLayout(self)
-        main_layout.setContentsMargins(10, 2, 10, 2)
-        main_layout.setSpacing(2)
+        main_layout.setContentsMargins(12, 8, 12, 10)
+        main_layout.setSpacing(5)
 
         # ── 顶栏 ──
         self._header_widget = QWidget()
@@ -797,31 +811,9 @@ class QuestionFloatingWidget(QWidget):
         self._question_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self._question_scroll.viewport().setAutoFillBackground(False)
         self._question_scroll.setStyleSheet("""
-            QScrollArea {
+            QScrollArea, QScrollArea > QWidget#qt_scrollarea_viewport {
                 background: transparent;
                 border: none;
-            }
-            QScrollArea > QWidget#qt_scrollarea_viewport {
-                background: transparent;
-            }
-            QScrollBar:vertical {
-                background: transparent;
-                width: 4px;
-                margin: 0;
-            }
-            QScrollBar::handle:vertical {
-                background: rgba(255,255,255,0.25);
-                border-radius: 2px;
-                min-height: 20px;
-            }
-            QScrollBar::handle:vertical:hover {
-                background: rgba(255,255,255,0.4);
-            }
-            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
-                height: 0;
-            }
-            QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
-                background: transparent;
             }
         """)
 
@@ -903,21 +895,31 @@ class QuestionFloatingWidget(QWidget):
         # 翻页时保留同一批控件，避免反复解析 QSS 和重新布局整张卡片。
         Colors.refresh()
         style_if_changed(self, CardStyles.floating("QuestionFloatingWidget"))
+        style_if_changed(self._question_scroll.verticalScrollBar(), get_unified_scrollbar_style(4))
         style_if_changed(self._question_label, f"color:{Colors.REALTIME_TEXT};background:transparent;")
         style_if_changed(self._hint_label, f"color:{Colors.REALTIME_TEXT_SECONDARY};background:transparent;")
-        style_if_changed(self._page_label, f"""
+        style_if_changed(
+            self._page_label,
+            f"""
             color:{Colors.REALTIME_TEXT}; background:{Colors.REALTIME_TAG_BG};
             border:1px solid {Colors.REALTIME_TAG_BORDER}; border-radius:10px; padding:1px 8px;
-        """)
-        style_if_changed(self._collapse_btn, f"""
+        """,
+        )
+        style_if_changed(
+            self._collapse_btn,
+            f"""
             QPushButton {{ background: transparent; border: none; border-radius: 4px; }}
             QPushButton:hover {{ background: {Colors.HOVER_BG}; }}
-        """)
-        style_if_changed(self._ignore_btn, f"""
+        """,
+        )
+        style_if_changed(
+            self._ignore_btn,
+            f"""
             QPushButton {{ color: {Colors.REALTIME_TEXT_SECONDARY}; background: transparent;
                            border: none; padding: 6px 0; }}
             QPushButton:hover {{ color: {Colors.REALTIME_TEXT}; }}
-        """)
+        """,
+        )
         secondary = f"""
             QPushButton {{ color: {Colors.REALTIME_TEXT}; background: transparent;
                           border: 1px solid {Colors.REALTIME_TAG_BORDER}; border-radius: 6px; padding: 0 14px; }}
@@ -926,11 +928,14 @@ class QuestionFloatingWidget(QWidget):
         style_if_changed(self._back_btn, secondary)
         style_if_changed(self._preview_btn, secondary)
         accent = Colors.REALTIME_ACCENT
-        style_if_changed(self._next_btn, f"""
+        style_if_changed(
+            self._next_btn,
+            f"""
             QPushButton {{ background: {accent}; color: {readable_text_on(accent)};
                           border: 1px solid transparent; border-radius: 6px; padding: 0 18px; font-weight: bold; }}
             QPushButton:hover, QPushButton:pressed {{ border-color: {readable_text_on(accent)}; }}
-        """)
+        """,
+        )
 
     def refresh_style(self):
         """主题变更时同步刷新池中控件，保留输入、选择和焦点。"""

@@ -8,49 +8,59 @@ updateGeometry（标脏）不立即 layout.activate，控件会慢一帧重排�
 对话区变宽、控件沿用旧 pad 越过按钮组左缘（用户描述「跑到头」），展开时滞后
 偏左（肉眼看到控件从右向左滑）。此测试锁定「resizeEvent 返回时控件已到位」。
 
-2026-12-12：右上三点「更多」按钮退场，会话菜单内聚到标题下拉；右端基准
-控件改为标题行的下拉箭头（title_edit._menu_btn）。
+短标题的箭头会紧跟文字。用超长标题占满剩余宽度，确保这次检查真正覆盖
+按钮组避让和行内标签的同步布局。
 """
 
+from types import SimpleNamespace
+
 import pytest
-from PyQt5.QtCore import QPoint
+from PyQt5.QtCore import QPoint, QSize
 
 from app.widgets.tab_manager_window import TabManagerWindow
 
 
 @pytest.mark.ui
 def test_title_row_right_edge_repositions_within_resize_event(ui_session, qtbot, monkeypatch):
-    mw = ui_session
     tm = TabManagerWindow.get_instance()
-    bar = tm.titleBar
-    S = mw._session_bar
-    # 标题行右端：行尾弹性占位吃掉剩余宽度，箭头贴在最右
-    btn = mw.title_edit._menu_btn
-
-    # 强制 Windows 分支（mac 用离散 pad，不走此路径）
-    monkeypatch.setattr(bar, "_is_mac", False)
-    bar.window_controls.show()
-    qtbot.waitUntil(lambda: bar.window_controls.isVisible(), timeout=3000)
+    header = ui_session._session_bar
+    edit = ui_session.title_edit
+    btn = edit._menu_btn
 
     def btn_right():
         return btn.mapToGlobal(QPoint(btn.width(), 0)).x()
 
-    # 工作台展开态稳定（对话区窄）
+    was_visible = tm.is_workbench_visible()
+    old_title = edit.text()
     tm.set_workbench_visible(True, animate=False)
     qtbot.wait(100)
-    before = btn_right()
+    sizes = tm._splitter.sizes()
+    try:
+        # macOS 的真实标题栏只覆盖左侧栏，直接切换 _is_mac 会把整行都当作右边距。
+        # 模拟收起尾段，固定 Windows 按钮组左缘，让标题行起始时已进入避让范围。
+        left = header.mapTo(tm, QPoint(header.width() - 24, 0)).x()
+        controls = SimpleNamespace(isVisible=lambda: True, sizeHint=lambda: QSize(180, 38))
+        bar = SimpleNamespace(window_controls=controls, width=lambda: left + 180, mapToGlobal=tm.mapToGlobal)
+        with monkeypatch.context() as patch:
+            patch.setattr(tm.titleBar, "_is_mac", False)
+            patch.setattr(header, "_owner_title_bar", lambda: bar)
+            edit.setText("工作台布局同步" * 50)
+            header._sync_top_pad()
+            qtbot.wait(50)
+            before = btn_right()
+            pad = header.title_row.layout().contentsMargins().right()
+            assert pad > 0 and edit.width() > btn.width() and btn.isVisible()
 
-    # 模拟收起动画一帧：对话区突然变宽，并模拟 resizeEvent 里的 _sync_top_pad。
-    # 关键：调用返回后不泵事件，控件必须已经在新位置（不能等下一轮布局）。
-    cur = tm._splitter.sizes()
-    tm._splitter.setSizes([cur[0], cur[1] + 150, max(0, cur[2] - 150)])
-    S._sync_top_pad()
-    after_no_pump = btn_right()
-
-    assert after_no_pump == before, (
-        f"标题行右端未在当前 resize 当次就位（会肉眼看到滑动/跑到头）: {before} -> {after_no_pump}"
-    )
-
-    # 再泵事件确认稳态位置与当次一致（防止「当次对、稳态又跳」）
-    qtbot.wait(50)
-    assert btn_right() == after_no_pump, "控件在下一轮布局后位置又漂移"
+            # 本次 resize 返回时就要对齐，不能等事件循环的下一轮布局。
+            tm._splitter.setSizes([sizes[0], sizes[1] + 150, max(0, sizes[2] - 150)])
+            header._sync_top_pad()
+            after_no_pump = btn_right()
+            assert header.title_row.layout().contentsMargins().right() > pad, "未触发窗口按钮避让变化"
+            assert after_no_pump == before, f"标题行右端未在本次 resize 就位，{before} -> {after_no_pump}"
+            qtbot.wait(50)
+            assert btn_right() == after_no_pump, "控件在下一轮布局后位置又漂移"
+    finally:
+        edit.setText(old_title)
+        tm._splitter.setSizes(sizes)
+        tm.set_workbench_visible(was_visible, animate=False)
+        header._sync_top_pad()

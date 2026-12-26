@@ -297,7 +297,7 @@ class MessageSearchBar(QFrame):
         self._work_timer.setSingleShot(True)
         self._work_timer.timeout.connect(self._step)
         self._work = None
-        self.submitting = False
+        self._search_generation = 0
         self.direction = 1
         self.input.returnPressed.connect(lambda: self._navigate(1))
         self.input.installEventFilter(self)
@@ -352,6 +352,7 @@ class MessageSearchBar(QFrame):
         self._work = None
 
     def run_search(self, steps):
+        self._search_generation += 1
         self._cancel_work()
         self._work = steps
         self._step()
@@ -364,7 +365,7 @@ class MessageSearchBar(QFrame):
         if self._work is not work:
             return
         if more:
-            if not self.result_label.text():
+            if self.result_label.text() != "查找中…":
                 self.result_label.setText("查找中…")
                 self._describe_results()
             self._work_timer.start(1)
@@ -374,13 +375,13 @@ class MessageSearchBar(QFrame):
     def _navigate(self, direction):
         self.direction = direction
         if self._search_debounce.isActive():
-            # 同步提交时由下方信号定位一次。跨帧搜索则在完成时使用最后一次方向。
+            # 同步查找可能在 queryChanged 返回前已经完成。与分批查找一样，由查找任务
+            # 先定位首个目标，再刷新其余卡片。只有未接管查找的宿主需要下方的导航信号。
             self._search_debounce.stop()
-            self.submitting = True
-            try:
-                self._emit_debounced_query()
-            finally:
-                self.submitting = False
+            generation = self._search_generation
+            self._emit_debounced_query()
+            if generation != self._search_generation:
+                return
         if self._work is None:
             (self.nextRequested if direction > 0 else self.previousRequested).emit()
 
@@ -582,14 +583,20 @@ _SEARCH_JS = r"""((q, index, toolId) => {
     // 常见单字在长日志里可能出现数万次。仅构造一小段标记，仍逐项计数，
     // 当前项跨越多个内联元素时，保留其所有片段。
     let count = 0, painted = 0, active = null, match = re.exec(text);
+    if (!match) return null;
     const first = Math.max(0, index - 128);
     const hits = new Map();
     let pieces = [];
+    // 同一批命中复用样式，避免每个标记在 Servo 中重复解析颜色。
+    const passive = document.createElement('mark');
+    passive.className = 'dfx-find-hit';
+    passive.style.color = '#1f2937';
+    highlight(passive, false);
     for (const {node, source, start, eligible} of parts) {
         const end = start + source.length;
         if (!match || (painted >= 256 && count > index)) break;
         if (match.index >= end) continue;
-        let fragment = null;
+        let replacement = null;
         let pos = 0;
         while (match && match.index < end) {
             if (painted >= 256 && count > index) break;
@@ -603,15 +610,13 @@ _SEARCH_JS = r"""((q, index, toolId) => {
                 match = re.exec(text);
                 continue;
             }
-            if (!fragment) fragment = document.createDocumentFragment();
             painted++;
-            if (from > pos) fragment.append(source.slice(pos, from));
-            const mark = document.createElement('mark');
-            mark.className = 'dfx-find-hit';
+            const mark = passive.cloneNode(false);
             mark.textContent = source.slice(from, to);
-            mark.style.color = '#1f2937';
-            highlight(mark, selected);
-            if (selected && !active) active = mark;
+            if (selected) {
+                highlight(mark, true);
+                if (!active) active = mark;
+            }
             if (eligible) {
                 pieces.push(mark);
                 if (re.lastIndex <= end) {
@@ -619,15 +624,21 @@ _SEARCH_JS = r"""((q, index, toolId) => {
                     pieces = [];
                 }
             }
-            fragment.append(mark);
+            // 着色代码和强调文字常整段命中，可直接替换这一个文本节点。
+            if (!from && to === source.length) replacement = mark;
+            else {
+                if (!replacement) replacement = document.createDocumentFragment();
+                if (from > pos) replacement.append(source.slice(pos, from));
+                replacement.append(mark);
+            }
             pos = to;
             if (re.lastIndex > end) break;
             if (eligible) count++;
             match = re.exec(text);
         }
-        if (!fragment) continue;
-        if (pos < source.length) fragment.append(source.slice(pos));
-        node.replaceWith(fragment);
+        if (!replacement) continue;
+        if (pos < source.length) replacement.append(source.slice(pos));
+        node.replaceWith(replacement);
     }
     if (hits.size && (index < 0 || hits.has(index)) && typeof MutationObserver === 'function') {
         // 一旦内容发生变化就释放节点引用，不能把流式更新前的旧 DOM 留到下一次查找。

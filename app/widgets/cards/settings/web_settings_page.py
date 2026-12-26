@@ -102,6 +102,9 @@ def _theme_css() -> str:
         css += (
             "\n#root *, #root *::before, #root *::after {"
             " transition-duration: 0s !important; animation: none !important; }"
+            "#root .action:active, #root .switch:active::after { transform: none; }"
+            "#root .switch[aria-checked=true]:active::after {"
+            " transform: translateX(calc(var(--switch-w) - var(--switch-h))); }"
         )
     return css
 

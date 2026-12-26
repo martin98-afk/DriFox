@@ -137,3 +137,34 @@ def test_filter_keeps_matching_model_and_header_attached(model_list, qtbot):
     js("head.querySelector('.model-head-name').click()")
     assert js("names()") == "gamma,beta,alpha"
     assert js("head.querySelector('.model-head-name').dataset.order") == "desc"
+
+
+def test_sort_reuses_fitted_labels_without_forcing_layout(model_list):
+    js = model_list
+    js("""
+        window.__setModels(Array.from({length: 24}, (_, i) => ({
+            name: 'model-' + i + '-long-name'.repeat(14), enabled: true
+        })));
+        window.header = document.querySelector('.model-head-name');
+        window.label = rows()[0].querySelector('.model-name');
+        window.beforeText = label.textContent;
+        window.beforeHeight = label.closest('.models-list').offsetHeight;
+        header.focus();
+    """)
+    assert js("""(() => {
+        const fit = fitAll, report = reportHeight;
+        let calls = 0;
+        fitAll = (...args) => { calls++; return fit(...args); };
+        reportHeight = () => { calls++; return report(); };
+        try {
+            header.click();
+            header.click();
+            return calls;
+        } finally {
+            fitAll = fit;
+            reportHeight = report;
+        }
+    })()""") == 0
+    assert js("document.activeElement === header && header.dataset.order === 'desc'")
+    assert js("label.isConnected && label.textContent === beforeText && label.scrollWidth <= label.clientWidth + 1")
+    assert js("beforeHeight === label.closest('.models-list').offsetHeight")

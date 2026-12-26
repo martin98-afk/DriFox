@@ -22,7 +22,9 @@ def theme() -> str:
     from app.utils.design_tokens import Animations
 
     motion = "1" if Animations.motion_enabled() else "0"
-    transitions = "" if motion == "1" else "body *,body *::before,body *::after { transition:none !important }"
+    transitions = "" if motion == "1" else (
+        "body *,body *::before,body *::after { transition:none !important; animation:none !important }"
+    )
     palette = (
         "--paper:var(--surface);--band:var(--sunken);--line:var(--border);--ink:var(--text);"
         "--muted:var(--text-secondary);--blue:var(--accent);--picked:var(--selected);--over:var(--hover);"
@@ -103,18 +105,16 @@ header { display:grid; align-items:center; height:2.6em; border-bottom:1px solid
   display:grid; align-items:center; transition:background-color .12s ease-out;
   grid-template-columns:minmax(0,1fr) repeat(3,var(--cost)) var(--features) var(--tail) }
 /* 搜索框保留输入焦点。短线表示键盘目标，勾选始终表示已生效的模型。 */
-.model { position:relative }
-.model::before { content:""; position:absolute; left:4px; top:50%; width:3px; height:1.15em;
-  border-radius:2px; background:var(--blue); opacity:0; transform:translateY(-50%) scaleY(.4);
-  transition:transform .12s ease-out, opacity .12s ease-out; pointer-events:none }
-.model.pointed { background:var(--over) }
-.model.pointed::before { opacity:1; transform:translateY(-50%) scaleY(1) }
-.model:active { background:var(--picked) }
-.model[aria-selected=true] { background:var(--picked); color:var(--blue) }
-.model .tick { opacity:0; transform:translateX(-3px);
-  transition:opacity .12s ease-out, transform .12s ease-out }
-.model[aria-selected=true] .tick { opacity:1; transform:none }
-@media (prefers-reduced-motion:reduce) { .model,.model::before,.model .tick { transition:none } }
+.model.pointed {
+  background:linear-gradient(var(--blue),var(--blue)) 4px center / 3px 1.15em no-repeat var(--over);
+  animation:point-row .12s ease-out }
+@keyframes point-row { from { background-size:3px .55em } to { background-size:3px 1.15em } }
+.model:active { background-color:var(--picked) }
+.model[aria-selected=true] { background-color:var(--picked); color:var(--blue) }
+@media (prefers-reduced-motion:reduce) {
+  .model { transition:none }
+  .model.pointed { animation:none }
+}
 .model[aria-selected=true] .name { font-weight:650 }
 .model .price.missing { opacity:.58; }
 .model[aria-selected=true] .price,.model[aria-selected=true] .badge { color:var(--blue) }
@@ -449,13 +449,15 @@ function reveal(item, center) {
   if (center) list.scrollTop += Math.round(top - inset - (area.bottom - inset - height) / 2);
   else if (top < inset) list.scrollTop -= Math.ceil(inset - top);
   else if (top + height > area.bottom) list.scrollTop += Math.ceil(top + height - area.bottom);
+  else return false;
+  return true;
 }
 function point(item, ensureVisible = true) {
-  // 先读位置再改样式，避免每次方向键为清除旧焦点额外排版。
-  if (item && ensureVisible) reveal(item, false);
+  // 方向键移动到同一屏内已挂载的行时，只改新旧两处焦点。筛选和跨屏仍同步挂载。
+  const moved = item && ensureVisible && reveal(item, false);
   const previous = active;
   active = item;
-  mountRows();
+  if (!ensureVisible || !item?.node || moved) mountRows();
   if (previous && previous.node && previous !== item) previous.node.classList.remove('pointed');
   if (item) {
     if (item.node) item.node.classList.add('pointed');

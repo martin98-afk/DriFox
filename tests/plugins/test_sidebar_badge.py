@@ -138,3 +138,22 @@ def test_reorder_add_remove_preserve_neighbouring_entries(panel, fresh_registry,
     assert panel._system_plugin_layout.count() == 3
     c.clicked.emit()
     assert calls == ["c"]
+
+
+def test_retry_one_unavailable_row_does_not_replace_other_rows(panel, fresh_registry, monkeypatch):
+    for key in ("a", "b"):
+        fresh_registry.register_sidebar_item(key, key, key, group="system", on_click=lambda ctx: None)
+    create = panel._create_plugin_entry
+
+    def temporarily_missing(pm, kind, key, title, plugin_name):
+        if key == "b":
+            raise RuntimeError("图标尚未就绪")
+        return create(pm, kind, key, title, plugin_name)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(panel, "_create_plugin_entry", temporarily_missing)
+        panel.refresh_ui_plugins()
+    (first,) = panel._system_plugin_buttons
+    panel.refresh_ui_plugins()
+    assert [row._card_id for row in panel._system_plugin_buttons] == ["a", "b"]
+    assert panel._system_plugin_buttons[0] is first

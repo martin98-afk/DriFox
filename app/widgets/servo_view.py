@@ -2150,10 +2150,7 @@ class ServoView(QWidget):
         # 折叠框展开/收起会在同一帧改变卡片高度，旧绘制带继续显示就会把内容画到
         # 可视区域上方，并在下方留下空白。CodeWebViewer 提供的带同步需要等本次
         # resize 完成后再读 visibleRegion，延后一帧可避开旧尺寸布局。
-        if (
-            self.__dict__.get("_is_js_ready") and not self.__dict__.get("_band_sync_queued")
-            and callable(getattr(self, "_sync_visible_band", None))
-        ):
+        if self.__dict__.get("_is_js_ready") and not self.__dict__.get("_band_sync_queued"):
             self._band_sync_queued = True
             QTimer.singleShot(0, self._flush_band_sync)
 
@@ -2161,7 +2158,9 @@ class ServoView(QWidget):
         # 同一轮布局可能多次改变尺寸，只用最终可见区域校正一次。
         self._band_sync_queued = False
         if self.__dict__.get("_is_js_ready") and not self.__dict__.get("_closed"):
-            self._sync_visible_band()
+            sync_band = getattr(self, "_sync_visible_band", None)
+            if callable(sync_band):
+                sync_band()
 
     def _frame_draw_y(self):
         return self._image_y

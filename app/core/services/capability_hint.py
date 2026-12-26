@@ -6,7 +6,7 @@ import time
 from collections import OrderedDict
 
 from app.core.conversation.message_content import content_to_text, user_turn_id
-from app.core.services.capability_delivery import action_request
+from app.core.services.capability_delivery import action_request, non_action
 from app.core.services.capability_learning import offer_hint
 from app.tools.capability_index import CapabilityIndex, remote_action
 from app.tools.capability_semantics import coding_intent
@@ -59,13 +59,55 @@ def discard(events):
             _pending.pop(key, None)
 
 
+_LIVE = re.compile(r"现在|当前|实时|即时|此刻|\b(?:live|current|now)\b", re.I)
+_HISTORY = re.compile(r"历史|归档|昨天|昨日|上周|上月|过去|\b(?:past|history|historical|yesterday|archive)\b", re.I)
+_READ = re.compile(r"查询|查下|查查|查一下|获取|查看|看看|看一下|还有多少|读取|\b(?:get|read|fetch|check|query)\b", re.I)
+_CHANGE = re.compile(
+    r"修改|更新|删除|写入|扣减|覆盖|创建|新增|发送|提交|\b(?:update|modify|delete|write|create|send|submit)\b", re.I
+)
+_OUTPUT = re.compile(r"^(?:只|仅|最后)?(?:需)?(?:回复|输出|返回|给出|答复)|^return only\b", re.I)
+
+
+def _specialists(reg, part, names):
+    """相同对象的历史与即时接口仅在意图互斥时区分。未标明时间范围的仍保留为备选。"""
+    live, past = bool(_LIVE.search(part)), bool(_HISTORY.search(part))
+    reading = _READ.search(part) and not _CHANGE.search(part)
+    for name in dict.fromkeys(names):
+        if name in {"bash", "programmatic", "tool_search", "tool_execute"}:
+            continue
+        if (reading or live != past) and (entry := reg.get(name)):
+            desc = (entry.description or entry.schema["function"].get("description") or "")[:512]
+            if reading and _CHANGE.search(desc) and not _READ.search(desc):
+                continue
+            if live != past and (bool(_LIVE.search(desc)), bool(_HISTORY.search(desc))) == (past, live):
+                continue
+        yield name
+
+
+def _domain_candidates(local, reg, part, relevance, generic):
+    # 每个步骤独立计算用途，避免整句的“报表”误命中取数和发送步骤。
+    axes = local.purposes(part)
+    matches = {local.keys[i] for i, similarity in local.intents_index.similar(axes) if similarity >= 0.70}
+    names = []
+    if matches:
+        names = [
+            key[1]
+            for key in local.rank(part, CapabilityIndex(()), use_dense=False, relevance=relevance)
+            if key in matches
+        ]
+    if generic:
+        names.extend(name for _, name in local.specific(part))
+    return list(_specialists(reg, part, names))
+
+
 def suggest(worker, events):
     if events.closed or events.child or not events.sid or events.allowed_tools is not None or not worker.tool_executor:
         return ""
+    active = getattr(worker, "_live_session_messages", None) or worker.session_messages
     first = not hasattr(events, "_hint_key")
     if first:
         message = next(
-            (m for m in reversed(worker.session_messages) if not m.get("_hook_event") and not m.get("_hook_injected")),
+            (m for m in reversed(active) if not m.get("_hook_event") and not m.get("_hook_injected")),
             None,
         )
         turn = user_turn_id(message)
@@ -85,7 +127,6 @@ def suggest(worker, events):
             _pending.pop(events._hint_key, None)
     if not first and not extra:
         return ""
-    active = getattr(worker, "_live_session_messages", None) or worker.session_messages
     message = next((m for m in reversed(active) if user_turn_id(m)), None)
     if not message or user_turn_id(message) != turn:
         return ""
@@ -100,7 +141,11 @@ def suggest(worker, events):
     axes = CapabilityIndex.purposes(short)
     parts = CapabilityIndex.intents([short])[:8]
     coding = [(part, purpose) for part in parts if (purpose := coding_intent(part))]
+    if not coding and non_action(short):
+        return ""
     generic = not coding and not action and action_request(short)
+    if generic:
+        parts = [part for part in parts if not _OUTPUT.match(part)]
     if not extra and not axes and not coding and action != "connect" and not generic:
         return ""
     reg = ToolRegistry.get_instance()
@@ -131,21 +176,17 @@ def suggest(worker, events):
                 matched.extend(routes)
                 names.extend(routes)
         else:
-            matches = {local.keys[i] for i, similarity in local.intents_index.similar(axes) if similarity >= 0.70}
-            if matches:
-                names = [
-                    key[1]
-                    for key in local.rank(short, CapabilityIndex(()), use_dense=False, relevance=relevance)
-                    if key in matches
-                ]
-            if generic:
-                # 使用同一代注册表的领域词及可选本地向量，候选仍须逐项复核权限。
-                for part in parts:
-                    domain = [name for _, name in local.specific(part)]
-                    if len(domain) == 1:
-                        unique_steps.append(domain[0])
-                    names.extend(domain)
-    if action != "connect":
+            for part in (parts if generic else [short]):
+                domain = _domain_candidates(local, reg, part, relevance, generic)
+                if len(domain) == 1 and action_request(part):
+                    unique_steps.append(domain[0])
+                names.extend(domain)
+    sequence = 1 < len(parts) <= 3 and len(parts) == len(unique_steps) == len(set(unique_steps)) and names == unique_steps
+    if sequence:
+        # 阶段中已有常驻项也要核对，但不为全常驻任务额外增加提示。
+        if all(n in tools for n in names):
+            return ""
+    elif action != "connect":
         names = [n for n in dict.fromkeys([*names, *extra]) if n not in tools]
     candidates = {}
     for name in names:
@@ -159,7 +200,7 @@ def suggest(worker, events):
         entry = reg.get(name)
         if (
             not entry
-            or (action != "connect" and name not in matched and entry.danger != "safe")
+            or (action != "connect" and name not in matched and not sequence and entry.danger != "safe")
             or not can_discover(name, events.sid, denied)
             or (entry.team_only and not executor._check_team_member(events.sid))
         ):
@@ -207,7 +248,10 @@ def suggest(worker, events):
     if not candidates:
         return ""
     # 只有每一步都有唯一可见的对应工具时才学习顺序，避免把备选或残缺链条当成组合。
-    serial = len(parts) > 1 and len(parts) == len(unique_steps) and list(candidates) == unique_steps
+    serial = sequence and list(candidates) == unique_steps
+    if sequence and not serial:
+        # 有步骤不可见时，不能把剩下的一项误当成整个任务。
+        return ""
     advice = offer_hint(
         events,
         executor,
@@ -223,14 +267,22 @@ def suggest(worker, events):
         candidates = sorted(candidates, key=lambda n: -advice.weights[0].get(("tool", n), 0))
     else:
         candidates = list(candidates)[:3]
+    prefer = (
+        "专用工具优先于终端。"
+        if generic and "bash" in tools and not re.search(r"终端|命令行|\b(?:bash|shell|python)\b", short, re.I) else ""
+    )
+    if serial:
+        deferred_names = [n for n in candidates if n not in tools]
+        how = "常驻项直接用，其余" if len(deferred_names) < len(candidates) else ""
+        return (
+            prefer + (advice.reflection if advice else "") + "依次核对 " + " → ".join(candidates)
+            + "。" + how + "一次用 tool_search 的 tool_names 查齐定义，按授权逐步调用，核验结果，勿重放。"
+        )
     if len(candidates) == 1 and generic and not (advice and advice.reflection):
         name = next(iter(candidates))
-        return (
-            f'候选已定位，先单查 tool_search(tool_names=["{name}"])，核对用途与参数后用 tool_execute 调用，按返回核验。'
-        )
+        return prefer + f'只需一次 tool_search(tool_names=["{name}"])，核对后用 tool_execute。'
     return (
-        (advice.reflection if advice else "")
-        + "本轮可用的专用工具候选："
-        + (" → " if serial else "、").join(candidates)
+        prefer + (advice.reflection if advice else "")
+        + "本轮专用工具候选：" + "、".join(candidates)
         + "。先用 tool_search 的 tool_names 核对参数，再用 tool_execute 调用，按实际结果核验。"
     )

@@ -207,8 +207,10 @@ class TrayMenu(QWidget):
         super().hideEvent(event)
 
     def eventFilter(self, watched, event):
-        if watched is self.search and event.type() == QEvent.Type.KeyPress and event.key() in (
-            Qt.Key.Key_Down, Qt.Key.Key_Up, Qt.Key.Key_PageDown, Qt.Key.Key_PageUp
+        if (
+            watched is self.search
+            and event.type() == QEvent.Type.KeyPress
+            and event.key() in (Qt.Key.Key_Down, Qt.Key.Key_Up, Qt.Key.Key_PageDown, Qt.Key.Key_PageUp)
         ):
             QApplication.sendEvent(self.projects, event)
             return True

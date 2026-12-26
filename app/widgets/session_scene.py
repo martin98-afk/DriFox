@@ -101,6 +101,8 @@ def capture_card(chat, index, cards, frame):
         card.role != "assistant" or frame is None or not isinstance(frame.data, RasterScene)
         or not can_reserve(message)
         or card.error or card._streaming or card.underMouse() or card.hasFocus()
+        or card.viewer.hasFocus() or card.viewer.page().selectedText()
+        or (QApplication.focusWidget() is not None and card.isAncestorOf(QApplication.focusWidget()))
         or not card.isVisible() or not card.visibleRegion().isEmpty()
         or not card.viewer.__dict__.get("_settled_canvas")
     ):

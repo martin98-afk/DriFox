@@ -68,10 +68,11 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
 
         memory, gaps, offsets = [], [], []
         created = {"outbound": {}, "return": {}}
+        direction = "outbound"
         create = MessageCard.__init__
 
         def count_card(widget, role, *args, **kwargs):
-            counts = created["outbound" if len(gaps) < 120 else "return"]
+            counts = created[direction]
             counts[role] = counts.get(role, 0) + 1
             create(widget, role, *args, **kwargs)
 
@@ -231,7 +232,11 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
         step = int(os.getenv("DRIFOX_CANVAS_WHEEL", "96"))
         # 固定步数在大步长下会提前到达边界。保留总指标，另看真正移动的首程与返程。
         phases = {"outbound": [], "return": [], "edge": [], "stationary": []}
-        for dy in [step] * 120 + [-step] * 135:
+        # 默认保留历史口径。往返组压缩在边界停留的时间，覆盖重复穿越同一批卡片。
+        alternate = os.getenv("DRIFOX_CANVAS_ALTERNATE") == "1"
+        sequence = ([step] * 35 + [-step] * 35) * 4 if alternate else [step] * 120 + [-step] * 135
+        for dy in sequence:
+            direction = "outbound" if dy > 0 else "return"
             previous_y = bar.value()
             before = time.perf_counter()
             _wheel(chat, dy)
@@ -249,7 +254,7 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
             gaps.append((time.perf_counter() - before) * 1000)
             y, limit = bar.value(), bar.maximum()
             if y != previous_y:
-                phase = "outbound" if len(gaps) <= 120 else "return"
+                phase = direction
             else:
                 phase = "edge" if y in (0, limit) else "stationary"
             phases[phase].append(gaps[-1])
@@ -327,8 +332,8 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
             blank_regions=empty - visible_blank if probe else None,
             body_samples=visible_samples if probe == "all" else None,
             body_uniform=visible_blank if probe == "all" else None,
-            cold_ticks=sum(i <= 120 for i in waiting_steps) if probe else None,
-            return_ticks=sum(i > 120 for i in waiting_steps) if probe else None,
+            cold_ticks=sum(i <= (35 if alternate else 120) for i in waiting_steps) if probe else None,
+            return_ticks=sum(i > (35 if alternate else 120) for i in waiting_steps) if probe else None,
             waiting_area=waiting_pixels if probe and probe != "all" else None,
             waiting_steps=waiting_steps if probe else None,
             blank_ticks=blank_ticks if probe else None,

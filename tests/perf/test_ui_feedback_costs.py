@@ -113,3 +113,29 @@ def test_drop_images(qtbot, qapp, tmp_path):
         end = perf_counter_ns()
         print(f"12 张 4K PNG 首帧 {(frame - start) / 1e6:.1f} ms  解码完成 {(end - start) / 1e6:.1f} ms")
         host.hide()
+
+
+def test_multi_file_paste(qtbot, qapp, tmp_path):
+    from PyQt5.QtCore import QMimeData, QUrl
+
+    edit = SendableTextEdit()
+    qtbot.addWidget(edit)
+    edit.resize(680, 64)
+    edit.show()
+    paths = [tmp_path / f"文件{i:03d}.txt" for i in range(80)]
+    for path in paths:
+        path.touch()
+    mime = QMimeData()
+    mime.setUrls([QUrl.fromLocalFile(str(path)) for path in paths])
+    updates = []
+    edit.draftTextChanged.connect(updates.append)
+    samples = []
+    for _ in range(8):
+        edit.clear()
+        qapp.processEvents()
+        updates.clear()
+        start = perf_counter_ns()
+        edit.insertFromMimeData(mime)
+        samples.append((perf_counter_ns() - start) / 1e6)
+        assert updates[-1] == "".join(f"[[{path.name}]] " for path in paths)
+    print(f"粘贴 80 个文件 P50 {median(samples):.3f} ms  草稿变化 {len(updates)} 次")

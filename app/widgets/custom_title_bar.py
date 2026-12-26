@@ -876,7 +876,19 @@ class _PageGridMenu(GridMenu):
         self._current_provider = current_provider
         #: 本次打开的弹窗宽度；关闭单页重排时沿用，避免每关一个就缩一次
         self._width = max(self.MIN_WIDTH, int(host_width) - self.SIDE_INSET) if host_width else 240
-        panel = QWidget(self)
+        self.setStyleSheet(
+            "QMenu { background: transparent; border: none; padding: 0; }"
+            f"#pageGridPanel {{ background: {Colors.CARD_BG.format(alpha=255)};"
+            f" border: 1px solid {Colors.BORDER}; border-radius: 10px; }}"
+            f"#pageGridClose {{ background: transparent; border: none; border-radius: 4px;"
+            f" color: {Colors.TEXT_SECONDARY}; {font_size_css(14)}; }}"
+            f"#pageGridClose:hover {{ background: {Colors.HOVER_BG}; color: {Colors.TEXT_PRIMARY}; }}"
+        )
+        # 先让 QMenu 接管空面板，避免 QWidgetAction 改父级时整组按钮重复应用样式。
+        panel = QWidget()
+        action = QWidgetAction(self)
+        action.setDefaultWidget(panel)
+        self.addAction(action)
         panel.setObjectName("pageGridPanel")
         panel.setAttribute(Qt.WA_StyledBackground, True)
         self._panel = panel
@@ -886,22 +898,11 @@ class _PageGridMenu(GridMenu):
             GridEntry(page.page_icon, page.toolTip(), page.tab_id, getattr(page, "_closable", False))
             for page in pages
         ]
-        limit = (max_height if max_height is not None else 640) - 2 * self.PAD
+        limit = min(420, (max_height if max_height is not None else 640) - 2 * self.PAD)
         area = self._setup_grid(panel, entries, stacked=False, limit=limit, current=current_id)
         layout.addWidget(area)
         self._fit_pages()
         panel.setFixedWidth(self._width)
-        action = QWidgetAction(self)
-        action.setDefaultWidget(panel)
-        self.addAction(action)
-        self.setStyleSheet(
-            "QMenu { background: transparent; border: none; padding: 0; }"
-            f"#pageGridPanel {{ background: {Colors.CARD_BG.format(alpha=255)};"
-            f" border: 1px solid {Colors.BORDER}; border-radius: 10px; }}"
-            f"#pageGridClose {{ background: transparent; border: none; border-radius: 4px;"
-            f" color: {Colors.TEXT_SECONDARY}; {font_size_css(14)}; }}"
-            f"#pageGridClose:hover {{ background: {Colors.HOVER_BG}; color: {Colors.TEXT_PRIMARY}; }}"
-        )
 
     @classmethod
     def _layout_for(cls, count: int, width: int):

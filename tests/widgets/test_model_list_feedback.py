@@ -35,6 +35,17 @@ def test_sort_and_select_using_keyboard(model_list):  # noqa: F811
     assert js("!document.querySelector('.switch[aria-checked=false]')")
 
 
+def test_sort_keeps_focus_on_reordered_switch(model_list):  # noqa: F811
+    js = model_list
+    js("""
+        window.kept = rows()[1].querySelector('.switch');
+        kept.focus();
+        document.querySelector('.model-head-name').click();
+    """)
+    assert js("names()") == "alpha,beta,gamma"
+    assert js("document.activeElement===kept && kept === rows()[0].querySelector('.switch')")
+
+
 def test_shift_range_and_filter_keep_selection_local(model_list):  # noqa: F811
     js = model_list
     js("""
@@ -98,4 +109,6 @@ def test_model_selection_does_not_move_rows(qtbot, width):
 
 def test_settings_respect_native_motion_switch(monkeypatch):
     monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
-    assert "--" in _theme_css() and "transition-duration: 0s !important" in _theme_css()
+    assert "transition-duration: 0s !important" in _theme_css()
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    assert "transition-duration: 0s !important" not in _theme_css()

@@ -41,3 +41,19 @@ def test_footer_controls_cost(qapp):
         host.deleteLater()
         QCoreApplication.sendPostedEvents(host, QEvent.DeferredDelete)
     print(f"25 行页脚构建 P50 {median(samples[3:]):.3f} ms  P95 {sorted(samples[3:])[28]:.3f} ms")
+
+
+def test_tooltip_filter_layout_and_paint(qtbot):
+    target = QWidget()
+    qtbot.addWidget(target)
+    target.setToolTip("打开会话")
+    handler = tips.get_hover_filter(target)
+    assert handler is not None
+    events = [QEvent(kind) for kind in (QEvent.LayoutRequest, QEvent.Move, QEvent.Resize, QEvent.Paint)] * 250
+    samples = []
+    for _ in range(33):
+        start = perf_counter_ns()
+        for event in events:
+            assert not handler.eventFilter(target, event)
+        samples.append((perf_counter_ns() - start) / 1e6)
+    print(f"提示过滤 1000 次布局和绘制事件 P50 {median(samples[3:]):.3f} ms  P95 {sorted(samples[3:])[28]:.3f} ms")

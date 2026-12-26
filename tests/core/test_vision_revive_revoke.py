@@ -526,17 +526,9 @@ class TestPayloadTooLargeHandling:
                 return iter([])
 
         transport = _Transport()
-        worker = OpenAIChatWorker.__new__(OpenAIChatWorker)
-        worker.llm_config = {"API_KEY": "k", "API_URL": "https://api.example/v1", "模型名称": "gpt-4o"}
+        cfg = {"API_KEY": "k", "API_URL": "https://api.example/v1", "模型名称": "gpt-4o"}
+        worker = OpenAIChatWorker(messages=[], session_messages=[], llm_config=cfg)
         worker._supports_vision = False
-        worker._api_messages_cache = None
-        worker._api_messages_built = False
-        worker._current_response = None
-        worker._partial_content_backup = None
-        worker.session_id = None
-        worker.tools = None
-        worker._is_cancelled = False
-        worker._model_adapter = None
         worker.retry_resolved = _SignalStub()
         worker.retry_status = _SignalStub()
         worker._http_client = None

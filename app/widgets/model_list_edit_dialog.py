@@ -880,8 +880,8 @@ class ModelListEditorWidget(QWidget):
         return row
 
     def _schedule_row_build(self):
-        """启动分批建行 timer（队列空则不动；timer 挂 self，销毁级联自动停）"""
-        if not self._pending_rows:
+        """有待建行或连续少量头插超出缓存时，下一拍按视口处理。"""
+        if not self._pending_rows and len(self._mounted_rows) <= _ROW_CACHE_LIMIT:
             return
         if self._row_build_timer is None:
             self._row_build_timer = QTimer(self)
@@ -948,6 +948,8 @@ class ModelListEditorWidget(QWidget):
             view.removeItemWidget(item)
             self._pending_rows.append(item)
             budget -= 1
+        if not budget and len(mounted) > limit:
+            self._schedule_row_build()
 
     def _build_rows_batch(self, candidates=None):
         """按当前视口或指定的队列顺序挂载行控件，数据始终完整。"""
@@ -1294,11 +1296,20 @@ class ModelListEditorWidget(QWidget):
 
     # ── 编辑操作 ───────────────────────────────────────────
 
+    def hideEvent(self, event):
+        if self._candidate_motion.toggling:
+            self._candidate_motion.set_expanded(self._candidate_expanded, animate=False)
+        super().hideEvent(event)
+
     def keyPressEvent(self, event):
         key = event.key()
         mods = event.modifiers()
 
         if key in (Qt.Key_Return, Qt.Key_Enter) and not mods:
+            if self.candidate_add_all.hasFocus():
+                if not event.isAutoRepeat():
+                    self.candidate_add_all.click()
+                return
             self._on_search_return()
             return
 

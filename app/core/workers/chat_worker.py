@@ -3183,11 +3183,17 @@ class OpenAIChatWorker(QThread):
                 if events.state:
                     reason = events.emit("usage", usage=self._last_usage, stats=self._cache_tracker.get_last_stats(),
                                          has_tools=bool(tool_calls_found))
-                if tool_calls_found and review and review.rewrite and not self._has_pending_interject():
-                    # 字段抄录纠正只允许改答复，模型再次发起调用也不能重放操作。
+                if (
+                    tool_calls_found and review and not self._stop_hook_active and not self._has_pending_interject()
+                    and (review.rewrite or (review.resume and review.unsafe_retry))
+                ):
+                    # 抄录纠正或补步受阻后只允许改答复，模型再次发起调用也不能重放操作。
                     self._skip_tool_calls_for_interject("仅核对已有结果，跳过重复调用")
                     self._clear_pending_response_state()
-                    notice = "未能核实指定字段的原值，本次没有重复执行操作。"
+                    notice = (
+                        "补步受阻，无法确认任务完成，已停止后续调用。"
+                        if review.resume else "未能核实指定字段的原值，本次没有重复执行操作。"
+                    )
                     self._response_chunks.append(notice)
                     self._response_content_blocks.append({"type": "text", "text": notice})
                     tool_calls_found = tool_args_pending = False
@@ -4768,7 +4774,11 @@ class OpenAIChatWorker(QThread):
         control = RequestControl(lambda: self._is_cancelled or self._lifetime_expired())
         with control.activate():
             try:
-                return self._request_with_retries(messages, use_cache, control)
+                result = self._request_with_retries(messages, use_cache, control)
+                if self._is_cancelled or self._lifetime_expired():
+                    return None, None
+                control.remaining()
+                return result
             except Exception:
                 if self._is_cancelled or self._lifetime_expired():
                     self._restore_partial_content_backup()
@@ -5294,7 +5304,7 @@ class OpenAIChatWorker(QThread):
                         mark_thread_active(self)
                     continue
 
-                if hasattr(e, "response") and e.response is not None:
+                if not isinstance(e, TransportHTTPError) and getattr(e, "response", None) is not None:
                     resp_body = getattr(e.response, "text", "") or ""
                     logger.error(f"[API] Error response body: {resp_body[:500]}")
                 _final_cause = repr(getattr(e, "__cause__", None))
@@ -5419,12 +5429,18 @@ class OpenAIChatWorker(QThread):
         registry = ToolRegistry.get_instance()
         approved_calls = []
         denied = []
+        review = getattr(getattr(self, "_session_events", None), "review", None)
+        resuming = review and review.resume and not self._stop_hook_active
         for call in tool_calls:
             resolved = registry.resolve_forwarded_call(call)
-            if resolved is not call:
+            if resolved is not call or resuming:
                 from app.tools.tool_loading import can_discover
+                from app.tools.tool_name_mapper import ToolNameMapper
 
-                target = resolved["function"]["name"]
+                target = ToolNameMapper.to_native(resolved["function"]["name"])
+                # 限定补步目标后，仍走原有的角色、可见性检查和审批。
+                if resuming and (len(tool_calls) != 1 or not review.allow_resume(target, registry)):
+                    return self._skip_tool_calls_for_interject("补步仅允许查询定义或按顺序调用尚未执行的目标。")
                 sid = getattr(self, "session_id", "")
                 blocked = self.tool_executor._denied_tools_for_call(None, sid)
                 if not can_discover(target, sid, blocked):
@@ -5433,6 +5449,7 @@ class OpenAIChatWorker(QThread):
                         "content": "当前角色或助手档位不允许调用该工具。", "round_id": f"round_{id(call)}",
                     })
                     continue
+            if resolved is not call:
                 fn = call["function"]
                 args = fn["arguments"]
                 if isinstance(args, str):

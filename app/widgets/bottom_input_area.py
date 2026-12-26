@@ -314,6 +314,9 @@ class SendableTextEdit(TextEdit):
         self.send_btn.set_send_enabled(False)
 
         self._plain_snapshot = None
+        self._redo_available = False
+        self._restored_span = None
+        self.redoAvailable.connect(self._on_redo_available)
         self.document().contentsChange.connect(self._track_plain_tail)
         self.textChanged.connect(self._on_text_changed)
         # 草稿缓存复用 _on_text_changed 已取的 toPlainText 快照，避免每键多次全文拷贝
@@ -794,8 +797,15 @@ class SendableTextEdit(TextEdit):
         self.setFocus()
         return True
 
+    def _on_redo_available(self, available: bool):
+        self._redo_available = available
+
     def _track_plain_tail(self, pos: int, removed: int, added: int):
         """长草稿连续尾写时，只从 Qt 取新增段。其它编辑由下一次读取重建。"""
+        # Qt 在撤销/重做的内容变化之后更新 redoAvailable 信号。最后一次重做
+        # 此刻 isRedoAvailable() 已是 False，仍可从上一次信号辨别。
+        restoring = added and (self._redo_available or self.document().isRedoAvailable())
+        self._restored_span = (pos, pos + added) if restoring else None
         snapshot = self._plain_snapshot
         self._plain_snapshot = None
         if snapshot is None or removed or not 0 < added <= 256:
@@ -1840,6 +1850,22 @@ class SendableTextEdit(TextEdit):
                 return
         if removed:
             self.attachmentsRemoved.emit(removed)
+        span = self.__dict__.get("_restored_span")
+        if remaining and span:
+            # 仅从本次恢复的真实文件胶囊取路径。手输 [[名称]] 不能登记本地文件。
+            doc = self.document()
+            paths = []
+            names = set(remaining)
+            match = doc.find(_OBJECT_REPLACEMENT, span[0])
+            while not match.isNull() and match.position() <= span[1]:
+                fmt = match.charFormat()
+                if fmt.objectType() == _FILE_MENTION_TYPE:
+                    path = fmt.stringProperty(_FILE_MENTION_PATH_PROP)
+                    if path and _mention_basename(path) in names:
+                        paths.append(path)
+                match = doc.find(_OBJECT_REPLACEMENT, match)
+            if paths:
+                self.files_dropped.emit(paths)
 
     def remove_placeholder(self, basename: str) -> bool:
         """删除正文中第一个 [[basename]] 占位符（附件 → 文本 方向的同步）
@@ -2591,10 +2617,15 @@ class SendableTextEdit(TextEdit):
                 # 让「这句话引用的是哪个文件」在正文里可见。
                 self.files_dropped.emit(file_paths)
                 cursor = self.textCursor()
-                for fp in file_paths:
-                    # U+FFFC 与尾随空格分开插入，理由见 insert_file_mention
-                    cursor.insertText(_OBJECT_REPLACEMENT, self._make_mention_format(fp))
-                    cursor.insertText(" ")
+                # 一次粘贴只重排和保存一次草稿，撤销与重做也以整批为单位。
+                cursor.beginEditBlock()
+                try:
+                    for fp in file_paths:
+                        # U+FFFC 与尾随空格分开插入，理由见 insert_file_mention
+                        cursor.insertText(_OBJECT_REPLACEMENT, self._make_mention_format(fp))
+                        cursor.insertText(" ")
+                finally:
+                    cursor.endEditBlock()
                 self.setTextCursor(cursor)
                 return
 
@@ -3572,7 +3603,7 @@ class AttachmentChip(QFrame):
         self._update_tooltip()
         if self._preview is not None:
             self._label.setAttribute(Qt.WA_TransparentForMouseEvents)
-            hover = get_hover_filter(self)
+            hover = get_hover_filter(self) or install_hover_tooltip(self)
             if hover is not None:
                 hover.set_image_loader(self._preview.pixmap)
                 self._preview.loaded.connect(hover.refresh_visible_image)

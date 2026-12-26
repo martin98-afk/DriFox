@@ -571,7 +571,7 @@ class ProviderEditCard(QWidget):
         # 单行：模型管理 | stretch | 自动刷新模型 | 健康检查 | 获取模型列表
         # 双开关放按钮前面同行（用户要求）；⚠ 红线：开关值走 build_provider_save_plan
         # 的 form_values（bool 直传），**绝不进 extra_fields** —— collect_extra_fields
-        # 对编辑器调 .text()，SwitchButton 没有该方法，必炸 AttributeError。
+        # 读取的是编辑器文字，原生开关的文字不能表达选中状态。
 
         model_row = QHBoxLayout()
         model_row.addWidget(BodyLabel("模型管理:"))
@@ -1172,7 +1172,7 @@ class ProviderEditCard(QWidget):
                 "capability_type": self._current_capability_type(),
                 "name": self.configNameEdit.text(),
                 "models": current_models,
-                # 双开关（bool 直传；红线：绝不进 extra_fields —— SwitchButton 无 .text()）
+                # 双开关按选中状态保存，独立于文本字段。
                 "auto_refresh": self.autoRefreshSwitch.isChecked(),
                 "health_check": self.healthCheckSwitch.isChecked(),
                 # 手动刷新的状态元数据（有则随保存落盘）

@@ -780,7 +780,10 @@ def _search_impl(tool_ctx=None, **kw):
             content="没有找到匹配的工具。可用 queries 换中英文关键词或用 tool_names 精确查找。" + hint,
         )
 
-    header = caution + "已列工具直接调用，其余用 tool_execute。用 tool_names 单查定义，大型定义按路径展开。"
+    # 已经精确查全的定义无需再提示单查，避免诱导模型重复检索。
+    header = caution + "已列工具直接调用，其余用 tool_execute。"
+    if queries or candidates:
+        header += "用 tool_names 单查定义，大型定义按路径展开。"
     sections = [header, hint] if hint else [header]
     used = len(header) + len(hint)
     deferred = []
@@ -798,7 +801,7 @@ def _search_impl(tool_ctx=None, **kw):
             except ValueError as exc:
                 return ToolResult(False, error=str(exc))
         elif len(entry) > _DETAIL_CHARS:
-            entry = brief
+            entry = brief + "（用 tool_names 单查大型定义）"
         if not exact_single and used + len(entry) + 2 > _MAX_OUTPUT_CHARS:
             deferred.append(name)
             continue

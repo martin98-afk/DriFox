@@ -83,3 +83,56 @@ def test_destroyed_window_cancels_pending_collection(startup, qtbot):
     with qtbot.waitSignal(timer.destroyed):
         window.deleteLater()
     callback.assert_not_called()
+
+
+@pytest.fixture
+def startup_gc(qtbot, monkeypatch):
+    from app.core.infra import startup_idle
+
+    state = [(2000, 10, 10)]
+    collector = SimpleNamespace(
+        get_threshold=lambda: state[-1],
+        set_threshold=lambda *args: state.append(args),
+    )
+    monkeypatch.setattr(startup_idle, "gc", collector)
+    host = QWidget()
+    qtbot.addWidget(host)
+    window = QWidget(host)
+    window.get_current_window = lambda: window
+    yield window, state
+
+
+def test_automatic_full_gc_waits_for_startup_idle(qtbot, startup_gc):
+    window, state = startup_gc
+    during = []
+    timer = StartupFreezeTimer(window, lambda: during.append(state[-1]))
+    assert state[-1] == (2000, 10, 20)
+    timer._check()
+    timer._elapsed = SimpleNamespace(isValid=lambda: True, elapsed=lambda: 401)
+    with qtbot.waitSignal(timer.destroyed):
+        timer._check()
+    assert during == [(2000, 10, 10)]
+    assert state == [(2000, 10, 10), (2000, 10, 20), (2000, 10, 10)]
+
+
+@pytest.mark.parametrize(
+    "original, external_change, expected",
+    [
+        ((2000, 10, 10), None, (2000, 10, 10)),
+        ((2000, 10, 10), (3000, 15, 20), (3000, 15, 10)),
+        ((2000, 10, 10), (3000, 15, 13), (3000, 15, 13)),
+        ((2000, 10, 0), None, (2000, 10, 0)),
+        ((2000, 10, 5), None, (2000, 10, 5)),
+    ],
+)
+def test_startup_gc_respects_shutdown_and_other_settings(qtbot, startup_gc, original, external_change, expected):
+    window, state = startup_gc
+    state[0] = original
+    timer = StartupFreezeTimer(window, Mock())
+    if external_change:
+        state.append(external_change)
+    with qtbot.waitSignal(timer.destroyed):
+        window.deleteLater()
+    assert state[-1] == expected
+    if original[2] != 10:
+        assert len(state) == 1

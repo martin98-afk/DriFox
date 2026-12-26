@@ -8,9 +8,9 @@ from app.tools.registry import GROUP_DEFAULT_DANGEROUS, GROUP_DEFAULT_SAFE, Tool
 
 # 固定文本，不插入用户目标、模型名、时间或插件提供的字符串。
 DISCOVERY_RULE = (
-    "工具按需加载。实际操作缺少工具时，先调用一次 tool_search(mode=search, queries=[用途关键词])，"
-    "未命中再换词，勿直接断言无法完成。查到参数后用 tool_execute 执行。"
-    "遵守权限，核验实际结果，避免重复操作。普通问答无需搜索。"
+    "工具按需加载。实际操作优先专用工具，缺少时先用 tool_search(queries=[用途关键词])，"
+    "未命中再换词，勿直接断言无法完成。按定义用 tool_execute 调用。"
+    "遵守权限，逐步核验，勿重复操作。普通问答无需搜索。"
 )
 OVERVIEW_PREFIX = "按需能力概览"
 _LABEL = re.compile(r"[\w.+\-\u00b7 ]{1,32}")

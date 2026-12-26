@@ -8,20 +8,20 @@ from PyQt5 import sip
 from PyQt5.QtCore import QPointF, QSize, Qt, QThreadPool, QTimer, QVariantAnimation, pyqtSignal
 from PyQt5.QtGui import QPainter, QPen, QPolygonF
 from PyQt5.QtWidgets import QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QToolButton, QVBoxLayout, QWidget
-from app.plugins.sdk import InfoBar
 
 from app.plugins.sdk import (
     Animations,
-    InlinePanelStyle as Style,
-    retarget,
     Colors,
     ElidedLabel,
-    is_light_theme,
-    qcolor_from_token,
+    InfoBar,
+    InlinePanelStyle as Style,
     TabManagerWindow,
+    is_light_theme,
     pool_for,
+    qcolor_from_token,
+    retarget,
 )
-from app.widgets.ui_helpers import generate_multi_file_diff_html, show_diff_viewer
+from app.widgets.diff_report_task import DiffReportQueue
 
 from .snapshots import compute_review_task
 from .undo import ChangesUndoReview
@@ -83,7 +83,8 @@ class _FileChevron(QWidget):
         painter.setRenderHint(QPainter.Antialiasing)
         color = qcolor_from_token(Colors.TEXT_ACCENT if self.progress else Colors.REALTIME_TEXT_SECONDARY)
         painter.setPen(QPen(color, 1.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-        painter.translate(2 * self.progress, 0)
+        if Animations.motion_enabled():
+            painter.translate(2 * self.progress, 0)
         painter.drawPolyline(QPolygonF([QPointF(5, 4.5), QPointF(8.5, 8), QPointF(5, 11.5)]))
 
 
@@ -200,6 +201,7 @@ class FileChangesPanel(QFrame):
         self._row_timer.setSingleShot(True)
         self._row_timer.timeout.connect(self._append_rows)
         self._row_root = None
+        self._reports = None
         self.files = QGridLayout()
         self.files.setColumnStretch(0, 1)
         self.files.setHorizontalSpacing(8)
@@ -292,8 +294,11 @@ class FileChangesPanel(QFrame):
         self.heightChanged.emit()
 
     def set_changes(self, rows, host, sid):
+        rebound = self.host is not host or self.session_id != sid
+        if rebound and self._reports is not None:
+            self._reports.clear()
         self.host, self.session_id = host, sid
-        if self.rows == rows:
+        if not rebound and self.rows == rows:
             return
         self.rows = rows
         self.summaryChanged.emit()
@@ -366,7 +371,7 @@ class FileChangesPanel(QFrame):
             widget.deleteLater()
             geometry_changed = True
         self.more.setVisible(len(self.rows) > 3)
-        text = "收起" if self.expanded else f"展开其余 {len(self.rows) - 3} 个文件"
+        text = "收起" if self.expanded else f"展开其余 {max(0, len(self.rows) - 3)} 个文件"
         if self.more.text() != text:
             self.more.setText(text)
             geometry_changed = True
@@ -406,15 +411,17 @@ class FileChangesPanel(QFrame):
 
     def _open_row_diff(self, change):
         """单行点击：只渲染该文件的回合净差异。"""
-        if not self._is_current():
-            return
-        html = generate_multi_file_diff_html(change["operations"], fallback_to_disk=True)
-        show_diff_viewer(self.host, html, title=Path(change["path"]).name)
+        self._queue_diff(change["operations"], Path(change["path"]).name)
 
     def view_changes(self):
-        if self._is_current():
-            html = generate_multi_file_diff_html(self._operations(), fallback_to_disk=True)
-            show_diff_viewer(self.host, html)
+        self._queue_diff(self._operations(), "差异审阅")
+
+    def _queue_diff(self, operations, title):
+        if not self._is_current():
+            return
+        if self._reports is None:
+            self._reports = DiffReportQueue(self)
+        self._reports.request(self.host, self.session_id, operations, title=title)
 
     def undo_changes(self):
         if not self._is_current():
@@ -487,6 +494,8 @@ class FileChangesPanel(QFrame):
 
     def deactivate(self):
         self._row_timer.stop()
+        if self._reports is not None:
+            self._reports.clear()
         if self.undo_view is not None and not sip.isdeleted(self.undo_view):
             self.undo_view.close_review()
         self.host = None

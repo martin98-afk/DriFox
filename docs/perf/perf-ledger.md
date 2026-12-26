@@ -11,6 +11,22 @@
 
 ## 一、实施台账（2026-11-19 性能批）
 
+### 2026-12-26 · 强制停止时的回复位置
+
+助手卡片的 Servo 分块渲染在中断时直接提交最终分组和正文，高度回报切换到新的排版代次。Qt 在同一轮布局里更新卡片、列表对齐和滚动位置。新画面到达前，只将确实包含原末行的绘制带贴住页脚。正常完成和用户主动点击折叠框仍沿用原有过渡。
+
+macOS Qt 离屏，使用 `tests/ui/test_message_stop_frames.py` 中的模拟引擎和真实停止按钮，在同一工作区仅切换本次修复，分别运行三次。计时从 `MessageCard.finish_streaming` 入口开始，到首次出现满足下列条件的正文绘制帧为止。正文控件高度已到最终值（误差不超过 2 个逻辑像素），绘制带已完成切换，且末行色带仍可见。下表报告中位数，不衡量模型取消、后台保存或桌面合成的耗时。回归用例检查中间帧与终态，不以机器耗时作为通过条件。
+
+| 停止场景 | 改前 | 改后 |
+| --- | ---: | ---: |
+| 聚焦总结，18 轮过程说明与工具，收起后不足一屏 | 312.6 ms | 26.8 ms |
+| 简洁，18 轮思考与工具，另有工具正在执行 | 420.7 ms | 17.4 ms |
+| 聚焦总结，90 段纯文字，排版后仍需滚动 | 1081.8 ms | 23.0 ms |
+
+```bash
+QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q -m ui tests/ui/test_message_stop_frames.py
+```
+
 ### 2026-12-26 · 原生项目树、文件补全、长草稿与模型列表
 
 - 原生树按实际布局位置复用历史行，两侧各多留两行，活动会话和团队组件保留原实例。工作树路径在每次刷新内去重，只探测会显示的条目。图钉常留位置，悬停时下方的时间列保持不动。窄栏无项目图标时以会话标题首字保留点击入口。
@@ -186,6 +202,13 @@ macOS，PyQt5 离屏，使用本地 Servo。保存各功能修改前的源码，
 在 180 轮会话和 96,000 字流式整窗复测中，末次滚动心跳 P95 为 9.6 ms，峰值 17.0 ms。流式收尾同步返回 1.2 ms，随后高度稳定探针用时 1,498.2 ms，流式心跳峰值 57.7 ms。另一次高负载测量的流式峰值为 170.7 ms，高度探针达到 8 秒超时。两次都不能作为原生桌面流畅度结论。
 
 复测用 `tests/perf/test_history_interaction.py`，覆盖移动视口、24 张固定高度卡片分批回收和 80 个长名称的搜索高亮、筛选、排序。功能检查见 `tests/widgets/test_chat_interaction_continuity.py`、`tests/widgets/test_provider_model_interactions.py` 和 `tests/ui/test_long_reply_finish.py`。
+
+### 2026-12-26 · 第十六阶段的会话绘制与流式正文原型
+
+本机仍默认启用第十五阶段。测试时用 `DRIFOX_SERVO_HOST` 指向单独构建的 `drifox-servor/target/stage16/drifox-servo-host`。设置 `DRIFOX_SERVO_SHARED_CANVAS=1`，按需分别启用 `DRIFOX_SESSION_SCENE=1` 和 `DRIFOX_STREAM_PLAN=1`，重启后生效。Windows、Linux 需要为本平台构建宿主。旧宿主没有 `ready.stream_plan` 时不会发送预塑形提示。
+
+- `app/widgets/session_scene.py` 在滚动中从会话内容区直接绘制符合条件的静态助手消息。正文与历史交接共用原尺寸压缩行带，外框另存，按会话估算 8 MiB 上限。搜索、跳转、选择、按键拖动、内容或几何失效时走原路径。离开滚动后按可见范围恢复控件。无历史帧、图表与工具卡继续交给网页。
+- `tests/ui/test_servo_canvas_session.py` 的 `DRIFOX_CANVAS_INK=all` 会把实际视口内的正文与原始帧逐像素比较，另记录首程与返程控件创建数，严格模式要求实际命中。新增 `tests/widgets/test_session_scene.py` 和 `tests/perf/test_servo_stream_plan.py` 分别覆盖资源计费、失效、滚轮以及正文几何和选区。设置 `DRIFOX_STREAM_TRACE=1` 可检查实际复用，只适用于诊断。配套数据和测试口径见 Servo 仓库的 `docs/components/rendering-stage16.md`。
 
 ### 2026-12-26 · 第十五阶段的稳定行、首帧和工具图片预览
 

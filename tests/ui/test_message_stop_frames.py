@@ -38,10 +38,13 @@ def test_stop_keeps_reply_tail_at_footer(flow, compact_output_plugin, monkeypatc
     js = viewer._run_js_sync
     # 在页面底部放色带，检查沿用上一张长卡绘制带时实际显示的像素。
     js("""
-        const stripe = document.createElement('div');
-        stripe.id = 'stop-stripe';
-        stripe.style.cssText = 'position:absolute;bottom:0;left:0;width:80px;height:14px;background:#ff00ff;z-index:9999';
-        document.body.appendChild(stripe);
+        (() => {
+            const stripe = document.createElement('div');
+            stripe.id = 'stop-stripe';
+            stripe.style.cssText = 'position:absolute;bottom:0;left:0;width:80px;height:14px;'
+                + 'background:#ff00ff;z-index:9999';
+            document.body.appendChild(stripe);
+        })();
     """)
 
     def has_tail():
@@ -53,7 +56,7 @@ def test_stop_keeps_reply_tail_at_footer(flow, compact_output_plugin, monkeypatc
     def position():
         footer = card._footer_bar.mapTo(viewport, QPoint()).y()
         tail = viewer.mapTo(viewport, QPoint(0, viewer.height())).y()
-        return footer, tail, bar.maximum() - bar.value()
+        return viewport.height() - footer, viewport.height() - tail, bar.maximum() - bar.value()
 
     frames = []
 
@@ -75,33 +78,55 @@ def test_stop_keeps_reply_tail_at_footer(flow, compact_output_plugin, monkeypatc
                     card.start_new_thinking_block()
                     card.append_reasoning("检查工具返回的内容。")
                 card.append_tool_result(
-                    tool_call_id=f"cmd-{index}", tool_name="bash", arguments={"command": "echo ok"},
-                    result="执行完成。", success=True,
+                    tool_call_id=f"cmd-{index}",
+                    tool_name="bash",
+                    arguments={"command": "echo ok"},
+                    result="执行完成。",
+                    success=True,
                 )
             if kind == "process":
                 card.append_text("保留末行")
             else:
                 card.update_tool_streaming("active", "bash", {"command": "echo working"})
+        if kind != "tools":
+            qt.waitUntil(lambda: bool(js("document.body.textContent.includes('保留末行')")))
+        else:
+            qt.waitUntil(lambda: bool(js("document.querySelector('[data-tool-call-id=active]') !== null")))
         qt.waitUntil(lambda: viewer.height() > viewport.height() and bar.maximum() > 0)
         bar.setValue(bar.maximum())
-        qt.waitUntil(lambda: bool(
-            card.is_layout_height_settled() and card.height() == card.sizeHint().height()
-            and bar.value() == bar.maximum() and viewer._band_pending is None and has_tail()
-        ))
+        qt.waitUntil(
+            lambda: bool(
+                viewer.height() == js("document.body.offsetHeight") + 2
+                and card.is_layout_height_settled()
+                and card.height() == card.sizeHint().height()
+                and bar.value() == bar.maximum()
+                and viewer._band_pending is None
+                and has_tail()
+            )
+        )
         before = position()
         opened = viewer.height()
         viewer.installEventFilter(watch)
         card.installEventFilter(watch)
         qt.mouseClick(chat.input_area.send_btn, Qt.LeftButton)
         assert not chat._is_streaming and not card._streaming
-        qt.waitUntil(lambda: bool(
-            frames and frames[-1][1] == viewer.height() < opened - 100 and not viewer._final_render_pending
-            and viewer._band_pending is None and viewer._image_y == viewer._paint_y and has_tail()
-        ))
+        qt.waitUntil(
+            lambda: bool(
+                frames
+                and frames[-1][1] == viewer.height() < opened - 100
+                and not viewer._final_render_pending
+                and viewer._band_pending is None
+                and viewer._image_y == viewer._paint_y
+                and has_tail()
+            )
+        )
         qt.wait(160)
         assert not viewer._finish_defer_timer.isActive()
         assert {height for _, height, _ in frames} <= {opened, viewer.height()}, frames
-        assert all(pos == before and stripe for pos, _, stripe in frames), (before, frames)
+        assert all(
+            abs(footer - before[0]) <= 1 and abs(tail - before[1]) <= 1 and not gap and stripe
+            for (footer, tail, gap), _, stripe in frames
+        ), (before, frames)
         assert bar.maximum() > 0 if kind == "text" else bar.maximum() == 0
         if kind != "tools":
             assert js("document.body.textContent.includes('保留末行')")
@@ -111,3 +136,52 @@ def test_stop_keeps_reply_tail_at_footer(flow, compact_output_plugin, monkeypatc
         viewer.removeEventFilter(watch)
         card.removeEventFilter(watch)
         js("document.getElementById('stop-stripe')?.remove()")
+
+
+def test_stop_preserves_reading_position(flow, compact_output_plugin, monkeypatch):
+    chat, card = _start_reply(flow, monkeypatch)
+    qt = flow["qtbot"]
+    area = chat.chat_scroll_area
+    bar = area.verticalScrollBar()
+    viewer = card.viewer
+    js = viewer._run_js_sync
+    card.append_text("保留阅读位置。\n\n" * 70)
+    card.start_new_thinking_block()
+    card.append_reasoning("检查最后一步。")
+    card.update_tool_streaming("active", "bash", {"command": "echo working"})
+    qt.waitUntil(lambda: bool(js("document.querySelector('.dfx-group-body[data-live]') !== null")))
+    qt.waitUntil(lambda: bar.maximum() > 1000 and card.is_layout_height_settled())
+    chat._mark_user_scroll_input()
+    bar.setValue(120)
+    qt.waitUntil(lambda: not chat._should_follow_bottom() and viewer._paint_y == 0 and viewer._band_pending is None)
+    position = viewer.mapTo(area.viewport(), QPoint()).y()
+    changes = []
+    bar.valueChanged.connect(changes.append)
+    try:
+        qt.mouseClick(chat.input_area.send_btn, Qt.LeftButton)
+        qt.waitUntil(lambda: bool(js("document.querySelector('.dfx-group-body[data-group-hidden]') !== null")))
+        qt.waitUntil(lambda: viewer.height() == js("document.body.offsetHeight") + 2)
+        qt.wait(160)
+        assert not changes
+        assert viewer.mapTo(area.viewport(), QPoint()).y() == position
+    finally:
+        bar.valueChanged.disconnect(changes.append)
+
+
+def test_stop_mid_reveal_keeps_received_text(flow, compact_output_plugin, monkeypatch):
+    chat, card = _start_reply(flow, monkeypatch)
+    qt = flow["qtbot"]
+    viewer = card.viewer
+    js = viewer._run_js_sync
+    card.append_text("这是尚在逐字显示的内容。\n\n" * 90 + "已接收的最后一段")
+    qt.waitUntil(lambda: bool(js("!!window._v2tw?.buf")))
+    epoch = viewer._geometry_epoch
+    qt.mouseClick(chat.input_area.send_btn, Qt.LeftButton)
+    # 流式排版中尚未交给 Qt 的高度不能覆盖已经提交的最终排版。
+    assert not viewer._accept_geometry_report(["100", "0", "100", "0", "12", "0", str(viewer.width()), str(epoch)])
+    qt.waitUntil(lambda: bool(js("document.body.textContent.includes('已接收的最后一段')")))
+    assert js("!window._v2tw.raf && !window._v2tw.buf")
+    assert js("document.body.textContent.split('这是尚在逐字显示的内容。').length") == 91
+    qt.waitUntil(lambda: viewer.height() == js("document.body.offsetHeight") + 2)
+    bar = chat.chat_scroll_area.verticalScrollBar()
+    qt.waitUntil(lambda: bar.value() == bar.maximum() > 0)

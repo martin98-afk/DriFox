@@ -64,6 +64,9 @@ MAX_SCAN_ITEMS = 100000
 # 避免新建超大目录时主线程递归扫描导致 tab 切换尖峰；全量由后台扫描兜底。
 MAX_INCREMENTAL_SCAN_ITEMS = 2000
 
+# 实时查询分片，不改变搜索结果和排序。小清单仍同步完成。
+_SEARCH_BATCH = 8192
+
 
 # gitignore 规则的匹配形态（按形态选择最廉价的比较方式）
 _KIND_EXACT_PATH = 0  # 无通配符且含 "/"   → rel_path 字符串相等
@@ -206,8 +209,11 @@ class _DirectoryIndex:
         for item in files:
             path = item["relative_path"]
             parent = path.rpartition("/")[0]
+            # 本级名称就是原文件名。把展示字段随清单准备好，避免每次进入大目录复制全层。
+            item["display_name"] = item["name"]
             self.children.setdefault(parent, []).append(item)
             if item["type"] == "dir":
+                item["enterable"] = True
                 self.paths.setdefault(path.lower(), path)
 
 
@@ -375,6 +381,7 @@ class FileMentionItemWidget(CompletionRow):
         self._data = file_data
         self._query = query
         self._path_style = None
+        self._icon_key = None
         self.setFixedHeight(ITEM_HEIGHT)
         self._setup_ui()
 
@@ -450,6 +457,7 @@ class FileMentionItemWidget(CompletionRow):
                 background: transparent;
             }}
         """)
+        self._icon_key = None
         # 重跑显示更新：有 query 时按当前主题色重设搜索高亮
         self._update_display()
         self.update()
@@ -479,6 +487,13 @@ class FileMentionItemWidget(CompletionRow):
                     found.append(and_part)
         return found
 
+    def _set_entry_icon(self, name: str, size: int = 16):
+        # 文件和目录在同一屏中大量重复。滚动复用或改搜索词时保留已有图标。
+        key = (name, size)
+        if key != self._icon_key:
+            self._icon_label.setPixmap(get_icon(name).pixmap(size, size))
+            self._icon_key = key
+
     def _update_display(self):
         """更新路径显示（_ElidedLabel 自动处理省略，含多关键字高亮）"""
         rel = self._data.get("relative_path", "")
@@ -493,18 +508,20 @@ class FileMentionItemWidget(CompletionRow):
         desc = self._data.get("description", "").strip()
         if item_type == "section_title":
             icon = {"助手": "团队", "文件": "folder", "会话": "message-square"}.get(name, "folder")
-            self._icon_label.setPixmap(get_icon(icon).pixmap(15, 15))
+            self._set_entry_icon(icon, 15)
             desc = self._data.get("count_text", "")
         elif muted:
+            self._icon_key = None
             self._icon_label.clear()
         elif item_type == "mention":
+            self._icon_key = None
             avatar = _mention_icon_pixmap(self._data.get("icon_path", ""))
             self._icon_label.setPixmap(avatar or get_icon("团队").pixmap(16, 16))
         elif item_type == "session":
-            self._icon_label.setPixmap(get_icon("message-square").pixmap(16, 16))
+            self._set_entry_icon("message-square")
         else:
             icon = "folder" if item_type == "dir" else "read"
-            self._icon_label.setPixmap(get_icon(icon).pixmap(16, 16))
+            self._set_entry_icon(icon)
             desc = rel.rpartition("/")[0] if self._query else ""
 
         for label, text in ((self._path_label, name), (self._desc_label, desc)):
@@ -671,7 +688,7 @@ class FileMentionCard(QWidget):
         self._filter_timer.setSingleShot(True)
         self._filter_timer.setInterval(0)  # 0ms → 下一轮事件循环执行
         self._filter_timer.timeout.connect(self._do_filter_and_render)
-        self._pending_filter_query = ""  # 待处理的筛选 query
+        self._filter_steps = None
 
         self.setVisible(False)
         self._setup_ui()
@@ -808,6 +825,7 @@ class FileMentionCard(QWidget):
             self._directory_index = None
             # 等待新目录时，旧行不能再响应 Enter 或继续显示。
             self._filter_timer.stop()
+            self._filter_steps = None
             self._filtered_items = []
             self._group_starts = []
             self._cache_at = 0.0
@@ -857,10 +875,11 @@ class FileMentionCard(QWidget):
         if not self._root_dir or not os.path.isdir(self._root_dir):
             return
 
-        if self._additional_roots:
-            # 多根的显示路径带工作区前缀，不能沿用单目录相对路径增量拼接。
+        if self._additional_roots or len(self._file_cache) > _SEARCH_BATCH:
+            # 多根有显示前缀，大清单在主线程增删会触发全量排序和索引重建。
+            # 复用带代次校验的后台扫描，隐藏时只标脏，下次展开再刷新。
             self.invalidate_cache()
-            if self._visible:
+            if self._visible and not self._async_pending and not self._pending_refresh:
                 self._pending_query = self._current_query
                 self._async_scan_and_refresh()
             return
@@ -883,7 +902,7 @@ class FileMentionCard(QWidget):
             self._sort_file_cache()
             # 如果卡片当前可见，即时刷新显示
             if self._visible:
-                self.load_items(self._current_query)
+                self._load_for_display(self._current_query)
 
     def _get_rel_prefix(self, abs_path: str) -> str:
         """根据根目录计算绝对路径对应的相对路径前缀"""
@@ -1417,7 +1436,8 @@ class FileMentionCard(QWidget):
             if query.endswith("/"):
                 self._browse_rel = self._resolve_browse_rel(query[:-1])
                 query = ""
-            self.load_items(query)
+            if not self._load_for_display(query):
+                return
             self._filter_timer.stop()
             self._do_filter_and_render()
             # 强制容器重算布局（扫描完成后卡片高度可能变化）
@@ -1507,7 +1527,14 @@ class FileMentionCard(QWidget):
             self._bind_window(value // ITEM_HEIGHT)
 
     def _search_files(self, query: str):
-        """只保留上一轮文件结果。插件、会话和分组仍按当前状态组装。"""
+        """直接调用 load_items 的调用方仍可同步获取完整结果。"""
+        for _ in self._search_file_steps(query):
+            pass
+        assert self._file_search is not None
+        return self._file_search[3]
+
+    def _search_file_steps(self, query):
+        """未完成的批次只留在生成器里。换词或关闭时丢弃，不污染下一次增量搜索。"""
         files = self._file_cache
         candidates = files
         boolean = "|" in query or "&" in query
@@ -1515,7 +1542,7 @@ class FileMentionCard(QWidget):
             source, size, prior, ranked, raw = self._file_search
             if source is files and size == len(files):
                 if query == prior:
-                    return ranked
+                    return
                 if query.startswith(prior):
                     if boolean:
                         # 新增或分支会扩大集合。末组已有条件时追加与条件才可沿用。
@@ -1531,26 +1558,36 @@ class FileMentionCard(QWidget):
                         candidates = raw
 
         if boolean:
-            ranked = raw = self._boolean_matches(candidates, query)
+            ranked = raw = yield from self._boolean_matches(candidates, query)
         else:
-            ranked, raw = self._rank_files(candidates, query)
+            ranked, raw = yield from self._rank_files(candidates, query)
         self._file_search = (files, len(files), query, ranked, raw)
-        return ranked
+
+    @staticmethod
+    def _batches(candidates):
+        if len(candidates) <= _SEARCH_BATCH:
+            yield candidates
+        else:
+            for start in range(0, len(candidates), _SEARCH_BATCH):
+                yield candidates[start : start + _SEARCH_BATCH]
 
     @staticmethod
     def _boolean_matches(candidates, query):
         groups = [tuple(p.strip() for p in term.split("&") if p.strip()) for term in query.split("|")]
         groups = [parts for parts in groups if parts]
         matches = []
-        for item in candidates:
-            text = (item["name"] + " " + item["relative_path"]).lower()
-            for parts in groups:
-                for part in parts:
-                    if part not in text:
+        for i, batch in enumerate(FileMentionCard._batches(candidates)):
+            if i:
+                yield True
+            for item in batch:
+                text = (item["name"] + " " + item["relative_path"]).lower()
+                for parts in groups:
+                    for part in parts:
+                        if part not in text:
+                            break
+                    else:
+                        matches.append(item)
                         break
-                else:
-                    matches.append(item)
-                    break
         return matches
 
     def _rank_files(self, candidates, query):
@@ -1562,11 +1599,14 @@ class FileMentionCard(QWidget):
         buckets = {score: [] for score in (100, 80, 60, 55, 40)}
         score_item = self._score_item
         raw = []
-        for item in candidates:
-            score = score_item(item, query, match)
-            if score:
-                buckets[score].append(item)
-                raw.append(item)
+        for i, batch in enumerate(self._batches(candidates)):
+            if i:
+                yield True
+            for item in batch:
+                score = score_item(item, query, match)
+                if score:
+                    buckets[score].append(item)
+                    raw.append(item)
         # 继续输入时原先分属不同分数的文件可能同分，必须从文件清单顺序重新评分。
         result = []
         for items in buckets.values():
@@ -1966,6 +2006,23 @@ class FileMentionCard(QWidget):
             return min(self._completion_budget, min(rows, fit, 8) * ITEM_HEIGHT + extra)
         return min(rows, MAX_VISIBLE_ITEMS) * ITEM_HEIGHT + BREADCRUMB_HEIGHT
 
+    def _load_for_display(self, query):
+        """第一片在当前事件内执行。保留已有结果，首次展开才显示等待提示。"""
+        normalized = query.strip().lower()
+        if normalized and len(self._file_cache) > _SEARCH_BATCH:
+            self._filter_steps = self._search_file_steps(normalized)
+            if next(self._filter_steps, False):
+                self._current_query = normalized
+                if not self._visible or not self._filtered_items:
+                    self._show_scan_indicator(True)
+                    self.setFixedHeight(self._card_height(1))
+                    self._visible = True
+                    self.show()
+                self._filter_timer.start()
+                return False
+        self.load_items(query)
+        return True
+
     def load_items(self, query: str = ""):
         """根据 query 即时筛选并防抖渲染（多关键字 + fuzzy）
 
@@ -1976,6 +2033,8 @@ class FileMentionCard(QWidget):
         - 搜索模式（query 非空）：仍对全量文件缓存递归全局搜索（不局限于当前
           浏览层），同时匹配智能体与会话标题，按「智能体 / 会话 / 文件」分组。
         """
+        self._filter_steps = None
+        self._show_scan_indicator(False)
         query = query.strip().lower()
         self._current_query = query
 
@@ -1998,10 +2057,6 @@ class FileMentionCard(QWidget):
         else:
             # ---- 浏览模式：只列当前浏览层的直接子项（不铺开递归）----
             file_items = self._directories().children.get(self._browse_rel, ())
-            # 本级目录标记「可进入」→ 行右侧显示「进入目录 Tab ›」；浏览层显示本级名称
-            file_items = [
-                dict(item, display_name=item["name"], enterable=(item["type"] == "dir")) for item in file_items
-            ]
 
         # ---- 组装分组（标题行 + 各组条目，空组不显示标题）----
         sections: List[tuple] = []
@@ -2058,10 +2113,18 @@ class FileMentionCard(QWidget):
         # 同一轮事件里的 Enter / 方向键必须作用于最新结果。
         if self._filter_timer.isActive():
             self._filter_timer.stop()
-            self._do_filter_and_render()
+            self._do_filter_and_render(flush=True)
 
-    def _do_filter_and_render(self):
-        """防抖定时器超时后执行增量渲染"""
+    def _do_filter_and_render(self, *, flush=False):
+        """每个事件只处理一片。按键确认时只补完当前查询剩余的部分。"""
+        if self._filter_steps is not None:
+            while next(self._filter_steps, False):
+                if not flush:
+                    self._filter_timer.start()
+                    return
+            self.load_items(self._current_query)
+            self._filter_timer.stop()
+            QTimer.singleShot(0, self._deferred_container_expand)
         old = self._last_selected_index - self._window_start
         # 同一目录的后台刷新不打断深处的选择。确认当前窗口仍对应同一批路径，
         # 避免目录切换或排序变化后 Enter 指向另一个文件。
@@ -2276,6 +2339,8 @@ class FileMentionCard(QWidget):
         ):
             self._cache_dirty = True
         if self._cache_dirty:
+            self._filter_steps = None
+            self._filter_timer.stop()
             # 🚀 立即显示卡片（占位高度），异步扫描
             # 设占位高度确保容器 _do_expand 不会读到 natural_h ≈ 0。
             # 已有可见内容（TTL 重扫的常态）时保持当前高度，否则每次重扫
@@ -2296,8 +2361,9 @@ class FileMentionCard(QWidget):
                 QTimer.singleShot(0, self._async_scan_and_refresh)
             return
 
-        # 缓存就绪 → 即时过滤，无 I/O
-        self.load_items(self._current_query)
+        # 缓存就绪，按清单大小决定同步完成还是分片继续。
+        if not self._load_for_display(self._current_query):
+            return
         has_items = len(self._filtered_items) > 0
         # 🎯 立即设置高度，不等防抖定时器
         # 第一次打开时无旧 widget 残留，不立即 setFixedHeight 则高度为 0
@@ -2328,6 +2394,7 @@ class FileMentionCard(QWidget):
 
     def dismiss(self):
         """关闭卡片"""
+        self._filter_steps = None
         self._filter_timer.stop()
         self._pending_refresh = False
         self._visible = False

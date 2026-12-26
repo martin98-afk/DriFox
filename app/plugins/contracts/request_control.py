@@ -56,8 +56,14 @@ class RequestControl:
     def __init__(self, cancelled: Callable[[], bool], timeout: float = REQUEST_TIMEOUT, attempts: int = MAX_SENDS):
         self.cancelled = cancelled
         self.deadline = time.monotonic() + timeout
+        parent = current_request()
+        if parent:
+            self.deadline = min(self.deadline, parent.deadline)
         self.limit = min(MAX_SENDS, attempts)
         self.sent = 0
+        # 本请求已经明确被拒的可选字段。重建请求体时保留降级结果。
+        self.unsupported: set[str] = set()
+        self.response_started = False
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._socket: socket.socket | None = None
@@ -87,6 +93,7 @@ class RequestControl:
         if self.sent >= self.limit:
             raise RequestDeadline("模型请求已达到发送次数上限")
         self.sent += 1
+        self.response_started = False
 
     def can_retry(self, error: Exception) -> bool:
         import httpx
@@ -97,9 +104,11 @@ class RequestControl:
             return False
         cause = network_cause(error)
         if isinstance(cause, (UploadTimeout, httpx.WriteTimeout)):
-            return self.sent < 2
-        # SDK 在拿到响应前包装的读取超时可能对应已经执行的 POST，不能盲目再发。
-        return not (cause is not error and isinstance(cause, httpx.ReadTimeout))
+            return self.sent - len(self.unsupported) < 2
+        # SDK 包装的响应头超时、已收到 2xx 后的读取超时都可能重复触发模型推理。
+        if isinstance(cause, httpx.ReadTimeout) and (cause is not error or self.response_started):
+            return False
+        return not (self.response_started and isinstance(cause, (httpx.ReadError, httpx.RemoteProtocolError)))
 
     @contextmanager
     def blocking_io(self, sock: socket.socket | None, timeout: float | None) -> Iterator[float]:

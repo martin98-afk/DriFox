@@ -3,6 +3,7 @@
 import pytest
 
 from app.widgets.message_search import search_highlight_script
+from app.widgets.servo_view import servo_host_path
 from tests.widgets.test_message_search import search_page  # noqa: F401
 from tests.widgets.test_picker_window import page  # noqa: F401
 from tests.widgets.test_provider_model_interactions import model_list  # noqa: F401
@@ -37,13 +38,26 @@ def test_search_cache_never_shifts_matches_past_other_tools(search_page):  # noq
     assert js("!!document.querySelector('.result-row [data-dfx-find-active]')")
 
 
+@pytest.mark.skipif(servo_host_path() is None, reason="需要本地 Servo 宿主")
 def test_picker_navigation_follows_results_without_scrolling_input(page, qtbot):  # noqa: F811
     card, js = page
     js("""window.key = key => input.dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true}));
           input.value='model-1';input.oninput();input.focus();key('PageDown')""")
     assert 0 < js("visible.indexOf(active)") < 20
+    assert js("getComputedStyle(active.node).backgroundImage") != "none"
+    assert js("getComputedStyle(active.node).animationName") == "none"
     js("key('PageUp')")
     assert js("visible.indexOf(active)") == 0
+    # 屏内连续按键只更新焦点，不重复扫描所有供应商的可视范围。
+    assert js("""(() => {
+        const original = mountRows;
+        let calls = 0;
+        mountRows = () => { calls++; original(); };
+        try {
+            key('ArrowDown'); key('ArrowUp');
+            return !calls && active === visible[0] && list.querySelectorAll('.pointed').length === 1;
+        } finally { mountRows = original; }
+    })()""")
     js("key('ArrowUp')")
     assert js("visible.indexOf(active)") == 299
     assert js("input.getAttribute('aria-activedescendant') === active.node.id")
@@ -54,6 +68,7 @@ def test_picker_navigation_follows_results_without_scrolling_input(page, qtbot):
     assert signal.args == ["C", "model-199"]
 
 
+@pytest.mark.skipif(servo_host_path() is None, reason="需要本地 Servo 宿主")
 def test_picker_keeps_bounded_reusable_rows_and_correct_selection(page):  # noqa: F811
     card, js = page
     js("""window.searchFor=q=>{input.value=q;input.oninput()};
@@ -154,6 +169,8 @@ def test_hover_leaving_never_restyles_an_idle_close_button(qapp, qtbot):
     item.enterEvent(QEvent(QEvent.Enter))
     item._close_btn.click()
     assert item._confirming_close
+    assert item._close_btn.accessibleName() == "确认关闭"
     item.hide()
+    assert item._close_btn.accessibleName() == "关闭会话"
     assert not item._confirming_close and not item._close_timer.isActive()
     assert item._close_btn.text() == "" and item._close_btn.width() == 20

@@ -162,6 +162,8 @@ class OpenAIResponsesTransport:
         # 不回响应头时 create() 会静默卡到 600s（重试计数停在上一 attempt）。
         # 与 worker 首字空闲阈值（180s）同源，流开始后由看门狗兜底。
         control = current_request()
+        if control and "reasoning.summary" in control.unsupported:
+            (kwargs.get("reasoning") or {}).pop("summary", None)
 
         def send():
             if control:
@@ -184,6 +186,8 @@ class OpenAIResponsesTransport:
             if control and control.sent >= control.limit:
                 raise
             reasoning.pop("summary", None)
+            if control:
+                control.unsupported.add("reasoning.summary")
             response = send()
         return _EventStream(iter(require_stream_finish(self.to_events(response))), response)
 

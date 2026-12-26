@@ -178,6 +178,14 @@ def test_resize_defers_visible_band_sync(qapp):
     assert calls == []
     QCoreApplication.processEvents()
     assert calls == [True]
+    ServoView.resizeEvent(view, QResizeEvent(QSize(30, 20), QSize(27, 20)))
+    view._is_js_ready = False
+    QCoreApplication.processEvents()
+    assert calls == [True]
+    view._is_js_ready = True
+    ServoView.resizeEvent(view, QResizeEvent(QSize(32, 20), QSize(30, 20)))
+    QCoreApplication.processEvents()
+    assert calls == [True, True]
     view.deleteLater()
     QCoreApplication.processEvents()
 

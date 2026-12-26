@@ -469,15 +469,9 @@ class AnthropicMessagesStream:
         # block index → tool_use id 映射：input_json_delta 只带 index，不带 id
         index_to_tool_id: Dict[int, str] = {}
 
-        for raw in self._resp.iter_lines():
+        for line in self._resp.iter_lines():
             if self._closed:
                 return
-            if not raw:
-                continue
-            try:
-                line = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
-            except Exception:
-                continue
             if not line.startswith("data:"):
                 # 只消费 data 行；event: 行只是类型标签，正文里已含 type
                 continue
@@ -624,6 +618,8 @@ def _post_messages(client: httpx.Client, url: str, headers: Dict[str, str], body
     """缓存兼容重发和网络重试共用调用方的发送额度。独立调用时只补发一次写超时。"""
     control = current_request()
     retried = False
+    if control and "cache_control" in control.unsupported:
+        strip_cache_markers(body)
     while True:
         if control:
             control.claim()
@@ -651,6 +647,9 @@ def _post_messages(client: httpx.Client, url: str, headers: Dict[str, str], body
         try:
             resp.read()
             detail = resp.text[:500]
+        except httpx.TransportError:
+            # 失败响应本身也可能断流，保留已经拿到的 401/429 等状态和 Retry-After。
+            detail = "未能完整读取错误详情"
         finally:
             resp.close()
         if (
@@ -659,6 +658,8 @@ def _post_messages(client: httpx.Client, url: str, headers: Dict[str, str], body
             and (not control or control.sent < control.limit)
             and strip_cache_markers(body)
         ):
+            if control:
+                control.unsupported.add("cache_control")
             logger.warning("[AnthropicCache] 端点拒绝 cache_control，去掉缓存断点重试")
             continue
         raise TransportHTTPError(f"Anthropic 通道 HTTP {resp.status_code}: {detail}", resp)

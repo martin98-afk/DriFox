@@ -108,6 +108,14 @@ class _ElidedLabel(QLabel):
             self._single_line = _to_single_line(text)
             if not self._hover_scroll:
                 self.setToolTip(text)
+        elif (
+            not self._hover_scroll
+            and self._hl_queries == queries
+            and self._hl_color == color
+            and self._last_elided_w == self.width()
+        ):
+            # 文件名和路径独立高亮，变化的一列无需带动另一列重新排版。
+            return
         self.setHighlights(queries, color)
 
     def sizeHint(self):

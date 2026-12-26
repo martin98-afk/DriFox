@@ -131,7 +131,9 @@ def test_drag_outside_viewport_stops_on_deactivation(reply, qtbot):
 
 def test_press_then_trackpad_scroll_keeps_original_anchor(reply, qtbot):
     view, area = reply
-    point = QPoint(125, 125)
+    # 按在第 3 行（从 0 开始）中间，第 4 行应完整入选。卡片边距会随主题变化。
+    row_y = view._run_js_sync("document.querySelector('#content-placeholder').children[3].getBoundingClientRect().top")
+    point = view.mapTo(area.viewport(), QPoint(104, round(row_y) + 12))
     mouse(view, area, QEvent.MouseButtonPress, point)
     # 首次滚动直接起选，随后一次滚过多个绘制带，全程不移动鼠标。
     for delta in (-100, -900):
@@ -143,8 +145,10 @@ def test_press_then_trackpad_scroll_keeps_original_anchor(reply, qtbot):
         QApplication.sendEvent(view, event)
         if delta == -100:
             qtbot.waitUntil(lambda: "Row 4 " in view.page().selectedText())
+            initial = view.page().selectedText()
     mouse(view, area, QEvent.MouseButtonRelease, point)
     qtbot.waitUntil(lambda: "Row 36 " in view.page().selectedText())
+    assert view.page().selectedText().startswith(initial)
     assert "Row 4 " in view.page().selectedText()
 
 

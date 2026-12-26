@@ -140,6 +140,8 @@ def test_browse_after_scan_only_reads_direct_children(qtbot, monkeypatch, tmp_pa
     card._enter_dir("src")
     assert [row["name"] for row in card._filtered_items if row["type"] == "file"] == ["A.py", "last.py"]
     assert threading.main_thread() not in visits
+    # 单层包含数万个文件时也只为可见行绑定控件，无需每次复制全层字典。
+    assert card._filtered_items[1] is card._directories().children["src"][0]
     # 同一目录里替换一个文件，条目数不变，增量刷新仍应失效。
     files.remove(next(item for item in files if item["name"] == "A.py"))
     files.append(entry("src/B.py"))
@@ -169,3 +171,31 @@ def test_first_pasted_folder_and_interrupted_scan(qtbot, monkeypatch, tmp_path):
     qtbot.waitUntil(lambda: not card._cache_dirty)
     assert card._browse_rel == ""
     assert card._filtered_items[-1]["name"] == "Code"
+
+
+def test_large_workspace_change_rescans_off_thread_and_keeps_folder(qtbot, monkeypatch, tmp_path):
+    from app.widgets.cards.floating import file_mention_card as mention
+
+    monkeypatch.setattr(mention, "_SEARCH_BATCH", 2)
+    card = FileMentionCard()
+    qtbot.addWidget(card)
+    monkeypatch.setattr(card, "_fetch_session_items", lambda project: [])
+    monkeypatch.setattr(card, "_collect_mention_items", lambda: [])
+    folder = tmp_path / "src"
+    folder.mkdir()
+    (folder / "test.py").touch()
+    (tmp_path / "app.py").touch()
+    card.show_card(str(tmp_path), "src/")
+    qtbot.waitUntil(lambda: not card._cache_dirty)
+    assert card._filtered_items[-1]["name"] == "test.py"
+    (folder / "test.py").rename(folder / "renamed.py")
+    card._on_directory_changed(str(tmp_path))
+    card._incr_timer.stop()
+    card._do_incremental_update()
+    assert card._cache_dirty and card._pending_refresh
+    qtbot.waitUntil(lambda: not card._cache_dirty)
+    assert card._browse_rel == "src"
+    assert card._filtered_items[-1]["name"] == "renamed.py"
+    card.dismiss()
+    card._do_incremental_update()
+    assert card._cache_dirty and not card._scanning

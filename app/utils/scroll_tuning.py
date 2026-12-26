@@ -23,7 +23,6 @@ Qt5 的 ``QAbstractSlider::wheelEvent`` 只认 ``angleDelta``，按
 
 from __future__ import annotations
 
-import math
 import time
 from collections import deque
 
@@ -152,9 +151,10 @@ class _FastWheelFilter(QObject):
         self._anim_target: int | None = None
         self._anim_start = 0
         self._last_set: int | None = None
-        # 细分 angleDelta（无 pixelDelta 的平台）的像素折算残差
+        # 在位移上取整，避免绝对坐标向下取整造成正反滚动偏移。
         self._frac = 0.0
         self._frac_vertical = True
+        self._frac_fine = False
 
     def eventFilter(self, obj, event):  # noqa: N802 - Qt 回调
         if event.type() != QEvent.Wheel:
@@ -187,6 +187,9 @@ class _FastWheelFilter(QObject):
         # ① 触控板/高精度指针：pixelDelta 1:1 跟手（正 delta = 内容下移 = value 减）
         pixel = event.pixelDelta()
         if not pixel.isNull():
+            self._frac = 0.0
+            if self._anim_bar is not None:
+                self._stop_animation()
             py, px = pixel.y(), pixel.x()
             bar = vbar if py else hbar
             move = -(py or px)
@@ -204,29 +207,21 @@ class _FastWheelFilter(QObject):
             return False
 
         bar = vbar if dy else hbar
+        fine = abs(delta) % _WHEEL_NOTCH != 0
+        if fine != self._frac_fine or self._frac_vertical != bool(dy):
+            self._frac = 0.0
+            self._frac_fine = fine
+            self._frac_vertical = bool(dy)
+        if fine and self._anim_bar is not None:
+            self._stop_animation()
         if not _can_step(bar, -delta):
             self._frac = 0.0
+            if self._anim_bar is not None:
+                self._stop_animation()
             return False
 
-        # ② 无 pixelDelta 的细分滚轮：按角度折算像素并保留小数残差，
-        #    不交给 Qt 的整格累积量化（那正是「滚了没反应」的源头）。
-        if abs(delta) % _WHEEL_NOTCH != 0:
-            if self._frac_vertical != bool(dy):
-                self._frac = 0.0
-                self._frac_vertical = bool(dy)
-            lines = QApplication.wheelScrollLines()
-            if lines <= 0:
-                lines = 3
-            step_px = max(1, bar.singleStep()) * lines
-            move = -self._accumulate_angle(delta, step_px)
-            if move:
-                mark_scroll_activity()
-                bar.setValue(bar.value() + move)
-            event.accept()  # 本区接管（含残差不足 1px 的拍），不再外溢
-            return True
-
         accel_ratio = 0.0
-        if self._accel:
+        if not fine and self._accel:
             if self._stamps is None:
                 self._stamps = deque(maxlen=self._stamp_cap)
             now = time.monotonic() * 1000.0
@@ -239,15 +234,20 @@ class _FastWheelFilter(QObject):
         if lines <= 0:  # -1 = 系统未设，取 Windows 默认 3 行
             lines = 3
         step = max(1, bar.singleStep()) * lines
-        notches = abs(delta) / _WHEEL_NOTCH
-        distance = step * notches * self._step_ratio * (1.0 + accel_ratio)
-        mark_scroll_activity()
-        self._scroll_by(bar, -math.copysign(distance, delta))
-        event.accept()
+        # 细分滚轮按原始比例即时移动，整格才应用倍率和可选动画。
+        scale = 1.0 if fine else self._step_ratio * (1.0 + accel_ratio)
+        move = -self._accumulate_angle(delta, step * scale)
+        if move:
+            mark_scroll_activity()
+            if fine or self._smooth_ms <= 0:
+                bar.setValue(bar.value() + move)
+            else:
+                self._scroll_by(bar, move)
+        event.accept()  # 残差不足 1px 的输入也由本区接管
         return True
 
-    def _accumulate_angle(self, delta: int, step_px: int) -> int:
-        """把细分 angleDelta 折算成整数像素并保留小数残差。
+    def _accumulate_angle(self, delta: int, step_px: float) -> int:
+        """把 angleDelta 折算成整数像素并保留小数残差。
 
         方向翻转时清零残差，避免正反滚互相抵消（会让手感变「黏」）。
         """
@@ -269,23 +269,21 @@ class _FastWheelFilter(QObject):
 
     # ── 短过渡推进 ──────────────────────────────────────
 
-    def _scroll_by(self, bar, delta_value: float) -> None:
-        """按 delta_value 滚动；smooth_ms>0 时分帧推进，否则一次到位。"""
-        if self._smooth_ms <= 0:
-            bar.setValue(int(bar.value() + delta_value))
-            return
-        try:
-            cur = bar.value()
-        except RuntimeError:
-            return
-        # 动画中途外部改过值（吸底/拖滚动条）→ 丢弃旧动画，从当前值重开
-        if self._anim_bar is not bar or (self._last_set is not None and cur != self._last_set):
+    def _scroll_by(self, bar, move: int) -> None:
+        """从当前帧续滚，仅在同轴、同向、未被外部接管时累加剩余距离。"""
+        from app.utils.motion import Animations
+
+        cur = bar.value()
+        if not Animations.motion_enabled():
             self._stop_animation()
-        if self._anim_target is None:
-            self._anim_start = cur
-            self._anim_target = cur
+            bar.setValue(cur + move)
+            return
+        target = self._anim_target
+        if bar is not self._anim_bar or cur != self._last_set or target is None or (target - cur) * move <= 0:
+            target = cur
         self._anim_bar = bar
-        self._anim_target = int(max(bar.minimum(), min(bar.maximum(), self._anim_target + delta_value)))
+        self._anim_start = self._last_set = cur
+        self._anim_target = max(bar.minimum(), min(bar.maximum(), target + move))
         self._elapsed.start()
         timer = self._ensure_timer()
         if not timer.isActive():
@@ -302,6 +300,9 @@ class _FastWheelFilter(QObject):
         except RuntimeError:
             self._stop_animation()
             return
+        if cur != self._last_set or bar.isSliderDown():
+            self._stop_animation()
+            return
         total = max(1, self._smooth_ms)
         t = self._elapsed.elapsed() / total
         if t >= 1.0:
@@ -312,8 +313,8 @@ class _FastWheelFilter(QObject):
         p = 1.0 - (1.0 - t) ** 3  # ease-out cubic
         v = int(round(self._anim_start + (target - self._anim_start) * p))
         if v != cur:
+            self._last_set = v
             bar.setValue(v)
-        self._last_set = bar.value()
 
     def _stop_animation(self) -> None:
         if self._timer is not None:

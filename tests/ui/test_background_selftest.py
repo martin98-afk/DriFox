@@ -37,17 +37,17 @@ def test_history_search(ui_app, qtbot, ui_capture):
     registry = UIPluginRegistry.get_instance()
     plugin = "history-manager"
     loaded = registry.is_loaded(plugin)
+    sid = _seed_history(window, [{"role": "user", "content": "整理回归测试结果"}], "项目复盘")
+    _seed_history(window, [{"role": "user", "content": "明天的工作安排"}], "日程")
     assert registry.ensure_plugin_loaded(plugin, Path(__file__).resolve().parents[2] / "plugins" / plugin)
     panel = tm._tab_panel
     try:
-        panel._apply_mode_visibility()
+        # 走启动时插件装载完成的入口，不靠切换侧栏模式或手动刷新页面补建首屏。
+        tm._update_shared_launcher()
         page = panel._history_page
-        assert page is not None, "历史插件没有创建侧栏"
-        sid = _seed_history(window, [{"role": "user", "content": "整理回归测试结果"}], "项目复盘")
-        _seed_history(window, [{"role": "user", "content": "明天的工作安排"}], "日程")
-        window._notify_history_data_changed()
-        page.refresh()
-        qtbot.waitUntil(lambda: page._ready and page.isVisible(), timeout=15000)
+        assert page is not None, "历史插件装载完成后没有挂载侧栏"
+        qtbot.waitUntil(lambda: page._ready and page.isVisible() and page._frame_received, timeout=15000)
+        assert page._rows_cache is not None and sid in page._rows_cache[1]
         picked = []
 
         def select_search():
@@ -83,4 +83,4 @@ def test_history_search(ui_app, qtbot, ui_capture):
         window._create_new_session()
         if not loaded:
             registry.unload_plugin(plugin)
-            panel._apply_mode_visibility()
+            tm._update_shared_launcher()

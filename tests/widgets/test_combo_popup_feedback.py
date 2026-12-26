@@ -41,3 +41,31 @@ def test_popup_variable_rows_preserve_size_hints(qtbot):
         assert view.visualRect(combo.model().index(0, 0)).height() < 68
     finally:
         combo.hidePopup()
+
+
+def test_popup_reversal_and_reduced_motion(qtbot, monkeypatch):
+    from app.utils.motion import Animations
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    combo = ComboBox()
+    qtbot.addWidget(combo)
+    combo.addItems(["项目", "模型"])
+    combo.resize(180, 34)
+    combo.show()
+    combo.showPopup()
+    try:
+        motion = combo._arrow_motion
+        motion.setCurrentTime(motion.duration() // 2)
+        progress = combo._open_progress
+        assert 0 < progress < 1
+        combo.hidePopup()
+        assert combo._open_progress == progress
+        motion.setCurrentTime(motion.duration())
+        assert combo._open_progress == 0
+        monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
+        combo.showPopup()
+        assert combo._open_progress == 1
+        assert motion.state() == motion.Stopped
+    finally:
+        combo.hidePopup()
+    assert combo._open_progress == 0

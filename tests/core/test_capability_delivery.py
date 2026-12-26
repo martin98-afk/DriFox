@@ -336,3 +336,62 @@ def test_specialized_tool_precedes_shell_and_excludes_history(lab):
         assert expected in str(messages) and other not in str(messages)
         assert "终端" in str(messages) and len(str(messages)) < 380
         assert not lab.calls
+
+
+@pytest.mark.parametrize("task", ["帮我查一下库存", "能帮我查询一下库存吗？", "把现在的库存情况给我看一下", "我想看看现在还有多少库存"])
+def test_inventory_uses_specialist_even_across_languages(lab, task):
+    lab.add("update_count", "更新库存")
+    lab.add("lookup_count", "Check live inventory for one warehouse")
+    worker, events = _worker(lab, task)
+    messages = []
+    events.before_request(worker, messages)
+    assert events.review.expected == ("lookup_count",)
+    assert "update_count" not in str(messages)
+    assert "lookup_count" in lab.call("tool_search", queries=["库存"]).content
+
+
+def test_ordered_steps_include_visible_direct_tool_and_skip_output_request(lab):
+    task, _ = _chain(lab)
+    worker, events = _worker(lab, task)
+    worker.tools.append(lab.reg.get("vendor_beta").schema)
+    notes = []
+    events.before_request(worker, notes)
+    assert "常驻项直接用" in str(notes)
+    assert events.review.expected == ("vendor_alpha", "vendor_beta", "vendor_gamma")
+    events.before_request(worker, notes)
+    assert len(notes) == 1 and len(str(notes)) < 380
+
+
+def test_interjection_updates_recommendation_and_discards_resume(lab):
+    task, _ = _chain(lab)
+    lab.add("new_tool", "查询彩石含量")
+    worker, events = _worker(lab, task)
+    events.before_request(worker, [])
+    events.review.resume = True
+    worker._live_session_messages = [*worker.session_messages, {"role":"user", "content":"帮我查一下彩石含量", "_turn_id":"next"}]
+    notes = []
+    events.before_request(worker, notes)
+    assert "new_tool" in str(notes) and not events.review.resume
+    assert events.review.expected == ("new_tool",)
+
+
+def test_no_hint_or_steering_for_capability_question(lab):
+    lab.add("query_inventory", "查询库存")
+    for task in ("你能查询库存吗？", "你可以帮我解释如何查询库存吗？", "不要查询库存", "不允许执行，介绍一下查询库存的流程"):
+        worker, events = _worker(lab, task)
+        messages = []
+        events.before_request(worker, messages)
+        assert not messages and events.review is None
+
+
+def test_resume_search_budget_and_risk_recheck(lab):
+    task, _ = _chain(lab)
+    worker, events = _worker(lab, task)
+    events.before_request(worker, [])
+    review = events.review
+    review.observe([dict(name="vendor_alpha", tool_call_id="a", success=True)])
+    assert review.check(events, "任务完成") is None
+    assert [review.allow_resume("tool_search", lab.reg) for _ in range(4)] == [True,True,True,False]
+    assert review.allow_resume("vendor_beta", lab.reg)
+    lab.reg.get("vendor_beta").danger = "dangerous"
+    assert not review.allow_resume("vendor_beta", lab.reg)

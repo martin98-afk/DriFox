@@ -98,3 +98,14 @@ def test_bulk_fit_avoids_repeated_layout_and_keeps_real_width(js):
             !/[\uD800-\uDBFF]…/.test(n.textContent));
         return [valid, writes<=names.length*4];
     """) == [True, True]
+
+
+def test_color_only_switch_retains_text_and_highlights(js):
+    assert js("""
+        const n = document.querySelector('.model-name'), css = document.getElementById('theme').textContent;
+        n.setAttribute('data-query','init');
+        fitAll(document.getElementById('root'));
+        const mark = n.querySelector('mark');
+        window.__applyTheme(css + '#root .model-name{color:rgb(8,78,75)}', 'light');
+        return !!mark && mark===n.querySelector('mark') && getComputedStyle(n).color==='rgb(8, 78, 75)';
+    """)

@@ -28,8 +28,14 @@ class UsageBar(QWidget):
 
     def set_segments(self, segments):
         if self._segments == segments:
+            if self._shown != self._target and not Animations.motion_enabled():
+                self._motion.stop()
+                self._step(1.0)
             return
-        same_series = [c for _, c in self._segments] == [c for _, c in segments]
+        # 单色条会随用量改变色相。多段条换类别或换顺序时直接显示新分布。
+        same_series = len(segments) == len(self._segments) == 1 or (
+            [c for _, c in self._segments] == [c for _, c in segments]
+        )
         self._segments = segments
         self._start = self._shown
         targets = tuple(max(0.0, frac) for frac, _ in segments)
@@ -44,7 +50,10 @@ class UsageBar(QWidget):
         self.update()
 
     def _step(self, progress):
-        self._shown = tuple(a + (b - a) * progress for a, b in zip(self._start, self._target))
+        if progress >= 1:
+            self._shown = self._target
+        else:
+            self._shown = tuple(a + (b - a) * progress for a, b in zip(self._start, self._target))
         self.update()
 
     def hideEvent(self, event):

@@ -597,8 +597,8 @@ class SwitchButton(QAbstractButton):
             painter.drawRoundedRect(thumb, radius, radius)
         if self.hasFocus() and self.isEnabled():
             painter.setBrush(Qt.NoBrush)
-            painter.setPen(QPen(qcolor_from_token(Colors.TEXT_ACCENT), 1))
-            painter.drawRoundedRect(track.adjusted(-0.5, -0.5, 0.5, 0.5), height / 2, height / 2)
+            painter.setPen(QPen(qcolor_from_token(Colors.TEXT_PRIMARY), 1, Qt.DotLine, Qt.RoundCap))
+            painter.drawRoundedRect(track.adjusted(-1, -0.5, 1, 0.5), height / 2, height / 2)
 
 
 class ScrollArea(QScrollArea):

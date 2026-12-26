@@ -2539,7 +2539,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         "render": "Servo 网页内核 桌面图形 OpenGL",
         "common": (
             "开机自启 单实例 通知 提示音 锁屏远程 消息身份 繁忙时 Enter 键行为 回车发送 插话发送 排队发送 "
-            "纯 Qt 默认项目目录 工作区"
+            "纯 Qt 默认项目目录 工作区 系统通知 焦点 崩溃 试听 音效 闲置会话 自动归档"
         ),
         "security": "沙箱 黑名单 白名单 删除保护 备份",
         "update": "版本 检查更新 下载代理 Beta",
@@ -3354,10 +3354,31 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
 
     # ── 懒构造分页（首次进页/空闲帧预热时才构建，见 _ensure_page_ready）───
 
+    # 同一份映射负责页面回显、写入和其他窗口修改后的同步。
+    _COMMON_ITEMS = {
+        "lock_screen_remote": "lock_screen_remote_enabled",
+        "auto_start": "auto_start",
+        "single_instance": "enable_single_instance",
+        "message_identity": "ui_message_identity",
+        "qt_renderer": "qt_message_renderer",
+        "busy_enter": "busy_enter_behavior",
+        "notify_enabled": "llm_notify_enabled",
+        "notify_skip_focused": "llm_notify_skip_focused",
+        "notify_sound": "llm_notify_sound",
+        "crash_notify": "crash_notify_on_startup",
+        "session_auto_archive_days": "session_auto_archive_days",
+    }
+
     def _build_common_page(self):
         """通用设置页：项目目录 / 启动 / 消息输入 / 通知（Servo 渲染）"""
+        import os
+        from functools import partial
+
+        from app.utils.notification_sounds import NOTIFICATION_SOUNDS
         from app.widgets.cards.settings.web_settings_page import SettingsWebPage
 
+        windows = sys.platform == "win32"
+        isolated = bool(os.environ.get("DRIFOX_DATA_DIR"))
         common_layout = self._page_layouts["common"]
         common_layout.setContentsMargins(0, 4, 6, 4)
         common_layout.setSpacing(0)
@@ -3374,8 +3395,11 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                                 "type": "path",
                                 "key": "workspaces_dir",
                                 "title": "默认项目目录",
-                                "desc": "未绑定根目录的项目会在此目录下自动建文件夹；只影响之后新建的项目",
-                                "buttons": [
+                                "desc": (
+                                    "当前实例由 DRIFOX_DATA_DIR 指定工作区，无法在这里更改"
+                                    if isolated else "仅影响之后新建且未绑定根目录的项目"
+                                ),
+                                "buttons": [] if isolated else [
                                     {"label": "更改", "action": "pick_workspaces_dir"},
                                     {"label": "恢复默认", "action": "reset_workspaces_dir"},
                                 ],
@@ -3389,13 +3413,15 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                                 "type": "switch",
                                 "key": "lock_screen_remote",
                                 "title": "锁屏远程",
-                                "desc": "保持系统唤醒、屏幕常亮",
+                                "desc": "运行期间保持系统唤醒、屏幕常亮" if windows else "保持系统唤醒、屏幕常亮，仅支持 Windows",
+                                "disabled": not windows,
                             },
                             {
                                 "type": "switch",
                                 "key": "auto_start",
                                 "title": "开机自启",
-                                "desc": "系统启动时自动运行 DriFox",
+                                "desc": "系统启动时自动运行 DriFox" if windows else "当前仅支持 Windows",
+                                "disabled": not windows,
                             },
                             {
                                 "type": "switch",
@@ -3418,7 +3444,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                                 "type": "switch",
                                 "key": "qt_renderer",
                                 "title": "纯 Qt 消息渲染（实验）",
-                                "desc": "消息正文改用原生控件渲染，显著降低内存占用",
+                                "desc": "新加载的助手消息改用原生控件渲染，已显示的消息保持原样",
                             },
                             {
                                 "type": "select",
@@ -3433,36 +3459,35 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                         ],
                     },
                     {
-                        "title": "通知",
+                        "title": "系统通知",
                         "rows": [
                             {
                                 "type": "switch",
                                 "key": "notify_enabled",
                                 "title": "智能体完成通知",
-                                "desc": "窗口不在前台时发送通知",
+                                "desc": "回复完成、需要回答问题或授权时发送系统通知",
                             },
                             {
                                 "type": "switch",
                                 "key": "notify_skip_focused",
                                 "title": "窗口在焦点时不通知",
-                                "desc": "关闭后窗口在前台时也会发送通知",
+                                "desc": "仅在 DriFox 位于后台或最小化时提醒，关闭后前台也会提醒",
                             },
                             {
                                 "type": "select",
                                 "key": "notify_sound",
                                 "title": "通知提示音",
-                                "desc": "选择提示音",
+                                "desc": "选择“无”时只显示通知",
                                 "options": [
-                                    {"value": "beep", "label": "默认"},
-                                    {"value": "short", "label": "短提示音"},
-                                    {"value": "none", "label": "无"},
+                                    {"value": key, "label": label} for key, label in NOTIFICATION_SOUNDS.items()
                                 ],
+                                "button": {"label": "试听", "action": "preview_notify_sound", "disabledValue": "none"},
                             },
                             {
                                 "type": "switch",
                                 "key": "crash_notify",
                                 "title": "崩溃通知",
-                                "desc": "检测到上次异常退出时弹出提示横幅",
+                                "desc": "启动时提示上次崩溃，独立于智能体通知",
                             },
                         ],
                     },
@@ -3486,40 +3511,9 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                 ]
             },
             values_provider=self._common_values,
-            writers={
-                "lock_screen_remote": lambda v: self._write_common_switch(
-                    self.cfg.lock_screen_remote_enabled, v, self._on_lock_remote_toggled
-                ),
-                "auto_start": lambda v: self._write_common_switch(
-                    self.cfg.auto_start, v, self._on_toggled
-                ),
-                "single_instance": lambda v: self._write_common_switch(
-                    self.cfg.enable_single_instance, v
-                ),
-                "message_identity": lambda v: self._write_common_switch(
-                    self.cfg.ui_message_identity, v
-                ),
-                "qt_renderer": lambda v: self._write_common_switch(
-                    self.cfg.qt_message_renderer, v
-                ),
-                "notify_enabled": lambda v: self._write_common_switch(
-                    self.cfg.llm_notify_enabled, v
-                ),
-                "notify_skip_focused": lambda v: self._write_common_switch(
-                    self.cfg.llm_notify_skip_focused, v
-                ),
-                "crash_notify": lambda v: self._write_common_switch(
-                    self.cfg.crash_notify_on_startup, v
-                ),
-                "busy_enter": lambda v: self._write_common_option(
-                    self.cfg.busy_enter_behavior, v
-                ),
-                "notify_sound": lambda v: self._write_common_option(
-                    self.cfg.llm_notify_sound, v
-                ),
-                "session_auto_archive_days": self._write_auto_archive_days,
-            },
+            writers={key: partial(self._write_common_value, key) for key in self._COMMON_ITEMS},
             actions={
+                "preview_notify_sound": self._preview_notify_sound,
                 "pick_workspaces_dir": self._pick_workspaces_dir,
                 "reset_workspaces_dir": self._reset_workspaces_dir,
             },
@@ -3527,50 +3521,76 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         )
         common_layout.addWidget(self.commonWebSection)
         common_layout.addStretch(1)
+        for attr in (*self._COMMON_ITEMS.values(), "default_workspaces_dir"):
+            getattr(self.cfg, attr).valueChanged.connect(self._refresh_common_values)
+
+    def _refresh_common_values(self):
+        # 只推送变更字段，避免旧快照覆盖 Web 页上快速连点的其他开关。
+        item = self.sender()
+        for key, attr in self._COMMON_ITEMS.items():
+            if item is getattr(self.cfg, attr):
+                unsupported = sys.platform != "win32" and key in ("auto_start", "lock_screen_remote")
+                self._sync_common_value(key, False if unsupported else item.value)
+                return
+        self._sync_common_value("workspaces_dir", self._common_values()["workspaces_dir"])
+
+    def _preview_notify_sound(self):
+        from app.utils.notification_sounds import play_notification_sound
+
+        play_notification_sound(self.cfg.llm_notify_sound.value)
 
     def _common_values(self) -> dict:
         """通用页的配置快照"""
         from app.utils.app_paths import get_default_workspaces_dir
 
         override = str(self.cfg.default_workspaces_dir.value or "").strip()
-        return {
-            "workspaces_dir": str(get_default_workspaces_dir(override)),
-            "lock_screen_remote": bool(self.cfg.lock_screen_remote_enabled.value),
-            "auto_start": bool(self.cfg.auto_start.value),
-            "single_instance": bool(self.cfg.enable_single_instance.value),
-            "message_identity": bool(self.cfg.ui_message_identity.value),
-            "qt_renderer": bool(self.cfg.qt_message_renderer.value),
-            "busy_enter": str(self.cfg.busy_enter_behavior.value),
-            "notify_enabled": bool(self.cfg.llm_notify_enabled.value),
-            "notify_skip_focused": bool(self.cfg.llm_notify_skip_focused.value),
-            "notify_sound": str(self.cfg.llm_notify_sound.value),
-            "crash_notify": bool(self.cfg.crash_notify_on_startup.value),
-            "session_auto_archive_days": str(self.cfg.session_auto_archive_days.value or "off"),
-        }
+        values = {key: getattr(self.cfg, attr).value for key, attr in self._COMMON_ITEMS.items()}
+        values["workspaces_dir"] = str(get_default_workspaces_dir(override))
+        if sys.platform != "win32":
+            values.update(lock_screen_remote=False, auto_start=False)
+        return values
 
-    def _write_common_switch(self, item, raw: str, on_change=None) -> None:
-        """开关回写：先落配置，再跑副作用（副作用可能回滚配置）"""
-        value = str(raw).lower() == "true"
-        if bool(item.value) != value:
-            self.cfg.set(item, value, save=True)
-        if on_change is not None:
-            on_change(value)
-
-    def _write_common_option(self, item, raw: str) -> None:
-        """下拉回写（OptionsConfigItem 的值是选项字符串本身）"""
-        if str(item.value) == str(raw):
+    def _write_common_value(self, key: str, raw: str) -> None:
+        """系统操作成功后才持久化。取消、无效值和保存失败都用实际值纠正页面。"""
+        item = getattr(self.cfg, self._COMMON_ITEMS[key])
+        old = item.value
+        value = {"true": True, "false": False}.get(raw) if isinstance(old, bool) else raw
+        if not item.validator.validate(value) or (
+            sys.platform != "win32" and key in ("auto_start", "lock_screen_remote")
+        ):
+            self._sync_common_value(key, self._common_values()[key])
             return
-        self.cfg.set(item, str(raw), save=True)
+        if old == value:
+            return
 
-    def _write_auto_archive_days(self, raw: str) -> None:
-        """闲置会话自动归档天数：落配置后立即跑一次扫描（无存活窗口时忽略）。"""
-        self._write_common_option(self.cfg.session_auto_archive_days, raw)
         try:
+            if key == "auto_start":
+                self._on_toggled(value)
+            elif key == "lock_screen_remote":
+                self._on_lock_remote_toggled(value)
+            self.cfg.set(item, value, save=True)
+        except AutoStartCancelled:
+            self._sync_common_value(key, old)
+            return
+        except Exception as exc:
+            from app.ui import InfoBar, InfoBarPosition
+
+            # 系统开关已执行成功时，显示本机的实际状态，下次启动再校准。
+            if key not in ("auto_start", "lock_screen_remote"):
+                item.value = old
+            self._sync_common_value(key, item.value)
+            logger.warning(f"[LLMSettingsCard] 更新 {key} 失败: {exc}")
+            InfoBar.error(
+                title="设置失败", content=str(exc), position=InfoBarPosition.BOTTOM, duration=3500, parent=self.window()
+            )
+            return
+
+        if key == "session_auto_archive_days":
             from app.main_widget import OpenAIChatToolWindow
 
             OpenAIChatToolWindow.trigger_auto_archive_check()
-        except Exception as e:  # noqa: BLE001 - 触发受控失败不影响配置保存
-            logger.warning(f"[LLMSettingsCard] 触发自动归档检查失败: {e}")
+        elif key == "notify_sound" and value == "none":
+            self._preview_notify_sound()  # 取消仍在加载或播放的试听
 
     def _sync_common_value(self, key: str, value) -> None:
         """把权威值推回 Web 页（副作用回滚配置时用）"""
@@ -3584,10 +3604,11 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         from pathlib import Path
 
         from PyQt5.QtWidgets import QFileDialog
-        from app.ui import InfoBar, InfoBarPosition
 
         from app.utils.app_paths import get_default_workspaces_dir
 
+        if os.environ.get("DRIFOX_DATA_DIR"):
+            return
         override = str(self.cfg.default_workspaces_dir.value or "").strip()
         start = str(get_default_workspaces_dir(override))
         if not os.path.isdir(start):
@@ -3600,43 +3621,34 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         )
         if not folder:
             return
-        try:
-            self.cfg.default_workspaces_dir.value = folder
-            self.cfg.save()
-        except Exception as e:  # noqa: BLE001 - 配置写失败不崩设置页
-            logger.warning(f"[LLMSettingsCard] 保存默认项目目录失败: {e}")
-            InfoBar.error(
-                title="保存失败",
-                content=f"无法保存默认项目目录: {e}",
-                orient=Qt.Horizontal,
-                isClosable=True,
-                position=InfoBarPosition.BOTTOM,
-                duration=4000,
-                parent=self.window() or self,
-            )
-            return
-        self._sync_common_value("workspaces_dir", str(get_default_workspaces_dir(folder)))
-        InfoBar.success(
-            title="已更新默认项目目录",
-            content="之后自动创建的项目文件夹将放在此目录下",
-            orient=Qt.Horizontal,
-            isClosable=True,
-            position=InfoBarPosition.BOTTOM,
-            duration=3000,
-            parent=self.window() or self,
-        )
+        self._save_workspaces_dir(folder)
 
     def _reset_workspaces_dir(self) -> None:
-        """恢复内置默认目录"""
-        from app.utils.app_paths import get_default_workspaces_dir
+        self._save_workspaces_dir("")
 
-        try:
-            self.cfg.default_workspaces_dir.value = ""
-            self.cfg.save()
-        except Exception as e:  # noqa: BLE001
-            logger.warning(f"[LLMSettingsCard] 恢复默认目录失败: {e}")
+    def _save_workspaces_dir(self, folder: str) -> None:
+        import os
+
+        from app.ui import InfoBar, InfoBarPosition
+
+        if os.environ.get("DRIFOX_DATA_DIR"):
             return
-        self._sync_common_value("workspaces_dir", str(get_default_workspaces_dir("")))
+        item = self.cfg.default_workspaces_dir
+        old = item.value
+        try:
+            self.cfg.set(item, folder, save=True)
+        except Exception as exc:
+            item.value = old
+            InfoBar.error(
+                title="保存失败", content=f"无法保存默认项目目录: {exc}",
+                position=InfoBarPosition.BOTTOM, duration=4000, parent=self.window(),
+            )
+            return
+        InfoBar.success(
+            title="已更新默认项目目录" if folder else "已恢复默认项目目录",
+            content="之后自动创建的项目文件夹将放在此目录下",
+            position=InfoBarPosition.BOTTOM, duration=3000, parent=self.window(),
+        )
 
     def _build_render_page(self):
         """渲染与性能页：待生效提示 / 当前生效参数 / 后端与共享上下文"""
@@ -6479,69 +6491,14 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         section.set_writers(self._appearance_writers())
 
     def _on_toggled(self, enabled: bool):
-        """开机自启开关切换时：检查平台支持 + 更新注册表"""
-        # 防重入：防止信号递归/连锁导致多次写入
+        """仅用户操作允许请求提权，取消时交给通用页恢复原值。"""
         if LLMSettingsCard._autostart_toggling:
-            logger.info(f"[AutoStart] 防重入拦截: enabled={enabled}")
-            return
+            raise AutoStartCancelled()
         LLMSettingsCard._autostart_toggling = True
         try:
-            if enabled:
-                import os
-
-                if os.name != "nt":
-                    self._sync_common_value("auto_start", False)
-                    from app.ui import InfoBar, InfoBarPosition
-                    from app.widgets.tab_manager_window import TabManagerWindow
-
-                    # InfoBar 统一挂到 tab 管理器顶层窗口（未就绪时兜底卡片所在窗口）
-                    bar_parent = TabManagerWindow.get_instance() or self.window()
-                    InfoBar.error(
-                        title="开机自启",
-                        content="当前平台不支持开机自启配置。",
-                        position=InfoBarPosition.BOTTOM,
-                        duration=3000,
-                        parent=bar_parent,
-                    ).show()
-                    return
-
-            # 注册表现状短路：目标状态与本机注册表一致时无需提权重写，
-            # 兼防同步/配置回写等程序化联动误触发 UAC 弹窗
             reg_cmd = get_registered_command()
-            if enabled and reg_cmd == build_startup_command():
-                logger.info("[AutoStart] 注册表已开启且命令有效，跳过重复写入")
-                return
-            if not enabled and reg_cmd is None:
-                logger.info("[AutoStart] 注册表本就无自启项，跳过删除")
-                return
-
-            # 1. 先弹 UAC 由提权 helper 写 HKLM 注册表（独立 try，不相互污染异常处理）
-            try:
+            if reg_cmd != (build_startup_command() if enabled else None):
                 request_auto_start_update(enabled)
-            except AutoStartCancelled:
-                # 用户在 UAC 弹窗点"否"：静默回退开关，不打扰
-                self._sync_common_value("auto_start", not enabled)
-                self.cfg.set(self.cfg.auto_start, not enabled, save=True)
-                return
-            except Exception as exc:
-                # 注册表写入失败 → 回退 UI 和配置
-                self._sync_common_value("auto_start", not enabled)
-                self.cfg.set(self.cfg.auto_start, not enabled, save=True)
-                from app.ui import InfoBar, InfoBarPosition
-                from app.widgets.tab_manager_window import TabManagerWindow
-
-                # InfoBar 统一挂到 tab 管理器顶层窗口（未就绪时兜底卡片所在窗口）
-                bar_parent = TabManagerWindow.get_instance() or self.window()
-                InfoBar.error(
-                    title="开机自启设置失败",
-                    content=str(exc),
-                    position=InfoBarPosition.BOTTOM,
-                    duration=3000,
-                    parent=bar_parent,
-                ).show()
-                return
-
-            # SwitchSettingCard 已通过 qconfig.set(save=True) 持久化配置
         finally:
             LLMSettingsCard._autostart_toggling = False
 
@@ -6577,33 +6534,15 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             self.llmApiEnabledCard.setContent(f"http://localhost:{port}/docs")
 
     def _on_lock_remote_toggled(self, enabled: bool):
-        """锁屏远程开关：开启时保持系统/屏幕唤醒并锁屏，关闭时恢复休眠策略"""
-        from app.ui import InfoBar, InfoBarPosition
-        from app.widgets.tab_manager_window import TabManagerWindow
-
+        """只保持唤醒，切换设置时不主动锁屏。"""
         from app.core.system.lock_screen_remote import get_lock_screen_remote_manager
 
-        # InfoBar 统一挂到 tab 管理器顶层窗口（未就绪时兜底卡片所在窗口）
-        bar_parent = TabManagerWindow.get_instance() or self.window()
         mgr = get_lock_screen_remote_manager()
         if enabled:
-            mgr.enable(lock_now=False, keep_display_on=True)
-            InfoBar.success(
-                title="锁屏远程",
-                content="已开启：系统保持唤醒，屏幕常亮。",
-                position=InfoBarPosition.BOTTOM,
-                duration=2500,
-                parent=bar_parent,
-            ).show()
+            if not mgr.enable(lock_now=False, keep_display_on=True)["enabled"]:
+                raise RuntimeError("系统未接受保持唤醒请求，请检查电源设置。")
         else:
             mgr.disable()
-            InfoBar.info(
-                title="锁屏远程",
-                content="已关闭，恢复系统正常休眠策略。",
-                position=InfoBarPosition.BOTTOM,
-                duration=2500,
-                parent=bar_parent,
-            ).show()
 
     def paintEvent(self, event):  # noqa: N802
         if self.__dict__.get("_fullwindow_mode", False):

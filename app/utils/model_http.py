@@ -40,6 +40,12 @@ def _prepare_request(request: httpx.Request) -> None:
         request.stream = _Upload(request.content)
 
 
+def _response_headers(response: httpx.Response) -> None:
+    control = current_request()
+    if control:
+        control.response_started = response.is_success
+
+
 class _NetworkStream(httpcore.NetworkStream):
     """复用连接时按当前调用取控制对象，池中的连接不能持有上一次的请求状态。"""
 
@@ -89,9 +95,10 @@ class _NetworkBackend(httpcore.NetworkBackend):
 
 def instrument_client(client: httpx.Client) -> httpx.Client:
     client.event_hooks["request"].append(_prepare_request)
+    client.event_hooks["response"].append(_response_headers)
     # httpx 的 HTTPTransport 未公开 network_backend 入参。只在本应用自建客户端
     # 首次使用前装饰各自的直连及代理池，保留原代理、证书、连接复用及 SDK 默认值。
-    for transport in (client._transport, *client._mounts.values()):
+    for transport in (getattr(client, "_transport", None), *getattr(client, "_mounts", {}).values()):
         if not isinstance(transport, httpx.HTTPTransport):
             continue
         pool = getattr(transport, "_pool", None)
@@ -106,7 +113,7 @@ def instrument_client(client: httpx.Client) -> httpx.Client:
 def build_model_http_client() -> httpx.Client:
     """原生协议专用客户端，兼容 requests 既有的代理证书环境变量。"""
     bundle = os.environ.get("REQUESTS_CA_BUNDLE") or os.environ.get("CURL_CA_BUNDLE")
-    verify = True
+    verify: ssl.SSLContext | bool = True
     if bundle:
         verify = ssl.create_default_context(capath=bundle) if os.path.isdir(bundle) else ssl.create_default_context(cafile=bundle)
     return instrument_client(httpx.Client(verify=verify))

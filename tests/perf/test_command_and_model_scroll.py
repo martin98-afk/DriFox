@@ -30,7 +30,9 @@ def test_model_editor_reload_scroll(qapp, qtbot):
 
     def settle():
         qapp.processEvents()
+        deadline = perf_counter() + 3
         while editor._row_build_timer.isActive():
+            assert perf_counter() < deadline, "视口就绪后建行计时器仍在运行"
             qapp.processEvents()
         QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
 

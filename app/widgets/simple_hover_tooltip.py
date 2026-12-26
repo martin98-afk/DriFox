@@ -317,7 +317,7 @@ class SimpleHoverTooltip(QWidget):
         self._wrap_w = limit if max_w > limit else None
         if self._wrap_w:
             # 长文件路径也能在没有空格的位置换行，绘制和测量使用相同规则。
-            text_h = fm.boundingRect(QRect(0, 0, limit, 0), Qt.TextWrapAnywhere, self._text).height()
+            text_h = fm.boundingRect(QRect(0, 0, limit, 0), Qt.TextFlag.TextWrapAnywhere, self._text).height()
         else:
             text_h = fm.height() + fm.lineSpacing() * (len(lines) - 1)
         w, h = min(max_w, limit), text_h
@@ -465,6 +465,14 @@ class SimpleHoverTooltip(QWidget):
 # ── Hover 事件过滤器 ────────────────────────────────────
 
 
+# 所有带提示的控件都会收到布局、绘制等高频事件。只对提示相关事件解引用目标。
+_TIP_ENTER = (QEvent.Enter, QEvent.HoverEnter)
+_TIP_LEAVE = (QEvent.Leave, QEvent.HoverLeave)
+_TIP_HIDE = (*_TIP_LEAVE, QEvent.Hide, QEvent.HideToParent)
+_TIP_PRESS = (QEvent.MouseButtonPress, QEvent.MouseButtonDblClick)
+_TIP_EVENTS = frozenset((QEvent.ToolTip, QEvent.ToolTipChange, *_TIP_ENTER, *_TIP_HIDE, *_TIP_PRESS))
+
+
 class _HoverTooltipFilter(QObject):
     """安装在目标 widget 上的事件过滤器：hover 延迟后显示 tooltip。"""
 
@@ -523,13 +531,14 @@ class _HoverTooltipFilter(QObject):
 
     def eventFilter(self, a0, a1):
         obj, event = a0, a1
+        if event is None or (t := event.type()) not in _TIP_EVENTS:
+            return False
         # _cleanup 后 _parent 已置 None（非 weakref）；对象销毁竞态窗口内
         # 事件过滤器仍可能被再调一次 → 安全解引用，拿不到目标直接放行。
         ref = self._parent
         p = ref() if callable(ref) else None
-        if p is None or obj is not p or event is None:
+        if p is None or obj is not p:
             return False
-        t = event.type()
         if t == QEvent.Type.ToolTip:
             return True  # 拦截原生
         elif t == QEvent.Type.ToolTipChange:
@@ -539,12 +548,12 @@ class _HoverTooltipFilter(QObject):
                 self._hide()
             elif self._tooltip is not None and not sip.isdeleted(self._tooltip) and self._tooltip.isVisible():
                 self._on_timeout()
-        elif t in (QEvent.Type.Enter, QEvent.Type.HoverEnter):
+        elif t in _TIP_ENTER:
             tip = p.toolTip() or ""
             if tip:
                 self._text = tip
                 self._ensure_timer().start()
-        elif t in (QEvent.Type.Leave, QEvent.Type.HoverLeave, QEvent.Type.Hide, QEvent.Type.HideToParent):
+        elif t in _TIP_HIDE:
             # 🛡️ B2 修复：目标随父容器隐藏时 Qt 发 HideToParent（27）而非 Hide（18）。
             # 团队 header 按钮（关闭团队 close_btn 等）在团队关闭时随 header 容器
             # 隐藏，旧分支只捕 Hide/Leave/HoverLeave → tooltip 不隐藏 → 屏幕残留
@@ -556,14 +565,14 @@ class _HoverTooltipFilter(QObject):
             # Leave/HoverLeave 先校验光标是否仍在目标几何内：在 → 不隐藏，
             # 交由气泡自身的定时器兜底（光标真正离开 rect 才收）。
             # Hide/HideToParent（容器被隐藏）无条件收起。
-            if t in (QEvent.Type.Leave, QEvent.Type.HoverLeave):
+            if t in _TIP_LEAVE:
                 if p.isVisible():
                     local = p.mapFromGlobal(QCursor.pos())
                     if p.rect().contains(local):
                         return False
             self._stop_timer()
             self._hide()
-        elif t in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick):
+        elif t in _TIP_PRESS:
             # 点击立即收起提示，与原生 QToolTip 保持一致。
             # 此前漏捕：点击关闭团队按钮时 tooltip 仍显示，随后团队组
             # deleteLater 销毁（close_btn 的 destroyed→_cleanup 隐藏 tooltip）
@@ -682,7 +691,9 @@ def load_preview_image(path: str, max_side: int = _PREVIEW_MAX_SIDE) -> Optional
         if img is None or img.isNull():
             return None
         if max(img.width(), img.height()) > max_side:
-            img = img.scaled(max_side, max_side, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            img = img.scaled(
+                max_side, max_side, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
+            )
         return img
     except Exception:
         return None

@@ -1620,7 +1620,10 @@ class CodeWebViewer(ServoView):
             return
         if self._paint_y or self._band_pending is not None or self._surface_height() != self.height():
             # 长卡收起时只移动确实包含原末行的绘制带。中间带没有正文底边，不能参与对齐。
-            if previous_height is None or previous_height <= self.height() or self._image_y + frame_height != previous_height:
+            if (
+                previous_height is None or previous_height <= self.height()
+                or self._image_y + frame_height != previous_height
+            ):
                 return
         # 只改旧图的绘制位置；命中坐标仍以新带确认后的 _paint_y 为准。
         if self._surface_widget is not None:
@@ -1877,6 +1880,8 @@ class CodeWebViewer(ServoView):
                 and (
                     height != round(target * self.devicePixelRatioF())
                     or (stamped and layout_height != target)
+                    # 停止会直接跨到最终高度。新尺寸的首帧可能仍是流式排版裁下来的顶部。
+                    or (not stamped and target <= 4095 and self.__dict__.get("_await_stop_stamp"))
                 )
                 and self._surface_height() == self.height()
                 and (self._surface_widget is not None or not self._image.isNull())
@@ -1885,6 +1890,8 @@ class CodeWebViewer(ServoView):
                 self._image_generation = -1
                 self._send("presented")
                 return
+            if stamped or target is not None:
+                self.__dict__.pop("_await_stop_stamp", None)
             # presented 之后宿主可以复写共享映射。必须先读角点，且仅接受本帧写入的标记。
             history_stamp = self.__dict__.get("_history_stamp")
             history_hit = history_stamp and surface is None and corner == history_stamp
@@ -2520,6 +2527,7 @@ class CodeWebViewer(ServoView):
         timer.start(400)
 
     def _end_fold_probe(self):
+        self.__dict__.pop("_await_stop_stamp", None)
         self.__dict__.pop("_confirmed_toggle_height", None)
         if self._surface_receiver is not None and self._band_pending is None:
             self._send("surface_probe", enabled=False)
@@ -8078,7 +8086,7 @@ class CodeWebViewer(ServoView):
                         root._dfxSummary = summary;
                     }}
                 }}
-                function reportHeight(explicitToggle) {{
+                function reportHeight(explicitToggle, interrupted) {{
                     // 拼图期间 body 临时受限于视口高度，撤下样式时会重新测量。
                     if (document.getElementById('dfx-export-style')) return;
                     // 正文「实体内容」选择器：本身承载信息但没有可见文本的节点。
@@ -8184,7 +8192,9 @@ class CodeWebViewer(ServoView):
                     if (fullCard && _b.scrollTop && !document.getElementById('dfx-export-style')) _b.scrollTop = 0;
                     const h = fullCard ? _b.offsetHeight : _b.scrollHeight;
                     if (fullCard && window._dfxSparse) window._dfxObservedEpoch = window._dfxGeometryEpoch;
-                    if (fullCard && explicitToggle === true && (foldFrames.size || foldStamp)) stampFoldHeight(h + 2);
+                    if (fullCard && explicitToggle === true && (foldFrames.size || foldStamp || interrupted)) {{
+                        stampFoldHeight(h + 2);
+                    }}
                     const _vw = Math.round(window.innerWidth || _b.clientWidth || 0);
                     console.log(prefix + h + '|' + (_b.scrollTop|0) + '|' + (_b.clientHeight|0) +
                         '|' + (_rd ? '1' : '0') + '|' + _cl + '|' + _ins + '|' + _vw + '|' + window._dfxGeometryEpoch);
@@ -11455,7 +11465,9 @@ class CodeWebViewer(ServoView):
             if self._v2_last is not None:
                 force_full = False
         # 后台转换长正文时，等终渲染真正派发才消费中断标记。
-        interrupted = self.__dict__.pop("_interrupt_final_patch", False) and self._final_render_pending and not self._streaming
+        interrupted = (
+            self.__dict__.pop("_interrupt_final_patch", False) and self._final_render_pending and not self._streaming
+        )
         if interrupted:
             finishing_key = ""  # 已收到的文字一次显示完，停止后不再逐字揭示。
         self._needs_full_render = False
@@ -11828,7 +11840,13 @@ class CodeWebViewer(ServoView):
             js.append(f"if(typeof window._v2AfterPatch==='function')window._v2AfterPatch({str(self._streaming).lower()},{str(ctx.inline_groups).lower()});")
         if interrupted:
             # 与手动折叠共用确认高度通道。纯文字的段落间距也会随 Markdown 落定而变化。
-            js.append("reportHeight(true);")
+            # 在途的流式测高仍携带旧代次，不能把卡片再拉回旧排版。
+            self._geometry_epoch += 1
+            if self._full_card_height and not self._paint_y and self._band_pending is None:
+                self._begin_fold_probe()
+                self._await_stop_stamp = True
+            js.insert(0, f"window._dfxGeometryEpoch={self._geometry_epoch};")
+            js.append("reportHeight(true,true);")
         if (finishing_key or fresh_prose) and target:
             final_key = json.dumps(target.key).decode("utf-8")
             js.append(

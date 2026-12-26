@@ -127,3 +127,21 @@ def test_model_edit_hint_follows_focus_and_reverses(qtbot, monkeypatch):
     assert row._caps_btn_fx.opacity() == 1
     editor.hide()
     assert not motion.state()
+
+
+def test_repeated_small_additions_also_release_old_model_rows(qtbot):
+    from app.widgets.model_list_edit_dialog import ModelListEditorWidget, _ModelRowWidget
+    area=QScrollArea()
+    qtbot.addWidget(area)
+    area.resize(920,475)
+    area.setWidgetResizable(True)
+    editor=ModelListEditorWidget([])
+    area.setWidget(editor)
+    area.show()
+    names=[f"新增模型 {i}" for i in range(70)]
+    for i in range(0,len(names),10):
+        editor.add_models(names[i:i+10])
+    qtbot.waitUntil(lambda: len(editor.findChildren(_ModelRowWidget))<=36 and not editor._row_build_timer.isActive())
+    assert len(editor.get_models())==len(names)
+    area.verticalScrollBar().setValue(area.verticalScrollBar().maximum())
+    qtbot.waitUntil(lambda: editor._row_of(names[9]) is not None)

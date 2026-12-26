@@ -1,0 +1,163 @@
+"""工作台分享历史的可见行、快速筛选、主题切换和异步交接。"""
+
+from importlib import import_module
+from threading import Event
+from unittest.mock import Mock
+
+import pytest
+from PyQt5.QtCore import QCoreApplication, QEvent
+from PyQt5.QtWidgets import QApplication
+
+from tools.eol_guard import write_text_keep_eol
+
+ui = import_module("plugins.share-history.ui.cards")
+
+
+def _records(count=500):
+    return [
+        {
+            "id": index,
+            "type": "session",
+            "title": f"会话 {index:03d} " + ("长标题 文件改动 " * (index % 5)),
+            "format": "json",
+            "file_path": "",
+            "upload_url": f"https://example.test/{index}.json",
+            "created_at": "2026-12-26 10:00:00",
+            "extra_info": {"project": "DriFox", "msg_count": 8},
+        }
+        for index in range(count)
+    ]
+
+
+@pytest.fixture
+def history(monkeypatch, qtbot):
+    monkeypatch.setattr(ui, "records_signature", lambda: None)
+    card = ui.ShareHistoryCard()
+    qtbot.addWidget(card)
+    card.set_context({"font_family": card.font().family(), "font_size": 14})
+    card.resize(360, 584)
+    card._on_records_loaded(_records())
+    card.show()
+    qtbot.waitUntil(lambda: card._scroll.verticalScrollBar().maximum() > 0)
+    return card
+
+
+def _visible(card):
+    return sorted(
+        [row for row in card._content.findChildren(ui._RecordItem) if not row.visibleRegion().isEmpty()],
+        key=lambda row: row.y(),
+    )
+
+
+def test_jump_resize_and_search(history, qtbot, qapp):
+    card = history
+    bar = card._scroll.verticalScrollBar()
+    viewport = card._scroll.viewport()
+    for width in (360, 800, 320, 500):
+        card.resize(width, 628)
+        qapp.processEvents()
+        for fraction in (0, 0.6, 0.1, 0.98, 1):
+            bar.setValue(round(fraction * bar.maximum()))
+            qapp.processEvents()
+            QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+            visible = _visible(card)
+            assert visible and len(card._content.findChildren(ui._RecordItem)) < 32
+            assert visible[0].y() - bar.value() <= 6
+            assert visible[-1].geometry().bottom() + 10 >= bar.value() + viewport.height()
+            for row in visible:
+                assert row._delete_btn.geometry().right() < row.width()
+                assert row._title_lb.geometry().bottom() < row._time_lb.y()
+                assert row._time_lb.geometry().bottom() < row._delete_btn.y()
+                assert row._download_btn.text() == "下载" and row._import_btn.isVisible()
+            if fraction == 1:
+                assert visible[-1]._record["id"] == 499
+    last = _visible(card)[-1]
+    card._search_input.setText(" 499 ")
+    qapp.processEvents()
+    assert _visible(card) == [last] and card._status_lb.text() == "1 / 500"
+    card._search_input.setText("没有结果")
+    assert card._content._empty.isVisible() and not _visible(card)
+    card._search_input.clear()
+    qtbot.waitUntil(lambda: bar.value() == bar.maximum() > 0)
+    assert _visible(card)[-1] is last
+
+
+def test_recycled_row_stops_motion_and_retheme(history, monkeypatch, qapp):
+    card = history
+    row = _visible(card)[0]
+    monkeypatch.setattr(ui.Animations, "motion_enabled", lambda: True)
+    QApplication.sendEvent(row, QEvent(QEvent.Enter))
+    motion = row._motion
+    motion.setCurrentTime(motion.duration() // 2)
+    progress = row._hover
+    assert 0 < progress < 1
+    QApplication.sendEvent(row, QEvent(QEvent.Leave))
+    assert row._hover == progress
+    card._search_input.setText("480")
+    assert row.isHidden() and row._hover == 0 and not motion.state()
+    card.set_context({"font_family": card.font().family(), "font_size": 18, "colors": {"text_primary": "#abccee"}})
+    card.refresh_style()
+    card._search_input.clear()
+    qapp.processEvents()
+    assert row.isVisible() and "#abccee" in row._title_lb.styleSheet()
+    monkeypatch.setattr(ui.Animations, "motion_enabled", lambda: False)
+    QApplication.sendEvent(row, QEvent(QEvent.Enter))
+    assert row._hover == 1 and not motion.state()
+
+
+def test_download_survives_filter_and_refresh(history, monkeypatch, qtbot, tmp_path):
+    card = history
+    original = _visible(card)[0]
+    entered, finish = Event(), Event()
+
+    def download(worker):
+        entered.set()
+        finish.wait(5)
+        write_text_keep_eol(worker._file_path, "{}")
+        worker.finished.emit(worker._file_path)
+
+    monkeypatch.setattr(ui._DownloadWorker, "run", download)
+    monkeypatch.setattr(ui, "get_share_dir", lambda: tmp_path)
+    monkeypatch.setattr(ui, "update_record_file_path", Mock())
+    monkeypatch.setattr(ui.InfoBar, "success", Mock())
+    original._download_btn.click()
+    try:
+        qtbot.waitUntil(entered.is_set)
+        for keyword in ["002", "190", "210", "352", "404"]:
+            card._search_input.setText(keyword)
+        card._on_records_loaded(_records())
+        assert original.isHidden()
+        card._search_input.clear()
+        assert _visible(card)[0] is original
+        assert not original._import_btn.isEnabled()
+    finally:
+        finish.set()
+    qtbot.waitUntil(lambda: original._open_btn is not None)
+    assert card._all_records[0]["file_path"].endswith(".json")
+    assert original._copy_btn and original._import_btn.isEnabled()
+
+
+def test_loading_keeps_query_and_does_not_block_close(qtbot, monkeypatch):
+    finish = Event()
+    started = Event()
+
+    def read(limit):
+        started.set()
+        finish.wait(5)
+        return _records(limit)
+
+    monkeypatch.setattr(ui, "get_records", read)
+    monkeypatch.setattr(ui, "records_signature", lambda: (1, 2))
+    card = ui.ShareHistoryCard()
+    qtbot.addWidget(card)
+    card.show()
+    try:
+        qtbot.waitUntil(started.is_set)
+        card._search_input.setText("012")
+        card.hide()
+        card.show()
+    finally:
+        finish.set()
+    qtbot.waitUntil(card._refresh_btn.isEnabled)
+    assert card._search_input.text() == "012"
+    assert [row._record["id"] for row in _visible(card)] == [12]

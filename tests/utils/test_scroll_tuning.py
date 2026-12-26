@@ -40,6 +40,9 @@ class _FakeBar:
     def setValue(self, value: int) -> None:  # noqa: N802 - Qt 命名
         self._value = max(0, min(self._maximum, int(value)))
 
+    def isSliderDown(self) -> bool:
+        return False
+
     def maximum(self) -> int:
         return self._maximum
 
@@ -265,3 +268,89 @@ def test_default_wheel_needs_no_acceleration_history(flt):
     for _ in range(5):
         assert flt.handle_wheel(_wheel(angle=-120))
     assert len(flt._stamps) == 3
+
+
+def test_notch_round_trip_has_no_drift(flt, monkeypatch):
+    monkeypatch.setattr(QApplication, "wheelScrollLines", staticmethod(lambda: 3))
+    bar = flt._area.vbar
+    origin = bar.value()
+    for _ in range(20):
+        assert flt.handle_wheel(_wheel(angle=-120))
+        assert flt.handle_wheel(_wheel(angle=120))
+    assert bar.value() == origin
+    assert flt._timer is None
+    for _ in range(2):
+        assert flt.handle_wheel(_wheel(angle=-120))
+    assert bar.value() == origin + 9
+
+
+class _FrameClock:
+    ms = 0
+
+    def start(self):
+        self.ms = 0
+
+    def elapsed(self):
+        return self.ms
+
+
+@pytest.fixture
+def smooth(flt, monkeypatch):
+    from app.utils.motion import Animations
+
+    monkeypatch.setattr(Animations, "motion_enabled", staticmethod(lambda: True))
+    monkeypatch.setattr(QApplication, "wheelScrollLines", staticmethod(lambda: 3))
+    flt._elapsed = _FrameClock()
+    flt._smooth_ms = 100
+    flt._step_ratio = 20
+    return flt
+
+
+def _advance(flt, ms):
+    flt._elapsed.ms = ms
+    flt._tick()
+    return flt._area.vbar.value()
+
+
+def test_notch_retarget_starts_at_visible_position(smooth):
+    assert smooth.handle_wheel(_wheel(angle=-120))
+    first = _advance(smooth, 40)
+    assert smooth.handle_wheel(_wheel(angle=-120))
+    assert _advance(smooth, 5) >= first
+    assert _advance(smooth, 100) == 2620
+
+
+def test_reversal_discards_outstanding_distance(smooth):
+    assert smooth.handle_wheel(_wheel(angle=-240))
+    first = _advance(smooth, 10)
+    assert smooth.handle_wheel(_wheel(angle=120))
+    assert _advance(smooth, 20) < first
+    assert _advance(smooth, 100) == first - 60
+
+
+@pytest.mark.parametrize("source", ["pixel", "fine", "drag", "boundary"])
+def test_direct_input_preempts_transition(smooth, source):
+    bar = smooth._area.vbar
+    assert smooth.handle_wheel(_wheel(angle=-120))
+    _advance(smooth, 10)
+    if source == "pixel":
+        assert smooth.handle_wheel(_wheel(pixel=7))
+    elif source == "fine":
+        assert smooth.handle_wheel(_wheel(angle=10))
+    elif source == "drag":
+        bar.setValue(129)
+    else:
+        bar.setValue(0)
+        assert not smooth.handle_wheel(_wheel(angle=120))
+    current = bar.value()
+    assert _advance(smooth, 100) == current
+    assert not smooth._timer.isActive()
+
+
+def test_reduced_motion_skips_wheel_timer(smooth, monkeypatch):
+    from app.utils.motion import Animations
+
+    monkeypatch.setattr(Animations, "motion_enabled", staticmethod(lambda: False))
+    assert smooth.handle_wheel(_wheel(angle=-120))
+    assert smooth._area.vbar.value() == 2560
+    assert smooth._timer is None

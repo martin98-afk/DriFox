@@ -29,7 +29,7 @@ class _FooterButton(QToolButton):
     def __init__(self, icon, tooltip, parent):
         super().__init__(parent)
         self.setIcon(icon)
-        self.setCursor(Qt.PointingHandCursor)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.refresh_size()
         policy = self.sizePolicy()
         policy.setRetainSizeWhenHidden(True)
@@ -64,30 +64,33 @@ class _FooterButton(QToolButton):
         ):
             self._set_hover(target)
 
-    def enterEvent(self, event):
+    def enterEvent(self, a0):
         # 历史卡片批量创建，只有实际悬停的按钮需要过滤器。补给它首次进入事件。
         if handler := install_hover_tooltip(self, delay_ms=200):
-            handler.eventFilter(self, event)
-        super().enterEvent(event)
+            handler.eventFilter(self, a0)
+        super().enterEvent(a0)
         self._hover_to(1.0)
 
-    def leaveEvent(self, event):
-        super().leaveEvent(event)
+    def leaveEvent(self, a0):
+        super().leaveEvent(a0)
         self._hover_to(0.0)
 
-    def hideEvent(self, event):
-        super().hideEvent(event)
+    def hideEvent(self, a0):
+        super().hideEvent(a0)
         self._hover_to(0.0)
 
-    def paintEvent(self, event):
+    def paintEvent(self, a0):
+        parent = self.parentWidget()
+        if parent is None:
+            return
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
-        opacity = self.parentWidget().action_opacity
+        opacity = parent.action_opacity
         painter.setOpacity(opacity)
         # 与输入工具按钮共用主题强调色，按下只收紧图标，不改变点击区域或布局。
         if self._hover or self.isDown() or self.hasFocus():
             accent = qcolor_from_token(Colors.TEXT_ACCENT)
-            painter.setPen(accent if self.hasFocus() else Qt.NoPen)
+            painter.setPen(accent if self.hasFocus() else Qt.PenStyle.NoPen)
             accent.setAlpha(38 if self.isDown() else round(23 * self._hover))
             painter.setBrush(accent)
             painter.drawRoundedRect(QRectF(self.rect()).adjusted(1.5, 1.5, -1.5, -1.5), 7, 7)
@@ -97,7 +100,9 @@ class _FooterButton(QToolButton):
         rect.moveCenter(self.rect().center())
         if self.isDown() and Animations.motion_enabled():
             rect.adjust(1, 1, -1, -1)
-        self.icon().paint(painter, rect, Qt.AlignCenter, QIcon.Normal if self.isEnabled() else QIcon.Disabled)
+        self.icon().paint(
+            painter, rect, Qt.AlignmentFlag.AlignCenter, QIcon.Mode.Normal if self.isEnabled() else QIcon.Mode.Disabled
+        )
 
 
 class UserFooterActions(QWidget):
@@ -106,7 +111,7 @@ class UserFooterActions(QWidget):
     def __init__(self, parent):
         super().__init__(parent)
         self.setAccessibleName("提问操作")
-        layout = QHBoxLayout(self)
+        layout = self._row = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(2)
         policy = self.sizePolicy()
@@ -120,7 +125,7 @@ class UserFooterActions(QWidget):
         button = _FooterButton(icon, tooltip, self)
         button.setIconSize(QSize(16, 16))
         button.setFixedSize(26, 26)
-        self.layout().addWidget(button)
+        self._row.addWidget(button)
         return button
 
     def _set_opacity(self, value):
@@ -128,7 +133,7 @@ class UserFooterActions(QWidget):
         self.update()
 
     def set_revealed(self, visible):
-        self.setAttribute(Qt.WA_TransparentForMouseEvents, not visible)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, not visible)
         if visible:
             self.show()
         target = float(visible)
@@ -146,11 +151,11 @@ class UserFooterActions(QWidget):
             if not visible:
                 self.hide()
 
-    def hideEvent(self, event):
+    def hideEvent(self, a0):
         self._reveal.stop()
         self.action_opacity = 0.0
-        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
-        super().hideEvent(event)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        super().hideEvent(a0)
 
 
 class FooterActions(QWidget):
@@ -158,7 +163,7 @@ class FooterActions(QWidget):
 
     def __init__(self, parent):
         super().__init__(parent)
-        layout = QHBoxLayout(self)
+        layout = self._row = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
         self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
@@ -184,13 +189,13 @@ class FooterActions(QWidget):
         self._ink = tone(0)
         self._trail = tone(43)
         self._glint = tone(-24)
-        for i in range(self.layout().count()):
-            self.layout().itemAt(i).widget().refresh_size()
+        for button in self.findChildren(_FooterButton):
+            button.refresh_size()
         self.update()
 
     def add_button(self, icon, tooltip):
         button = _FooterButton(icon, tooltip, self)
-        self.layout().addWidget(button)
+        self._row.addWidget(button)
         return button
 
     def set_streaming(self, active, *, animate=True):
@@ -200,8 +205,8 @@ class FooterActions(QWidget):
             return
         self.streaming = active
         self.setAccessibleName("生成中" if active else "回复操作")
-        for i in range(self.layout().count()):
-            self.layout().itemAt(i).widget().setVisible(not active)
+        for button in self.findChildren(_FooterButton):
+            button.setVisible(not active)
         self._sync_motion(animate)
 
     def _sync_motion(self, animate):
@@ -231,7 +236,7 @@ class FooterActions(QWidget):
         if self.streaming:
             # 滚出聊天区时 Qt 不会发送 hideEvent。离屏暂停，在下一次可见绘制时续播。
             anim = self._animation
-            if anim is not None and anim.state() == QAbstractAnimation.Running and self.visibleRegion().isEmpty():
+            if anim is not None and anim.state() == QAbstractAnimation.State.Running and self.visibleRegion().isEmpty():
                 self._wave_clipped = True
                 anim.pause()
                 return
@@ -240,17 +245,17 @@ class FooterActions(QWidget):
             self.action_opacity = value
         self.update()
 
-    def showEvent(self, event):
-        super().showEvent(event)
+    def showEvent(self, a0):
+        super().showEvent(a0)
         if self.streaming:
             self._sync_motion(True)
 
-    def hideEvent(self, event):
+    def hideEvent(self, a0):
         self._sync_motion(False)
-        super().hideEvent(event)
+        super().hideEvent(a0)
 
-    def paintEvent(self, event):
-        if self._wave_clipped and not self.visibleRegion().isEmpty():
+    def paintEvent(self, a0):
+        if self._wave_clipped and self._animation is not None and not self.visibleRegion().isEmpty():
             self._wave_clipped = False
             if Animations.motion_enabled():
                 self._animation.resume()
@@ -278,7 +283,7 @@ class FooterActions(QWidget):
         gradient.setStops(
             [(0, self._trail), (0.28, self._ink), (0.5, self._glint), (0.82, self._ink), (1, self._trail)]
         )
-        painter.setPen(Qt.NoPen)
+        painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(gradient)
         for i in range(-5, 6):
             # 叠加反向小波，收尾时从最后一帧向中线收拢。

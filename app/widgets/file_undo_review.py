@@ -6,8 +6,8 @@ from pathlib import Path
 from PyQt5 import sip
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtWidgets import QHBoxLayout, QListWidgetItem, QStackedWidget, QVBoxLayout, QWidget
-from app.ui import BodyLabel, CheckBox, ListWidget, PrimaryPushButton, PushButton
 
+from app.ui import BodyLabel, CheckBox, ListWidget, PrimaryPushButton, PushButton
 from app.utils.theme_manager import is_light_theme
 from app.widgets.diff_report_task import DiffReportTask
 from app.widgets.diff_review_tab import DiffReviewView
@@ -39,7 +39,6 @@ class FileUndoReview(QWidget):
     confirmed = pyqtSignal(list)
     keep_label = "只撤销消息"
     restore_label = "还原所选并撤销"
-
 
     def __init__(self, host, owner, operations):
         super().__init__(owner)

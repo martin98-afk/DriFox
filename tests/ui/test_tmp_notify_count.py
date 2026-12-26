@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""临时探针：统计各消息状态变化触发 _notify_if_inactive 的次数。"""
+"""会话通知回归：提问、授权、前后台完成各提醒一次，失败时不发完成通知。"""
 from __future__ import annotations
 
 import pytest
@@ -104,7 +104,19 @@ class _FakeEngine:
         return None
 
 
-def test_probe_notification_counts(ui_app, qtbot):
+def test_focus_uses_visible_tab_host(ui_app, qtbot, monkeypatch):
+    chat = ui_app["chat_window"]
+    qtbot.waitUntil(lambda: not chat._initialization_in_progress, timeout=30000)
+    assert chat.window() is ui_app["tm"] and chat.window().isVisible()
+    assert not chat.homepage.window().isVisible()
+    monkeypatch.setattr(chat, "_is_window_in_foreground_native", lambda window: window is ui_app["tm"])
+    monkeypatch.setattr(chat.cfg.llm_notify_skip_focused, "value", True)
+    assert not chat._should_show_inactive_notification()
+    chat.cfg.llm_notify_skip_focused.value = False
+    assert chat._should_show_inactive_notification()
+
+
+def test_notification_counts(ui_app, qtbot, monkeypatch):
     from app.core.conversation import events as ev
     from app.core.conversation.service import ConversationService
 
@@ -135,10 +147,11 @@ def test_probe_notification_counts(ui_app, qtbot):
         engines[session.session_id] = eng
         return eng
 
-    backend._session_engine_factory = factory
+    monkeypatch.setattr(backend, "_session_engine_factory", factory)
 
     calls: list = []
-    mw._notify_if_inactive = lambda title, message, **kw: calls.append((title, message, kw))
+    monkeypatch.setattr(mw, "_notify_if_inactive", lambda title, message, **kw: calls.append((title, message, kw)))
+    monkeypatch.setattr(mw.cfg.llm_notify_enabled, "value", True)
 
     sa = mw.session_manager.get_current_session()
     sid_a = sa.session_id
@@ -150,6 +163,8 @@ def test_probe_notification_counts(ui_app, qtbot):
     assert backend._ui_session_id == sid_a
 
     def start_round(text):
+        # 测试直调 backend，补上 _on_send_clicked 接受新消息时的切换标志复位。
+        mw._session_switched = False
         assert backend.send_message_to_engine(text) is True
         sa.messages.append({"role": "user", "content": text})
         return engines[sid_a]
@@ -160,7 +175,7 @@ def test_probe_notification_counts(ui_app, qtbot):
     eng.emit("permission_approval_requested", "call-1", "bash", {"cmd": "ls"})
     qtbot.wait(120)
     perm_calls = list(calls)
-    print("PERMISSION NOTIFY COUNT:", len(perm_calls), perm_calls)
+    assert [title for title, _, _ in perm_calls] == ["需要授权"]
     svc.publish(sid_a, ev.PERMISSION_DECIDED, {"call_id": "call-1", "approved": True})
     qtbot.wait(80)
 
@@ -169,27 +184,35 @@ def test_probe_notification_counts(ui_app, qtbot):
     eng.emit("question_asked", "call-2", [{"question": "Q?"}], {})
     qtbot.wait(120)
     q_calls = list(calls)
-    print("QUESTION NOTIFY COUNT:", len(q_calls), q_calls)
+    assert q_calls == [("需要回答问题", "Q?", {})]
     svc.publish(sid_a, ev.QUESTION_ANSWERED, {"answer": "A"})
     qtbot.wait(80)
 
     # 3) stream_finished
     calls.clear()
+    eng.emit("messages_updated", [*sa.messages, {"role": "assistant", "content": "done"}])
     eng.emit("stream_finished", "done")
     qtbot.wait(200)
     fin_calls = list(calls)
-    print("FINISHED NOTIFY COUNT:", len(fin_calls), fin_calls)
+    assert len(fin_calls) == 1
+    assert fin_calls[0][1:] == ("done", {"reply_session_id": sid_a})
+
+    # 后台会话成功后应提醒一次，通知归属后台会话，不得读取当前会话的标题或正文。
+    calls.clear()
+    sb = backend.create_detached_session()
+    sb.set_topic_summary("后台会话")
+    sid_b = sb.session_id
+    assert backend.send_to_session(sid_b, "hi-background", session=sb)
+    bg = engines[sid_b]
+    bg.emit("messages_updated", [{"role": "user", "content": "hi-background"}, {"role": "assistant", "content": "B!"}])
+    bg.emit("stream_finished", "B!")
+    qtbot.wait(200)
+    assert backend._ui_session_id == sid_a
+    assert calls == [("后台会话", "B!", {"reply_session_id": sid_b})]
 
     # 4) error
     eng2 = start_round("hi-err")
     calls.clear()
     eng2.emit("error", "boom")
     qtbot.wait(200)
-    err_calls = list(calls)
-    print("ERROR NOTIFY COUNT:", len(err_calls), err_calls)
-
-    # teardown 交给 ui_app，但清掉测试引擎
-    backend._session_engine_factory = None
-    assert False, (
-        f"perm={len(perm_calls)} question={len(q_calls)} finished={len(fin_calls)} error={len(err_calls)}"
-    )
+    assert calls == []

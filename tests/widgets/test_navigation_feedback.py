@@ -236,3 +236,23 @@ def test_menu_search_count_focus_reverse_and_clear(qtbot, qapp, monkeypatch):
     menu.hide()
     assert not field._focus_anim.state() and field._focus_level == 0
     menu.close()
+
+
+def test_project_search_can_reopen_during_focus_transition(qtbot, qapp, monkeypatch):
+    from PyQt5 import sip
+    from PyQt5.QtCore import QCoreApplication, QEvent
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    tray = ProjectTray("当前", lambda: ["甲", "乙", "丙"], None)
+    qtbot.addWidget(tray)
+    tray.show()
+    for _ in range(20):
+        menu = _ProjectMenu(tray)
+        menu.show()
+        qapp.processEvents()
+        menu.search.setFocus()
+        menu.search.setText("乙")
+        assert menu.projects.currentItem().text() == "乙"
+        menu.close()
+        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+        assert sip.isdeleted(menu)

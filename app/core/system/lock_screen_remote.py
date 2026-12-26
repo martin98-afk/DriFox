@@ -94,8 +94,8 @@ class _WindowsPower:
             ctx.Flags = 0x1  # POWER_REQUEST_CONTEXT_SIMPLE_STRING
             ctx.SimpleReasonString = "DriFox 锁屏远程：保持系统唤醒与显示器常亮"
             handle = self._kernel32.PowerCreateRequest(self._ctypes.byref(ctx))
-            if not handle:
-                logger.warning("[LockScreenRemote] PowerCreateRequest 返回空句柄")
+            if not handle or handle == self._ctypes.c_void_p(-1).value:
+                logger.warning("[LockScreenRemote] PowerCreateRequest 返回无效句柄")
                 return False
             self._reason_ctx = ctx  # 保活，避免被 GC 回收
             self._power_handle = handle
@@ -175,10 +175,18 @@ class LockScreenRemoteManager:
         """
         with self._lock:
             first_time = not self._enabled
-            self._enabled = True
+            if self._enabled and self._keep_display_on != keep_display_on:
+                self._apply_power(False)
+                self._enabled = False
             self._lock_now = lock_now
             self._keep_display_on = keep_display_on
-            self._apply_power(True)
+            if not self._enabled:
+                applied = self._apply_power(True)
+                if sys.platform == "win32" and not applied:
+                    self._stop_reassert()
+                    logger.warning("[LockScreenRemote] 系统未接受电源请求")
+                    return self.status()
+                self._enabled = True
             if lock_now:
                 self._win.lock_workstation()
             self._start_reassert()
@@ -222,23 +230,16 @@ class LockScreenRemoteManager:
             logger.warning("[LockScreenRemote] 非 Windows 平台或 API 不可用，仅切换内存状态")
             return False
         if on:
-            if self._win._power_handle is None:
-                if self._win.create_request():
-                    ok_sys = self._win.set_request(_POWER_REQUEST_SYSTEM_REQUIRED)
-                    ok_disp = True
-                    if self._keep_display_on:
-                        ok_disp = self._win.set_request(_POWER_REQUEST_DISPLAY_REQUIRED)
-                    return ok_sys and ok_disp
-                # Power* 失败 → 回退
-                logger.warning("[LockScreenRemote] Power* API 失败，回退 SetThreadExecutionState")
-                return self._win.set_thread_execution(
-                    _ES_CONTINUOUS | _ES_SYSTEM_REQUIRED | _ES_DISPLAY_REQUIRED
-                )
-            # 句柄已存在，再次声明（幂等）
-            self._win.set_request(_POWER_REQUEST_SYSTEM_REQUIRED)
-            if self._keep_display_on:
-                self._win.set_request(_POWER_REQUEST_DISPLAY_REQUIRED)
-            return True
+            if self._win.create_request():
+                ok_sys = self._win.set_request(_POWER_REQUEST_SYSTEM_REQUIRED)
+                if ok_sys and (not self._keep_display_on or self._win.set_request(_POWER_REQUEST_DISPLAY_REQUIRED)):
+                    return True
+                if ok_sys:
+                    self._win.clear_request(_POWER_REQUEST_SYSTEM_REQUIRED)
+                self._win.close_request()
+            logger.warning("[LockScreenRemote] Power* API 失败，回退 SetThreadExecutionState")
+            flags = _ES_CONTINUOUS | _ES_SYSTEM_REQUIRED
+            return self._win.set_thread_execution(flags | _ES_DISPLAY_REQUIRED if self._keep_display_on else flags)
         else:
             if self._win._power_handle is not None:
                 self._win.clear_request(_POWER_REQUEST_SYSTEM_REQUIRED)
@@ -254,13 +255,13 @@ class LockScreenRemoteManager:
         self._stop_reassert()
 
         def _tick() -> None:
-            if not self._enabled:
-                return
-            try:
-                self._apply_power(True)
-            except Exception as e:  # pragma: no cover
-                logger.warning(f"[LockScreenRemote] 重新声明电源请求失败: {e}")
-            if self._enabled:
+            with self._lock:
+                if not self._enabled or self._reassert_timer is not threading.current_thread():
+                    return
+                # PowerSetRequest 会累加引用，已有句柄不重复申请。线程回退只刷新空闲计时器。
+                if self._win.available and self._win._power_handle is None:
+                    flags = _ES_SYSTEM_REQUIRED | (_ES_DISPLAY_REQUIRED if self._keep_display_on else 0)
+                    self._win.set_thread_execution(flags)
                 self._reassert_timer = threading.Timer(self._reassert_interval, _tick)
                 self._reassert_timer.daemon = True
                 self._reassert_timer.start()

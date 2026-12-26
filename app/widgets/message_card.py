@@ -817,6 +817,10 @@ class MessageCard(SimpleCardWidget):
         self._viewer_layout = QVBoxLayout(self._viewer_container)
         self._viewer_layout.setContentsMargins(0, 0, 0, 0)
         self._setup_ui()
+        if role in ("assistant", "user"):
+            from app.utils.config import Settings
+
+            Settings.get_instance().ui_message_identity.valueChanged.connect(self._sync_identity_visibility)
         if animate_entry:
             fade_in_widget(self, Animations.ENTER_MS)
         # 订阅欢迎卡片插件 tab 异步刷新事件（通用机制，与具体 mode_key 解耦）；
@@ -2276,6 +2280,23 @@ class MessageCard(SimpleCardWidget):
             return bool(Settings.get_instance().ui_message_identity.value)
         except Exception:
             return False
+
+    def _sync_identity_visibility(self, enabled: bool) -> None:
+        """已有消息随设置切换身份行，保留正文和正在流式输出的视图。"""
+        header = self._identity_header
+        if enabled and header is None:
+            right = self.role == "user"
+            header = self._build_identity_header(self, align_right=right)
+            if header is not None:
+                if right:
+                    self.layout().insertWidget(0, header, 0, Qt.AlignRight)
+                else:
+                    self.layout().insertWidget(0, header)
+        if header is not None:
+            header.setVisible(enabled)
+            if enabled and self.role == "user":
+                self._sync_identity_header_width()
+            self.updateGeometry()
 
     def _build_identity_header(self, parent, align_right: bool):
         """构建身份行控件（两行：名称 + 时间）；开关关闭或不适用时返回 None。"""

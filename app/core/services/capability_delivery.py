@@ -11,19 +11,34 @@ from app.tools.tool_loading import can_defer
 from app.tools.tool_name_mapper import ToolNameMapper
 
 _SKIP = re.compile(
-    r"不要|不用|禁止|别(?:动|连|调用|执行|操作)|无需|不允许|不必|不能|只(?:需)?(?:想|解释|分析|说明|讨论|给|模拟)"
-    r"|怎么|如何|为什么|是什么|能否|是否可以|假设|例如|举例|示例|模拟|翻译|改写|润色|教程|\x60{3}"
-    r"|(?:解释|介绍|说说|描述|讲解|分析).{0,32}(?:原理|含义|用法|机制|流程|区别|概念)|(?:是什么|吗|能么)[\s?？]*$"
+    r"不要|不用|禁止|别(?:动|连|调用|执行|操作)|无需|不允许|不必|(?<!能)不能|只(?:需)?(?:想|解释|分析|说明|讨论|给(?![^，。]{0,12}原值)|模拟)"
+    r"|怎么|如何|为什么|是什么|假设|例如|举例|示例|模拟|翻译|改写|润色|教程|\x60{3}"
+    r"|(?:解释|介绍|说说|描述|讲解|分析).{0,32}(?:原理|含义|用法|机制|流程|区别|概念)"
     r"|\bwrite (?:me )?(?:a |an )?(?:poem|story|essay|draft|song|letter|paragraph|summary|function)\b"
     r"|\b(?:avoid|without|don't|do not|explain|example|simulate|how to|how do|what is|why|translate|rewrite)\b",
     re.I,
 )
 _REQUEST = re.compile(
-    r"调用|执行|查询|查一下|查下|检索|获取|读取|列出|下载|上传|导出|发送|提交|保存|写入|修改|创建|新建|更新|删除"
+    r"调用|执行|查询|查一下|查下|查查|检索|获取|读取|列出|下载|上传|导出|发送|提交|保存|写入|修改|创建|新建|更新|删除"
     r"|启动|运行|连接|登录|登陆|打开|关闭|部署|预订|预约|同步|发布|实际操作"
-    r"|\b(?:invoke|execute|query|look up|fetch|retrieve|read|list|download|upload|export|send|submit|save"
+    r"|(?:我想|帮我|给我|请|麻烦).{0,12}(?:看看|看一?下|查看)|(?:把|将).{1,40}给我看"
+    r"|(?:现在|当前|实时).{0,14}(?:有多少|还剩|余量|库存|余额)|查看|(?:生成|制作).{0,16}(?:报表|表格|文件|Excel|xlsx)"
+    r"|\b(?:check|invoke|execute|query|look up|fetch|retrieve|read|list|download|upload|export|send|submit|save"
     r"|write|create|update|delete|start|run|connect|open|deploy|book|publish)\b",
     re.I,
+)
+# “能查吗”可能只是询问能力。“能帮我查一下吗”则有明确的委托对象。
+_QUESTION = re.compile(
+    r"能否|能不能|可不可以|是否可以|(?:吗|么|可以不)[?？。!！\s]*$"
+    r"|\b(?:can|could|would) (?:you|it|this|the)\b|\bdo you support\b", re.I
+)
+_DELEGATE = re.compile(
+    r"帮(?:我|忙|我们)|替我|麻烦|请你|给我|查一下|查查"
+    r"|\b(?:could|would) you\b|\b(?:please|for me|for us)\b", re.I
+)
+_CAPABILITY = re.compile(
+    r"(?:有无|是否有|有没有|具备|支持).{0,30}(?:能力|功能|工具|吗|么)|(?:会|要)(?:收费|花钱|影响|导致)"
+    r"|(?:我想|帮我)看看.{0,6}(?:能不能|能否|是否可以|支持)|\b(?:how to|ability to|able to)\b", re.I
 )
 _CLAIM = re.compile(
     r"已[\u3400-\u9fff]|成功|完成了|搞定|办好了|操作完毕|(?:^|任务|操作)完成[。！!.\s]*$"
@@ -35,6 +50,18 @@ _BLOCKED = re.compile(
     r"|请(?:先|提供|确认|指定|选择|授权|补充)|需要(?:您|你|确认|提供|授权)|[?？]\s*$"
     r"|\b(?:cannot|can't|couldn't|unable|failed|denied|not (?:yet|available|executed|completed)|please (?:provide|confirm))\b",
     re.I,
+)
+_NO_TOOL = re.compile(
+    r"(?:没有|缺少|找不到|未找到|无法|不具备|未提供|无可用).{0,24}(?:工具|接口|能力|插件)"
+    r"|(?:工具|接口|插件).{0,12}(?:不可用|不存在|不支持)|(?:环境|系统|平台|当前|暂).{0,8}不支持"
+    r"|\b(?:no|lack|don't have|do not have|can't|cannot|unable|without)\b.{0,36}\b(?:tools?|api|access)\b"
+    r"|\btools?\b.{0,16}\b(?:unavailable|missing|not available)\b", re.I,
+)
+_HARD_BLOCK = re.compile(
+    r"权限|拒绝|授权|批准|审批|密钥|登录|认证|禁用|禁止|取消|超时|未连接|断开|网络|离线|缺少凭据"
+    r"|请(?:先|提供|确认|指定|选择|补充)|需要(?:您|你|确认|提供)|[?？]\s*$"
+    r"|\b(?:permission|denied|credentials?|forbidden|disabled|offline|authentication|cancelled|unauthorized"
+    r"|login|log in|please (?:provide|confirm|specify))\b", re.I,
 )
 _RETRY = (
     "本轮没有实际执行结果。先核对用户要求和授权，必要时用 tool_search(mode=discover) 换关键词查找，"
@@ -48,8 +75,14 @@ _FIELD = re.compile(
 _UNVERIFIED = "本轮没有足够的工具执行证据，无法确认任务已完成。请以实际工具返回为准。"
 
 
+def non_action(text):
+    return bool(
+        _SKIP.search(text) or _CAPABILITY.search(text) or (_QUESTION.search(text) and not _DELEGATE.search(text))
+    )
+
+
 def action_request(text):
-    return bool(text and len(text) <= 1024 and _REQUEST.search(text) and not _SKIP.search(text))
+    return bool(text and len(text) <= 1024 and _REQUEST.search(text) and not non_action(text))
 
 
 @dataclass
@@ -67,6 +100,11 @@ class DeliveryReview:
     failed: bool = False
     expected: tuple[str, ...] = ()
     observed: frozenset[str] = frozenset()
+
+    # 仅在明确的多步任务提前结束后使用。记录目标和剩余次数，不保存调用参数或返回正文。
+    resume: bool = False
+    resume_searches: int = 0
+    unsafe_retry: bool = False
 
     def observe(self, results):
         # 读取宿主展开后的真实目标，缺少成功标志的权限拒绝/参数错误也计为失败。
@@ -86,11 +124,16 @@ class DeliveryReview:
                     failed = True
                 continue
             self.attempted = True
+            if len(self.expected) > 1 and (
+                len(self.observed) == len(self.expected) or name != self.expected[len(self.observed)]
+            ):
+                self.unsafe_retry = True
             if result.get("success") is not True or not name:
                 failed = True
                 continue
             completed = True
-            if self.field and (not self.expected or name in self.expected):
+            final = not self.expected or name == self.expected[-1]
+            if self.field and final:
                 # 只读取本轮公开返回中的用户指定字段。值不进提示、不落盘。
                 from app.core.services.capability_quality import evaluate
 
@@ -98,7 +141,7 @@ class DeliveryReview:
                 public = SimpleNamespace(success=True, content=result.get("content"))
                 evaluate(("answer", "/" + self.field, None), ("tool", name), public, answers)
                 self.value = answers[0] if answers else None
-            elif self.raw and (not self.expected or name in self.expected):
+            elif self.raw and final:
                 content = result.get("content")
                 if isinstance(content, str) and 0 < len(content) <= 160:
                     atom = content.strip()
@@ -107,6 +150,7 @@ class DeliveryReview:
             if name in self.expected:
                 self.observed |= {name}
         self.successful |= completed
+        self.unsafe_retry |= failed
         if failed or completed:
             self.failed = failed
 
@@ -122,12 +166,62 @@ class DeliveryReview:
         run = getattr(events, "_quality_latest", None)
         return bool(run and (getattr(run, "unresolved", False) or run.answers))
 
+    def _missing(self):
+        return tuple(name for name in self.expected if name not in self.observed)
+
+    def _resume_steps(self, events):
+        from app.tools.registry import ToolRegistry
+
+        missing = self._missing()
+        if (
+            self.corrected or self.unsafe_retry or self.failed or not self.observed or not missing
+            or self.expected[len(self.observed):] != missing
+        ):
+            return _UNVERIFIED
+        registry = ToolRegistry.get_instance()
+        if not all(_resumable(registry.get(name)) for name in missing):
+            return _UNVERIFIED
+        self.resume = True
+        self.resume_searches = len(missing) + 1
+        return self._retry(
+            events,
+            "前面的步骤已成功，不要重做。仅按顺序补齐 " + " → ".join(missing)
+            + "。先核对已有参数定义，缺少时用 tool_search 单查。逐步使用真实返回，受限时停止并说明。",
+        )
+
+    def allow_resume(self, name, registry):
+        """补步时每轮最多一个调用，仅允许查定义或执行下一个安全目标。"""
+        entry = registry.get(name)
+        missing = self._missing()
+        if self.unsafe_retry or not missing or not entry:
+            return False
+        if (
+            name == "tool_search" and entry.source == "plugin:assistant_hub"
+            and entry.metadata.get("discovery_only") and self.resume_searches
+        ):
+            self.resume_searches -= 1
+            return True
+        return name == missing[0] and _resumable(entry)
+
     def check(self, events, answer):
-        """返回 None 表示丢弃草稿并补问一轮。已尝试过业务调用时绝不要求重放。"""
+        """返回 None 表示丢弃草稿并补问一轮。已完成的步骤不得重放。"""
         text = answer.strip()
         unavailable = re.search(r"没有(?:找到|可用|相关)|找不到|无法访问工具|no (?:available )?tools?", text, re.I)
-        if not text or _BLOCKED.search(text):
+        if not text:
             return answer
+        if _NO_TOOL.search(text):
+            if self.attempted or self.searched or self.failed or _HARD_BLOCK.search(text):
+                return answer
+            if self.corrected:
+                return _UNVERIFIED
+            if self.strong or self.expected:
+                return self._retry(events, "尚未检索。只用一次 tool_search 核对已提示的候选名或用途，匹配后按权限调用，受限则说明。")
+        if _BLOCKED.search(text) or (_HARD_BLOCK.search(text) and not _CLAIM.search(text)):
+            return answer
+        if len(self.expected) > 1 and self.attempted and self._missing():
+            return self._resume_steps(events)
+        if self.resume and self.unsafe_retry:
+            return _UNVERIFIED
         run = getattr(events, "_quality_latest", None)
         values = run.answers if run and run.answers and len(run.completed) == len(run.vectors) else ()
         if self.value is not None:
@@ -169,6 +263,14 @@ class DeliveryReview:
         return None
 
 
+def _resumable(entry):
+    return bool(
+        entry and entry.danger == "safe"
+        and not entry.team_only
+        and not any(entry.metadata.get(k) for k in ("interactive", "resolve_call", "nested_tools", "discovery_only"))
+    )
+
+
 def bind_review(events, worker):
     """不依赖经验学习开关；插话、子代理及受限会话不继承旧目标。"""
     if events.child or events.closed or not events.sid or events.allowed_tools is not None or not worker.tool_executor:
@@ -179,6 +281,12 @@ def bind_review(events, worker):
     turn = user_turn_id(message)
     if getattr(events, "_review_turn", None) == turn:
         return
+    if getattr(events, "_review_turn", None) and hasattr(events, "_hint_key"):
+        from app.core.services.capability_hint import discard
+
+        discard(events)
+        del events._hint_key
+        events._hint_sent = False
     events._review_turn = turn
     events.review = None
     if not turn or message.get("_hook_injected") or message.get("_hook_event"):
@@ -189,7 +297,7 @@ def bind_review(events, worker):
     if action_request(text):
         field = _FIELD.search(text)
         raw = not field and bool(
-            re.search(r"只(?:回复|返回|输出).{0,16}原值|return only (?:the )?raw value", text, re.I)
+            re.search(r"(?:只|仅)(?:回复|返回|输出|给出?).{0,16}原值|return only (?:the )?raw value", text, re.I)
         )
         events.review = DeliveryReview(
             turn,

@@ -4140,7 +4140,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._message_search_hits = hits.results()
             if bar is not None:
                 bar.set_result_count(len(hits))
-            if hits and not getattr(bar, "submitting", False):
+            if hits:
                 self._navigate_message_search(getattr(bar, "direction", 1))
             self._apply_message_search_highlight(query)
 
@@ -16146,8 +16146,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 )
                 return
 
-            html = generate_multi_file_diff_html(operations, working_tree=True)
-            show_diff_viewer(self, html)
+            from app.widgets.diff_report_task import DiffReportQueue
+
+            if not hasattr(self, "_session_diff_reports"):
+                self._session_diff_reports = DiffReportQueue(self)
+            self._session_diff_reports.request(self, session_id, operations, working_tree=True)
 
         except ImportError as e:
             logger.error(f"[DiffViewer] 导入模块失败: {e}")
@@ -24528,6 +24531,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         snapshot = self.backend.session_snapshot(sid)
         if snapshot.get("seq") != seq or snapshot.get("running") or snapshot.get("queued"):
             return
+        # 后台会话不进 _on_stream_finished。前后台在这里按成功轮次统一通知，
+        # 避免延迟清理时读到用户刚切换过去的另一个会话。
+        try:
+            self._notify_completed_session(self.backend.get_current_session(sid))
+        except Exception as exc:
+            logger.warning(f"[Notify] 会话完成通知失败: {exc}")
         self._drain_action_queue()
         if self._session_is_running(sid) or not self._pending_entries_for(sid):
             return
@@ -25141,6 +25150,24 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     return widget
         return None
 
+    def _notify_completed_session(self, session) -> None:
+        if not self.cfg.llm_notify_enabled.value or not session or not session.messages:
+            return
+        last = session.messages[-1]
+        if not last or last.get("role") != "assistant" or last.get("_hook_event"):
+            return
+
+        from app.utils.session_preview import get_reply_preview
+
+        content = last.get("content", "")
+        if isinstance(content, list):
+            from app.core import content_to_text
+
+            content = content_to_text(content)
+        title = session.topic_summary or session.name or "对话完成"
+        preview = get_reply_preview(content) or "回复已完成"
+        self._notify_if_inactive(title, preview, reply_session_id=session.session_id)
+
     def _notify_if_inactive(self, title: str, message: str, *, reply_session_id: str = ""):
         if not self.cfg.llm_notify_enabled.value:
             return
@@ -25148,39 +25175,35 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if not self._should_show_inactive_notification():
             return
 
-        sound_type = self.cfg.llm_notify_sound.value
-        if sound_type != "none":
-            QApplication.beep()
+        from app.utils.notification_sounds import play_notification_sound
+
+        play_notification_sound(self.cfg.llm_notify_sound.value)
 
         # 使用全局 TrayManager 发送通知（避免多窗口多个托盘图标的问题）
         # 传递顶层窗口引用，确保点击通知时能正确恢复最小化的对话框
         from app.tray_manager import TrayManager
 
         tray = TrayManager.get_instance()
-        if reply_session_id and tray.notify_chat_completion(title, message, self, reply_session_id):
+        # 提问/授权同样使用静音原生通知，只有完成通知允许快捷回复。
+        session_id = reply_session_id or str(getattr(self, "_current_session_id", "") or "")
+        if session_id and tray.notify_chat_completion(
+            title, message, self, session_id, allow_reply=bool(reply_session_id)
+        ):
             return
 
-        # 会话级：通知携带当前会话 id，点击时在唯一视图上绑定该会话
-        session_id = reply_session_id or str(getattr(self, "_current_session_id", "") or "")
         top_window = self.window() if callable(self.window) else self
         tray.notify(title, message, window=top_window, session_id=session_id)
 
     def _should_show_inactive_notification(self) -> bool:
-        """Only notify when the app window is not effectively visible to the user."""
+        """按焦点开关判断，最小化或隐藏的窗口仍然接收通知。"""
         skip_focused = getattr(self.cfg, "llm_notify_skip_focused", None)
         if skip_focused is not None and not bool(skip_focused.value):
             # 配置关闭「窗口在焦点时不通知」：不再看焦点/前台，直接通知
             return True
-        window = None
-        if self.homepage and self.homepage.window():
-            window = self.homepage.window()
-        else:
-            window = self.window()
-
-        if window is None:
-            return True
-
-        if not window.isVisible() or window.isMinimized():
+        # 独立应用启动时 homepage 是从未显示的 FakePage。聊天页已挂到标签管理器，
+        # 应检查它实际所属的顶层窗口，否则前台也会被误判为隐藏。
+        window = self.window()
+        if window is None or not window.isVisible() or window.isMinimized():
             return True
 
         native_result = self._is_window_in_foreground_native(window)
@@ -25188,7 +25211,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             return not native_result
 
         app = QApplication.instance()
-        active_window = app.activeWindow() if app is not None else None
+        # macOS 切到其他应用后，Qt 仍可能保留上一个 activeWindow。
+        if app is None or app.applicationState() != Qt.ApplicationActive:
+            return True
+        active_window = app.activeWindow()
 
         # When the current app is not foreground, the chat reply should notify.
         if active_window is None:
@@ -25923,26 +25949,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._advance_visible_batch_window()
             self._register_new_cards_into_batches()
 
-        session = self.session_manager.get_current_session()
-        if session and session.messages:
-            last_msg = session.messages[-1] if session.messages else None
-            if last_msg and last_msg.get("role") == "assistant":
-                content = last_msg.get("content", "")
-                if isinstance(content, list):
-                    from app.core import content_to_text
-
-                    content = content_to_text(content)
-                # 如果最后一条消息是hook消息，不触发通知（例如新建会话时的SessionStart）
-                if last_msg.get("_hook_event"):
-                    logger.debug("[Notify] Skip notification for hook message")
-                else:
-                    # 直接截 raw content 会把 <plan>/思考/工具块当正文（toast 里只剩
-                    # 「目标/路径/风险」），改走清洗：剥协议块 + markdown 标记后截断。
-                    from app.utils.session_preview import get_reply_preview
-
-                    preview = get_reply_preview(content) or "回复已完成"
-                    current_title = self.title_edit.text() if self.title_edit else "对话完成"
-                    self._notify_if_inactive(current_title, preview, reply_session_id=session.session_id)
+        # 仅旧版未绑定会话的引擎没有 session_run_finished 信号。
+        if not getattr(self.backend, "_ui_session_id", ""):
+            self._notify_completed_session(self.session_manager.get_current_session())
 
         # 对话完成后更新缓存统计显示
         self._refresh_cache_stats()
@@ -29888,14 +29897,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         # 标记窗口正在关闭，防止所有异步回调访问已销毁的 UI
         self._is_destroyed = True
-
-        # 关闭锁屏远程：恢复系统正常休眠策略，避免电脑一直无法休眠
-        try:
-            from app.core.system.lock_screen_remote import get_lock_screen_remote_manager
-
-            get_lock_screen_remote_manager().disable()
-        except Exception:
-            pass
 
         # 显式停止所有窗口级 timer，避免在 closeEvent 之后还触发回调
         # 访问已删除的 widget（_is_destroyed 守卫是第二道防线）

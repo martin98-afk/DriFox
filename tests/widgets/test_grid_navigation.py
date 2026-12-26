@@ -136,3 +136,45 @@ def test_feedback_has_intermediate_frames_and_no_geometry_changes(anchor, qtbot,
     assert not motion.state() and cell.grab().toImage() != mid
     menu.close()
     assert not motion.state()
+
+
+def test_scroll_rebind_loads_only_new_icons_and_cancels_pending_press(anchor,qtbot,monkeypatch):
+    picked, contexts, loads = [], [], []
+    def load_icon(index):
+        loads.append(index)
+        return get_icon("工具")
+    items = [(lambda n=i: load_icon(n),str(i),i) for i in range(121)]
+    menu = _PluginGridMenu(anchor, items,picked.append,lambda:None,max_height=240)
+    monkeypatch.setattr(menu,"_show_cell_context",lambda _,key,pos:contexts.append(key))
+    menu.popup(QPoint(10,10))
+    qtbot.waitExposed(menu)
+    assert 0 < len(loads) < 30
+    bar = menu._area.verticalScrollBar()
+    for button in (Qt.LeftButton, Qt.RightButton):
+        cell = menu._cells[0]
+        QTest.mousePress(cell,button)
+        bar.setValue(bar.maximum())
+        QApplication.processEvents()
+        assert 120 in loads and menu._cells[-1].isHidden()
+        assert menu._cells[-1].property("pluginPayload") is None
+        QTest.mouseRelease(cell,button)
+        assert not contexts and not picked and menu.isVisible()
+        bar.setValue(0)
+    assert len(set(loads)) == len(loads) < 60
+    menu.close()
+
+
+@pytest.mark.parametrize("kind", ["page", "plugin"])
+def test_scrolling_background_keeps_the_panel_theme(anchor,qtbot,monkeypatch,kind):
+    from app.utils.design_tokens import Colors
+    monkeypatch.setattr(Colors,"CARD_BG","rgba(20, 20, 20, {alpha})")
+    if kind == "page":
+        menu = _PageGridMenu(anchor,_pages(60),0,lambda _:None,lambda _:None,host_width=352)
+    else:
+        menu = _PluginGridMenu(anchor,_plugins(60),lambda _:None,lambda:None)
+    menu.popup(QPoint(10,10))
+    qtbot.waitExposed(menu)
+    # 取两列之间的空隙，避免图标、文字、悬停态和当前页底色。
+    point = menu._cells[0].mapTo(menu,QPoint(menu._cells[0].width()+1,12))
+    assert menu.grab().toImage().pixelColor(point).name() == "#141414"
+    menu.close()

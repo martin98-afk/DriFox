@@ -44,6 +44,13 @@ def summarize_entry_text(text: str, limit: int = 80) -> str:
     return collapsed
 
 
+class _QueueEditor(LineEdit):
+    """单行紧凑布局沿用共享输入框的焦点、选区和主题反馈。"""
+
+    def _style(self, c):
+        return super()._style(c) + f"QLineEdit {{ padding: 2px 8px; {get_font_family_css()} {font_size_css(13)} }}"
+
+
 class QueueMessageCard(QWidget):
     """排队消息卡片（页眉 + 多条排队消息）"""
 
@@ -155,15 +162,7 @@ class QueueMessageCard(QWidget):
                     }}
                 """)
         if self._editor is not None and self._editor.parentWidget() is row:
-            self._style_editor(self._editor)
-
-    @staticmethod
-    def _style_editor(editor: LineEdit):
-        # 只更新当前输入框，保留原生焦点边线与选区色。
-        editor.setStyleSheet(
-            editor._style(Colors)
-            + f"QLineEdit {{ padding: 2px 8px; {get_font_family_css()} {font_size_css(13)} }}"
-        )
+            self._editor._sync_style()
 
     def _rows(self) -> list:
         """按布局顺序返回条目行（顺序 = 发送顺序，勿用 findChildren 的任意序）"""
@@ -300,7 +299,7 @@ class QueueMessageCard(QWidget):
         # 先摘掉出队行，前面的条目删除后，其余行已自然前移。仅真的换序才移动控件。
         retained = {}
         for pos, (row, (mid, text)) in enumerate(zip(self._rows(), self._entries), 1):
-            if mid in desired_ids:
+            if mid in desired_ids and mid not in retained:
                 retained[mid] = row, pos, text
             else:
                 self._list_layout.removeWidget(row)
@@ -308,7 +307,7 @@ class QueueMessageCard(QWidget):
                 row.deleteLater()
 
         for i, (mid, text) in enumerate(updated):
-            old = retained.get(mid)
+            old = retained.pop(mid, None)
             if old is None:
                 row = self._build_row(entries[i], i + 1)
                 self._style_row(row)
@@ -422,11 +421,10 @@ class QueueMessageCard(QWidget):
             return
         msg_id = str(row.property("msg_id") or "")
         current_text = label.toolTip() or label.text()
-        editor = LineEdit(row)
+        editor = _QueueEditor(row)
         # 允许粘贴的大段原文完整回填，避免打开编辑器后被默认 32767 字符上限截断。
         editor.setMaxLength(2**31 - 1)
         editor.setText(current_text)
-        self._style_editor(editor)
         editor.returnPressed.connect(lambda: self._commit_edit(editor))
         editor.installEventFilter(self)
         index = layout.indexOf(label)
