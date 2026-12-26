@@ -287,7 +287,9 @@ except Exception:
 # 语义等价：任何 ToolRegistry 消费者首次读取前插件必已加载（幂等）。
 
 
-def get_builtin_tools_schema(agent_manager=None, builtin_tools=None, session_id: str = "") -> List[Dict]:
+def get_builtin_tools_schema(
+    agent_manager=None, builtin_tools=None, session_id: str = "", *, projection=None
+) -> List[Dict]:
     """获取工具的 schema 定义（用于给 LLM 调用，registry 驱动）
 
     系统插件工具（plugins/system-*/tools/*.py）与第三方插件工具经
@@ -318,7 +320,7 @@ def get_builtin_tools_schema(agent_manager=None, builtin_tools=None, session_id:
         and _CACHE_VERSION == current_version
         and _CACHE_AGENT_REF is agent_manager  # 引用比对：agent 实例更换即失效（多窗口隔离）
     ):
-        return _session_schemas(_shallow_clone_schemas(_CACHE_RESULT), builtin_tools, session_id)
+        return _session_schemas(_shallow_clone_schemas(_CACHE_RESULT), builtin_tools, session_id, projection)
 
     # 动态获取子智能体名称列表
     subagent_names = []
@@ -368,10 +370,10 @@ def get_builtin_tools_schema(agent_manager=None, builtin_tools=None, session_id:
     _CACHE_VERSION = current_version
     _CACHE_AGENT_REF = agent_manager
 
-    return _session_schemas(copy.deepcopy(schemas), builtin_tools, session_id)
+    return _session_schemas(copy.deepcopy(schemas), builtin_tools, session_id, projection)
 
 
-def _session_schemas(result: List[Dict], builtin_tools, session_id: str) -> List[Dict]:
+def _session_schemas(result: List[Dict], builtin_tools, session_id: str, projection=None) -> List[Dict]:
     # 只缓存注册表。每次新建会话快照都重读当前连接，避免复用已关闭服务或漏掉新连接。
     # 动态注入 MCP 工具 schema（走 mcp_manager property：未配置 MCP 时返回
     # None 且不加载 SDK；异常吞护保持原样）
@@ -386,7 +388,10 @@ def _session_schemas(result: List[Dict], builtin_tools, session_id: str) -> List
 
     # 对话前 schema 过滤（缓存之后应用，助手权限档位等按 owner 裁剪）
     try:
-        result = ToolRegistry.get_instance().apply_schema_filters(result, {"session_id": session_id})
+        ctx = {"session_id": session_id}
+        if projection is not None:
+            ctx["tool_projection"] = projection
+        result = ToolRegistry.get_instance().apply_schema_filters(result, ctx)
     except Exception as e:
         logger.warning(f"[BuiltinTools] schema 过滤失败，返回全量: {e}")
     return result

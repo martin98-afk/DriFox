@@ -325,10 +325,12 @@ class TeamBoard(QWidget):
         palette = self.palette()
         palette.setColor(QPalette.Base, QColor(0, 0, 0, 0))
         palette.setColor(QPalette.Text, QColor(c.ink))
-        # 选中行由 BoardDelegate 绘制，避免系统高亮色与委托重复叠加。
+        self.setPalette(palette)
+        # 仅覆盖表格选区，保留详情内文本选择的系统高亮。
         palette.setColor(QPalette.Highlight, QColor(0, 0, 0, 0))
         palette.setColor(QPalette.HighlightedText, QColor(c.ink))
-        self.setPalette(palette)
+        for view in (self.table, self.flow):
+            view.setPalette(palette)
         self._apply_font()
         self._apply_metrics()
         font = f"font-family: '{global_font_family()}';"

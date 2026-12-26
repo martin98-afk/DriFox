@@ -52,6 +52,31 @@ for _f in ("assistant_avatar", "arc_stack", "overlays", "sections", "rename_dial
 card_mod = _load("assistant_card", "assistant_card.py")
 
 
+def test_personas_reuse_and_retire_before_deferred_delete(qtbot, tmp_path):
+    avatar = tmp_path / "avatar.png"
+    items = [{"id": "test", "name": "测试", "avatar_path": str(avatar)}]
+    section = card_mod.AboutSection(items, "test")
+    qtbot.addWidget(section)
+    section.show()
+    original = section._chips[0]
+    section.rebuild_chips([dict(items[0])])
+    assert section._chips[0] is original
+    assert original._selected
+
+    items[0]["name"] = "更新"
+    section.rebuild_chips(items)
+    updated = section._chips[0]
+    assert original.isHidden() and updated is not original
+    assert updated._selected and updated._name.text() == "更新"
+    avatar.touch()
+    section.rebuild_chips(items)
+    assert updated.isHidden()
+    assert section._chips_row.count() == 2  # 人格及新增按钮
+    with qtbot.waitSignal(section.personaChangeRequested) as signal:
+        section._chips[0].clicked.emit()
+    assert signal.args == ["test"]
+
+
 def test_card_construct_and_bind(tmp_path, monkeypatch):
     """构造主页面：创建助手 → 绑定编辑器 → 切换助手。"""
     mgr_mod = sys.modules["assistant_hub_manager"]

@@ -11,9 +11,17 @@
 
 ## 一、实施台账（2026-11-19 性能批）
 
+### 2026-12-26 · 第十四阶段的资源峰值、正文排版与混排快滚
+
+本机默认 `native/bin/drifox-servo-host` 为已签名并逐字节核对的第十三阶段，旧版保留在宿主的 `target/stage12/`。第十四阶段候选单独放在 `target/stage14/drifox-servo-host`，用 `DRIFOX_SERVO_HOST` 指向该文件，取消覆盖并彻底重启可恢复默认。macOS arm64 调试构建未启用 GStreamer。
+
+只有同时收到 `sparse_canvas` 和 `incremental_canvas` 的客户端才启用按剩余像素配额扩容、成对画布快照计量和已覆盖方向的延后唤醒。冷滚仍成组预热，停放保留页面和精确行带。图表、变宽、交互和导出不依赖普通正文的快照捷径。Windows 和 Linux 仍需显式开启共享画布。
+
+在下节同一套离屏命令中切换宿主。新增 `DRIFOX_CANVAS_GPU_STATS=1` 仅用于带探针的版本，读取 `GPU_RESULT` 的同一时刻分项总和，不能代替物理显存测量。运行 `tests/perf/test_servo_stream_cadence.py -k incremental_layout_growth` 可对照 400 步追加的 `LAYOUT_RESULT`。三轮中位数，纯中文 647.91 → 374.35 ms，混合正文 557.36 → 377.47 ms，逐步几何摘要一致。主窗口混排快滚 P95 为 26.15 → 23.54 ms，滚动内存为 508.22 → 510.38 MiB，后者仍有回退。三轮严格抓图 1327 个正文样本无近单色，1311 次锚点比较无位移。详细方法和分组见本机同目录 `stage14-results.md` 与 Servo 仓库 `docs/components/rendering-stage14.md`。
+
 ### 2026-12-26 · 第十三阶段的离屏回收、图像交付与正文增量
 
-本机默认 `native/bin/drifox-servo-host` 已切至第十二阶段，上一版保留在宿主的 `target/stage11/`。第十三阶段单独设置 `DRIFOX_SERVO_HOST` 指向宿主的 `target/stage13/drifox-servo-host`。去掉覆盖后重启恢复默认。macOS arm64 调试构建未启用 GStreamer。
+当时默认 `native/bin/drifox-servo-host` 为第十二阶段，上一版保留在宿主的 `target/stage11/`。第十三阶段单独设置 `DRIFOX_SERVO_HOST` 指向宿主的 `target/stage13/drifox-servo-host`。去掉覆盖后重启恢复默认。macOS arm64 调试构建未启用 GStreamer。
 
 只有 `ready.sparse_canvas` 和 `retained_frontier` 都成立时，远端短卡扩容才按同代成品帧推进。触及预热范围立即出队。快照按压缩、原图及两者并存计量，解码超过预算时保留当前帧并安排恢复。已覆盖的短页省去曝光时的绘制带同步。普通正文的进度与排版高度分开报告，仍逐帧显示。完整换行高度由布局观察器回传，图表和结构变化沿用完整计量。
 

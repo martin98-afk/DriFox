@@ -944,6 +944,7 @@ class ServoView(QWidget):
         self._frame_name = ""
         self._frame_capacity = 0
         self._frame_file = None
+        self._frame_expiry = None
         self._image_generation = None
         self._early_ready = False
         self._frame_generation = 0
@@ -1936,7 +1937,17 @@ class ServoView(QWidget):
         if self._remote and self.hasFocus():
             self._send("focus", focused=True)
 
+    def enable_quick_resume(self):
+        """频繁切换的 macOS 设置页短暂保留本页只读映射，避免在 GUI 线程重复 mmap。"""
+        if sys.platform == "darwin" and self._frame_expiry is None:
+            self._frame_expiry = QTimer(self)
+            self._frame_expiry.setSingleShot(True)
+            self._frame_expiry.setInterval(450)
+            self._frame_expiry.timeout.connect(self._release_frame_mapping)
+
     def _release_frame_mapping(self):
+        if self._frame_expiry is not None:
+            self._frame_expiry.stop()
         if self._frame_mapping is not None:
             self._frame_mapping.close()
             self._frame_mapping = None
@@ -1953,6 +1964,23 @@ class ServoView(QWidget):
             size = 0
         needed = _frame_buffer_capacity(size, self._max_bytes)
         current = self._frame_capacity
+        expiry = self._frame_expiry
+        if expiry is not None and self._frame_file is not None and current <= 16 * 1024 * 1024:
+            # 宿主仍立即解绑，恢复时换代，确保暂停前的在途帧不会覆盖恢复后的内容。
+            if self._frames_paused:
+                if not expiry.isActive():
+                    expiry.start()
+                    self._frame_generation += 1
+                    self._send("frame_buffer", name="", capacity=0, generation=self._frame_generation)
+                return
+            if expiry.isActive():
+                expiry.stop()
+                if current // 2 < needed <= current:
+                    self._frame_generation += 1
+                    self._send("frame_buffer", name=self._frame_name, capacity=current, generation=self._frame_generation)
+                    return
+                self._release_frame_mapping()
+                current = 0
         if needed == current:
             return
         # 混排交接时只借用原页自己的映射，不复用别页字节。停滚归还多余容量。
@@ -2002,7 +2030,7 @@ class ServoView(QWidget):
             self._resize_coalesce_timer.stop()
         # 暂停期（离屏/隐藏）不下发尺寸：宿主的 hide() 会跳过绘制，而 resize 会
         # 重新唤醒 viewport 更新，等于把刚停下的页面又拉起来。帧映射仍要在这里
-        # 释放（capacity=0），否则共享内存会一直挂在暂停的页面上。
+        # 与宿主解绑。普通页面直接释放，快速切页可以短暂保留本页映射。
         if self._frames_paused:
             self._resize_frame_mapping(0)
             return

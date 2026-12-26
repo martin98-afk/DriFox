@@ -158,12 +158,14 @@ class WorkdirCard(QWidget):
 
         head = QHBoxLayout()
         head.setSpacing(6)
-        title = QLabel("工作目录", self)
+        title = self._workdir_title = QLabel("工作目录", self)
+        title.setTextFormat(Qt.PlainText)
+        title.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         title.setStyleSheet(
             f"color: {Colors.TEXT_PRIMARY}; font-weight: 600;"
             f" {get_font_family_css()} {font_size_css(13)}"
         )
-        head.addWidget(title)
+        head.addWidget(title, 1)
         self._git_tag = QLabel("非 Git", self)
         self._git_tag.setToolTip("该目录不是 git 仓库，因此不提供工作树管理")
         self._git_tag.setStyleSheet(
@@ -172,7 +174,6 @@ class WorkdirCard(QWidget):
         )
         self._git_tag.setVisible(not self._is_git)
         head.addWidget(self._git_tag)
-        head.addStretch()
 
         change = TransparentPushButton("更换", self)
         change.setMinimumHeight(28)
@@ -209,13 +210,25 @@ class WorkdirCard(QWidget):
         self._workdir = workdir or ""
         self._path_label.setText(self._workdir or "（未设置）")
         self._path_label.setToolTip(self._workdir)
-        self._path_label.setAccessibleName(os.path.basename(os.path.normpath(self._workdir)) if self._workdir else "工作目录")
+        self._workdir_title.setToolTip(self._workdir or "工作目录")
+        self._workdir_title.setAccessibleName("工作目录")
+        self._update_title()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._update_title()
+
+    def _update_title(self):
+        title = self._workdir_title
+        name = os.path.basename(os.path.normpath(self._workdir)) if self._workdir else ""
+        title.setText(title.fontMetrics().elidedText(name or "工作目录", Qt.ElideMiddle, title.width()))
 
     def set_is_git(self, is_git: bool):
         """更新 git 归属标记（探测结果回来后调用）"""
         self._turns.setVisible(is_git)
         self._is_git = bool(is_git)
         self._git_tag.setVisible(not self._is_git)
+        self._update_title()
 
 
 class SystemWorktreePage(QWidget):

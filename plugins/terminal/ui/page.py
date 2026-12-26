@@ -309,7 +309,7 @@ class TerminalGroup(QWidget):
         self.header = header
         header.setObjectName("terminalHeader")
         bar = QHBoxLayout(header)
-        bar.setContentsMargins(8, 6, 8, 6)
+        bar.setContentsMargins(8, 4, 8, 4)
         bar.setSpacing(4)
         self.selector = QToolButton()
         self.selector.setObjectName("shellSelector")
@@ -354,7 +354,16 @@ class TerminalGroup(QWidget):
         self._task_timer = QTimer(self)
         self._task_timer.setInterval(1000)
         self._task_timer.timeout.connect(self._update_task_chip)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        # 只刷新可见工作区的计数，后台命令、输出接收与任务生命周期不受影响。
+        self._update_task_chip()
         self._task_timer.start()
+
+    def hideEvent(self, event):
+        self._task_timer.stop()
+        super().hideEvent(event)
 
     def apply_appearance(self, appearance):
         from app.plugins.sdk import AppIcon
@@ -368,7 +377,7 @@ class TerminalGroup(QWidget):
         muted = "#a0a7af" if dark else "#616a74"
         edge = "#33393f" if dark else "#dce0e5"
         hover = "#363d44" if dark else "#e5e9ed"
-        accent = QColor("#91d6ba" if dark else "#28735b")
+        accent = QColor(appearance.get("accent") or ("#91d6ba" if dark else "#28735b"))
         font = QFont(appearance["family"])
         font.setPixelSize(appearance["size"])
         self.setFont(font)
@@ -661,6 +670,7 @@ class TerminalPage(QWidget):
             "size": font_size,
             "terminalFontSize": max(10, font_size - 1),
             "dark": dark,
+            "accent": colors.get("accent"),
             # 终端画布不透明：取主题内容底色与主文字色，缺省才退回内置深浅色。
             "background": colors.get("content_bg") or ("#16191d" if dark else "#ffffff"),
             "foreground": colors.get("text_primary") or ("#e1e5ea" if dark else "#24292f"),

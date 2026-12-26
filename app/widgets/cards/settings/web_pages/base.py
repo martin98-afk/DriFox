@@ -93,8 +93,8 @@ body {
         border-color .18s cubic-bezier(.33, 1, .68, 1);
 }
 .row + .row { margin-top: 8px; }
-.row.group-next { border-bottom-left-radius: 0; border-bottom-right-radius: 0; }
-.row.group-prev {
+.section-body .row.group-next { border-bottom-left-radius: 0; border-bottom-right-radius: 0; }
+.section-body .row.group-prev {
     margin-top: 0;
     border-top-left-radius: 0;
     border-top-right-radius: 0;
@@ -198,6 +198,7 @@ body {
     .section-body > .row > .row-text { flex-basis: 145px; }
     .row-control { max-width: 100%; flex-wrap: wrap; margin-left: auto; }
     .row-head { flex-wrap: wrap; }
+    .row .row-control .select { min-width: 0; max-width: min(230px, 72vw); }
     .row-head .row-text { min-width: 120px; }
     .row-desc { display: block; overflow-wrap: anywhere; }
 }
@@ -536,6 +537,8 @@ body {
     word-break: break-word;
 }
 
+.optional-status .status:empty { display: none; }
+.optional-status { min-height: 0; border: 0; }
 .status.mono {
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     font-size: .82em;
@@ -1094,7 +1097,7 @@ window.placeMenuInVisibleSpace = function placeMenuInVisibleSpace(anchor, menu, 
         const up = below < need && (above >= need || above > below);
         const host = menu.offsetParent || menu.parentElement;
         const hostRect = host ? host.getBoundingClientRect() : { bottom: 0, top: 0 };
-        if (menu.classList.contains('menu') && host) {
+        if (opts.alignToAnchor && host) {
             const right = Math.min(window.innerWidth - 8, Math.max(menu.offsetWidth + 8, rect.right));
             menu.style.right = Math.round(hostRect.right - right) + 'px';
         }
@@ -1209,7 +1212,7 @@ function makeSelect(row, value, labelId) {
         }
         __activeDropdownCloser = close;
         menu.hidden = false;
-        placement = placeMenuInVisibleSpace(btn, menu, { maxHeight: 280 });
+        placement = placeMenuInVisibleSpace(btn, menu, { maxHeight: 280, alignToAnchor: true });
         btn.setAttribute('aria-expanded', 'true');
         const sel = items.find(li => li.getAttribute('aria-selected') === 'true') || items[0];
         if (sel) sel.focus();
@@ -1677,7 +1680,7 @@ function makeRow(row) {
         const wrap = el('div', 'row stacked plain');
         const node = el('div', row.mono ? 'status mono' : 'status', state.values[row.key] || row.text || '');
         node.dataset.status = row.key || '';
-        if (row.hideWhenEmpty && !node.textContent) wrap.style.display = 'none';
+        if (row.hideWhenEmpty) wrap.classList.add('optional-status');
         wrap.appendChild(node);
         wrap.dataset.row = row.key || '';
         return wrap;
@@ -1798,7 +1801,9 @@ function render() {
 // 内容高度回报：宿主据此 setFixedHeight，滚动交给外层 ScrollArea
 let lastHeight = 0;
 function reportHeight() {
-    if (!bridge) return;
+    // 宿主暂停隐藏页时把视口缩到 1×1。此时测到的是逐字换行高度，
+    // 写回 Qt 会让恢复首帧分配比正常大数倍的表面，还会改变滚动位置。
+    if (!bridge || window.innerWidth <= 1) return;
     const h = Math.ceil(document.getElementById('root').getBoundingClientRect().height);
     if (h > 0 && h !== lastHeight) {
         lastHeight = h;
@@ -1823,11 +1828,9 @@ window.connectSettings = function (transport) {
                 state.sections = parsed.sections || [];
                 state.values = parsed.values || {};
             } catch (e) { return; }
-            render();
-            // render 末尾的 reportHeight 可能与 lastHeight 相同而被去重；
-            // 宿主侧高度若已被空文档压低，就再也不会恢复。这里强制补报一次。
+            // 先失效旧高度，render 只需测量并上报一次。
             lastHeight = 0;
-            reportHeight();
+            render();
         });
     });
 };
@@ -1906,10 +1909,11 @@ window.__setActionState = function (action, busy, label) {
     if (label) btn.textContent = label;
 };
 window.__setValues = function (values) {
-    for (const key of Object.keys(values || {})) window.__setValue(key, values[key]);
+    for (const key of Object.keys(values || {})) window.__setValue(key, values[key], true);
+    reportHeight();
 };
 // 权威值回推：配置写入失败/被回滚时，让界面跟着回到真实状态
-window.__setValue = function (key, value) {
+window.__setValue = function (key, value, batch = false) {
     state.values[key] = value;
     const node = document.querySelector('[data-key="' + key + '"]');
     if (!node) return;
@@ -1953,13 +1957,17 @@ window.__setValue = function (key, value) {
         node.value = value || '';
         if (node.__syncHint) node.__syncHint();
     }
-    reportHeight();
+    if (!batch) reportHeight();
 };
 // 提示的显隐跟随 value，但有些分支直接改 value 不发事件（清空按钮等）：
 // 点击落定后统一同步一次，避免提示与内容不一致。
+let hintSyncPending = false;
 document.addEventListener('click', () => {
+    if (hintSyncPending || !document.querySelector('.hint-wrap')) return;
+    hintSyncPending = true;
     setTimeout(() => {
-        for (const input of document.querySelectorAll('input')) {
+        hintSyncPending = false;
+        for (const input of document.querySelectorAll('input[data-hint-ready]')) {
             if (input.__syncHint) input.__syncHint();
         }
     }, 0);
@@ -1978,6 +1986,7 @@ let refitTimer = null;
 new ResizeObserver(() => {
     reportHeight();
     if (refitTimer) clearTimeout(refitTimer);
+    if (window.innerWidth <= 1) return;
     refitTimer = setTimeout(() => fitAll(document.getElementById('root')), 120);
 }).observe(document.getElementById('root'));
 """

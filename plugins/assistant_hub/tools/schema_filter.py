@@ -62,6 +62,11 @@ def filter_tools_schema(schemas: List[Dict[str, Any]], ctx: Dict[str, Any]) -> L
         # 缺少任一检索或中转入口时不可延后加载，保留已获准的定义。
         if not {"tool_search", "tool_execute"}.issubset(s.get("function", {}).get("name") for s in schemas):
             return schemas
+        # 主对话先收集档位偏好，等角色、团队及其他过滤器执行完再生成目录。
+        projection = (ctx or {}).get("tool_projection")
+        if projection is not None:
+            projection["direct"] = {"tool_search", "tool_execute"} | (_CODING_TOOLS if mode == "coding" else set())
+            return schemas
         # 快照仅列服务名，让模型知道应搜什么；具体工具和参数按需取。
         servers = sorted({
             name.split("__", 2)[1]

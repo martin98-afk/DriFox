@@ -4,6 +4,7 @@
 现已迁移到 SystemCardFrame 基类，获得统一头部布局和固定边框
 """
 
+import json
 import sys
 
 from loguru import logger

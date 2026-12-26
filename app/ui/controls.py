@@ -93,15 +93,20 @@ class _ButtonStyle(_Styled):
     transparent = False
 
     def _style(self, c):
+        from app.utils.design_tokens import ControlMetrics, readable_text_on
+
         dark = isDarkTheme()
         base = "transparent" if self.transparent else ("rgba(255,255,255,0.07)" if dark else "rgba(255,255,255,0.82)")
         border = "transparent" if self.transparent else c.BORDER
-        bg = c.INFO if self.primary else base
+        bg = c.TEXT_ACCENT if self.primary else base
         hover = c.SEND_BTN_END if self.primary else c.HOVER_BG
-        fg = c.BUTTON_TEXT_ON_ACCENT if self.primary else c.TEXT_PRIMARY
+        fg = readable_text_on(bg, c.BUTTON_TEXT_ON_ACCENT) if self.primary else c.TEXT_PRIMARY
+        hover_fg = readable_text_on(hover, fg) if self.primary else fg
         pad = "3px" if isinstance(self, QToolButton) else "5px 13px"
-        return f"""QAbstractButton {{background:{bg}; color:{fg}; border:1px solid {border}; border-radius:6px; padding:{pad};}}
-        QAbstractButton:hover {{background:{hover};}}
+        return f"""
+        QAbstractButton {{background:{bg}; color:{fg}; border:1px solid {border};
+                         border-radius:{ControlMetrics.RADIUS}px; padding:{pad};}}
+        QAbstractButton:hover {{background:{hover};color:{hover_fg};}}
         QAbstractButton:pressed,QAbstractButton:checked {{background:{c.SELECTED_BG};color:{c.TEXT_PRIMARY};}}
         QAbstractButton:focus {{border-color:{c.BORDER_ACCENT};}}
         QAbstractButton:disabled {{color:{c.TEXT_MUTED};}}"""
@@ -167,7 +172,7 @@ class _Field(_Styled):
     _selector = "QLineEdit"
 
     def _style(self, c):
-        from app.utils.design_tokens import opaque_surface_color, qcolor_from_token, readable_text_on
+        from app.utils.design_tokens import ControlMetrics, opaque_surface_color, qcolor_from_token, readable_text_on
 
         selector = self._selector
         base = c.CONTENT_BG
@@ -180,7 +185,7 @@ class _Field(_Styled):
         {selector} {{
             background: {base}; color: {c.TEXT_PRIMARY};
             border: 1px solid {c.BORDER}; border-bottom: 2px solid {edge};
-            border-radius: 7px; padding: 5px 9px 4px;
+            border-radius: {ControlMetrics.RADIUS}px; padding: 5px 9px 4px;
             selection-background-color: {c.INPUT_FOCUS_BORDER};
             selection-color: {readable_text_on(c.INPUT_FOCUS_BORDER)};
         }}
@@ -503,14 +508,12 @@ class SwitchButton(QAbstractButton):
         self.label.move(50, max(0, (self.height() - self.label.height()) // 2))
 
     def paintEvent(self, event):
-        from app.utils.design_tokens import Colors, qcolor_from_token
+        from app.utils.design_tokens import Colors, ControlMetrics, qcolor_from_token
 
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
         if not self.isEnabled():
             painter.setOpacity(0.45)
-
-        from app.utils.design_tokens import ControlMetrics
 
         progress = self._position
         width, height = ControlMetrics.SWITCH_W, ControlMetrics.SWITCH_H
@@ -528,7 +531,7 @@ class SwitchButton(QAbstractButton):
         painter.setBrush(Qt.white)
         painter.drawEllipse(thumb)
         if progress:
-            ink = qcolor_from_token(Colors.BUTTON_TEXT_ON_ACCENT)
+            ink = QColor('#1b1c20') if accent.lightness() > 175 else QColor(Qt.white)
             ink.setAlphaF(progress)
             painter.setBrush(ink)
             painter.drawEllipse(thumb)

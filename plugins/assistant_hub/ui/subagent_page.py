@@ -538,8 +538,8 @@ class SubAgentPage(QWidget):
             f"color: {Colors.TEXT_MUTED}; background: transparent; border: none;"
             f"{get_font_family_css()} {font_size_css(12)};"
         )
-        head.addWidget(self.hint, 1)
-        head.addStretch()
+        head.addWidget(self.hint)
+        head.addStretch(1)
 
         self.btn_new = QPushButton("+ 新建")
         self.btn_new.setFixedHeight(30)

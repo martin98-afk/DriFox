@@ -437,6 +437,9 @@ def resolve_denied_tools(
         return hit
     resolver = PermissionResolver(permission, global_permission or {}, tools_cfg)
     denied = set()
+    # 已连接 MCP 的定义由会话动态注入，未必有本地注册项。
+    if resolver.resolve("mcp") == "deny":
+        denied.add("mcp")
     for reg in registry.list():
         native = ToolNameMapper.to_native(reg.name).lower()
         probe = "mcp" if native.startswith("mcp__") else native
@@ -974,6 +977,8 @@ class AgentManager:
         is_subagent_call: bool = False,
         builtin_tools=None,
         session_id: str = "",
+        *,
+        projection: Optional[Dict] = None,
     ) -> List[Dict]:
         """获取智能体的工具 schema。
 
@@ -995,7 +1000,7 @@ class AgentManager:
         # 优先使用调用方传入的 builtin_tools（多窗口隔离），回退到 AgentManager 单例的引用
         _bt = builtin_tools if builtin_tools is not None else self._builtin_tools
 
-        all_tools = get_builtin_tools_schema(self, builtin_tools=_bt, session_id=session_id)
+        all_tools = get_builtin_tools_schema(self, builtin_tools=_bt, session_id=session_id, projection=projection)
 
         # 【新增】子智能体禁止使用交互和嵌套子智能体工具（需要用户交互或发布子智能体，不支持）
         # registry 派生：interactive（question）+ 子智能体组（subagent_para/subagent_status）
@@ -1063,7 +1068,7 @@ class AgentManager:
                 if is_in_team:
                     filtered_tools.append(tool)
                 continue
-            if tool_name in denied:
+            if tool_name in denied or (tool_name.startswith("mcp__") and "mcp" in denied):
                 continue
             filtered_tools.append(tool)
 
