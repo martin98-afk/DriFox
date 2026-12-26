@@ -4,9 +4,13 @@ const head = el('div', 'hub-head');
 head.setAttribute('data-drifox-titlebar', '');
 const search = kit.search({placeholder:'搜索插件', label:'搜索插件', onInput: value => {
     query = value.trim().toLowerCase();
+    body.scrollTop = grid.scrollTop = 0;
     render();
 }});
+const searchHint = search.querySelector('.hint');
 const count = el('span', 'hub-count');
+count.setAttribute('aria-live', 'polite');
+search.append(el('kbd', 'hub-key', '/'));
 const close = kit.button('', {variant:'ghost', icon:'close', title:'关闭插件扩展', size:'sm', onClick:() => call('close')});
 const body = el('div', 'hub-body');
 const grid = el('div', 'hub-grid');
@@ -19,7 +23,7 @@ let entries = [];
 let columns = window.innerWidth <= 400 ? 1 : 2;
 let query = '';
 const list = kit.list(grid, {
-    rowHeight: 64,
+    rowHeight: 70,
     key: row => row.id,
     equal: sameRow,
     render: renderRow,
@@ -39,8 +43,9 @@ function tiles() {
     return [{id:'create-plugin', create:true, title:'创建插件'}, ...visible];
 }
 function groupedRows(items) {
-    const rows = [];
-    for (let i = 0; i < items.length; i += columns) {
+    // 创建入口独占首行，宽栏只把插件条目分成两列。
+    const rows = [{id:'create', tiles:[items[0]]}];
+    for (let i = 1; i < items.length; i += columns) {
         rows.push({id:'row-' + i, tiles:items.slice(i, i + columns)});
     }
     return rows;
@@ -49,8 +54,10 @@ function render() {
     closeMenu(false);
     const items = tiles();
     const shown = items.length - 1;
-    count.textContent = query ? `${shown} / ${entries.length}` : String(entries.length);
-    count.hidden = entries.length === 0;
+    searchHint.textContent = entries.length ? `搜索 ${entries.length} 个插件` : '搜索插件';
+    count.textContent = query ? `${shown} / ${entries.length}` : '';
+    count.hidden = !query;
+    count.title = '匹配的插件 / 全部插件';
     empty.textContent = entries.length === 0 ? '还没有安装额外插件' : '没有找到匹配的插件';
     empty.hidden = shown > 0;
     list.update(groupedRows(items));
@@ -68,13 +75,13 @@ function renderRow(node, row) {
     node.classList.add('hub-row');
     for (const tile of row.tiles) node.append(renderTile(tile));
 }
-// 悬停按钮、右键菜单和更多按钮使用同一份操作，位置与侧栏原生菜单一致。
+// 悬停、右键和键盘共用同一组操作，方位顺序与侧栏原生菜单一致。
 const positions = [
     ['bottom', '下方'], ['left', '左侧'], ['right', '右侧'], ['full', '替换聊天区'],
 ];
 function placement(tile) {
     if (tile.kind === 'window') return '独立窗口';
-    if (tile.kind !== 'card') return '';
+    if (tile.kind !== 'card') return '侧栏操作';
     if (tile.container === 'top') return '上方';
     return positions.find(([key]) => key === tile.container)?.[1] || '选择位置';
 }
@@ -85,7 +92,7 @@ function entryActions(tile) {
         for (const [container, label] of positions) {
             actions.push({
                 icon:container, label:container === 'full' ? label : '移到' + label, checked:tile.container === container,
-                action:() => call('move', {key, container}),
+                hint:container === 'full' ? '替换' : '', action:() => call('move', {key, container}),
             });
         }
         actions.push('-');
@@ -95,65 +102,126 @@ function entryActions(tile) {
     }
     if (tile.plugin) {
         actions.push({
-            icon:'pin', label:tile.pinned ? '取消固定' : '固定到常驻区',
+            icon:'pin', label:tile.pinned ? '取消固定' : '固定到常驻区', hint:tile.pinned ? '取消固定' : '固定',
             action:() => call('pin', {key, kind, pinned:!tile.pinned}),
         });
     }
     return actions;
 }
 
-function appendActions(card, tile) {
+// 颜色按插件标识稳定映射，搜索、固定和重排都不会改变。
+function tileHue(name) {
+    const hues = [32, 182, 344, 268, 217, 248, 13, 158];
+    let hash = 0;
+    for (const ch of name) hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
+    return hues[hash % hues.length];
+}
+
+function appendActions(card, open, tile) {
     const options = entryActions(tile);
     if (!options.length) return;
     const controls = el('div', 'hub-actions');
+    const hint = el('span', 'hub-intent');
+    hint.setAttribute('aria-hidden', 'true');
+    const home = tile.kind === 'window' ? 'external' : tile.container;
+    if (home) {
+        const diagram = el('span', 'hub-diagram');
+        diagram.setAttribute('aria-hidden', 'true');
+        diagram.append(el('span', 'hub-pane'));
+        open.append(diagram);
+        card.dataset.dock = home;
+    }
+    function preview(option) {
+        const dock = option && option.icon !== 'pin' ? option.icon : home;
+        if (dock) card.dataset.dock = dock;
+        hint.textContent = option?.hint || option?.label || '';
+        card.classList.toggle('previewing', !!option);
+    }
     for (const option of options) {
-        if (option === '-' || option.icon === 'pin') continue;
-        const button = kit.button('', {
-            variant:'ghost', icon:option.icon, title:option.label, onClick:option.action,
-        });
-        button.tabIndex = -1; // 键盘从「更多」统一访问，避免每行多出五个 Tab 停靠点。
-        button.classList.add(option.icon === 'external' ? 'hub-popout' : 'hub-position');
+        if (option === '-') continue;
+        const button = kit.button('', {variant:'ghost', title:option.label, onClick:option.action});
+        button.append(icon(option.icon, 15, option.checked ? '--accent' : '--text-secondary'));
+        // 每行只留一个 Tab 停靠点，方向键打开同一份菜单。
+        button.tabIndex = -1;
+        if (option.icon === 'external') button.classList.add('hub-popout');
+        else if (option.icon === 'pin') button.classList.add('hub-pin-action');
+        else button.classList.add('hub-position');
         if (option.checked) button.classList.add('current');
+        button.onmouseover = () => preview(option);
         controls.append(button);
     }
-    const more = kit.button('', {variant:'ghost', icon:'more', title:'更多操作'});
-    more.classList.add('hub-more');
-    more.setAttribute('aria-label', tile.title + '的更多操作');
-    more.setAttribute('aria-haspopup', 'menu');
-    more.setAttribute('aria-expanded', 'false');
-    function showMenu() {
-        const rect = more.getBoundingClientRect();
-        kit.menu(rect.left, rect.bottom, options, more);
-    }
-    more.onclick = () => {
-        if (openMenu?.trigger === more) closeMenu(false);
-        else showMenu();
-    };
+    controls.onmouseout = () => preview(null);
+    open.setAttribute('aria-haspopup', 'menu');
+    open.setAttribute('aria-expanded', 'false');
+    open.setAttribute('aria-keyshortcuts', 'ArrowRight Shift+F10');
     card.oncontextmenu = event => {
         event.preventDefault();
         event.stopPropagation();
-        kit.menu(event.clientX, event.clientY, options, more);
+        kit.menu(event.clientX, event.clientY, options, open);
     };
     card.onkeydown = event => {
-        if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
+        if (event.key === 'ArrowRight' || event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
             event.preventDefault();
-            showMenu();
+            const rect = open.getBoundingClientRect();
+            kit.menu(rect.left + 12, rect.bottom - 4, options, open);
         }
     };
-    if (controls.childElementCount) card.append(controls);
-    card.append(more);
+    card.append(controls, hint);
+}
+
+// 创作入口的折纸狐狸与星轨。图案完全内联，插件名称等外部内容只走 textContent。
+function createTile() {
+    const card = el('button', 'hub-card hub-create');
+    card.type = 'button';
+    card.title = '让 AI 帮你创建一个插件';
+    // Servo 的 :hover 在子层有时直接跳到末帧，显式切换 class 才能看到完整过渡。
+    card.onmouseover = () => card.classList.add('leap');
+    card.onmouseout = () => card.classList.remove('leap');
+    const art = el('span', 'hub-art');
+    art.setAttribute('aria-hidden', 'true');
+    art.innerHTML = `<svg viewBox="0 0 154 64" width="154" height="64" fill="none">
+        <g stroke="#b6dafe" stroke-width=".7" opacity=".48">
+            <path d="M-5 55Q60 68 162 12"/><path d="M12 69C63 64 108 31 155 -2"/>
+            <path d="M32 66Q85 59 164 30" stroke-dasharray="2 4"/>
+        </g>
+        <g fill="#e1f4ff">
+            <circle cx="23" cy="24" r="1"/><circle cx="56" cy="7" r=".9"/>
+            <circle cx="146" cy="44" r="1"/><circle cx="103" cy="56" r="1.2"/>
+            <path d="M45 42l1 3 3 1-3 1-1 3-1-3-3-1 3-1zM123 7l.9 2.6 2.6.9-2.6.9L123 14l-.9-2.6-2.6-.9 2.6-.9z"/>
+        </g>
+        <path fill="#ffe998" d="M139 12l1.9 6.1L147 20l-6.1 1.9L139 28l-1.9-6.1L131 20l6.1-1.9z"/>
+    </svg>
+    <span class="hub-fox">
+        <svg viewBox="0 0 154 64" width="154" height="64" fill="none">
+            <path fill="#fb702d" d="M83 36 68 21 51 18 32 8 44 31 60 40 77 41Z"/>
+            <path fill="#ffb951" d="m51 18 17 3 15 15-24-9z"/>
+            <path fill="#d94225" d="m44 31 16 9 17 1-18-14z"/>
+            <path fill="#fff3db" d="M32 8 51 18 59 27 48 24 44 31Z"/>
+            <path fill="#f35a20" d="M75 33 99 23 111 33 94 43 78 44 59 54 68 41Z"/>
+            <path fill="#fe9837" d="M75 33 99 23 89 39Z"/>
+            <path fill="#ffc05e" d="M99 23 106 31 89 39Z"/>
+            <path fill="#bf3e29" d="M68 41 83 36 78 44 59 54Z"/>
+            <path fill="#f47b2d" d="m96 40 15-7 12 9-16-2-10 5Z"/>
+            <path fill="#ffefd7" d="m96 40 8-11 11 4-9 7-9 5Z"/>
+            <path fill="#ffac46" d="m99 26-3-16 13 9 10-8-1 13 11 5-18 9-11-6Z"/>
+            <path fill="#ff7027" d="m96 10 13 9-7 8zm13 9 9 5-6 7-10-4Z"/>
+            <path fill="#833333" d="m99 15 6 5-4 3zm15 4 3-4-.4 6Z"/>
+            <path fill="#fffbeb" d="m102 27 10 4 6-7 11 5-18 9Z"/>
+            <path fill="#211e34" d="m124 27 6 1-4 4z"/>
+            <circle cx="114" cy="24.5" r="1.55" fill="#211e34"/>
+        </svg>
+    </span>`;
+    const plus = el('span', 'hub-create-icon');
+    plus.append(icon('plus', 18, '#ffffff'));
+    card.append(art, plus, el('span', 'hub-title', '创建插件'));
+    card.onclick = () => call('create');
+    return card;
 }
 
 function renderTile(tile) {
-    if (tile.create) {
-        const card = el('button', 'hub-card hub-create');
-        card.type = 'button';
-        card.append(el('span', 'hub-create-icon', '+'), el('span', 'hub-title', '创建插件'));
-        card.title = '让 AI 帮你创建一个插件';
-        card.onclick = () => call('create');
-        return card;
-    }
+    if (tile.create) return createTile();
     const card = el('div', 'hub-card');
+    card.style.setProperty('--hue', String(tileHue(tile.plugin || tile.id)));
     const open = el('button', 'hub-open');
     open.type = 'button';
     open.title = tile.title;
@@ -180,9 +248,25 @@ function renderTile(tile) {
     if (place) label.append(el('span', 'hub-place', place));
     open.append(image, label);
     card.append(open);
-    appendActions(card, tile);
+    appendActions(card, open, tile);
     return card;
 }
+
+// 搜索框回车直达首个命中，避开输入法确认候选词的回车。
+document.addEventListener('keydown', event => {
+    if (openMenu || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
+    if (event.key === '/' && event.target !== search.input) {
+        event.preventDefault();
+        search.focus();
+    } else if (event.target === search.input && (event.key === 'ArrowDown' || (query && event.key === 'Enter'))) {
+        const first = grid.querySelector('.hub-open');
+        if (!first) return;
+        event.preventDefault();
+        if (event.key === 'Enter') first.click();
+        else first.focus();
+    }
+});
 
 // Qt 侧空白区点击、切页和窗口切换都可从这里结束交互，不清空搜索词。
 window.dismissHubInteraction = () => {

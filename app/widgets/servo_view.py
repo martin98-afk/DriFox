@@ -1290,6 +1290,23 @@ class ServoView(QWidget):
     def _activate_canvas(self):
         """共享画布由实现绘制带的子类启用。"""
 
+    def _fit_canvas_to_viewport(self):
+        # 屏幕报告的可用高度可能比嵌入容器小。按实际视口选择能覆盖整屏的画布组，
+        # 避免长图表后的正文落到绘制带之外。只在建页时收紧能力，不改变卡片排版。
+        from PyQt5.QtWidgets import QAbstractScrollArea
+
+        area = self.parentWidget()
+        while area is not None and not isinstance(area, QAbstractScrollArea):
+            area = area.parentWidget()
+        viewport = area.viewport() if area is not None else self.window()
+        ratio = viewport.devicePixelRatioF()
+        height = math.ceil(viewport.height() * ratio)
+        if height > 3200 or math.ceil(viewport.width() * ratio) > 4000:
+            self._dense_canvas = False
+        if height > 1600 or not self._dense_canvas:
+            self._quad_requested = False
+        return self._dense_canvas
+
     def _open_shared_page(self):
         self._page_created = True
         # 仅本地助手卡片声明分区能力。旧宿主忽略附加字段，仍按独立视图收帧。
@@ -1301,7 +1318,7 @@ class ServoView(QWidget):
         canvas = self._canvas_requested = bool(options)
         if canvas and getattr(self, "_compact_canvas", False):
             options["compact_canvas"] = True
-            if getattr(self, "_dense_canvas", False):
+            if getattr(self, "_dense_canvas", False) and self._fit_canvas_to_viewport():
                 options["dense_canvas"] = True
                 if self.__dict__.get("_quad_requested"):
                     options["quad_canvas"] = True

@@ -241,9 +241,12 @@ class FooterActions(QWidget):
                 anim.pause()
                 return
             self._phase = value % 1.0
+            # 11 根波柱最远到中心外 23.85 像素，半高至多 8.35。外扩抗锯齿边缘，
+            # 只使波形所在矩形失效，保留其余操作区及透明背景。收尾仍刷新完整按钮。
+            self.update(self.width() // 2 - 26, self.height() // 2 - 11, 53, 23)
         else:
             self.action_opacity = value
-        self.update()
+            self.update()
 
     def showEvent(self, a0):
         super().showEvent(a0)

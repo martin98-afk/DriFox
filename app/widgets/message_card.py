@@ -2867,6 +2867,7 @@ class MessageCard(SimpleCardWidget):
                 watch = control._scroll
                 if (
                     viewer.__dict__.get("_scene_rows") and viewer.__dict__.get("_paired_surface")
+                    and os.getenv("DRIFOX_STREAM_LOAN") == "1"
                     and watch is not None and not sip.isdeleted(watch)
                 ):
                     from weakref import ref

@@ -128,11 +128,12 @@ def test_hover_move_then_left_click_opens_once(hub, qtbot):
     hub.reg.toggle_floating_card.assert_called_once_with("same")
 
 
-def test_more_opens_real_popout_and_only_offers_valid_actions(hub, qtbot):
+def test_quick_popout_opens_real_window_and_only_offers_valid_actions(hub, qtbot):
     js = hub.js
-    hub.point(".hub-more", Qt.MouseButton.LeftButton)
-    qtbot.waitUntil(lambda: js("!!document.querySelector('.menu')") is True)
-    hub.point(".menu li:nth-of-type(5)", Qt.MouseButton.LeftButton)
+    assert js("document.querySelectorAll('.hub-more').length") == 0
+    hub.point(".hub-open .hub-title")
+    qtbot.waitUntil(lambda: js("document.querySelector('.hub-popout').offsetWidth") > 0)
+    hub.point(".hub-popout", Qt.MouseButton.LeftButton)
     qtbot.waitUntil(hub.page.isHidden)
     assert hub.reg.get_open_windows()["popout:same"].isVisible()
     hub.reg.toggle_floating_card.assert_not_called()
@@ -155,12 +156,15 @@ def test_more_opens_real_popout_and_only_offers_valid_actions(hub, qtbot):
 
 def test_menu_keyboard_and_hide_resume(hub, qtbot):
     page = hub.page
-    hub.point(".hub-more", Qt.MouseButton.LeftButton)
+    hub.point(".search input", Qt.MouseButton.LeftButton)
+    qtbot.keyClick(page.view.focusProxy(), Qt.Key.Key_Down)
+    qtbot.waitUntil(lambda: hub.js("document.activeElement.matches('.hub-open')") is True)
+    qtbot.keyClick(page.view.focusProxy(), Qt.Key.Key_Right)
     qtbot.waitUntil(lambda: hub.js("!!document.querySelector('.menu')") is True)
     qtbot.keyClick(page.view.focusProxy(), Qt.Key.Key_Down)
     qtbot.waitUntil(lambda: hub.js("document.activeElement.textContent") == "移到下方")
     qtbot.keyClick(page.view.focusProxy(), Qt.Key.Key_Escape)
-    qtbot.waitUntil(lambda: hub.js("document.activeElement.matches('.hub-more')") is True)
+    qtbot.waitUntil(lambda: hub.js("document.activeElement.matches('.hub-open')") is True)
     hub.reg.toggle_floating_card.assert_not_called()
     hub.point(".hub-icon", Qt.MouseButton.RightButton)
     qtbot.waitUntil(lambda: hub.js("!!document.querySelector('.menu')") is True)
@@ -213,10 +217,11 @@ def test_long_list_recycles_rows_and_keeps_actions_on_their_card(hub, qtbot):
     hub.page.setFixedWidth(430)
     qtbot.waitUntil(lambda: js("list.items.length") == 106)
     js("grid.scrollTop = grid.scrollHeight")
-    qtbot.waitUntil(lambda: js("document.querySelector('.hub-row:last-child .hub-open').title") == "工具 209")
-    hub.point(".hub-row:last-child .hub-icon")
-    qtbot.waitUntil(lambda: js("document.querySelector('.hub-row:last-child .hub-popout').offsetWidth") > 0)
-    hub.point(".hub-row:last-child .hub-popout", Qt.MouseButton.LeftButton)
+    last = ".hub-row:last-child .hub-card:last-child"
+    qtbot.waitUntil(lambda: js(f"document.querySelector('{last} .hub-open')?.title") == "工具 209")
+    hub.point(f"{last} .hub-icon")
+    qtbot.waitUntil(lambda: js(f"document.querySelector('{last} .hub-popout').offsetWidth") > 0)
+    hub.point(f"{last} .hub-popout", Qt.MouseButton.LeftButton)
     qtbot.waitUntil(hub.page.isHidden)
     hub.api["popout"].assert_called_once_with("card", "209")
 
@@ -231,10 +236,45 @@ def test_focus_transfer_dismisses_menu_and_pin_does_not_open(hub, qtbot):
     assert not hub.page._watching
 
     hub.api["set_pinned"] = Mock(return_value=["test-card"])
-    hub.point(".hub-more", Qt.MouseButton.LeftButton)
-    qtbot.waitUntil(lambda: hub.js("!!document.querySelector('.menu')") is True)
-    hub.point(".menu li:last-child", Qt.MouseButton.LeftButton)
+    hub.point(".hub-open .hub-title")
+    qtbot.waitUntil(lambda: hub.js("document.querySelector('.hub-pin-action').offsetWidth") > 0)
+    hub.point(".hub-pin-action", Qt.MouseButton.LeftButton)
     qtbot.waitUntil(lambda: hub.api["set_pinned"].called)
     hub.api["set_pinned"].assert_called_once_with("test-card", True)
     hub.reg.toggle_floating_card.assert_not_called()
     assert hub.page.isVisible()
+
+
+def test_position_preview_has_no_side_effect_and_center_click_still_activates(hub, qtbot):
+    js = hub.js
+    hub.api["move"] = Mock(return_value=True)
+    hub.point(".hub-open .hub-title")
+    qtbot.waitUntil(lambda: js("document.querySelector('.hub-position').offsetWidth") > 0)
+    hub.point('.hub-position[title="移到右侧"]')
+    qtbot.waitUntil(lambda: js("document.querySelector('.hub-intent').textContent") == "移到右侧")
+    assert js("document.querySelector('.previewing').dataset.dock") == "right"
+    assert js("document.querySelector('.hub-position.current').title") == "移到左侧"
+    assert hub.reg.get_floating_cards()["same"].container == "left"
+    hub.point(".hub-open .hub-title")
+    qtbot.waitUntil(lambda: js("document.querySelector('.hub-open').parentElement.dataset.dock") == "left")
+    hub.point(".hub-open", Qt.MouseButton.LeftButton)
+    qtbot.waitUntil(hub.page.isHidden)
+    hub.api["move"].assert_not_called()
+    hub.reg.toggle_floating_card.assert_called_once_with("same")
+
+
+def test_search_shortcut_and_enter_skip_composition(hub, qtbot):
+    view = hub.page.view.focusProxy()
+    view.setFocus()
+    qtbot.keyClick(view, Qt.Key.Key_Slash)
+    qtbot.waitUntil(lambda: hub.js("document.activeElement === search.input") is True)
+    hub.js('''
+        search.input.value = '卡片';
+        search.input.dispatchEvent(new Event('input'));
+        search.input.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter',isComposing:true,bubbles:true}));
+    ''')
+    assert hub.js("document.querySelector('.hub-count').textContent") == "1 / 3"
+    hub.reg.toggle_floating_card.assert_not_called()
+    qtbot.keyClick(view, Qt.Key.Key_Return)
+    qtbot.waitUntil(hub.page.isHidden)
+    hub.reg.toggle_floating_card.assert_called_once_with("same")

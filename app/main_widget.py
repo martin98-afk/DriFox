@@ -11263,7 +11263,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         previous = self.__dict__.get("_history_prefetch_top", top)
         self._history_prefetch_top = top
         if scan["ph_in_view"]:
-            self._restore_placeholders_in_viewport()
+            restored = self._restore_placeholders_in_viewport()
             # 已经追到冷页时也保留下一拍的补给机会。懒队列消费后会重新检查输入方向。
             if (
                 body.__dict__.get("_retained_handoff") and top != previous and not bar.isSliderDown()
@@ -11274,8 +11274,16 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             ):
                 from app.widgets.history_prefetch import continue_input
 
+                direction = 1 if top > previous else -1
+                scene = body.__dict__.get("_session_scene")
+                if (
+                    not restored and not self._pending_lazy_cards and body.__dict__.get("_scene_rows")
+                    and scene is not None and scene.active and scene.prepared
+                ):
+                    # 已验收的会话原图不消耗建页机会。把空出的同步机会交给前方首个冷页。
+                    self._restore_placeholders_in_viewport(ahead=direction)
                 self._history_continued = motion
-                continue_input(self, 1 if top > previous else -1, motion)
+                continue_input(self, direction, motion)
         elif scan["ph_near"]:
             if (
                 top != previous

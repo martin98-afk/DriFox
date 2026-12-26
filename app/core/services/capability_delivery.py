@@ -135,6 +135,8 @@ class DeliveryReview:
     resume: bool = False
     resume_searches: int = 0
     unsafe_retry: bool = False
+    # 仅适用于明确修改任务的自动预读。见到任何其他工具后不再引导执行，避免重放写入。
+    pre_edit: bool = False
 
     def observe(self, results):
         # 读取宿主展开后的真实目标，缺少成功标志的权限拒绝/参数错误也计为失败。
@@ -144,8 +146,11 @@ class DeliveryReview:
         failed = completed = False
         for result in results:
             if not isinstance(result, dict) or not result.get("tool_call_id"):
+                self.unsafe_retry |= self.pre_edit
                 continue
             name = ToolNameMapper.to_native(result.get("name") or "")
+            if self.pre_edit and result.get("success") is True and name not in ("read", "grep", "glob", "list"):
+                self.pre_edit = False
             entry = registry.get(name) if name else None
             meta = (entry.metadata or {}) if entry else {}
             if meta.get("discovery_only") or meta.get("resolve_call") or meta.get("interactive"):
@@ -186,7 +191,8 @@ class DeliveryReview:
 
     def needs_proof(self, events):
         if (
-            self.failed
+            self.pre_edit
+            or self.failed
             or self.field
             or self.value is not None
             or not self.successful
@@ -257,6 +263,15 @@ class DeliveryReview:
                 )
         if _BLOCKED.search(text) or (_HARD_BLOCK.search(text) and not _CLAIM.search(text)):
             return answer
+        if self.pre_edit and re.fullmatch(r"(?:ok|done|已完成|完成|已修改|已修复|成功)[。.!！]?", text, re.I):
+            if self.corrected or self.unsafe_retry or not self.successful:
+                return _UNVERIFIED
+            return self._retry(
+                events,
+                "上一条完成确认未通过核验，本轮只读取了文件。完成前不要再次输出确认。"
+                "若原任务仍需修改且有权限，请直接调用 edit，给出 path、oldString 和 newString，省略 ref。"
+                "若目标已满足、需要新建文件或存在限制，请按用户原要求处理，不能完成时说明原因。",
+            )
         if len(self.expected) > 1 and self.attempted and self._missing():
             return self._resume_steps(events)
         if self.resume and self.unsafe_retry:

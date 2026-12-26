@@ -653,7 +653,7 @@ kit.menu = function (x, y, items, trigger) {
     return node;
 };
 document.addEventListener('mousedown', (e) => {
-    if (openMenu && !openMenu.node.contains(e.target) && !openMenu.trigger?.contains(e.target)) closeMenu(false);
+    if (openMenu && !openMenu.node.contains(e.target)) closeMenu(false);
 }, true);
 document.addEventListener('keydown', (e) => {
     if (!openMenu) return;

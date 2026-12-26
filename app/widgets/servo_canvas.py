@@ -169,7 +169,7 @@ class _ScrollWatch(QObject):
 
         if not isinstance(frame.data, RasterScene):
             return None
-        for member in self.decoded:
+        for member in tuple(self.decoded):
             if sip.isdeleted(member) or not member._parked or not member._decoded:
                 continue
             old = member._decoded[1]
@@ -537,6 +537,8 @@ class CanvasVisibility(QObject):
             return
         key, frozen = self._decoded
         if key != view._image.cacheKey() or self not in _SNAPSHOTS or not frozen.matches(view):
+            if self._scroll is not None:
+                self._scroll.decoded.discard(self)
             self._decoded = None
             return
         viewport = self._viewport

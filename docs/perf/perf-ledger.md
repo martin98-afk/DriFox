@@ -359,9 +359,17 @@ macOS，PyQt5 离屏，使用本地 Servo。保存各功能修改前的源码，
 
 复测用 `tests/perf/test_history_interaction.py`，覆盖移动视口、24 张固定高度卡片分批回收和 80 个长名称的搜索高亮、筛选、排序。功能检查见 `tests/widgets/test_chat_interaction_continuity.py`、`tests/widgets/test_provider_model_interactions.py` 和 `tests/ui/test_long_reply_finish.py`。
 
+### 2026-12-26 · 第十九阶段的快滚、流式与原图交接
+
+- 本机默认文件 `native/bin/drifox-servo-host` 已切到第十八阶段，SHA-256 为 `2fcec85f5545020b675a1db18938b330ccce37b48a9e4c7bd83d64ec210a9d39`。移除外部路径及阶段实验开关，完全退出后重启。对照第十七阶段可显式指向宿主工作区 `target/stage17/drifox-servo-host`，启用 `DRIFOX_STAGE17=1` 并关闭后两阶段。
+- 单独选择第十九阶段需同时设置 `DRIFOX_SERVO_HOST` 为宿主工作区 `target/stage19/drifox-servo-host` 的绝对路径和 `DRIFOX_STAGE17=1 DRIFOX_STAGE18=1 DRIFOX_STAGE19=1`。Windows 与 Linux 使用本平台二进制，另设 `DRIFOX_SERVO_SHARED_CANVAS=1`。客户端用 `ready.scene_rows` 识别原图调度能力，按视图请求定长帧通知，仍接受旧版 JSON。停放页只从同一滚动区、同一尺寸和倍率的屏外原图移交像素。重排、选区、导出和图表未委托给预览控件。
+- 内置入口也采用修正后的首组启动计时。仅实际等待首组交接时，给宿主启动额外至多 1.5 秒，用户滚开立即交还。POSIX 离屏回归可设 `DRIFOX_TEST_SLOW_LAUNCH=1` 延迟 1.8 秒。紧凑画布建页时同时检查实际滚动视口，避免 2× 下超过 800 逻辑行的图表后续正文缺帧。紧凑工具标题在正文前预留折叠外边距。流式页脚只重绘波形所在矩形。
+- 十九阶段可用 `DRIFOX_STREAM_LOAN=1` 单独试验静态原图暂停，默认关闭。严格主窗口测试分别记录建卡、流式和停止后 300 ms 的 CPU。补充分组中关闭暂停后，首滚短流完整 CPU 从 1117 降到 958 ms，全程滚动步间 P95 从 18.76 升至 21.36 ms。常驻 32 卡对照中，网页绘制返回 P95 从 1.84 降到 0.99 ms，滚动态常态增加 3.14 MiB。另有 2 次新增轻量页超过十进制 10 MB 预算。
+- 详见 Servo 的 `docs/components/rendering-stage19.md` 和同名 JSON。回归入口包括 `tests/widgets/test_stage19_canvas.py`、`tests/perf/test_servo_prose_frames.py`、`tests/perf/test_servo_shared_canvas.py` 和 `tests/ui/test_servo_canvas_session.py`。所有 Qt 测试均在离屏平台执行。窗口实测、Windows 和 Linux 的运行时与驱动表现仍待单独验证。
+
 ### 2026-12-26 · 第十八阶段的首屏、静态行与流式分配
 
-- 本机默认入口已切到第十七阶段，保留第十六阶段回退文件。完全退出 DriFox 再启动即可生效。外部指定 `DRIFOX_SERVO_HOST` 时仍需显式声明实验版本。`DRIFOX_STAGE17=0` 可关闭旧版的首组和续排优化。独立候选用 `DRIFOX_SERVO_HOST` 指向 `drifox-servor/target/stage18/drifox-servo-host`，并设置 `DRIFOX_STAGE17=1`、`DRIFOX_STAGE18=1`。Windows 与 Linux 使用相应平台的二进制，另设 `DRIFOX_SERVO_SHARED_CANVAS=1`。
+- 以下为当时的部署前记录。测试时本机默认入口为第十七阶段，保留第十六阶段回退文件。完全退出 DriFox 再启动即可生效。外部指定 `DRIFOX_SERVO_HOST` 时仍需显式声明实验版本。`DRIFOX_STAGE17=0` 可关闭旧版的首组和续排优化。独立候选用 `DRIFOX_SERVO_HOST` 指向 `drifox-servor/target/stage18/drifox-servo-host`，并设置 `DRIFOX_STAGE17=1`、`DRIFOX_STAGE18=1`。Windows 与 Linux 使用相应平台的二进制，另设 `DRIFOX_SERVO_SHARED_CANVAS=1`。
 - 宿主通过 `ready.adaptive_rows` 告知客户端可启用差分回放。初始混排保留换卡行数，但首组只申请实际页面高度。首屏放行后，仅同一控制器和会话可以归还屏外缓冲。靠近历史开头时优先完成顶部卡片的几何交接。
 - 只有真实发生过会话回放且保留绘制指令时才考虑分离高频正文。同会话池有空闲页则优先接管，否则允许一个独立绘制页，销毁释放。显式 `DRIFOX_SEPARATE_STREAM=0` 禁止，设为 `1` 仍用于强制新建的对照。原始打字时钟、DOM、选择与命中测试继续有效。
 - 常驻卡只在同一区域内调配带有未变原图和压缩源的停放页。相同命令保留旧字节，格式、倍率、样式、尺寸或图像键变化均不得借用。曝光期间的原图视图与解码行共同淘汰。`tests/perf/test_servo_shared_canvas.py` 的 `DRIFOX_CANVAS_PAINT_CLOCK=1` 单列从滚动输入到本步最后一次网页绘制返回的时间。图像交接计数与相同行字节仅描述单次重用。见 Servo 仓库 `docs/components/rendering-stage18.md` 及同名 JSON。

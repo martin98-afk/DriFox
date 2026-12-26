@@ -1,5 +1,6 @@
 """实装文件工具、权限与 Worker 循环。只替换模型传输。"""
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -81,6 +82,10 @@ def test_explicit_targets(text, expected):
         "修改代码时可以把 a.py 中的 x 改为 5",
         "把 a.py 中的 x 改为 5 之前先确认",
         "修复 a.py 中的 bug，先等我确认",
+        "修复 a.py 的调用方",
+        "修复 a.py 的 hello 函数，不要读取文件",
+        "修复 a.py 的 hello 函数，先等我确认",
+        "修复 a.py 的文档链接",
         "修正 a.py 中的 bug，不要读取文件",
         "修复 a.py 中的 bug，不要运行命令或读取文件",
         "修复 a.py 中的 bug，不要运行命令，不要用工具",
@@ -116,6 +121,8 @@ def ready(worker, tmp_path, monkeypatch):
     "text",
     [
         "请修复 a.py 中 hello 函数的异常处理",
+        "修复 a.py 的 hello 函数，保留其余逻辑。",
+        "修正 a.py 的 `Service.start` 方法，避免重试。",
         "修正 a.py 里的错误，不要运行命令。",
         "修补 `./a.py` 内的缺陷，不要执行任何命令，修改后告诉我。",
     ],
@@ -452,3 +459,56 @@ def test_scoped_lookup_rechecks_session_and_visibility(ready, reason):
     rows = ready._execute_all_tools()
     assert len(rows) == 1 and not rows[0].get("success")
     assert "def hello" not in str(rows)
+
+
+@pytest.mark.parametrize("outcome", ["fixed", "already_called", "ignored", "denied", "blocked"])
+def test_prefetched_edit_checks_acknowledgement_once(ready, tmp_path, monkeypatch, outcome):
+    w = ready
+    w.messages[-1]["content"] = "修复 a.py 中 hello 函数，让它返回 42。完成后只回复 OK。"
+    calls, requests, errors, saved, streamed = [], [], [], [], []
+
+    def request(messages, **kw):
+        requests.append(str(messages))
+        assert len(requests) <= 3
+        if (len(requests) == 1 and outcome == "already_called") or (
+            len(requests) == 2 and outcome in ("fixed", "denied")
+        ):
+            args = {"path": "a.py", "oldString": "pass", "newString": "return 42", "description": "修复返回值"}
+            w._current_tool_calls["edit-step"] = {
+                "id": "edit-step",
+                "type": "function",
+                "function": {"name": "edit", "arguments": json.dumps(args)},
+            }
+            return True, False
+        answer = "无法修改，请确认。" if outcome == "blocked" else "OK"
+        w._response_chunks.append(answer)
+        w._response_content_blocks.append({"type": "text", "text": answer})
+        w._emit_with_callback("content_received", w.content_received, answer)
+        return False, False
+
+    def approve(name, args):
+        calls.append(name)
+        return "deny" if name == "edit" and outcome == "denied" else "allow"
+
+    monkeypatch.setattr(w, "_make_api_call", request)
+    monkeypatch.setattr(w, "_serialize_for_api", lambda msgs: SimpleNamespace(messages=list(msgs)))
+    monkeypatch.setattr(w, "_trigger_worker_hook", lambda *a, **kw: None)
+    w.permission_check_callback = approve
+    w.content_received.connect(streamed.append)
+    w.error_occurred.connect(errors.append)
+    w.finished_with_messages.connect(lambda msgs: saved.append(list(msgs)))
+    w.run()
+    assert not errors, errors
+    assert len(requests) == {"fixed": 3, "already_called": 2, "ignored": 2, "denied": 3, "blocked": 1}[outcome]
+    assert calls == (["read"] if outcome in ("ignored", "blocked") else ["read", "edit"])
+    assert "capability-delivery" not in str(saved)
+    final = saved[-1][-1]["content"]
+    assert "".join(streamed) == final
+    changed = outcome in ("fixed", "already_called")
+    assert (b"return 42" in (tmp_path / "a.py").read_bytes()) == changed
+    if changed:
+        assert final == "OK"
+    elif outcome == "blocked":
+        assert final == "无法修改，请确认。"
+    else:
+        assert "无法确认" in final

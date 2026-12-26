@@ -19,6 +19,8 @@ GROUP_CSS = """
 /* 流式文本换成段落前后，标题与正文都保留普通段落的 8px 间距。
    只靠首段的外边距折叠，首次排版可能只留下标题的 2px 下边距。 */
 #content-placeholder > .dfx-group-body[data-group-hidden] + [data-block-kind="text"] { margin-top:8px; }
+/* 在分组标题插入前就保留同一个可折叠外边距。流式重排时，不能等相邻选择器下一拍才生效。 */
+#content-placeholder > .dfx-group-button[data-prose-after][aria-expanded="false"] { margin-bottom:8px; }
 body.dfx-grouped #tool-section { display:none !important; }
 """
 
@@ -318,7 +320,9 @@ window._applyMessageGroups = function(groups, streaming, layoutKey, interrupted)
         var last = b.getAttribute('aria-expanded');
         if (last !== String(opened)) b.setAttribute('aria-expanded', String(opened));
         // 流式正文接在已完成的工具组之后，先落实收起高度，避免首行随工具组上移。
-        const proseFollows = streaming && !opened && nodes[g[1]]?.dataset.blockKind === 'text';
+        const hasProse = nodes[g[1]]?.dataset.blockKind === 'text';
+        b.toggleAttribute('data-prose-after', hasProse);
+        const proseFollows = streaming && !opened && hasProse;
         // 中断只改变本次自动归组，之后用户点击仍沿用正常开合动效。
         _setGroupVisibility(panel, !opened, !interrupted && !proseFollows && last !== null && last !== String(opened));
     });

@@ -9,9 +9,21 @@ from PyQt5.QtWidgets import QWidget
 import pytest
 
 from app.widgets.servo_canvas import _SNAPSHOTS
-from app.widgets.servo_view import _decode_frame_notice
+from app.widgets.servo_view import ServoView, _decode_frame_notice
 from tests.widgets.test_adaptive_canvas import area, parked_page  # noqa: F401
 from tests.widgets.test_history_first_paint import _Host, _make_gate, _state, clock  # noqa: F401
+
+
+@pytest.mark.parametrize("pixels,dense,quad", [(1200, True, True), (2000, True, False), (3400, False, False)])
+def test_visible_area_limits_packing(area, pixels, dense, quad):
+    area.resize(360, round(pixels / area.devicePixelRatioF()))
+    view = QWidget(area.widget())
+    view._dense_canvas = view._quad_requested = True
+    assert ServoView._fit_canvas_to_viewport(view) is dense
+    assert view._quad_requested is quad
+    area.resize(360, 240)
+    assert ServoView._fit_canvas_to_viewport(view) is dense
+    assert view._quad_requested is quad
 
 
 def test_binary_notice_keeps_full_generation():

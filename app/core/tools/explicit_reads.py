@@ -34,7 +34,11 @@ _CHANGE = re.compile(
     rf"^(?:请\s*)?(?:在|把|将)\s*({_ITEM})\s*(?:中|里|内)的?[^。！？\n]{{1,80}}?(?:改为|改成|替换为|替换成)"
 )
 # 明确指向源文件内部的修复先取只读快照，避免先 grep 再因缺少快照而重试 edit。
-_FIX_SOURCE = re.compile(rf"^(?:请\s*)?(?:修复|修正|修补)\s*({_ITEM})\s*(?:中|里|内)的?\s*[\w\x60]", re.I)
+_FIX_SOURCE = re.compile(
+    rf"^(?:请\s*)?(?:修复|修正|修补)\s*({_ITEM})\s*"
+    r"(?:(?:中|里|内)的?\s*[\w\x60]|的\s*\x60?[A-Za-z_][\w.]{0,78}\x60?\s*(?:函数|方法|类))",
+    re.I,
+)
 _SOURCE_SUFFIXES = {".py", ".js", ".ts", ".rs", ".go", ".java", ".cpp", ".h", ".css", ".html"}
 # 明确限定当前层、文件类型和单个代码标识符时，直接 grep。目录检索不能扩展到子树。
 _SCOPE = r"当前(?:目录|文件夹)下?的?\s*\*?\.(py|js|ts|jsx|tsx|java|cpp|rs|go|h|c)\s*文件"
@@ -312,6 +316,20 @@ def queue_reads(worker, messages):
         # 可选工具快照或插件元数据不完整时，不让预读中断原有模型循环。
         return None
     if batch:
+        text = messages[-1]["content"].strip()
+        # 只对明确的源文件修复或替换且要求短答的任务暂存首个答复，普通读文件仍直接流式返回。
+        if (
+            batch.entry.name == "read"
+            and (_FIX_SOURCE.match(text) or _CHANGE.match(text))
+            and re.search(r"(?:只|仅)(?:需)?(?:回复|回答|输出|返回)", text)
+        ):
+            from app.core.services.capability_delivery import DeliveryReview
+
+            events = worker._session_events
+            if events.review is None:
+                events.review = DeliveryReview(worker.session_messages[-1]["_turn_id"])
+            if not (events.review.expected or events.review.readback or events.review.field or events.review.raw):
+                events.review.pre_edit = True
         for call_id, (args, _) in batch.calls.items():
             worker._current_tool_calls[call_id] = {
                 "id": call_id,

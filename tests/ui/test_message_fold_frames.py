@@ -41,8 +41,10 @@ def test_fold_keeps_last_line_at_footer(ui_app, qtbot):
         ratio = image.devicePixelRatioF()
         footer = card._footer_bar.mapTo(card, QPoint()).y()
         origin = viewer.mapTo(card, QPoint()).y() + viewer._image_y
+        # 采样点与正文内边距都按逻辑像素定义。2× 下第 20 个物理像素还在空白边距内。
+        x = round(20 * ratio)
         for y in range(image.height() - 1, -1, -1):
-            if image.pixelColor(20, y).name() == "#ff00ff":
+            if image.pixelColor(x, y).name() == "#ff00ff":
                 return footer - origin - round(y / ratio)
         return None
 

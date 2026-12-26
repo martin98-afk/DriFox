@@ -1,53 +1,155 @@
 html, body { overflow: hidden; }
-/* 与能力管理页同一外壳：透明底、14px 边距，底色由宿主面板提供 */
-#root { display: flex; flex-direction: column; height: 100%; min-height: 0; padding: 0 14px; background: transparent; color: var(--text); }
-.hub-head { display: flex; align-items: center; gap: 9px; flex: none; padding: 12px 0 9px; border-bottom: 1px solid var(--border); }
+#root {
+    display: flex; flex-direction: column; height: 100%; min-height: 0;
+    padding: 0 12px; color: var(--text); background: transparent;
+    --hairline: color-mix(in srgb, var(--text) 10%, transparent);
+    --face: color-mix(in srgb, var(--panel) 64%, transparent);
+}
+.hub-head { display: flex; align-items: center; gap: 8px; flex: none; padding: 12px 0; }
 .hub-head .search { flex: 1; min-width: 0; max-width: none; margin: 0; }
-.hub-head .btn { width: 32px; height: 32px; min-height: 32px; padding: 0; border-radius: 8px; color: var(--text-secondary); }
-.hub-count { flex: none; padding: 3px 8px; border-radius: 6px; color: var(--text-secondary); background: var(--sunken); font-size: .857em; font-variant-numeric: tabular-nums; }
-/* 滚动条走宿主默认（与能力管理同款 10px 覆盖式），右侧留出 12px 让位 */
-.hub-body { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 14px 12px 16px 2px; }
-.hub-grid { display: flex; flex-direction: column; min-width: 0; gap: 5px; }
+.hub-head .search input { height: 34px; background: var(--sunken); border-color: var(--hairline); }
+.hub-head .search input:focus { border-color: var(--accent); background: var(--face); }
+.hub-head .search .hint { font-size: 1em; }
+@media (max-width: 260px) { .hub-head .search .hint { font-size: min(1em, 12px); } }
+.hub-key {
+    position: absolute; right: 9px; font-size: .88em; text-align: center;
+    width: 17px; line-height: 17px; border-radius: 4px; background: var(--face);
+    border: 1px solid var(--hairline); color: var(--text-muted); pointer-events: none;
+}
+.search:focus-within .hub-key, .search .clear:not([hidden]) ~ .hub-key { display: none; }
+.hub-head .btn { width: 26px; min-height: 30px; padding: 0; border-radius: 8px; color: var(--text-secondary); }
+.hub-count { flex: none; color: var(--text-secondary); font-size: .94em; font-variant-numeric: tabular-nums; }
+.hub-body { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 1px 2px 12px; }
+.hub-grid { display: flex; flex-direction: column; min-width: 0; gap: 6px; }
 .hub-grid.list-virtual { display: block; height: 100%; min-height: 0; }
-.hub-grid .hub-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; min-width: 0; min-height: 58px; }
+.hub-grid .hub-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; min-width: 0; min-height: 64px; }
 .hub-grid .hub-row.virtual { position: absolute; top: 0; left: 0; right: 0; }
-.hub-card { position: relative; display: flex; align-items: center; gap: 8px; min-width: 0; height: 56px; padding: 0 8px; border: 1px solid transparent; border-radius: var(--r-control); background: transparent; color: var(--text); text-align: left; transition: background var(--dur-hover), transform var(--dur-press) var(--ease-press); }
-.hub-card:hover, .hub-card:focus-within { background: var(--hover); }
-.hub-card:not(.hub-create) { padding: 0 4px 0 0; gap: 0; }
-.hub-open { display: flex; align-items: center; gap: 8px; flex: 1; height: 100%; padding: 0 4px 0 8px; border: 0; border-radius: inherit; background: transparent; text-align: left; }
-.hub-open:active, .hub-create:active { transform: scale(.985); }
-.hub-create { border-style: dashed; border-color: var(--border-strong); background: color-mix(in srgb, var(--accent) 6%, var(--sunken)); cursor: pointer; }
-.hub-create:hover { background: color-mix(in srgb, var(--accent) 12%, var(--sunken)); }
-.hub-create-icon { flex: none; display: grid; place-items: center; width: 25px; height: 25px; border-radius: 50%; background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent); font-size: 1.25em; line-height: 1; }
-.hub-icon { flex: none; display: grid; place-items: center; width: 25px; height: 25px; overflow: hidden; color: var(--text-secondary); font-size: .95em; font-weight: var(--fw-semibold); }
-.hub-icon img { display: block; width: 23px; height: 23px; object-fit: contain; }
-.hub-title { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: .96em; font-weight: var(--fw-medium); }
-.hub-badge, .hub-pin { flex: none; max-width: 48px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; padding: 1px 6px; border-radius: 6px; background: var(--sunken); color: var(--text-secondary); font-size: .68em; }
-/* 名称和左键热区保持不动。第二行平时显示方位，悬停时原地换成快捷操作。 */
-.hub-label { display: flex; flex-direction: column; min-width: 0; gap: 2px; flex: 1; }
+.hub-card {
+    position: relative; display: flex; align-items: center; min-width: 0; height: 64px;
+    border: 1px solid var(--hairline); border-radius: 13px;
+    background: var(--face); color: var(--text); text-align: left;
+    --tint: hsl(var(--hue), 85%, 57%);
+    --ink: color-mix(in srgb, var(--tint) 48%, var(--text));
+    --icon: 36px; --pad: 11px; --gap: 11px;
+    --offset: calc(var(--pad) + var(--icon) + var(--gap));
+    transition: background-color var(--dur-hover), border-color var(--dur-hover);
+}
+.hub-card:hover, .hub-card:focus-within {
+    border-color: color-mix(in srgb, var(--tint) 53%, transparent);
+    background-color: color-mix(in srgb, var(--tint) 9%, var(--panel));
+}
+.hub-open, .hub-create { display: flex; align-items: center; gap: var(--gap); width: 100%; padding: 0 var(--pad); text-align: left; }
+.hub-open { height: 100%; border: 0; border-radius: inherit; background: transparent; }
+.hub-open:focus-visible, .hub-create:focus-visible { outline-offset: -2px; }
+.hub-title { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-weight: var(--fw-medium); font-size: 1.09em; }
+.hub-label { display: flex; flex-direction: column; min-width: 0; flex: 1; gap: 2px; }
 .hub-name { display: flex; align-items: center; gap: 5px; min-width: 0; }
-.hub-place { display: flex; align-items: center; height: 20px; font-size: .88em; color: var(--text-secondary); }
-.hub-actions { display: none; position: absolute; bottom: 1px; left: 36px; right: 30px; max-width: 135px; }
-.hub-card .btn { padding: 0; min-height: 24px; color: var(--text-secondary); }
-.hub-actions .btn { flex: 1; }
-.hub-card .btn:hover, .hub-card .btn[aria-expanded="true"] { background: var(--hover-strong); }
-.hub-actions .current { background: var(--selected); }
-.hub-more { width: 26px; height: 28px; opacity: .65; }
-.hub-card:hover .hub-more, .hub-card:focus-within .hub-more { opacity: 1; }
-@media (min-width: 220px) {
-    .hub-card:hover .hub-actions, .hub-card:focus-within .hub-actions { display: flex; }
-    .hub-card:hover .hub-place, .hub-card:focus-within .hub-place { visibility: hidden; }
+.hub-place { display: flex; align-items: center; height: 21px; font-size: .91em; color: var(--text-secondary); }
+.hub-icon, .hub-create-icon {
+    flex: none; display: grid; place-items: center; width: var(--icon); height: var(--icon);
+    border-radius: 11px; overflow: hidden; font-size: 1.16em; font-weight: var(--fw-semibold);
+    transition: transform var(--dur-enter) var(--ease-enter);
 }
-.hub-actions .hub-popout:only-child { flex: none; width: 27px; }
-@media (min-width: 300px) and (max-width: 400px), (min-width: 564px) {
-    .hub-actions { max-width: 125px; }
-    .hub-actions .btn:active { transform: none; }
-    .hub-actions .btn:hover::after { content: attr(title); position: absolute; left: 100%; padding-left: 4px; font-size: min(.97em, 12px); color: var(--text-secondary); pointer-events: none; }
+.hub-icon {
+    background: linear-gradient(140deg, color-mix(in srgb, var(--tint) 24%, transparent), color-mix(in srgb, var(--tint) 9%, transparent));
+    border: 1px solid color-mix(in srgb, var(--tint) 19%, transparent);
 }
+.hub-icon img { display: block; width: 22px; height: 22px; object-fit: contain; }
+.hub-card:hover .hub-icon { transform: translateY(-1px); }
+.hub-open:active .hub-icon, .hub-create:active .hub-create-icon { transform: scale(.93); }
+.hub-badge, .hub-pin { flex: none; max-width: 48px; overflow: hidden; white-space: nowrap; padding: 1px 5px; border-radius: 5px; background: var(--sunken); color: var(--text-secondary); font-size: .75em; }
+
+/* 创作入口独占一行。长列表滚动时随首行移出，不挤占其余插件。 */
+.hub-create {
+    grid-column: 1 / -1; overflow: hidden; isolation: isolate;
+    color: #fff; border: 0;
+    background: radial-gradient(ellipse at 86% 110%, #396ccd 0%, transparent 64%),
+                linear-gradient(115deg, #162440, color-mix(in srgb, var(--accent) 32%, #172443));
+}
+.hub-create > * { pointer-events: none; }
+.hub-create .hub-title { position: relative; font-size: 1.16em; letter-spacing: .04em; font-weight: var(--fw-semibold); }
+.hub-create-icon { position: relative; transform: rotate(0deg); background: rgba(255,255,255,.13); border: 1px solid rgba(255,255,255,.25); }
+.hub-create-icon svg { display: block; }
+.hub-art { position: absolute; right: 0; top: 0; height: 100%; width: 154px; transform-origin: right center; pointer-events: none; }
+.hub-art svg { display: block; width: 100%; height: 100%; }
+/* Servo 只会刷新外层 HTML 的变换，SVG 内 g 的样式变化不会触发重绘。 */
+.hub-fox { position: absolute; inset: 0; transform: translate(0, 0); transition: transform var(--dur-enter) var(--ease-enter); }
+.hub-create.leap .hub-fox, .hub-create:focus-visible .hub-fox { transform: translate(8px, -6px); }
+.hub-create.leap .hub-create-icon { transform: rotate(90deg); }
+
+/* 布局缩略图与操作预览共用同一扇窗。只变换内容层，卡片热区不移动。 */
+.hub-diagram {
+    flex: none; position: relative; width: 41px; height: 30px; pointer-events: none;
+    border: 1px solid color-mix(in srgb, var(--text) 21%, transparent); border-radius: 6px;
+    background: var(--sunken); transition: opacity var(--dur-hover), transform var(--dur-enter) var(--ease-enter);
+}
+.hub-diagram::before {
+    content: ''; position: absolute; top: 3px; left: 4px; width: 2px; height: 2px; border-radius: 50%;
+    color: var(--text-muted); background: currentColor; box-shadow: 4px 0 currentColor, 8px 0 currentColor;
+}
+.hub-pane {
+    position: absolute; inset: 8px 3px 3px; border-radius: 2px;
+    background: color-mix(in srgb, var(--tint) 58%, transparent);
+    transition: transform var(--dur-enter) var(--ease-enter), background-color var(--dur-hover);
+}
+.hub-card:hover .hub-pane, .hub-card:focus-within .hub-pane { background-color: var(--tint); }
+[data-dock="left"] .hub-pane { transform: translateX(-31%) scaleX(.38); }
+[data-dock="right"] .hub-pane { transform: translateX(31%) scaleX(.38); }
+[data-dock="bottom"] .hub-pane { transform: translateY(28%) scaleY(.44); }
+[data-dock="top"] .hub-pane { transform: translateY(-28%) scaleY(.44); }
+[data-dock="external"] .hub-pane { transform: translate(28%, -49%) scale(.78, .87); border: 1px solid var(--ink); }
+
+/* 悬停操作只占副标题这一行，名称、图标始终可左键启动。 */
+.hub-actions {
+    display: none; align-items: center; position: absolute; height: 26px;
+    /* 和卡片中线留出 2px 间隔，鼠标直达卡片中央仍能直接打开。 */
+    bottom: 3px; left: calc(var(--offset) - 5px); right: 59px; max-width: 172px;
+    pointer-events: none;
+}
+.hub-card:hover .hub-actions, .hub-card:focus-within .hub-actions { display: flex; }
+.hub-card:hover .hub-place, .hub-card:focus-within .hub-place { visibility: hidden; }
+.hub-actions .btn { pointer-events: auto; flex: 1; max-width: 28px; min-height: 26px; padding: 0; border-radius: 7px; }
+.hub-actions .current { background: color-mix(in srgb, var(--tint) 22%, transparent); }
+.hub-actions .btn:hover {
+    background: color-mix(in srgb, var(--tint) 13%, var(--panel));
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tint) 55%, transparent);
+}
+.hub-actions .btn svg { transition: transform var(--dur-hover) var(--ease-hover); }
+.hub-actions .btn:hover svg { transform: translateY(-1px); }
+.hub-actions .hub-position + .hub-popout { margin-left: 6px; }
+.previewing .hub-diagram { transform: translateY(-8px); }
+.hub-intent {
+    position: absolute; bottom: 5px; right: 1px; width: 61px; text-align: center;
+    font-size: min(.9em, 11px); color: var(--ink); pointer-events: none;
+}
+.hub-intent:empty { display: none; }
 .menu { background: var(--panel); min-width: min(164px, calc(100vw - 20px)); max-width: calc(100vw - 20px); max-height: calc(100vh - 20px); }
 .menu:focus { outline: none; }
 .menu li:focus { background: var(--hover); outline: none; }
 .menu li [data-kit-icon="check"] { margin-left: auto; }
-.hub-empty { min-height: 160px; display: grid; place-items: center; text-align: center; color: var(--text-muted); font-size: .92em; padding: 20px; }
+.hub-empty { min-height: 140px; display: grid; place-items: center; text-align: center; color: var(--text-muted); font-size: .94em; padding: 20px; }
 .hub-error { color: var(--danger); padding: 16px; }
 @media (max-width: 400px) { .hub-grid .hub-row { grid-template-columns: minmax(0, 1fr); } }
+@media (max-width: 286px), (min-width: 401px) and (max-width: 552px) {
+    .hub-card { --icon: 31px; --gap: 8px; --pad: 8px; }
+    .hub-actions { right: 5px; }
+    .hub-card:hover .hub-diagram, .hub-card:focus-within .hub-diagram { opacity: 0; }
+    .hub-card:not([data-dock]) .hub-intent { display: none; }
+    .hub-intent { top: 9px; bottom: auto; right: 3px; width: 49px; font-size: 10px; white-space: nowrap; overflow: hidden; }
+}
+@media (max-width: 299px) {
+    .hub-art { transform: scale(.85); }
+    .hub-create .hub-title { font-size: min(1.13em, 15px); }
+}
+@media (max-width: 253px) {
+    .hub-art { transform: scale(.62); }
+    .hub-diagram { width: 36px; height: 26px; }
+    .hub-actions .btn svg { width: 14px; }
+    .hub-actions .hub-position + .hub-popout { margin-left: 2px; }
+}
+@media (max-width: 200px) {
+    .hub-key, .hub-count, .hub-diagram { display: none; }
+    .hub-art, .hub-intent { display: none; }
+    .hub-actions { left: 5px; }
+    .hub-card:hover .hub-icon, .hub-card:focus-within .hub-icon { visibility: hidden; }
+}

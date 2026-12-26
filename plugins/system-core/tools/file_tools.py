@@ -756,7 +756,7 @@ _EDIT_SCHEMA = {
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "文件路径"},
-                "ref": {"type": "string", "description": "可选，指定 read/grep/edit 返回的快照以限定范围"},
+                "ref": {"type": "string", "description": "通常省略。指定时只用工具头的 [ref=...] 限定范围，勿取正文里的值"},
                 **_SHORT_FIELDS,
                 "edits": {"type": "array", "items": {"type": "object"},
                           "description": "单行用 start_line+text，多行加 end_line；action 默认 replace，删除用 delete，插入用 insert_before/insert_after+line+text，可选 anchor"},
@@ -848,7 +848,7 @@ _MULTI_EDIT_SCHEMA = {
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "文件路径"},
-                "ref": {"type": "string", "description": "可选，指定 read/grep/edit 返回的快照以限定范围"},
+                "ref": {"type": "string", "description": "通常省略。指定时只用工具头的 [ref=...] 限定范围，勿取正文里的值"},
                 "resume": {"type": "string", "description": "失败事务号"},
                 "corrections": {"type": "array", "items": {"type": "object"},
                                 "description": "仅修正失败项，需带原序号 id"},

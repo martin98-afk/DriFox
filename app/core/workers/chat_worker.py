@@ -3174,7 +3174,6 @@ class OpenAIChatWorker(QThread):
                 # API 调用就构建消息，不会误用上一轮的耗时。
                 self._last_llm_elapsed_ms = 0.0
                 self._last_ttft_ms = 0.0
-                review = getattr(self._session_events, "review", None)
                 # 明确的文本读取或符号查找可直接进入工具循环。只省去模型选工具的一次往返，
                 # 仍走权限、插话、Hook、结果投影和持久化。该轮没有模型用量或首字计时。
                 self._read_batch = None
@@ -3182,6 +3181,7 @@ class OpenAIChatWorker(QThread):
                     from app.core.tools.explicit_reads import queue_reads
 
                     self._read_batch = queue_reads(self, current_messages)
+                review = getattr(self._session_events, "review", None)
                 if self._read_batch:
                     held = False
                     tool_calls_found, tool_args_pending = True, False

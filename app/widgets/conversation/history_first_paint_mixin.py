@@ -174,7 +174,7 @@ class HistoryFirstPaintMixin:
                 top = int(widget.y())
                 height = int(widget.height())
                 # 首组共享同一表面，尺寸到达与正文提交可以相隔多拍。只让在途的首组
-                # 退出两拍快揭路径，不延长原有安静窗口或硬超时，也不拦截滚轮。
+                # 退出两拍快揭路径，分开计算启动与排版时长，滚轮始终可以接管。
                 handle = widget.__dict__.get("_opening_cover")
                 cover = handle() if handle else None
                 awaiting = cover is not None and not sip.isdeleted(cover) and not cover.isHidden()
