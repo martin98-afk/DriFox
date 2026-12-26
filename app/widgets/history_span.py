@@ -38,6 +38,9 @@ class HistoryCardCover(QWidget):
         )
         tint = card._base_bg
         self.background = opaque_surface_color(tint, _rgba_to_qcolor(tint).alpha(), backdrop)
+        # 交接时整张遮罩都会填底色。让 Qt 裁去后面旧页的重复绘制，仍保留真实交接回执。
+        if surface is not None and surface.__dict__.get("_sparse_canvas") and self.background.alpha() == 255:
+            self.setAttribute(Qt.WA_OpaquePaintEvent)
         self._started = monotonic()
         self._stamp = None
         self._frame = None

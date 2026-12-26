@@ -739,7 +739,9 @@ def generate_diff_html(old_content: str, new_content: str, backup_file, *, file_
     return DiffHtmlGenerator.generate_html_report(diff_output, "")
 
 
-def generate_multi_file_diff_html(operations: list, *, working_tree: bool = False, fallback_to_disk: bool = False) -> str:
+def generate_multi_file_diff_html(
+    operations: list, *, working_tree: bool = False, fallback_to_disk: bool = False
+) -> str:
     """
     为多个文件生成合并的 diff HTML 报告；working_tree 使用当前磁盘内容作为新版
 
@@ -754,6 +756,7 @@ def generate_multi_file_diff_html(operations: list, *, working_tree: bool = Fals
     from pathlib import Path
 
     from app.utils.diff_html import DiffHtmlGenerator
+    from app.widgets.diff_snapshot import SnapshotPair, SnapshotReport, snapshot_digest
 
     # 同一文件多次修改时，用首次编辑前与末次编辑后的快照保留回合净差异。
     snapshots = {}
@@ -765,13 +768,28 @@ def generate_multi_file_diff_html(operations: list, *, working_tree: bool = Fals
             snapshots[path] = (first, before.with_suffix(".after.bak"))
 
     diff_parts = []
+    pairs = {}
     for path, (before, after) in snapshots.items():
         try:
-            old = before.read_text(encoding="utf-8", errors="replace")
+            original = before.read_bytes()
+            old = original.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
             target = Path(path) if working_tree or (fallback_to_disk and not after.exists()) else after
             destination = path
             try:
-                new = target.read_text(encoding="utf-8", errors="replace")
+                current = target.read_bytes()
+                new = current.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
+                if (
+                    not working_tree
+                    and target == after
+                    and Path(path).is_absolute()
+                    and (original or before.name.endswith(".empty.bak"))
+                    and current
+                    and "\0" not in old
+                    and "\0" not in new
+                    and "\ufffd" not in old
+                    and "\ufffd" not in new
+                ):
+                    pairs[path] = SnapshotPair(before, after, snapshot_digest(original), snapshot_digest(current))
             except FileNotFoundError:
                 if not working_tree:
                     raise
@@ -783,7 +801,8 @@ def generate_multi_file_diff_html(operations: list, *, working_tree: bool = Fals
         diff_parts.extend(diff)
 
     combined_diff = "".join(diff_parts)
-    return DiffHtmlGenerator.generate_html_report(combined_diff, "")
+    html = DiffHtmlGenerator.generate_html_report(combined_diff, "")
+    return SnapshotReport(html, pairs) if pairs else html
 
 
 # ==================== Node Preview 辅助 ====================

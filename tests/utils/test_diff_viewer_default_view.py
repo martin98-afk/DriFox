@@ -71,10 +71,13 @@ def test_word_highlighting_is_shared_between_layouts(monkeypatch):
     assert html.count("highlight-old") == html.count("highlight-new") == 2
 
 
-def test_js_gen_block_uses_current_view():
-    """懒加载 genBlock 首帧 display 按 window._cv 控制（防闪帧）。"""
-    html = DiffHtmlGenerator.generate_html_report(_DIFF, "")
-    assert "window._cv==='unified'?'':'none'" in html, "genBlock 首帧 display 必须按当前视图控制"
+def test_large_report_defers_rows_and_keeps_requested_layout():
+    patch = "--- a/x.py\n+++ b/x.py\n@@ -0,0 +1,2000 @@\n" + "+print(123)\n" * 2000
+    html = DiffHtmlGenerator.generate_html_report(patch, default_view="split")
+    assert 'id="ld-file-0"' in html
+    markup = html.split("<script", 1)[0]
+    assert 'class="du-row"' not in markup and 'class="ds-pair add"' not in markup
+    assert 'id="btn-split" class="active"' in html
 
 
 def test_review_anchors_preserve_file_and_hunk_coordinates():

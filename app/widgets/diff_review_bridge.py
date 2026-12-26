@@ -4,11 +4,13 @@ from pathlib import Path
 import weakref
 
 from PyQt5 import sip
-from PyQt5.QtCore import QObject, QUrl, pyqtSlot
+from PyQt5.QtCore import QObject, Qt, QUrl, pyqtSlot
+from PyQt5.QtCore import pyqtProperty  # pyright: ignore[reportAttributeAccessIssue]  # PyQt5 自带存根缺少此装饰器
 from PyQt5.QtGui import QDesktopServices, QTextCursor
-from PyQt5.QtWidgets import QApplication
+from PyQt5.QtWidgets import QApplication, QMessageBox
 
 from app.utils.input_context import create_context
+from app.widgets.diff_snapshot import SnapshotReport, toggle_snapshot_change
 
 
 class ClipboardBridge(QObject):
@@ -26,7 +28,8 @@ class ClipboardBridge(QObject):
 
     @pyqtSlot(str)
     def copyText(self, text: str) -> None:
-        QApplication.clipboard().setText(text)
+        if clipboard := QApplication.clipboard():
+            clipboard.setText(text)
 
 
 class ReviewBridge(ClipboardBridge):
@@ -35,8 +38,62 @@ class ReviewBridge(ClipboardBridge):
         self.host = weakref.ref(host)
         self.owner = weakref.ref(owner)
         self.session_id = session_id
+        self.snapshots = {}
+        self.reverted = {}
+        self._confirming = False
 
-    @pyqtSlot(str, str, result=str)
+    def bind_report(self, html):
+        self.snapshots = html.snapshots.copy() if isinstance(html, SnapshotReport) else {}
+        self.reverted.clear()
+
+    @pyqtProperty("QStringList", constant=True)
+    def reversibleFiles(self):
+        return list(self.snapshots)
+
+    def _active(self):
+        host, owner = self.host(), self.owner()
+        return (
+            owner is not None
+            and not sip.isdeleted(owner)
+            and host is not None
+            and not sip.isdeleted(host)
+            and host.get_current_window() is owner
+            and owner._current_session_id == self.session_id
+        )
+
+    def _confirm(self, target, a, b, c, d, undo):
+        title = "撤销此改动块" if undo else "重新应用此改动块"
+        box = QMessageBox(self.owner())
+        box.setWindowTitle(title)
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setText(
+            f"{title}？\n{target}\n旧版从第 {a + 1} 行起 {b - a} 行，新版从第 {c + 1} 行起 {d - c} 行。"
+            "\n将更新磁盘文件，审阅页仍显示原回合快照。"
+        )
+        box.setStandardButtons(QMessageBox.Ok | QMessageBox.Cancel)
+        box.setDefaultButton(QMessageBox.Cancel)
+        return box.exec() == QMessageBox.Ok
+
+    @pyqtSlot(str, int, bool, result="QString")
+    def toggleChange(self, path, index, undo):
+        pair = self.snapshots.get(path)
+        if not pair or not self.project_root or not self._active() or self._confirming:
+            return "该文件或会话当前不可还原"
+
+        def confirm(*args):
+            return self._confirm(*args) and self._active() and self.snapshots.get(path) is pair
+
+        self._confirming = True
+        try:
+            return toggle_snapshot_change(
+                Path(path), self.project_root, pair, self.reverted.setdefault(path, set()), index, undo, confirm
+            )
+        except (OSError, ValueError) as exc:
+            return str(exc)
+        finally:
+            self._confirming = False
+
+    @pyqtSlot(str, str, result="QString")
     def appendDraft(self, title, text):
         host, owner = self.host(), self.owner()
         if owner is None or sip.isdeleted(owner) or host is None or sip.isdeleted(host):
@@ -48,7 +105,7 @@ class ReviewBridge(ClipboardBridge):
             return "输入框不支持引用附件"
         try:
             path = create_context(title, text)
-        except (OSError, ValueError):
+        except OSError, ValueError:
             return "保存审阅引用失败"
         editor.files_dropped.emit([path])
         cursor = editor.textCursor()

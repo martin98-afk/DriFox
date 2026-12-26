@@ -69,6 +69,26 @@ def test_stream_cadence(qtbot, stream_card, size, interval, reasoning):
     card.finish_streaming()
 
 
+def test_progress_reflows_on_wrap(qtbot, stream_card):
+    card, js = stream_card
+    view = card.viewer
+    if not view.__dict__.get("_sparse_canvas") or js("matchMedia('(prefers-reduced-motion: reduce)').matches"):
+        pytest.skip("当前宿主或动效设置不使用逐帧进度")
+    messages = []
+    view.consoleMessage.connect(messages.append)
+    try:
+        card.append_text("正文" * 8)
+        qtbot.waitUntil(lambda: view.page()._dom_text_len >= 16, timeout=5000)
+        height = view._document_height
+        card.append_text("中" * 180)
+        qtbot.waitUntil(lambda: js("document.querySelector('.v2-live-text')?.textContent.length") == 196, timeout=5000)
+        qtbot.waitUntil(lambda: view._document_height > height and view.page()._dom_text_len >= 196, timeout=5000)
+        assert any("pywebview_progress:" in msg for msg in messages)
+        card.finish_streaming()
+    finally:
+        view.consoleMessage.disconnect(messages.append)
+
+
 def test_stream_summary_invalidates_on_external_change(stream_card):
     card, js = stream_card
     if not card.viewer.__dict__.get("_retained_frontier"):

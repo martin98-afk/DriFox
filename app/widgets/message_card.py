@@ -2859,6 +2859,9 @@ class MessageCard(SimpleCardWidget):
         if self._streaming:
             return
         self._streaming = True
+        if (viewer := self.__dict__.get("viewer")) is not None and viewer.__dict__.get("_sparse_canvas"):
+            if control := viewer.__dict__.get("_canvas_visibility"):
+                control.resume()
         self._set_footer_streaming(True)
         if self._resize_preview_mode:
             self.set_resize_preview_mode(False)

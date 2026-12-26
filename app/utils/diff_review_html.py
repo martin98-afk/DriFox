@@ -20,47 +20,50 @@ REVIEW_STYLE = r"""
 }
 html, body, .app, .content, .diff-scroll { background:transparent; }
 .content { min-width:0; }
-.view-bar { background:transparent; border-bottom:1px solid var(--rule); min-height:46px; flex-shrink:0;
-    padding:7px 8px; display:flex; align-items:center; gap:0; color:var(--ink); }
-.view-bar > * + * { margin-left:5px; }
+.view-bar {display:flex; align-items:center; min-height:46px; flex:none; padding:7px 10px;
+    color:var(--ink); border-bottom:1px solid var(--rule);}
+.view-bar > * + * {margin-left:4px;}
 .diff-scroll {padding:8px 0 24px;}
-.pill, .view-tgl {border:1px solid var(--rule); border-radius:18px; background:var(--pill);
-    box-shadow:0 1px 4px rgba(0,0,0,.035); height:30px; color:var(--ink); font:13px var(--sans);}
+.pill, .view-tgl {height:30px; border:0; border-radius:8px; background:transparent;
+    color:var(--muted); font:13px var(--sans);}
 button {cursor:pointer;}
-.pill:focus, .view-tgl button:focus {outline:none;}
 .line-action:focus {outline:2px solid var(--accent); outline-offset:-2px;}
-.path-picker {display:flex; flex:0 1 auto; align-items:center; min-width:0; padding:0 10px; white-space:nowrap; text-align:left;}
+.path-picker {display:flex; flex:0 1 auto; align-items:center; min-width:0; padding:0 7px;
+    white-space:nowrap; color:var(--ink); text-align:left;}
+.file-glyph {position:relative; flex:none; width:12px; height:15px; border:1.4px solid var(--muted);
+    border-radius:3px; margin-right:8px;}
+.file-glyph::after {content:""; position:absolute; left:2px; top:5px; width:6px; height:2px;
+    border-top:1px solid var(--muted); border-bottom:1px solid var(--muted);}
 .path-parent {min-width:0; overflow:hidden; text-overflow:ellipsis; direction:rtl; text-align:left; color:var(--muted);}
 .path-parent bdi {direction:ltr;}
-.path-file {font-weight:600; margin-left:4px; overflow:hidden; text-overflow:ellipsis; flex-shrink:0; max-width:86%;}
+.path-file {font-weight:600; overflow:hidden; text-overflow:ellipsis; flex:0 0 auto; max-width:calc(100% - 38px);}
+.path-parent:not(:empty) + .path-file {margin-left:4px;}
 .chevron {display:inline-block; width:7px; height:7px; border:solid currentColor; border-width:0 1.4px 1.4px 0;
-    transform:rotate(45deg); flex-shrink:0; margin:0 0 3px 8px;}
-.change-nav {display:flex; align-items:center; flex-shrink:0; padding:0 3px;}
-.change-nav button, .view-tgl button {height:26px; min-width:25px; padding:0 5px; color:var(--muted);
-    border:0; background:transparent; display:inline-flex; align-items:center; justify-content:center;}
-.change-nav button {border-radius:12px;}
+    transform:rotate(45deg); flex-shrink:0; margin:0 0 3px 8px; color:var(--muted);}
+.change-nav {display:flex; align-items:center; flex:none;}
+.change-nav button, .view-tgl button {height:26px; min-width:26px; padding:0 5px; color:var(--muted);
+    border-radius:6px; border:0; background:transparent; display:inline-flex; align-items:center; justify-content:center;}
 .change-nav .chevron {margin:0 0 3px;}
-.change-nav .prev .chevron {transform:rotate(225deg); margin:3px 0 0;}
-.change-nav output {font:11px var(--mono); color:var(--muted); min-width:23px; text-align:center;}
-.change-nav button:disabled {opacity:.32; cursor:default;}
-.view-tgl {display:flex; flex-shrink:0; align-items:center; padding:0 2px;}
-.view-tgl button.active {border-radius:14px; background:var(--hover); color:var(--ink);}
-.layout-icon {display:inline-flex; width:14px; height:11px; padding:1px; border:1px solid currentColor; border-radius:3px;}
-.layout-icon::before, .layout-icon::after {content:""; flex:1; background:var(--red); opacity:.8;}
-.layout-icon::after {background:var(--green);}
+.prev .chevron, .back .chevron {transform:rotate(225deg); margin:3px 0 0;}
+.change-nav output {font:12px var(--mono); color:var(--muted); min-width:18px; text-align:center;}
+.change-nav button:disabled {opacity:.35; cursor:default;}
+.view-tgl {display:flex; flex:none; align-items:center; padding:2px; background:var(--hover);}
+.view-tgl button.active {background:var(--menu); box-shadow:0 1px 3px #0002; color:var(--ink);}
+.layout-icon {display:inline-flex; width:15px; height:12px; padding:2px; border:1px solid currentColor; border-radius:3px;}
+.layout-icon::before, .layout-icon::after {content:""; flex:1; background:var(--red); opacity:.82;}
+.layout-icon::after {background:var(--green); margin-left:1px;}
 #btn-unified .layout-icon {flex-direction:column;}
-.open-source {padding:0 10px; white-space:nowrap;}
-.pill:hover, .change-nav button:enabled:hover, .view-tgl button:hover {background:var(--hover);}
-@media(max-width:400px) {
-    .view-bar {padding:7px 4px;}
-    .view-tgl button.active, .open-label, .path-parent {display:none;}
-    .open-source {width:29px; padding:0;}
-    .path-picker {padding:0 7px;}
-}
+#btn-unified .layout-icon::after {margin:1px 0 0;}
+.open-source {padding:0 8px; white-space:nowrap; flex:none;}
+.open-source span:last-child {font:17px var(--sans);}
+.path-picker:hover, .path-picker[aria-expanded=true], .copy-path:hover, .more:hover, .more[aria-expanded=true],
+.open-source:hover, .change-nav button:enabled:hover, .view-tgl button:not(.active):hover {background:var(--hover);}
 .file-menu {display:none; flex-direction:column; overflow:hidden;}
 body.picker-open .file-menu {display:flex; position:absolute; left:8px; top:43px; bottom:auto; z-index:50;
     width:calc(100vw - 16px); max-width:360px; min-width:0; max-height:75vh; padding:6px;
     background:var(--menu); color:var(--ink); border:1px solid var(--rule); border-radius:12px; box-shadow:0 6px 24px rgba(0,0,0,.16);}
+.no-results {padding:16px; text-align:center; color:var(--muted);}
+.totals {float:right; font:12px var(--mono);}
 .file-menu .sb-hdr {padding:5px 7px; border:0; font-size:12px; color:var(--muted);}
 
 .tree-item {padding:6px 8px; border:0; border-radius:6px;}
@@ -117,10 +120,10 @@ body.picker-open .file-menu {display:flex; position:absolute; left:8px; top:43px
 [hidden] {display:none !important;}
 button:focus-visible, .pill:focus-visible {outline:2px solid var(--accent); outline-offset:-2px;}
 .review-body {display:flex; min-height:0; flex:1; position:relative;}
-.counts, .file-tools select, .find-bar select, .find-bar button, .options button, .range-tools button, .fold-btn button {
+.counts, .choice, .find-bar button, .options button, .range-tools button, .fold-btn button {
     background:transparent; color:var(--ink); font:12px var(--sans); border:0; border-radius:6px; padding:5px 7px;}
-.counts {white-space:nowrap; margin-right:auto; font:12px var(--mono);}
-.counts span:first-child {color:var(--green);}
+.counts {flex:none; white-space:nowrap; padding:4px; margin-right:auto; font:12px var(--mono);}
+.counts span:first-child {color:var(--green); margin-right:3px;}
 .counts span:last-child {color:var(--red);}
 .counts[aria-pressed=true]::before, .tree-item.done::before {content:"✓ "; color:var(--green); margin-right:4px;}
 .counts:hover, .options button:hover, .find-bar button:hover, .fold-btn button:hover, .range-tools button:hover {background:var(--hover);}
@@ -136,39 +139,92 @@ button:focus-visible, .pill:focus-visible {outline:2px solid var(--accent); outl
 .file-tools, .progress {padding:4px 6px;}
 .progress {color:var(--muted); font:12px var(--sans);}
 .progress input {vertical-align:middle;}
-.file-tools input, .find-bar input {flex:1; min-width:0; padding:5px 8px; border:1px solid var(--rule);
-    border-radius:7px; color:var(--ink); background:var(--pill); font:13px var(--sans); user-select:text;}
-.file-tools select, .find-bar select {appearance:auto; background:var(--menu);}
-.find-bar {padding:4px 8px; border-bottom:1px solid var(--rule); flex:none;}
-.find-bar button, .find-bar output {white-space:nowrap; flex:none;}
-.find-bar output {color:var(--muted); padding:0 4px; font:11px var(--mono);}
-.find-bar .case[aria-pressed=true] {background:var(--accent-bg); color:var(--accent);}
-.rail {width:8px; position:relative; flex:none; cursor:pointer;}
+.file-tools input {flex:1; width:0; min-width:0; padding:6px 9px; border:1px solid var(--rule);
+    border-radius:8px; color:var(--ink); background:var(--pill); font:13px var(--sans); user-select:text;}
+.choice {white-space:nowrap; margin-left:8px; flex:none;}
+.choice::after {content:""; display:inline-block; width:5px; height:5px; margin:0 2px 3px 7px;
+    border-right:1.4px solid currentColor; border-bottom:1.4px solid currentColor; transform:rotate(45deg);}
+.choice:hover, .choice[aria-expanded=true] {background:var(--hover);}
+.choice-menu {position:fixed; z-index:100; padding:4px; background:var(--menu); border:1px solid var(--rule);
+    border-radius:10px; box-shadow:0 4px 16px rgba(0,0,0,.13); width:132px; max-width:calc(100vw - 12px); overflow:auto;}
+.choice-menu button {display:block; text-align:left; width:100%; background:transparent; color:var(--ink);
+    border:0; border-radius:6px; padding:7px 9px; font:13px var(--sans); white-space:nowrap;}
+.choice-menu button[aria-checked=true] {color:var(--accent); font-weight:600;}
+.choice-menu button[aria-checked=true]::after {content:"✓"; float:right;}
+.choice-menu button:focus, .choice-menu button:hover {background:var(--hover); outline:none;}
+.find-bar {padding:7px 12px; border-bottom:1px solid var(--rule); flex:none;}
+.find-field {display:flex; align-items:center; flex:1 1 0; min-width:0; height:32px; padding:0 8px 0 10px;
+    background:var(--pill); border:1px solid var(--rule); border-radius:8px; overflow:hidden; color:var(--muted);}
+.find-field:focus-within {border-color:var(--accent); box-shadow:0 0 0 2px var(--accent-bg);}
+.lens {position:relative; flex:none; width:11px; height:11px; border:1.5px solid currentColor;
+    border-radius:50%; margin:0 10px 2px 0;}
+.lens::after {content:""; position:absolute; width:5px; height:1.5px; right:-4px; bottom:-2px;
+    background:currentColor; transform:rotate(45deg); border-radius:1px;}
+.find-field input {flex:1 1 0; width:0; min-width:0; padding:0; border:0; outline:0; background:transparent;
+    color:var(--ink); font:13px var(--sans); user-select:text; height:26px;}
+.find-bar button, .find-bar output {white-space:nowrap; flex:none; color:var(--muted);}
+.find-bar button {display:inline-flex; align-items:center; justify-content:center; height:28px; min-width:26px;}
+.find-bar output {font:11px var(--mono); max-width:42%; overflow:hidden; text-overflow:ellipsis;}
+.find-bar .scope-choice {font-size:13px; padding:0 8px; height:30px; margin-right:4px;}
+.find-bar .case {font-weight:600; font-size:12px; padding:0 6px;}
+.find-bar .case[aria-pressed=true], .choice-menu button[aria-checked=true], .find-bar .choice[aria-expanded=true] {
+    background:var(--accent-bg); color:var(--accent);}
+.find-bar .chevron {margin-left:0;}
+.find-bar .back .chevron {margin:3px 0 0;}
+.find-bar .close-find {font-size:18px; padding:0 5px; margin-left:4px;}
+.find-divider {height:15px; width:1px; background:var(--rule); margin:0 6px;}
+.rail {width:7px; overflow:hidden; position:relative; flex:none; cursor:pointer;}
 .rail-marks, .rail i {position:absolute; top:0; width:100%; height:100%;}
-.rail i {border:1px solid var(--muted); background:var(--hover); pointer-events:none; opacity:.65;}
-.rail button {position:absolute; width:6px; left:1px; min-height:3px; border:0; border-radius:2px; background:var(--green);}
+.rail i {border:1px solid var(--muted); background:var(--hover); pointer-events:none; opacity:.55; border-radius:2px;}
+.rail button {cursor:pointer; position:absolute; width:5px; left:1px; padding:0; border:0; border-radius:1px; background:var(--green); opacity:.76;}
 .rail .del {background:var(--red);}
 .rail .mod {background:linear-gradient(to right,var(--red) 50%,var(--green) 50%);}
-.rail .current {box-shadow:0 0 0 1px var(--ink);}
+.rail .current, .rail button:hover {opacity:1;}
 .diff-scroll {overflow-anchor:none;}
+.diff-scroll .undone {opacity:.55; text-decoration:line-through;}
 .diff-scroll .hit {outline:2px solid var(--accent); outline-offset:-2px;}
 .diff-scroll .selected-line, .diff-scroll .current-line {box-shadow:inset 0 0 0 1px var(--accent);}
 .diff-scroll .selected-line {background:var(--accent-bg);}
 .range-tools {justify-content:flex-start; flex-wrap:wrap; padding:5px 0;}
-.range-tools button {border:1px solid var(--rule); margin:2px;}
+.range-tools button {border:1px solid var(--rule); margin:2px; padding:4px 6px; font-size:11px;}
 .range-tools .revert {color:var(--red);}
 .notice {position:absolute; bottom:14px; align-self:center; padding:7px 12px; z-index:60; max-width:90%;
     background:var(--menu); border:1px solid var(--rule); color:var(--ink); border-radius:9px; box-shadow:0 2px 8px #0002;}
 .fold-btn button {color:var(--muted); font:11px var(--sans);}
 .line-action {user-select:none;}
 .no-wrap .du-row .du-code, .no-wrap .ds-pair .ds-side .ds-code {white-space:pre; overflow-x:auto;}
-@media(max-width:600px) {
+@media(max-width:640px) {
+    .path-parent, .open-label {display:none;}
+    .path-parent:not(:empty) + .path-file {margin-left:0;}
+    .open-source {width:28px; padding:0;}
+    .view-bar {padding:7px 8px;}
+    .view-bar > * + * {margin-left:2px;}
+    .find-bar {padding:6px 10px;}
+}
+@media(max-width:520px) {
     .counts {display:none;} .path-picker {margin-right:auto;}
-    .open-label {display:none;} .open-source {width:30px; padding:0; flex:none;}
+    .find-divider {margin:0 3px;}
+}
+@media(min-width:448px) and (max-width:520px) {
+    .path-picker.short-name {margin-right:0;}
+    .path-picker.short-name + .counts {display:block;}
 }
 @media(max-width:420px) {
-    .view-bar > * + * {margin-left:3px;}
-    .copy-path {display:none;} .find-bar {flex-wrap:wrap;} .find-bar input {min-width:85px;}
+    .copy-path, .file-glyph, .find-divider {display:none;}
+    .path-file {max-width:calc(100% - 16px);}
+    .find-bar {padding:6px 7px;}
+    .find-bar .scope-choice {margin-left:6px; margin-right:1px; font-size:12px; padding:0 5px;}
+    .find-bar .close-find {margin-left:0;}
+    .find-bar button {min-width:23px;}
+    .find-field {padding:0 6px;}
+}
+@media(max-width:365px) {
+    .view-tgl button.active {display:none;}
+    .change-nav button {min-width:22px;}
+    .path-picker {padding:0 3px;}
+    .find-bar {flex-wrap:wrap; justify-content:flex-end;}
+    .find-field {flex:0 0 100%; margin-bottom:3px;}
+    .find-bar .scope-choice {margin-left:0; margin-right:auto;}
 }
 </style>
 """
@@ -189,8 +245,8 @@ def review_toolbar(file: dict, default_view: str, changes: int) -> str:
         )
 
     return f"""<div class="view-bar">
-    <button class="pill path-picker" aria-expanded="false" title="{escape(path)} · 选择文件">
-        <span class="path-parent"><bdi>{parent}</bdi></span><span class="path-file">{escape(name)}</span><i class="chevron"></i>
+    <button class="pill path-picker{" short-name" if len(name) <= 16 else ""}" aria-expanded="false" title="{escape(path)} · 选择文件">
+        <i class="file-glyph" aria-hidden="true"></i><span class="path-parent"><bdi>{parent}</bdi></span><span class="path-file">{escape(name)}</span><i class="chevron"></i>
     </button>
     <button class="counts" title="标记已审阅" aria-pressed="false"><span>+{file["additions"]}</span> <span>−{file["deletions"]}</span></button>
     <div class="pill change-nav">
@@ -209,11 +265,15 @@ def review_toolbar(file: dict, default_view: str, changes: int) -> str:
 
 REVIEW_PANELS = r"""
 <div class="find-bar" hidden>
-    <input aria-label="搜索差异" placeholder="搜索差异或 :行号">
-    <select aria-label="搜索范围"><option>当前文件</option><option>全部文件</option><option>新增行</option><option>删除行</option></select>
+    <label class="find-field"><i class="lens" aria-hidden="true"></i>
+        <input aria-label="搜索差异" placeholder="搜索差异" title="输入关键词，或用 :行号 跳到新版、:-行号 跳到旧版">
+        <output aria-live="polite"></output>
+    </label>
+    <button class="choice scope-choice" title="搜索范围">当前文件</button>
     <button class="case" aria-label="区分大小写" title="区分大小写" aria-pressed="false">Aa</button>
-    <output aria-live="polite"></output>
-    <button class="back" aria-label="上一个结果">↑</button><button class="forward" aria-label="下一个结果">↓</button>
+    <i class="find-divider"></i>
+    <button class="back" aria-label="上一个结果" title="上一个结果"><i class="chevron"></i></button>
+    <button class="forward" aria-label="下一个结果" title="下一个结果"><i class="chevron"></i></button>
     <button class="close-find" aria-label="关闭搜索">×</button>
 </div>
 <div class="options" hidden>
@@ -231,7 +291,8 @@ REVIEW_PANELS = r"""
 </div>
 <div role="status" class="notice" hidden></div>
 """
- 
+
+
 PAYLOAD_CONTROLS = r"""
 <script>
 window.connectDiffReview = function(transport) {

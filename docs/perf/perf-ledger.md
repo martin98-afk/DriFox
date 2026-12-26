@@ -11,9 +11,17 @@
 
 ## 一、实施台账（2026-11-19 性能批）
 
+### 2026-12-26 · 第十三阶段的离屏回收、图像交付与正文增量
+
+本机默认 `native/bin/drifox-servo-host` 已切至第十二阶段，上一版保留在宿主的 `target/stage11/`。第十三阶段单独设置 `DRIFOX_SERVO_HOST` 指向宿主的 `target/stage13/drifox-servo-host`。去掉覆盖后重启恢复默认。macOS arm64 调试构建未启用 GStreamer。
+
+只有 `ready.sparse_canvas` 和 `retained_frontier` 都成立时，远端短卡扩容才按同代成品帧推进。触及预热范围立即出队。快照按压缩、原图及两者并存计量，解码超过预算时保留当前帧并安排恢复。已覆盖的短页省去曝光时的绘制带同步。普通正文的进度与排版高度分开报告，仍逐帧显示。完整换行高度由布局观察器回传，图表和结构变化沿用完整计量。
+
+复用下节对照命令。32 卡可另设 `DRIFOX_CANVAS_RESIDENCY=1`，每 25 步打印画布、活跃页、Qt 图像字节和宿主占用，异步采样仅供诊断。计时、抓图与峰值分别运行。Windows、Linux 仍需显式开启共享画布，见 Servo 的 `docs/components/rendering-stage13.md` 和本地 `docs/perf/stage13-results.md`。
+
 ### 2026-12-26 · 第十二阶段的快滚交接与四组共享画布
 
-当前默认 `native/bin/drifox-servo-host` 为已签名并逐字节核对的第十一阶段。第十阶段保留在宿主的 `target/stage10/`。候选单独设置 `DRIFOX_SERVO_HOST` 指向 `target/stage12/drifox-servo-host`，清除此变量重启即恢复。macOS arm64 调试构建未启用 GStreamer。
+当时默认 `native/bin/drifox-servo-host` 为已签名并逐字节核对的第十一阶段。第十阶段保留在宿主的 `target/stage10/`。候选单独设置 `DRIFOX_SERVO_HOST` 指向 `target/stage12/drifox-servo-host`，清除此变量重启即恢复。macOS arm64 调试构建未启用 GStreamer。
 
 按 `ready.retained_frontier` 合并历史脚本交接并主动提交管道内的已有数据。短页仅剪掉已验证原图中多余的预留行。所有屏幕都不超过 4000 × 1600 物理像素时，紧凑页可协商 `quad_canvas`，每四个八页组共用一个物理画布。静态页首次离屏增长按屏分批，同一压缩行带可从仍存活且未变化的原图复制。Windows 与 Linux 设置 `DRIFOX_SERVO_SHARED_CANVAS=1` 才请求通用 RGBA 分带路径，原机尚未验证。远程页保持独立。
 

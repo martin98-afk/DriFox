@@ -17962,7 +17962,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                         view._history_scripts = []
                     view._history_transfer = True
                     try:
-                        self._unload_batch(source)
+                        # 原卡退出和等高占位接替只提交一次布局，不暴露移除后的中间高度。
+                        sparse = view.__dict__.get("_sparse_canvas")
+                        with _defer_placeholder_layout(self) if sparse else contextlib.nullcontext():
+                            self._unload_batch(source)
                     except BaseException:
                         if batched:
                             view._finish_history_transfer()

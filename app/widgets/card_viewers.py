@@ -1628,6 +1628,7 @@ class CodeWebViewer(ServoView):
             self._script_batch = bool(event.get("script_batch") and self._frame_budget)
             self._retained_handoff = bool(event.get("retained_handoff") and self._frame_budget)
             self._retained_frontier = bool(event.get("retained_frontier") and self._retained_handoff)
+            self._sparse_canvas = bool(event.get("sparse_canvas") and self._retained_frontier)
             if self._frame_budget:
                 cover = self.page().__dict__.get("_history_cover")
                 if cover is not None and cover.__dict__.get("_reserve_rows"):
@@ -1652,6 +1653,8 @@ class CodeWebViewer(ServoView):
                 self._fallback_band()
             return
         super()._dispatch(event)
+        if kind == "frame" and self.__dict__.get("_sparse_canvas") and self._canvas_visibility is not None:
+            self._canvas_visibility.frame_arrived(self)
 
     def _move_plane(self, top, extent):
         token = self.__dict__.get("_band_serial", 0) + 1
@@ -1995,9 +1998,28 @@ class CodeWebViewer(ServoView):
     def paintEvent(self, event):
         if self._image.isNull() and (control := self.__dict__.get("_canvas_visibility")) is not None:
             control.thaw(self)
-        if self.__dict__.get("_full_card_height") or self._paint_y:
+        if (self.__dict__.get("_full_card_height") or self._paint_y) and not self._covers_static_view():
             self._sync_visible_band()
         super().paintEvent(event)
+
+    def _covers_static_view(self):
+        # 尺寸与倍率匹配的短页完全位于当前绘制带中。曝光事件无需重查屏幕、映射与滚速。
+        # 调整大小、换屏、输入命中仍由各自的事件路径同步。
+        if (
+            not self.__dict__.get("_sparse_canvas") or self._paint_y or self._image_y
+            or self._band_pending is not None or self.__dict__.get("_plane_active")
+            or self.__dict__.get("_exporting_image") or self._has_charts
+            or self._image.isNull() or self._image_generation != self._frame_generation
+        ):
+            return False
+        ratio = self.devicePixelRatioF()
+        return (
+            self._image.devicePixelRatioF() == ratio and self._image.width() == round(self.width() * ratio)
+            and self._image.height() >= round(self.height() * ratio)
+            and self._last_resize == (self._image.width(), self._image.height(), ratio)
+            and (surface := self._surface_height()) >= self.height()
+            and round(surface * ratio) == self._image.height()
+        )
 
     def body_max_height_cap(self) -> int:
         """消息卡片使用 Qt 的逻辑尺寸范围，独立查看页使用单帧预算。"""
@@ -2114,6 +2136,17 @@ class CodeWebViewer(ServoView):
         if not self._console_prefix or not text.startswith(self._console_prefix) or self._page is None:
             return
         message = text[len(self._console_prefix):]
+        if message.startswith("pywebview_progress:") and self.__dict__.get("_sparse_canvas"):
+            try:
+                epoch, length = map(int, message.split(":", 1)[1].split("|"))
+            except ValueError:
+                return
+            if (
+                epoch == self._geometry_epoch and self._geom_cycle is not None and not self._frames_paused
+                and self._streaming and length >= 0 and not self.__dict__.get("_exporting_image")
+            ):
+                self._page._dom_text_len = length
+            return
         if message.startswith("selection:"):
             self._page._selected_text = message[len("selection:"):]
         else:
@@ -3181,6 +3214,8 @@ class CodeWebViewer(ServoView):
         if self.__dict__.get("_frame_budget"):
             motion = "window._dfxMotion=matchMedia('(prefers-reduced-motion: reduce)');" if self.__dict__.get("_retained_handoff") else ""
             flags = "window._dfxFrontier=true;" if self.__dict__.get("_retained_frontier") else ""
+            if self.__dict__.get("_sparse_canvas"):
+                flags += "window._dfxSparse=true;"
             self.page().runJavaScript("window._dfxFrameBudget=true;" + motion + flags)
         if self._canvas_visibility is not None:
             self._canvas_visibility.schedule()
@@ -7206,7 +7241,23 @@ class CodeWebViewer(ServoView):
                     }}
                     if (!st.buf || now - (st.reportedAt || 0) >= st.REPORT_MS) {{
                         st.reportedAt = now;
-                        if (typeof reportHeightDebounced === 'function') reportHeightDebounced();
+                        // 只追加普通正文时，实体与折叠状态不变。换行由布局后的观察器回报，
+                        // 此处仅传内容哨兵，避免在同一帧写入文本后又强制同步排版。
+                        const root = window._dfxSparse && !st.reasoning && !st.richTargets.length &&
+                            st.cid === 'content-placeholder' && st.live?.isConnected &&
+                            !st.live.classList.contains('v2-live-html') && document.getElementById(st.cid);
+                        const summary = root && root._dfxSummary;
+                        if (summary?.solid && root._blankState === false && window._streamingActive &&
+                            window._dfxObservedEpoch === window._dfxGeometryEpoch &&
+                            window._dfxGeometryEpoch != null && window._dfxSizeObserver &&
+                            document.documentElement.classList.contains('dfx-full-card') &&
+                            !_groupHeightSync && !foldFrames.size && !toolSectionTransitionActive &&
+                            !root._dfxObserver.takeRecords().length) {{
+                            console.log('pywebview_progress:' + window._dfxGeometryEpoch + '|' + summary.length);
+                        }} else if (typeof reportHeightDebounced === 'function') {{
+                            if (root) root._dfxSummary = null;
+                            reportHeightDebounced();
+                        }}
                     }}
                     if (st.buf) st.raf = requestAnimationFrame(window._v2LiveStep);
                 }};
@@ -8025,6 +8076,7 @@ class CodeWebViewer(ServoView):
                     // 临时导出样式需要在 body 内分段截图，不能改写导出位置。
                     if (fullCard && _b.scrollTop && !document.getElementById('dfx-export-style')) _b.scrollTop = 0;
                     const h = fullCard ? _b.offsetHeight : _b.scrollHeight;
+                    if (fullCard && window._dfxSparse) window._dfxObservedEpoch = window._dfxGeometryEpoch;
                     if (fullCard && explicitToggle === true && (foldFrames.size || foldStamp)) stampFoldHeight(h + 2);
                     const _vw = Math.round(window.innerWidth || _b.clientWidth || 0);
                     console.log(prefix + h + '|' + (_b.scrollTop|0) + '|' + (_b.clientHeight|0) +
@@ -8592,7 +8644,7 @@ class CodeWebViewer(ServoView):
                     const heightObserver = new ResizeObserver(() => {{
                         // 动画期间跳过高度报告
                         if (toolSectionTransitionActive || foldFrames.size) return;
-                        if (_groupHeightSync || (window._toolCompactMode && window._streamingActive)) {{
+                        if (_groupHeightSync || ((window._toolCompactMode || window._dfxSparse) && window._streamingActive)) {{
                             // RO 在布局后投递；真实换行已发生，不再等 50ms 静默窗和下一帧。
                             if (resizeTimeout) {{ clearTimeout(resizeTimeout); resizeTimeout = null; }}
                             reportHeight();
@@ -8604,6 +8656,7 @@ class CodeWebViewer(ServoView):
                     heightObserver.observe(document.body);
                     heightObserver.observe(document.getElementById('content-placeholder'));
                     heightObserver.observe(dockSection);
+                    window._dfxSizeObserver = true;
 
                     // 简洁模式：工具区不再设动态 max-height，
                     // 内容完全展开，由父级卡片统一处理滚动。

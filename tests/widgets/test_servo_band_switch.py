@@ -41,6 +41,45 @@ def _viewer_stub(**extra):
     return view
 
 
+@pytest.mark.parametrize("field,value", [
+    ("_has_charts", True), ("_band_pending", _MARKER), ("_paint_y", 8),
+    ("_image_generation", 1), ("_last_resize", (200, 80, 1)), ("_sparse_canvas", False),
+    ("_plane_active", True), ("_exporting_image", True), ("_image_y", 4),
+])
+def test_short_page_coverage_needs_exact_frame(field, value):
+    from PyQt5.QtGui import QImage
+
+    image = QImage(200, 80, QImage.Format_RGBA8888_Premultiplied)
+    image.setDevicePixelRatio(2)
+    view = _viewer_stub(
+        _image=image, _sparse_canvas=True, _band_pending=None, _has_charts=False,
+        _frame_generation=0, _last_resize=(200, 80, 2), _surface_height=lambda: 40,
+        devicePixelRatioF=lambda: 2, width=lambda: 100, height=lambda: 39,
+    )
+    assert view._covers_static_view()
+    setattr(view, field, value)
+    assert not view._covers_static_view()
+
+
+def test_stream_progress_cannot_cross_document_or_geometry():
+    page = SimpleNamespace(_dom_text_len=2)
+    view = _viewer_stub(
+        _page=page, _console_prefix="active:", _sparse_canvas=True, _streaming=True,
+        _geometry_epoch=8, _geom_cycle=1, _frames_paused=False,
+    )
+    for message in (
+        "old:pywebview_progress:8|3", "active:pywebview_progress:7|3",
+        "active:pywebview_progress:8|-1", "active:pywebview_progress:8|a",
+    ):
+        view._receive_document_message(message)
+        assert page._dom_text_len == 2
+    view._receive_document_message("active:pywebview_progress:8|3")
+    assert page._dom_text_len == 3
+    view._frames_paused = True
+    view._receive_document_message("active:pywebview_progress:8|4")
+    assert page._dom_text_len == 3
+
+
 @pytest.mark.parametrize("ratio,width", [(1.0, 15999), (1.25, 3189), (2.0, 980), (2.5, 6000)])
 @pytest.mark.parametrize("state", ["_canvas_requested", "_shared_canvas"])
 def test_compact_canvas_physical_band_limits(qapp, ratio, width, state):

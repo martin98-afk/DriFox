@@ -1955,6 +1955,10 @@ class ServoView(QWidget):
         current = self._frame_capacity
         if needed == current:
             return
+        # 混排交接时只借用原页自己的映射，不复用别页字节。停滚归还多余容量。
+        reserved = self.__dict__.get("_sparse_canvas") and self.__dict__.get("_reserve_rows")
+        if reserved and 0 < needed < current <= 6 * 1024 * 1024:
+            return
         if needed > current:
             # 连续拖拽放大时，每 1px 宽度都会增加几 KB 像素字节；按精确容量重映射会让
             # 每一帧都重建临时文件/mmap 并通知 Servo host 重新映射（在途帧作废 → 画面发滞）。
@@ -1963,6 +1967,10 @@ class ServoView(QWidget):
             if current > 0:
                 headroom = max(64 * 1024, needed // 4)
                 capacity = min(self._max_bytes, needed + headroom)
+            if reserved and needed <= 6 * 1024 * 1024:
+                # 文件容量和实际发布高度分离，新增像素按需提交，映射只在跨段时更换。
+                quantum = 1024 * 1024
+                capacity = min(self._max_bytes, 6 * quantum, ((capacity + quantum - 1) // quantum) * quantum)
         elif current >= needed > current // 2:
             return  # 缩容不超过一半：沿用旧映射
         else:

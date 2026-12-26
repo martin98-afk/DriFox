@@ -66,6 +66,7 @@ def page(qtbot):
         round(view.height() * view.devicePixelRatioF()),
         QImage.Format_RGBA8888,
     )
+    view._image.setDevicePixelRatio(view.devicePixelRatioF())
     view._image.fill(0xFF112233)
     area.show()
     control = servo_canvas.CanvasVisibility(view)
@@ -137,6 +138,65 @@ def test_park_keeps_only_verified_rows(page, valid):
         assert view._image == original
     else:
         assert view._image.height() == height + 24
+
+
+@pytest.mark.parametrize("reason", ["empty", "markdown", "pending", "dom", "stream", "old"])
+def test_empty_slot_only_parks_before_first_message(page, reason):
+    from types import SimpleNamespace
+
+    view, control, _ = page
+    view._sparse_canvas = reason != "old"
+    view._compact_canvas = True
+    view._content_data = []
+    view._page = SimpleNamespace(_dom_text_len=int(reason == "dom"))
+    view._pending_content = reason == "pending"
+    view._markdown_text = "正文" if reason == "markdown" else ""
+    view._streaming = reason == "stream"
+    control._settled()
+    assert view._frames_paused == (reason == "empty")
+    control.resume()
+    assert not view._frames_paused
+
+
+@pytest.mark.parametrize("enough", (True, False))
+def test_snapshot_credit_tracks_decode_and_release(page, monkeypatch, enough):
+    view, control, _ = page
+    view._sparse_canvas = view._compact_canvas = view._frame_budget = view._retained_scene = True
+    view._paired_surface = False
+    view.settled = True
+    original = view._image.convertToFormat(QImage.Format_RGBA8888_Premultiplied)
+    view._image = original
+    control.attach()
+    watch = control._scroll
+    control._settled()
+    compressed = len(control._frozen.data)
+    assert servo_canvas._SNAPSHOTS[control] == compressed and control not in watch.resident
+    if not enough:
+        monkeypatch.setattr(servo_canvas, "_CACHE_BYTES", original.sizeInBytes())
+    control.thaw(view)
+    assert view._image == original
+    if enough:
+        assert servo_canvas._SNAPSHOTS[control] == compressed + original.sizeInBytes()
+        assert control in watch.resident
+        watch._trim()
+        assert view._image.isNull() and servo_canvas._SNAPSHOTS[control] == compressed
+    else:
+        assert not control.has_snapshot() and control in watch.uncovered
+    control.resume()
+    assert control in watch.resident and view._image == original
+
+
+def test_growth_waits_for_matching_frame(page):
+    view, control, _ = page
+    watch = control._scroll
+    watch.inflight.add(control)
+    view._last_resize = (view._image.width(), view._image.height(), 1)
+    view._image_generation = -1
+    control.frame_arrived(view)
+    assert control in watch.inflight
+    view._image_generation = view._frame_generation
+    control.frame_arrived(view)
+    assert not watch.inflight
 
 
 def test_compact_canvas_keeps_parked_image_without_decode(page):

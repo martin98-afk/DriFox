@@ -565,21 +565,22 @@ class DiffHtmlGenerator:
         tree_items = []
         blocks = []
         # 审阅页每次只显示一个文件，其余文件在选择时生成。
-        preload_n = min(1, total_files) if lazy_load else total_files
+        # 初始视口约两屏内保留预渲染；更长的补丁只传行数据，避免提前解析两份布局。
+        preload_lines = 48 if lazy_load else 120
         files_meta = cls._gen_files_meta(files)
 
         for i, fi in enumerate(files):
             fid = f"file-{i}"
             tree_items.append(cls._tree_item(fi, fid))
-            if i < preload_n and len(fi['lines']) <= 120:
+            if (not lazy_load or i == 0) and len(fi["lines"]) <= preload_lines:
                 blocks.append(cls._file_block(fi, fid, default_view))
             else:
-                hidden = ' hidden' if i else ''
+                hidden = " hidden" if i else ""
                 blocks.append(
                     f'<div class="file-block" id="{fid}" data-lang="{cls._lang_for_path(fi["path"])}" '
                     f'data-placeholder="true"{hidden}></div>'
                 )
-                lines_json = json.dumps(fi["lines"]).decode("utf-8").replace("</", "\\u003C/")
+                lines_json = json.dumps(fi["lines"]).decode("utf-8").replace("<", "\\u003C")
                 blocks.append(f'<script type="application/json" id="ld-{fid}">{lines_json}</script>')
 
         tree_html = "".join(tree_items)
@@ -605,12 +606,15 @@ class DiffHtmlGenerator:
 <body>
 <div class="app">
 <div class="file-menu">
-    <div class="sb-hdr">已修改的文件 <span style="font-weight:400;color:var(--text3)">({total_files})</span></div>
+    <div class="sb-hdr">已修改的文件 ({total_files})
+        <span class="totals">+{sum(f["additions"] for f in files)}　−{sum(f["deletions"] for f in files)}</span>
+    </div>
     <div class="file-tools"><input type="search" aria-label="搜索文件" placeholder="搜索文件…">
-        <select aria-label="文件排序"><option>原顺序</option><option>修改量</option><option>文件名</option><option>目录</option></select>
+        <button class="choice sort-choice" title="文件排序">原顺序</button>
     </div>
     <div class="progress"><label><input type="checkbox"> 仅未审阅</label><span></span></div>
     <div class="tree-list">{tree_html}</div>
+    <div class="no-results" hidden>没有匹配的文件</div>
 </div>
 <div class="content">
     {toolbar}
@@ -993,7 +997,7 @@ var _lastTipEl=null;
                 }
             )
         r = json.dumps(data).decode("utf-8")
-        return r.replace("</", "\\u003C/")
+        return r.replace("<", "\\u003C")
 
     # ---- Diff generation ----
     @classmethod

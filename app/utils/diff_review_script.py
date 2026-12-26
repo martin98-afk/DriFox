@@ -37,7 +37,7 @@ REVIEW_CONTROLS = r"""
             return sign + row.lastElementChild.textContent;
         });
         const unified = [], split = [], changes = [], old = new Map(), newer = new Map();
-        let a = 1, b = 1;
+        let a = 1, b = 1, delta = 0;
         function cell(i, side) {
             const n = data ? (side === 'old' ? a++ : b++) :
                 Number(block.firstElementChild.children[i].children[side === 'old' ? 0 : 1].textContent);
@@ -62,7 +62,7 @@ REVIEW_CONTROLS = r"""
                 add(split, null, null, 'header');
                 i++;
             } else if (text[0] === '-' || text[0] === '+') {
-                const change = {id:changes.length, old:[], new:[], a, b};
+                const change = {id:changes.length, old:[], new:[], delta};
                 changes.push(change);
                 while (i<lines.length && lines[i][0] === '-') {
                     const c = cell(i++, 'old');
@@ -74,6 +74,7 @@ REVIEW_CONTROLS = r"""
                     change.new.push(c);
                     add(unified, null, c, 'added', change);
                 }
+                delta += change.new.length - change.old.length;
                 for (let j=0; j<Math.max(change.old.length,change.new.length); j++) {
                     const l = change.old[j], r = change.new[j];
                     add(split, l, r, !l ? 'added' : !r ? 'deleted' : 'modified', change);
@@ -146,6 +147,7 @@ REVIEW_CONTROLS = r"""
         node.className = 'fold-btn';
         node.innerHTML = '<button title="从上方展开十行">↓ 10</button><button>展开 ' + row.count +
             ' 行未更改代码</button><button title="从下方展开十行">↑ 10</button>';
+        if (row.count<=10) { node.firstElementChild.hidden = true; node.lastElementChild.hidden = true; }
         all('button',node).forEach((btn,i) => btn.onclick = () => {
             const anchor = remember();
             if (i===1) row.fold.open = true;
@@ -173,7 +175,7 @@ REVIEW_CONTROLS = r"""
         }
         if (!view.list) {
             view.list = visibleRows(file,layout);
-            view.virtual = view.list.length > 120 && !file.complete;
+            view.virtual = file.dynamic && view.list.length > 120 && !file.complete;
         }
         for (const group of file.block.children) group.style.display = group === view.group ? '' : 'none';
         file.view = view;
@@ -195,7 +197,7 @@ REVIEW_CONTROLS = r"""
         });
     }
     function paintRow(el,row) {
-        el.classList.toggle('current-line', !!row.change && row.change.id === active.current);
+        el.classList.toggle('current-line', active.currentPoint?.[window._cv] === row);
         el.classList.toggle('hit', !!match && match[window._cv] === row);
         const range = active.range;
         const point = range && (range.start.side === 'old' ? row.left : row.right);
@@ -208,10 +210,30 @@ REVIEW_CONTROLS = r"""
     // 长差异仅挂载可视行及上下缓冲。保持重叠节点，包括其上的编辑框和原生文本选择。
     function render(center) {
         const view = active.view, {group,list,virtual,mounted} = view;
+        if (!virtual && view.initialized) return;
         const height = Math.max(1,Math.ceil(scroll.clientHeight/lineHeight));
-        const first = center === undefined ? Math.floor(scroll.scrollTop/lineHeight) : center - Math.floor(height/2);
-        if (virtual && center === undefined && first>=view.lo+5 && first+height<=view.hi-5) return;
-        const lo = virtual ? Math.max(0, first-14) : 0;
+        // 换行和评论会改变实际行高。滚动时优先用视口内的行作锚点，跨屏拖动才按占位高度估算。
+        let first = center === undefined ? Math.floor(scroll.scrollTop/lineHeight) : center - Math.floor(height/2);
+        let pin, top;
+        if (virtual && center === undefined && mounted.size) {
+            const rect = scroll.getBoundingClientRect();
+            const hit = document.elementFromPoint(rect.left+rect.width/2,rect.top+9);
+            const el = hit?.closest('.du-row,.ds-pair,.fold-btn,.review-note');
+            pin = el?._anchor || el;
+            if (pin?._row && mounted.get(pin._row)===pin) {
+                first = pin._row.visible;
+                top = pin.getBoundingClientRect().top;
+            } else {
+                pin = null;
+                const last = mounted.get(list[view.hi-1]);
+                if (last) {
+                    const gap = rect.top - last.getBoundingClientRect().bottom;
+                    if (gap>=0) first = view.hi + Math.floor(gap/lineHeight);
+                }
+            }
+            if ((view.lo===0 || first>=view.lo+5) && (view.hi===list.length || first+height<=view.hi-5)) return;
+        }
+        const lo = virtual ? clamp(first-14,0,Math.max(0,list.length-height-14)) : 0;
         const hi = virtual ? Math.min(list.length, first+height+15) : list.length;
         if (lo === view.lo && hi === view.hi) return;
         view.lo = lo; view.hi = hi;
@@ -251,18 +273,23 @@ REVIEW_CONTROLS = r"""
         }
         if (!list.length) group.textContent = '此文件没有可显示的文本差异';
         placeNotes();
+        if (pin && pin.isConnected) scroll.scrollTop += pin.getBoundingClientRect().top-top;
     }
     function placeNotes() {
         const {mounted,group} = active.view;
         for (const {form,end} of active.notes.values()) {
             const el = mounted.get(end[window._cv]);
-            if (el && form.previousElementSibling !== el) el.after(form);
-            if (!el && form.parentNode === group) form.remove();
+            if (el && (form.parentNode !== group || form._anchor !== el)) { el.after(form); form._anchor = el; }
+            if (!el && form.parentNode === group) { form.remove(); form._anchor = null; }
         }
     }
     function remember() {
         const rect = scroll.getBoundingClientRect();
         const top = rect.top + rect.height/2;
+        const node = document.elementFromPoint(rect.left+rect.width/2,top)?.closest('.du-row,.ds-pair');
+        if (node?._row && active.view.mounted.has(node._row) && (node._row.left || node._row.right)) {
+            return {top:scroll.scrollTop,point:node._row.right || node._row.left,offset:node.getBoundingClientRect().top-top};
+        }
         let best, distance = Infinity;
         for (const [row,el] of active.view.mounted) {
             if (!row.left && !row.right) continue;
@@ -272,7 +299,7 @@ REVIEW_CONTROLS = r"""
                 best = {point:row.right || row.left,offset};
             }
         }
-        return {top:scroll.scrollTop, layout:window._cv, ...best};
+        return {top:scroll.scrollTop, ...best};
     }
     function reveal(point,offset=0) {
         const row = point?.[window._cv];
@@ -282,6 +309,7 @@ REVIEW_CONTROLS = r"""
             rebuild();
         }
         render(row.visible);
+        placeNotes();
         const el = active.view.mounted.get(row);
         if (!el) return;
         const rect = scroll.getBoundingClientRect();
@@ -289,7 +317,7 @@ REVIEW_CONTROLS = r"""
     }
     function restore(anchor) {
         const row = anchor?.point?.[window._cv];
-        if (row && row.visible >= 0) reveal(anchor.point,anchor.offset);
+        if (row && row.visible >= 0 && anchor.top > 0) reveal(anchor.point,anchor.offset);
         else {
             render(0);
             scroll.scrollTop = anchor?.top || 0;
@@ -300,6 +328,7 @@ REVIEW_CONTROLS = r"""
     function rebuild(anchor) {
         for (const view of Object.values(active.views)) {
             view.list = null;
+            if (active.dynamic && !active.complete) view.nodes.clear();
             view.mounted.clear();
             view.initialized = false;
             view.lo = view.hi = -1;
@@ -313,30 +342,61 @@ REVIEW_CONTROLS = r"""
     function updateRail() {
         const height = Math.max(1,scroll.scrollHeight);
         const thumb = $('i',rail);
+        thumb.hidden = height<=scroll.clientHeight;
         thumb.style.height = Math.min(100,100*scroll.clientHeight/height)+'%';
         thumb.style.top = (100*scroll.scrollTop/height)+'%';
     }
     function drawRail() {
-        const count = active.view.list.length || 1;
-        const bins = new Map(), pixels = Math.max(64,rail.clientHeight);
-        active.changes.forEach(change => {
-            const row = change[window._cv];
-            const pos = row.visible/count;
-            const key = Math.floor(pos*pixels/3);
-            const first = change.new[0] || change.old[0];
-            const kind = change.old.length ? (change.new.length ? 'mod' : 'del') : 'add';
-            if (!bins.has(key) || change.id === active.current) {
-                bins.set(key,'<button tabindex="-1" data-change="'+change.id+'" class="'+kind+
-                    (change.id === active.current ? ' current' : '')+'" style="top:'+Math.min(99,100*pos)+
-                    '%" title="'+label(first,first)+'  +'+change.new.length+' −'+change.old.length+'"></button>');
+        // 按当前布局实际占用的行段映射到像素。首个 hunk 头没有可见高度。
+        const list = active.view.list;
+        const skip = list[0]?.type==='header' ? 1 : 0;
+        const count = Math.max(1,list.length-skip);
+        const pixels = Math.max(1,rail.clientHeight);
+        const spans = [];
+        function addSpan(change,kind,first,length) {
+            if (!length) return;
+            const start = clamp(Math.floor((first-skip)*pixels/count),0,Math.max(0,pixels-3));
+            const end = Math.min(pixels,Math.max(start+3,Math.ceil((first-skip+length)*pixels/count)));
+            const last = spans[spans.length-1];
+            if (last && last.start===start && last.end===end) {
+                if (kind!==last.kind) last.kind = 'mod';
+                if (change.id===active.current) last.change = change;
+                return;
             }
-        });
-        marks.innerHTML = Array.from(bins.values()).join('');
+            spans.push({start,end,kind,change});
+        }
+        for (const change of active.changes) {
+            const start = change[window._cv].visible;
+            const removed = change.old.length, added = change.new.length;
+            const paired = window._cv==='split' ? Math.min(removed,added) : 0;
+            addSpan(change,'mod',start,paired);
+            addSpan(change,'del',start+paired,removed-paired);
+            addSpan(change,'add',start+removed,added-paired);
+        }
+        marks.innerHTML = spans.map(({start,end,kind,change}) => {
+            const first = change.new[0] || change.old[0];
+            return '<button tabindex="-1" data-change="'+change.id+'" class="'+kind+
+                (change.id===active.current ? ' current' : '')+'" style="top:'+100*start/pixels+
+                '%;height:'+100*(end-start)/pixels+'%" title="'+label(first,first)+
+                '  +'+change.new.length+' −'+change.old.length+'"></button>';
+        }).join('');
         updateRail();
     }
     rail.onclick = e => {
-        if (e.target.dataset.change !== undefined) go(Number(e.target.dataset.change));
-        else scroll.scrollTop = (e.clientY-rail.getBoundingClientRect().top)/rail.clientHeight*scroll.scrollHeight - scroll.clientHeight/2;
+        const {list} = active.view;
+        const rect = rail.getBoundingClientRect();
+        const fraction = clamp((e.clientY-rect.top)/rect.height,0,1);
+        const skip = list[0]?.type==='header' ? 1 : 0;
+        const row = list[Math.min(list.length-1, skip+Math.floor(fraction*(list.length-skip)))];
+        if (e.target.dataset.change !== undefined) {
+            const id = Number(e.target.dataset.change);
+            if (row?.change?.id!==id || e.target.offsetHeight<=6) { go(id); return; }
+            active.current = id;
+            active.currentPoint = row.right || row.left;
+            repaint(); updateNav(); drawRail();
+        }
+        if (row && row.type!=='fold' && (row.right || row.left)) reveal(row.right || row.left);
+        else scroll.scrollTop = fraction*scroll.scrollHeight-scroll.clientHeight/2;
     };
     scroll.addEventListener('scroll', () => {
         if (pendingScroll) return;
@@ -358,7 +418,8 @@ REVIEW_CONTROLS = r"""
         if (!change) return;
         active.current = index;
         const row = change[window._cv];
-        reveal(row.right || row.left);
+        active.currentPoint = row.right || row.left;
+        reveal(active.currentPoint);
         repaint(); updateNav(); drawRail();
     }
     $('.prev',nav).onclick = () => go(active.current-1);
@@ -378,7 +439,96 @@ REVIEW_CONTROLS = r"""
     }
     $('#btn-split').onclick = () => layout('split');
     $('#btn-unified').onclick = () => layout('unified');
-    const filter = $('.file-tools input'), order = $('.file-tools select'), todo = $('.progress input');
+    // Servo 的原生 select 会转交宿主弹窗。两个选项菜单都在文档内使用视口坐标定位。
+    const choiceMenu = document.createElement('div');
+    choiceMenu.id = 'review-choice-menu';
+    choiceMenu.className = 'choice-menu';
+    choiceMenu.hidden = true;
+    choiceMenu.setAttribute('role','menu');
+    document.body.appendChild(choiceMenu);
+    let trigger = null;
+    function closeChoice(focus=false) {
+        if (!trigger) return;
+        const origin = trigger;
+        trigger = null;
+        choiceMenu.hidden = true;
+        origin.setAttribute('aria-expanded','false');
+        if (focus) origin.focus();
+    }
+    function positionChoice() {
+        if (!trigger) return;
+        const rect = trigger.getBoundingClientRect();
+        if (!rect.width || !rect.height) { closeChoice(); return; }
+        const gap = 4, edge = 6;
+        const below = window.innerHeight - rect.bottom - gap - edge;
+        const above = rect.top - gap - edge;
+        choiceMenu.style.maxHeight = Math.max(0,Math.max(below,above))+'px';
+        const height = choiceMenu.offsetHeight;
+        const x = clamp(rect.right-choiceMenu.offsetWidth,edge,window.innerWidth-choiceMenu.offsetWidth-edge);
+        choiceMenu.style.left = Math.round(x)+'px';
+        choiceMenu.style.top = Math.round(below>=height || below>=above ? rect.bottom+gap : Math.max(edge,rect.top-height-gap))+'px';
+    }
+    function choice(button,labels,onChange) {
+        button.setAttribute('aria-controls',choiceMenu.id);
+        button.setAttribute('aria-haspopup','menu');
+        button.setAttribute('aria-expanded','false');
+        let index = 0;
+        function open() {
+            closeChoice();
+            trigger = button;
+            button.setAttribute('aria-expanded','true');
+            choiceMenu.setAttribute('aria-label',button.title);
+            choiceMenu.textContent = '';
+            labels.forEach((text,i) => {
+                const option = document.createElement('button');
+                option.type = 'button';
+                option.tabIndex = -1;
+                option.textContent = text;
+                option.setAttribute('role','menuitemradio');
+                option.setAttribute('aria-checked',String(i===index));
+                option.onclick = () => {
+                    closeChoice(true);
+                    button.textContent = text;
+                    if (index!==i) { index = i; onChange(i); }
+                };
+                choiceMenu.appendChild(option);
+            });
+            choiceMenu.hidden = false;
+            positionChoice();
+            choiceMenu.children[index].focus();
+        }
+        button.onclick = () => trigger===button ? closeChoice(true) : open();
+        button.onkeydown = e => {
+            if (e.key==='ArrowDown' || e.key==='ArrowUp') {
+                e.preventDefault(); e.stopPropagation(); open();
+            }
+        };
+    }
+    choiceMenu.onkeydown = e => {
+        const items = Array.from(choiceMenu.children);
+        const i = items.indexOf(e.target);
+        if (e.key==='Tab') { closeChoice(true); return; }
+        e.stopPropagation();
+        e.preventDefault();
+        if (e.key==='Escape') closeChoice(true);
+        if (e.key==='Enter' || e.key===' ') e.target.click();
+        if (e.key==='Home') items[0].focus();
+        if (e.key==='End') items[items.length-1].focus();
+        if (e.key==='ArrowDown') items[(i+1)%items.length].focus();
+        if (e.key==='ArrowUp') items[(i+items.length-1)%items.length].focus();
+    };
+    choiceMenu.onclick = e => e.stopPropagation();
+    document.addEventListener('focusin', e => {
+        if (trigger && e.target!==trigger && !choiceMenu.contains(e.target)) closeChoice();
+    });
+    document.addEventListener('click', e => {
+        if (trigger && e.target!==trigger && !choiceMenu.contains(e.target)) closeChoice();
+    },true);
+    window.addEventListener('resize',positionChoice);
+    window.addEventListener('blur',()=>closeChoice());
+    const filter = $('.file-tools input'), todo = $('.progress input');
+    let scope = 0;
+    choice($('.scope-choice'), ['当前文件','全部文件','新增行','删除行'], i => { scope = i; search(); });
     const checked = new Set();
     function progress() {
         const done = checked.has(active.index);
@@ -386,17 +536,20 @@ REVIEW_CONTROLS = r"""
         $('.counts').title = $('.reviewed').textContent = done ? '取消已审阅' : '标记已审阅';
         $('.progress span').textContent = '已审阅 '+checked.size+' / '+files.length;
         const value = filter.value.trim().toLowerCase();
+        let count = 0;
         items.forEach((item,i) => {
             item.hidden = (todo.checked && checked.has(i)) || !files[i].path.toLowerCase().includes(value);
+            if (!item.hidden) count++;
             item.classList.toggle('done',checked.has(i));
         });
+        $('.no-results').hidden = count>0;
     }
-    order.onchange = () => {
-        const sorted = files.map((f,i) => ({...f, index:i, name:f.path.split(/[\\/]/).pop()}));
+    choice($('.sort-choice'), ['原顺序','修改量','文件名','目录'], index => {
+        const sorted = files.map((f,i) => ({path:f.path, additions:f.additions, deletions:f.deletions, index:i, name:f.path.split(/[\\/]/).pop()}));
         const compare = [(a,b)=>a.index-b.index,(a,b)=>b.additions+b.deletions-a.additions-a.deletions,
             (a,b)=>a.name.localeCompare(b.name),(a,b)=>a.path.localeCompare(b.path)];
-        sorted.sort(compare[order.selectedIndex]).forEach(f => tree.appendChild(items[f.index]));
-    };
+        sorted.sort(compare[index]).forEach(f => tree.appendChild(items[f.index]));
+    });
     filter.oninput = todo.onchange = progress;
     $('.counts').onclick = $('.reviewed').onclick = () => {
         if (checked.has(active.index)) checked.delete(active.index);
@@ -427,32 +580,36 @@ REVIEW_CONTROLS = r"""
     });
     function select(index, fromSearch=false) {
         if (!files[index]) return;
+        drag = null;
         setPicker(false);
         if (active && index === active.index) return;
         if (active) {
             active.anchor = remember();
             active.block.hidden = true;
             items[active.index].classList.remove('active');
-            if (!fromSearch) closeFind();
+            if (!fromSearch && !find.hidden) closeFind();
         }
         active = model(index);
         active.block.hidden = false;
         items[index].classList.add('active');
         const parts = active.path.replace(/\\/g,'/').split('/');
-        $('.path-file').textContent = parts.pop();
+        const name = parts.pop();
+        $('.path-file').textContent = name;
+        picker.classList.toggle('short-name',name.length<=16);
         $('.path-parent bdi').textContent = parts.length ? parts.join(' / ')+' /' : '';
         picker.title = active.path+' · 选择文件';
         $('.counts span:first-child').textContent = '+'+active.additions;
         $('.counts span:last-child').textContent = '−'+active.deletions;
         prepareView(active);
         restore(active.anchor);
-        updateNav(); progress(); drawRail(); repaint();
+        placeNotes(); updateNav(); progress(); drawRail(); repaint();
         // 仅缓存最近三个文件的动态 DOM。编辑表单独立保存，重访时按行号挂回。
         if (history.includes(index)) history.splice(history.indexOf(index),1);
         history.push(index);
         if (history.length>3) {
             const cold = files[history.shift()];
             if (cold.dynamic) {
+                for (const {form} of cold.notes.values()) { form.remove(); form._anchor = null; }
                 cold.block.textContent = '';
                 cold.views = {};
                 cold.view = null;
@@ -463,7 +620,11 @@ REVIEW_CONTROLS = r"""
     }
     tree.onclick = e => {
         const item = e.target.closest('.tree-item');
-        if (item) { e.preventDefault(); select(Number(item.dataset.target.slice(5))); picker.focus(); }
+        if (item) {
+            e.preventDefault();
+            select(Number(item.dataset.target.slice(5)));
+            if (!e.detail) picker.focus();
+        }
     };
     $('.earlier').onclick = () => select(active.index-1);
     $('.later').onclick = () => select(active.index+1);
@@ -471,6 +632,14 @@ REVIEW_CONTROLS = r"""
         const anchor = remember();
         active.expanded = !active.expanded;
         active.folds.clear();
+        // 收起上下文时，已写评论所在行应继续可见。
+        if (!active.expanded) {
+            visibleRows(active,window._cv);
+            for (const {end} of active.notes.values()) {
+                const fold = end[window._cv].fold;
+                if (fold) fold.open = true;
+            }
+        }
         rebuild(anchor);
     };
     $('.complete').onclick = () => {
@@ -500,13 +669,18 @@ REVIEW_CONTROLS = r"""
     // 搜索以补丁行号为准，包含折叠区及尚未创建 DOM 的文件。
     function showFind(jump) {
         find.hidden = false;
-        if (jump) query.value = ':';
+        if (jump) {
+            query.value = ':';
+            search();
+        } else if (query.value) search();
+        query.placeholder = jump ? '跳转到行' : '搜索差异';
         query.focus();
         if (!jump) query.select();
         else query.setSelectionRange(1,1);
         updateRail();
     }
     function closeFind() {
+        closeChoice();
         clearTimeout(searchTimer);
         find.hidden = true;
         hits = []; match = null; hit = -1;
@@ -517,6 +691,7 @@ REVIEW_CONTROLS = r"""
         if (!hits.length) return;
         hit = (i+hits.length)%hits.length;
         const [index,point] = hits[hit];
+        all('.hit',scroll).forEach(el => el.classList.remove('hit'));
         match = point;
         select(index,true);
         reveal(point);
@@ -525,8 +700,9 @@ REVIEW_CONTROLS = r"""
     }
     function search() {
         clearTimeout(searchTimer);
+        searchTimer = null;
         hits = []; match = null; hit = -1;
-        const value = query.value, mode = $('select',find).selectedIndex;
+        const value = query.value, mode = scope;
         const exact = $('.case').getAttribute('aria-pressed') === 'true';
         const needle = exact ? value : value.toLowerCase();
         const line = /^:(-?)(\d+)$/.exec(value);
@@ -558,7 +734,6 @@ REVIEW_CONTROLS = r"""
         e.target.setAttribute('aria-pressed',String(e.target.getAttribute('aria-pressed')!=='true'));
         search();
     };
-    $('select',find).onchange = search;
     query.oninput = () => { clearTimeout(searchTimer); searchTimer = setTimeout(search,120); };
     query.onkeydown = e => {
         if (e.key==='Enter' && !e.isComposing) {
@@ -620,12 +795,21 @@ REVIEW_CONTROLS = r"""
         Object.assign(range,{form,input,cancel:remove});
         file.notes.set(key,range);
         action('复制代码', () => { bridge.copyText(lines.join('\n')); notice('已复制代码'); });
-        action('引用', () => send(''));
+        action('引用', () => send(input.value.trim()));
         for (const [name,text] of [['解释','请解释这段代码和修改意图。'],['检查','请检查这段代码的正确性、边界条件和潜在风险。'],
             ['重写','请在保持现有接口和行为的前提下重新实现这段代码。'],['补测试','请为这段代码补充正常情况和边界情况的测试。']]) {
             action(name, () => { input.value = text+(input.value?'\n'+input.value:''); input.oninput(); input.focus(); });
         }
         const change = start.unified.change;
+        if (change && change===end.unified.change) {
+            action('复制改动块', () => {
+                const a = change.old[0]?.n ?? change.new[0].n-change.delta-1;
+                const b = change.new[0]?.n ?? change.old[0].n+change.delta-1;
+                const hunk = '@@ -'+a+','+change.old.length+' +'+b+','+change.new.length+' @@';
+                bridge.copyText([hunk,...change.old.map(c=>'-'+c.text),...change.new.map(c=>'+'+c.text)].join('\n')+'\n');
+                notice('已复制此处差异');
+            });
+        }
         if (change && change===end.unified.change && file.reversible) {
             const undo = action(file.undone.has(change.id)?'重新应用此处':'撤销此处', () => {
                 undo.disabled = true;
@@ -634,7 +818,10 @@ REVIEW_CONTROLS = r"""
                     undo.disabled = false;
                     if (error) {status.textContent = error; return;}
                     if (revert) file.undone.add(change.id); else file.undone.delete(change.id);
-                    undo.textContent = revert?'重新应用此处':'撤销此处';
+                    for (const {form,start} of file.notes.values()) {
+                        const button = $('.revert',form);
+                        if (button && start.unified.change===change) button.textContent = revert?'重新应用此处':'撤销此处';
+                    }
                     status.textContent = revert?'已撤销此改动块，当前显示回合快照':'已重新应用';
                     repaint();
                 });
@@ -704,14 +891,20 @@ REVIEW_CONTROLS = r"""
         if (e.target._point && ['Enter',' '].includes(e.key)) { e.preventDefault(); e.target.click(); }
     });
     document.addEventListener('keydown', e => {
-        if (e.isComposing) return;
+        if (e.isComposing || !e.key) return;
         const key = e.key.toLowerCase(), mod = e.metaKey || e.ctrlKey;
-        if (key==='escape') { setPicker(false); setMenu(false); closeFind(); return; }
-        if (e.target.closest('textarea,input,select,[contenteditable=true]')) return;
+        if (key==='escape') {
+            if (trigger) closeChoice(true);
+            else if (document.body.classList.contains('picker-open')) { setPicker(false); picker.focus(); }
+            else if (!options.hidden) { setMenu(false); $('.more').focus(); }
+            else closeFind();
+            return;
+        }
+        if (trigger || e.target.closest('textarea,input,[contenteditable=true]')) return;
         if (mod && (key==='f' || key==='g')) showFind(key==='g');
         else if (mod && ['+','=','-','0'].includes(key)) zoom(key==='0'?14:font+(key==='-'?-1:1));
         else if (e.altKey && ['arrowup','arrowdown'].includes(key)) select(active.index+(key==='arrowup'?-1:1));
-        else if (!mod && !e.altKey && ['j','k'].includes(key)) go(active.current+(key==='j'?1:-1));
+        else if (!mod && !e.altKey && ['j','k'].includes(key)) go(Math.max(0,active.current+(key==='j'?1:-1)));
         else return;
         e.preventDefault();
     });
@@ -721,6 +914,8 @@ REVIEW_CONTROLS = r"""
         $('.open-source').onclick = () => bridge.openFile(active.path);
         $('.copy-path').onclick = $('.copy-menu').onclick = () => { bridge.copyText(active.path); notice('已复制文件路径'); };
         if (!bridge.appendDraft) return;
+        const paths = new Set(bridge.reversibleFiles || []);
+        for (const file of files) file.reversible = paths.has(file.path);
         active.view.mounted.forEach((el,row)=>bindRow(el,row));
     }
     window.connectDiffReview = transport => {
