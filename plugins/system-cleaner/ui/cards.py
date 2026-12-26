@@ -242,7 +242,7 @@ _MEM_GAUGE_DANGER = 0.85
 
 # 内存大号数字统一样式（构建期与主题刷新共用，避免两处漂移）
 _MEM_VALUE_QSS = (
-    "color: {accent}; background: transparent; font-size: 24px; font-weight: 700; letter-spacing: 0.5px; {font_qss}"
+    "color: {ink}; background: transparent; font-size: 23px; font-weight: 600; {font_qss}"
 )
 
 
@@ -379,7 +379,7 @@ class SystemCleanerCard(QWidget):
             pass
         try:
             if hasattr(self, "_mem_value"):
-                self._mem_value.setStyleSheet(_MEM_VALUE_QSS.format(accent=accent, font_qss=font_qss))
+                self._mem_value.setStyleSheet(_MEM_VALUE_QSS.format(ink=tc, font_qss=f"font-family: '{ff}';" if ff else ""))
         except RuntimeError:
             pass
         try:
@@ -452,46 +452,16 @@ class SystemCleanerCard(QWidget):
     # ── 按钮样式工厂 ──
 
     def _mem_release_btn_style(self, accent: str, fs: int, is_dark: bool = True) -> str:
-        _disabled_text = "rgba(255,255,255,0.5)" if is_dark else "rgba(0,0,0,0.4)"
-        _disabled_bg = "rgba(128,128,128,0.3)" if is_dark else "rgba(0,0,0,0.12)"
-        hi = _adjust_color(accent, 24)
-        lo = _adjust_color(accent, -28)
-        _fg = _on_accent_text(accent)
+        bg = "rgba(255,255,255,.07)" if is_dark else "rgba(255,255,255,.9)"
         return f"""
         QPushButton {{
-            background: qlineargradient(
-                x1:0, y1:0, x2:1, y2:1,
-                stop:0 {_adjust_color(accent, 12)},
-                stop:0.55 {accent},
-                stop:1 {lo}
-            );
-            color: {_fg};
-            border: none;
-            border-radius: 17px;
-            font-size: {max(10, fs - 2)}px;
-            font-weight: 600;
-            padding: 0 16px;
+            background: {bg}; color: {accent};
+            border: 1px solid rgba(128,138,158,.28); border-radius: 8px;
+            font-size: {max(12, fs - 1)}px; font-weight: 500; padding: 0 14px;
         }}
-        QPushButton:hover {{
-            background: qlineargradient(
-                x1:0, y1:0, x2:1, y2:1,
-                stop:0 {hi},
-                stop:0.55 {_adjust_color(accent, 12)},
-                stop:1 {accent}
-            );
-        }}
-        QPushButton:pressed {{
-            background: qlineargradient(
-                x1:0, y1:0, x2:1, y2:1,
-                stop:0 {accent},
-                stop:0.55 {lo},
-                stop:1 {_adjust_color(lo, -12)}
-            );
-        }}
-        QPushButton:disabled {{
-            background: {_disabled_bg};
-            color: {_disabled_text};
-        }}
+        QPushButton:hover, QPushButton:focus {{ border-color: {accent}; }}
+        QPushButton:pressed {{ background: rgba(130,140,155,.16); }}
+        QPushButton:disabled {{ color: rgba(128,128,128,.7); }}
         """
 
     def _clean_cache_btn_style(self, accent: str, fs: int, is_dark: bool = True) -> str:
@@ -502,24 +472,17 @@ class SystemCleanerCard(QWidget):
         _fg = _on_accent_text(accent)
         return f"""
         QPushButton {{
-            background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
-                stop:0 {hi}, stop:0.5 {accent}, stop:1 {lo});
+            background: {accent};
             color: {_fg};
             border: none;
-            border-radius: 12px;
-            font-size: {max(11, fs - 1)}px;
+            border-radius: 8px;
+            font-size: {max(12, fs - 1)}px;
             font-weight: 600;
             letter-spacing: 1px;
             padding: 13px 0;
         }}
-        QPushButton:hover {{
-            background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
-                stop:0 {_adjust_color(hi, 12)}, stop:0.5 {hi}, stop:1 {accent});
-        }}
-        QPushButton:pressed {{
-            background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
-                stop:0 {accent}, stop:0.5 {lo}, stop:1 {_adjust_color(lo, -14)});
-        }}
+        QPushButton:hover {{ background: {hi}; }}
+        QPushButton:pressed {{ background: {lo}; }}
         QPushButton:disabled {{
             background: {_disabled_bg};
             color: {_disabled_color};
@@ -661,12 +624,12 @@ class SystemCleanerCard(QWidget):
         self._mem_label.setStyleSheet(f"color: {init_tcs}; background: transparent; font-size: {max(11, fs - 3)}px;")
         # 文字列吸收多余宽度，避免按钮被推离右缘
         self._mem_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        grid.addWidget(self._mem_label, 0, 1, Qt.AlignLeft | Qt.AlignBottom)
+        grid.addWidget(self._mem_label, 0, 1, Qt.AlignBottom)
 
         self._mem_value = QLabel("获取中…", hero)
-        self._mem_value.setStyleSheet(_MEM_VALUE_QSS.format(accent=self._ctx_accent, font_qss=""))
+        self._mem_value.setStyleSheet(_MEM_VALUE_QSS.format(ink=_ctx_text_color({}), font_qss=""))
         self._mem_value.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        grid.addWidget(self._mem_value, 1, 1, Qt.AlignLeft | Qt.AlignTop)
+        grid.addWidget(self._mem_value, 1, 1, Qt.AlignTop)
 
         self._mem_release_btn = TransparentPushButton("释放内存", hero)
         self._mem_release_btn.setCursor(Qt.PointingHandCursor)
@@ -729,8 +692,8 @@ class SystemCleanerCard(QWidget):
             grid.setColumnStretch(1, 1)
             grid.setColumnStretch(2, 0)
         grid.addWidget(self._gauge, 0, 0, 2, 1, Qt.AlignVCenter)
-        grid.addWidget(self._mem_label, 0, 1, Qt.AlignLeft | Qt.AlignBottom)
-        grid.addWidget(self._mem_value, 1, 1, Qt.AlignLeft | Qt.AlignTop)
+        grid.addWidget(self._mem_label, 0, 1, Qt.AlignBottom)
+        grid.addWidget(self._mem_value, 1, 1, Qt.AlignTop)
 
     def _apply_hero_style(self):
         """英雄卡玻璃质感：半透明底 + 细描边 + 大圆角（跟随主题）"""
@@ -949,8 +912,6 @@ class SystemCleanerCard(QWidget):
 
     def _refresh_memory(self):
         mem = _get_process_memory()
-        accent = self._ctx_accent
-        self._mem_value.setStyleSheet(_MEM_VALUE_QSS.format(accent=accent, font_qss=""))
         if hasattr(self, "_gauge"):
             self._gauge.set_ratio(0.0 if mem is None else mem / _MEM_GAUGE_CAP)
         if mem is None:

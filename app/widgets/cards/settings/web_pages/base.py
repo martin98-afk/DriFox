@@ -13,7 +13,7 @@ body {
     touch-action: manipulation;
     -webkit-tap-highlight-color: transparent;
 }
-#root { padding: 2px 14px 10px; }
+#root { padding: 4px 2.2% 16px; }
 
 /* 层级只靠字重、字号、字距与留白，不加渐变与厚阴影 */
 .section + .section { margin-top: 20px; }
@@ -55,9 +55,9 @@ body {
 .section-title {
     font-size: 1em;
     font-weight: 600;
-    letter-spacing: .03em;
+    letter-spacing: 0;
     color: var(--text);
-    margin: 0 0 6px;
+    margin: 0 0 9px;
     padding: 0 2px;
     text-wrap: balance;
 }
@@ -83,8 +83,8 @@ body {
     display: flex;
     align-items: center;
     gap: 16px;
-    min-height: 60px;
-    padding: 12px 16px;
+    min-height: 54px;
+    padding: 9px 16px;
     background: var(--sunken);
     border: 1px solid transparent;
     border-radius: var(--r-md);
@@ -93,6 +93,14 @@ body {
         border-color .18s cubic-bezier(.33, 1, .68, 1);
 }
 .row + .row { margin-top: 8px; }
+.row.group-next { border-bottom-left-radius: 0; border-bottom-right-radius: 0; }
+.row.group-prev {
+    margin-top: 0;
+    border-top-left-radius: 0;
+    border-top-right-radius: 0;
+    border-top-color: rgba(128, 138, 154, .18);
+}
+.row.group-prev:hover { border-top-color: var(--border); }
 .row.row-compact {
     min-height: 44px;
     padding-top: 7px;
@@ -103,11 +111,11 @@ body {
     background: var(--hover);
     border-color: var(--border);
 }
-.row-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.row-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
 .row-title { font-size: 1em; font-weight: 500; color: var(--text); }
 .row-desc {
-    font-size: .9em;
-    line-height: 1.5;
+    font-size: .86em;
+    line-height: 1.45;
     color: var(--text-secondary);
     display: -webkit-box;
     -webkit-line-clamp: 2;
@@ -130,30 +138,30 @@ body {
 /* 开关：真 button，键盘可达；轨道跟 accent，滑块明度自动反向 */
 .switch {
     position: relative;
-    width: 44px;
-    height: 26px;
+    width: var(--switch-w);
+    height: var(--switch-h);
     padding: 0;
     border: 0;
     border-radius: var(--r-pill);
-    background: rgba(128, 128, 128, .35);
+    background: rgba(119, 127, 141, .46);
     cursor: pointer;
     flex: 0 0 auto;
-    transition: background .22s cubic-bezier(.33, 1, .68, 1);
+    transition: background .16s ease-out;
 }
 .switch::after {
     content: "";
     position: absolute;
     top: 3px;
     left: 3px;
-    width: 20px;
-    height: 20px;
+    width: calc(var(--switch-h) - 6px);
+    height: calc(var(--switch-h) - 6px);
     border-radius: 50%;
-    background: var(--switch-knob);
+    background: white;
     box-shadow: 0 1px 2px rgba(0, 0, 0, .25);
-    transition: transform .24s cubic-bezier(.34, 1.4, .64, 1);
+    transition: transform .16s ease-out;
 }
 .switch[aria-checked="true"] { background: var(--accent); }
-.switch[aria-checked="true"]::after { transform: translateX(18px); }
+.switch[aria-checked="true"]::after { background: var(--switch-knob); transform: translateX(calc(var(--switch-w) - var(--switch-h))); }
 .switch:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 .action {
@@ -183,12 +191,25 @@ body {
 .action.small { min-height: 28px; padding: 0 12px; font-size: .9em; }
 
 /* 下拉：不用原生 select（Servo 里弹的是系统菜单，无法样式化） */
-.dropdown { position: relative; }
+.dropdown { position: relative; max-width: 100%; }
+.row-control .action, .row-head .action, .dropdown .select { border-radius: var(--r-control); }
+@media (max-width: 520px) {
+    .section-body > .row:not(.stacked) { flex-wrap: wrap; gap: 6px; padding: 10px 12px; }
+    .section-body > .row > .row-text { flex-basis: 145px; }
+    .row-control { max-width: 100%; flex-wrap: wrap; margin-left: auto; }
+    .row-head { flex-wrap: wrap; }
+    .row-head .row-text { min-width: 120px; }
+    .row-desc { display: block; overflow-wrap: anywhere; }
+}
 .select {
     -webkit-appearance: none;
     appearance: none;
-    min-height: 32px;
-    min-width: 128px;
+    min-height: var(--control-h);
+    min-width: min(128px, 100%);
+    max-width: min(48vw, 320px);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
     padding: 0 30px 0 12px;
     border: 1px solid var(--border);
     border-radius: var(--r-sm);
@@ -213,6 +234,8 @@ body {
     right: 0;
     z-index: 30;
     min-width: 100%;
+    max-width: calc(100vw - 24px);
+    overflow-wrap: anywhere;
     max-height: 280px;
     overflow-y: auto;
     overscroll-behavior: contain;
@@ -236,6 +259,7 @@ body {
     cursor: pointer;
     white-space: nowrap;
 }
+.menu li:focus-visible { background: var(--selected); outline: none; }
 .menu li:hover, .menu li.active { background: var(--hover); }
 .menu li[aria-selected="true"] { color: var(--accent); font-weight: 600; }
 /* 字体项用字体自己渲染，选之前就能看出字形 */
@@ -511,6 +535,7 @@ body {
     white-space: pre-wrap;
     word-break: break-word;
 }
+.row[data-row="render_options"]:has(.status:empty) { display: none; }
 .status.mono {
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     font-size: .82em;
@@ -634,21 +659,28 @@ body {
 .ticks-hint { margin-top: 8px; font-size: .86em; color: var(--text-muted); }
 
 /* 单选组：整卡可点，选中态用 accent 描边 + 实心圆点 */
-.radio-group { display: flex; flex-direction: column; gap: 6px; }
+.radio-group {
+    display: flex;
+    flex-direction: column;
+    background: var(--sunken);
+    border-radius: var(--r-md);
+}
+.radio + .radio { border-top: 1px solid rgba(128, 138, 154, .18); }
+.radio:first-child { border-radius: var(--r-md) var(--r-md) 0 0; }
+.radio:last-child { border-radius: 0 0 var(--r-md) var(--r-md); }
 .radio {
     display: flex;
     align-items: flex-start;
     gap: 12px;
     padding: 10px 14px;
-    border: 1px solid var(--border);
-    border-radius: var(--r-md);
+    border: 1px solid transparent;
     cursor: pointer;
     transition:
         background .18s cubic-bezier(.33, 1, .68, 1),
         border-color .18s cubic-bezier(.33, 1, .68, 1);
 }
 .radio:hover { background: var(--hover); border-color: var(--border-strong); }
-.radio[aria-checked="true"] { border-color: var(--accent); background: transparent; }
+.radio[aria-checked="true"] { background: var(--selected); }
 .radio:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .radio-dot {
     position: relative;
@@ -743,15 +775,17 @@ body {
 /* 主题色块墙：在主题渐变上显示预览图 */
 .swatch-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(148px, 1fr));
+    grid-template-columns: repeat(6, minmax(0, 1fr));
     gap: 10px;
 }
+@media (max-width: 800px) { .swatch-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@media (max-width: 405px) { .swatch-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 .swatch {
     position: relative;
     display: flex;
     flex-direction: column;
-    gap: 8px;
-    padding: 10px 10px 13px;
+    gap: 7px;
+    padding: 5px 5px 9px;
     overflow: hidden;
     border: 1px solid var(--border);
     border-radius: var(--r-md);
@@ -772,7 +806,7 @@ body {
     display: flex;
     align-items: flex-end;
     gap: 4px;
-    height: 82px;
+    height: 69px;
     padding: 8px;
     overflow: hidden;
     border-radius: var(--r-sm);
@@ -782,7 +816,7 @@ body {
 }
 .swatch-dot { position: relative; width: 9px; height: 9px; border-radius: 50%; }
 .swatch-dot + .swatch-dot { margin-left: -3px; }
-.swatch-label { font-size: .9em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.swatch-label { padding-left: 4px; font-size: .88em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* 背景图是主题预览的主信息，主题色由底部色条与色点补充。 */
 .swatch-image {
     position: absolute;
@@ -811,14 +845,6 @@ body {
 }
 .swatch-mark + .swatch-mark { right: 27px; }
 .swatch-mark svg { width: 12px; height: 12px; fill: currentColor; display: block; }
-
-.swatch-bar {
-    position: absolute;
-    left: 0;
-    right: 0;
-    bottom: 0;
-    height: 3px;
-}
 
 /* 滑块：字号这类连续档位 */
 .range-row { display: flex; align-items: center; gap: 12px; }
@@ -1068,6 +1094,10 @@ window.placeMenuInVisibleSpace = function placeMenuInVisibleSpace(anchor, menu, 
         const up = below < need && (above >= need || above > below);
         const host = menu.offsetParent || menu.parentElement;
         const hostRect = host ? host.getBoundingClientRect() : { bottom: 0, top: 0 };
+        if (menu.classList.contains('menu') && host) {
+            const right = Math.min(window.innerWidth - 8, Math.max(menu.offsetWidth + 8, rect.right));
+            menu.style.right = Math.round(hostRect.right - right) + 'px';
+        }
         menu.style.maxHeight = Math.max(64, Math.min(limit, up ? above : below)) + 'px';
         if (up) {
             menu.style.top = 'auto';
@@ -1114,6 +1144,7 @@ function makeSelect(row, value, labelId) {
     btn.setAttribute('aria-labelledby', labelId);
     const current = options.find(o => o.value === value) || options[0];
     btn.textContent = current ? current.label : '';
+    btn.title = btn.textContent;
     if (row.font && current && current.value) btn.style.fontFamily = "'" + current.value + "'";
 
     const menu = el('ul', 'menu');
@@ -1133,6 +1164,14 @@ function makeSelect(row, value, labelId) {
                 e.preventDefault();
                 const next = items[(idx + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length];
                 next.focus();
+            } else if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                pick(opt);
+            } else if (e.key === 'Home' || e.key === 'End') {
+                e.preventDefault();
+                items[e.key === 'Home' ? 0 : items.length - 1].focus();
+            } else if (e.key === 'Tab') {
+                close(true);
             } else if (e.key === 'Escape') {
                 e.preventDefault();
                 close(true);
@@ -1145,6 +1184,7 @@ function makeSelect(row, value, labelId) {
     function pick(opt) {
         state.values[row.key] = opt.value;
         btn.textContent = opt.label;
+        btn.title = opt.label;
         btn.style.fontFamily = row.font && opt.value ? "'" + opt.value + "'" : '';
         for (const li of items) {
             li.setAttribute('aria-selected', li.dataset.value === opt.value ? 'true' : 'false');
@@ -1363,9 +1403,6 @@ function makeSwatchGroup(row, labelId) {
         const label = el('span', 'swatch-label', opt.label || opt.value);
         label.title = opt.label || opt.value;
         btn.appendChild(label);
-        const bar = el('span', 'swatch-bar');
-        bar.style.background = (opt.dots && opt.dots[0]) || 'transparent';
-        btn.appendChild(bar);
         btn.title = opt.label || opt.value;
         btn.addEventListener('click', () => select(opt.value));
         items.push(btn);
@@ -1714,7 +1751,18 @@ function render() {
         if (section.hero || (section.rows || []).some(r => r.type === 'plugins')) sec.classList.add('section-hero');
         if (section.pe) sec.classList.add('section-pe');
         const body = el('div', 'section-body');
-        for (const row of section.rows) body.appendChild(makeRow(row));
+        // 仅合并相邻设置行，路径说明、独立面板和自定义插件内容保留各自的间距。
+        let previous = null;
+        for (const row of section.rows) {
+            const node = makeRow(row);
+            const grouped = node.classList.contains('row') && !node.classList.contains('plain');
+            if (grouped && previous) {
+                previous.classList.add('group-next');
+                node.classList.add('group-prev');
+            }
+            previous = grouped ? node : null;
+            body.appendChild(node);
+        }
 
         if (section.collapsed) {
             // 长名单默认收起：标题就是开关，右侧带条数
@@ -1872,7 +1920,7 @@ window.__setValue = function (key, value) {
     } else if (node.classList.contains('dropdown')) {
         const btn = node.querySelector('.select');
         const target = Array.from(node.querySelectorAll('.menu li')).find(li => li.dataset.value === value);
-        if (btn && target) btn.textContent = target.textContent;
+        if (btn && target) btn.title = btn.textContent = target.textContent;
         for (const li of node.querySelectorAll('.menu li')) {
             li.setAttribute('aria-selected', li.dataset.value === value ? 'true' : 'false');
         }

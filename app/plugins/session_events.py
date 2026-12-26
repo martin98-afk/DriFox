@@ -57,6 +57,7 @@ class TurnEvents:
         self.turn_id = uuid4().hex
         self.state = {}
         self.had_tools = False
+        self.review = None
         self.sequence = 0
         self.closed = False
         self.steering = []
@@ -88,6 +89,7 @@ class TurnEvents:
             return ""
         if event in ("finish", "abort"):
             self.closed = True
+            self.review = None
             self._direct_task = self._direct_run = self._capability_discovery = None
             self._quality_latest = self._quality_pending = self._task_path = None
         if not self.state:
@@ -118,6 +120,9 @@ class TurnEvents:
             try:
                 from app.core.services.capability_learning import bind_task
 
+                from app.core.services.capability_delivery import bind_review
+
+                bind_review(self, worker)
                 prior = bind_task(self, worker)
             except Exception as exc:
                 log.debug("跳过当轮直调学习 %s", type(exc).__name__)
@@ -128,6 +133,8 @@ class TurnEvents:
                 from app.core.services.capability_hint import suggest
 
                 if hint := suggest(worker, self):
+                    if self.review:
+                        self.review.strong = True
                     self._hint_sent = True
                     self.steering.extend(context_messages("capability-discovery", hint))
             except Exception as exc:

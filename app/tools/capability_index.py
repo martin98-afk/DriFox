@@ -207,6 +207,10 @@ class CapabilityIndex:
             description = summary
             if detail and detail != summary:
                 description += " " + detail[:256].split("。", 1)[0].split("\n", 1)[0]
+            # 新插件可声明领域用语。只用于检索，不放进调用别名或请求前缀。
+            terms = (getattr(entry, "metadata", None) or {}).get("discovery_terms")
+            if isinstance(terms, (tuple, list)):
+                description += " " + " ".join(t[:48] for t in terms[:8] if isinstance(t, str))
             aliases = (entry.cn_name, *(entry.aliases or ()))
             yield "tool", entry.name, aliases, entry.group or "", description[:512]
 
@@ -246,6 +250,46 @@ class CapabilityIndex:
                 if not word.startswith(term):
                     break
                 yield word
+
+    def specific(self, query: str):
+        """首轮找领域词命中，按倒排表长度限流。通用动作、数字或孤立双字不够。"""
+        scores = Counter()
+        terms = _terms(query)
+        excluded = {"当前", "实时", "状态", "结果", "内容", "信息", "获取", "查看", "完成", "处理", "工具",
+                    "使用", "返回", "列出", "最新", "get", "show", "latest", "current", "status", "list"}
+        for term, weight in terms.items():
+            root = _SYNONYMS.get(term, (term,))[0]
+            if root in _ACTIONS or term in excluded or len(term) < 2 or term.isdecimal():
+                continue
+            hits = self.postings.get(term, ())
+            if len(hits) > 256:
+                continue
+            for packed in hits:
+                strong = (packed & 255) >= 4 or len(term) >= 5
+                scores[self.keys[packed >> 8]] += (2 if strong else 1) * weight
+        for word in re.findall(r"[a-z0-9_-]{3,64}", _normalize(query))[:12]:
+            for prefix in ("!", "="):
+                for packed in self.postings.get(prefix + word, ())[:32]:
+                    scores[self.keys[packed >> 8]] += 12
+        if self.dense.texts is not None or self.dense.matrix is not None:
+            for key, similarity in neighbors(query, (self,)).items():
+                if similarity >= 0.68:
+                    scores[key] += 3 * similarity
+        return [key for key, score in scores.most_common(32) if score >= 2]
+
+    def expanded(self, query: str):
+        """空结果时尝试拆词、合并分隔符和单词拼写近邻，限制每段索引的工作量。"""
+        from difflib import get_close_matches
+
+        words = list(dict.fromkeys(_tokens(query)))[:12]
+        compact = re.sub(r"(?<=[\u3400-\u9fff])[\s_-]+(?=[\u3400-\u9fff])", "", query)
+        yield from self.specific(compact)
+        for word in words:
+            if word.isascii() and word.isalpha() and 6 <= len(word) <= 48 and word not in self.postings:
+                start = bisect_left(self.words, word)
+                for close in get_close_matches(word, self.words[max(0, start - 48):start + 48], n=2, cutoff=0.82):
+                    if close not in _SYNONYMS:
+                        yield from self.specific(close)
 
     def rank(
         self, query: str, other: CapabilityIndex, *, strict=False, feedback=None, use_dense=True, relevance=None

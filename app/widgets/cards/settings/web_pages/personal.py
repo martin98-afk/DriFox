@@ -31,7 +31,7 @@ STYLE = """
 .pi .pi-nick-cancel:hover {background:#ffffff3d;transform:none}
 
 /* 分区卡片：账户、指标、开关各自成块 */
-.pi-card {border:1px solid var(--border);border-radius:var(--r-lg,14px);background:var(--panel);padding:16px 20px}
+.pi-card {border:1px solid var(--border);border-radius:12px;background:var(--panel);padding:16px 20px}
 .pi-card + .pi-card {margin-top:12px}
 /* 封面属于另一层级，间距必须大于卡间，否则粘连 */
 .pi-cover + .pi-card {margin-top:16px}
@@ -85,7 +85,8 @@ STYLE = """
 .pi-range {flex-shrink:0;font-size:.92em;color:var(--text-secondary)}
 .pi-heatwrap {position:relative;margin-top:12px}
 .pi-heat {display:block;width:100%;height:auto;overflow:visible}
-.pi-heat-msg {padding:10px 0;font-size:.86em;color:var(--text-muted)}
+.pi-heat:empty {display:none}
+.pi-heat-msg {padding:6px 0 4px;font-size:.9em;color:var(--text-secondary)}
 .pi-foot {display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px 14px;margin-top:10px;font-size:.86em;color:var(--text-secondary)}
 .pi-foot b {color:var(--text);font-weight:600;font-variant-numeric:tabular-nums}
 .pi-legend {display:flex;align-items:center;gap:3px;font-size:.9em;color:var(--text-muted);white-space:nowrap}

@@ -64,6 +64,25 @@ def test_shared_rows_require_unchanged_live_image(sample, monkeypatch):
     assert twin.decode(target, share_rows=True) == image and calls
 
 
+def test_incremental_strips_replay_before_and_after_source_mutation(sample):
+    from PyQt5.QtGui import QPainter
+
+    widget, image, _ = sample
+    frame = history_frame.HistoryFrame(image, "原文", replay=True, incremental=True)
+    source = frame.decode(widget, share_rows=True)
+    assert source == image
+    for changed in (False, True):
+        if changed:
+            source.fill(0xFF112233)
+        canvas = QImage(image.size(), image.format())
+        canvas.setDevicePixelRatio(image.devicePixelRatioF())
+        painter = QPainter(canvas)
+        painter.setCompositionMode(QPainter.CompositionMode_Source)
+        frame.data.paint(painter, widget.rect(), image.width(), image.devicePixelRatioF())
+        painter.end()
+        assert canvas == image
+
+
 def test_detached_commands_replay_exact_strips_after_source_is_gone(sample):
     from PyQt5.QtCore import QRect
     from PyQt5.QtGui import QPainter

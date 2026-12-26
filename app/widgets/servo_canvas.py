@@ -67,6 +67,13 @@ class _ScrollWatch(QObject):
             view = member._view()
             if view is None or sip.isdeleted(view) or member._scroll is not self or view._frames_paused:
                 continue
+            if (
+                pixels and view.__dict__.get("_incremental_canvas")
+                and pixels + view.width() * view.height() > self.parent().width() * member._viewport.height()
+            ):
+                # 额度在发出下一次扩容前核算，第一张超宽页始终能独立前进。
+                self.pending[member] = True
+                break
             member.allocated = True
             if view.__dict__.get("_sparse_canvas"):
                 self.inflight.add(member)
@@ -218,8 +225,19 @@ class CanvasVisibility(QObject):
             and view._image_generation == view._frame_generation and view._last_resize
             and view._last_resize[:2] == (view._image.width(), view._image.height())
         ):
-            self.schedule()
-            watch.complete(self)
+            if view.__dict__.get("_incremental_canvas"):
+                # 先排入归还，再通知下一批。接收帧的回调中不改变当前映射。
+                QTimer.singleShot(0, self._finish_allocation)
+            else:
+                self.schedule()
+                watch.complete(self)
+
+    def _finish_allocation(self):
+        watch = self._scroll
+        if watch is None or sip.isdeleted(watch) or self not in watch.inflight:
+            return
+        self._sync(settled=True)
+        watch.complete(self)
 
     def defer_growth(self, view, width, height):
         watch = self._scroll
@@ -236,7 +254,9 @@ class CanvasVisibility(QObject):
             and self._viewport.isAncestorOf(view)
         ):
             y = view.mapTo(self._viewport, QPoint()).y()
-            if y >= self._viewport.height() * 2 or y + view.height() <= -self._viewport.height():
+            # 有完整成品回执的紧凑页只让实际曝光者抢占。进入视口立即解除等待。
+            margin = 0 if view.__dict__.get("_incremental_canvas") else self._viewport.height()
+            if y >= self._viewport.height() + margin or y + view.height() <= -margin:
                 watch.pending[self] = True
                 if not watch._wave.isActive():
                     watch._wave.start(0)
@@ -267,12 +287,15 @@ class CanvasVisibility(QObject):
     def thaw(self, view):
         frozen, self._frozen = self._frozen, None
         if frozen is not None and view._image.isNull():
-            image = frozen.decode(view, share_rows=bool(view.__dict__.get("_quad_canvas")))
+            image = frozen.decode(view, share_rows=bool(
+                view.__dict__.get("_quad_canvas") or view.__dict__.get("_incremental_canvas")
+            ))
             if image is not None:
                 view._image = image
                 if (
                     self._parked and view.__dict__.get("_frame_budget")
-                    and not view.__dict__.get("_paired_surface") and self._scroll is not None
+                    and (not view.__dict__.get("_paired_surface") or view.__dict__.get("_incremental_canvas"))
+                    and self._scroll is not None
                 ):
                     # 停放页短暂曝光并未恢复网页。保留压缩源，滑过后不用再次编码。
                     if view.__dict__.get("_sparse_canvas"):
@@ -327,17 +350,24 @@ class CanvasVisibility(QObject):
             or view.__dict__.get("_image_y")
             or not view.visibleRegion().isEmpty()
             or view.__dict__.get("_history_frame_verified") is False
-            or view.__dict__.get("_reserve_rows")
+            or (
+                view.__dict__.get("_reserve_rows")
+                and not (view.__dict__.get("_incremental_canvas") and view.__dict__.get("_history_frame_verified"))
+            )
         ):
             return
         from app.widgets.history_frame import HistoryFrame
 
-        frozen = HistoryFrame(image, None, replay=view.__dict__.get("_scene_replay", False))
+        frozen = HistoryFrame(
+            image, None, replay=view.__dict__.get("_scene_replay", False),
+            incremental=view.__dict__.get("_incremental_canvas", False),
+        )
         if len(frozen.data) < image.sizeInBytes() // 2:
             # 可按需解码的停放页按压缩源记账，短暂曝光时同时计入原图。
             if (
                 view.__dict__.get("_sparse_canvas") and view.__dict__.get("_frame_budget")
-                and not view.__dict__.get("_paired_surface") and self._scroll is not None
+                and (not view.__dict__.get("_paired_surface") or view.__dict__.get("_incremental_canvas"))
+                and self._scroll is not None
             ):
                 _SNAPSHOTS[self] = len(frozen.data)
             self._frozen = frozen
@@ -426,7 +456,8 @@ class CanvasVisibility(QObject):
         y = view.mapTo(viewport, QPoint()).y()
         height = viewport.height()
         if self._scroll is not None and self in self._scroll.pending:
-            if y < 2 * height and y + view.height() > -height:
+            margin = 0 if view.__dict__.get("_incremental_canvas") else height
+            if y < height + margin and y + view.height() > -margin:
                 view._resize_page()
             return
         # 提前一屏恢复，离开一屏半再回收，减少边界往返时的分配。
@@ -435,9 +466,16 @@ class CanvasVisibility(QObject):
         # 常驻卡片仅在原尺寸成品帧有额度时收回相邻页。长带、图表与无快照页保留预热距离。
         if (
             not far and height > 0 and (y >= height or y + view.height() <= 0)
-            and view.__dict__.get("_retained_handoff") and view.__dict__.get("_compact_canvas")
+            and view.__dict__.get("_retained_handoff")
+            and (
+                (view.__dict__.get("_compact_canvas") and not view.__dict__.get("_reserve_rows"))
+                or (
+                    view.__dict__.get("_incremental_canvas") and view.__dict__.get("_paired_surface")
+                    and view.__dict__.get("_history_frame_verified") and settled and self._scroll is not None
+                    and not self._scroll._idle.isActive() and view.__dict__.get("_reserve_rows")
+                )
+            )
             and not view.__dict__.get("_has_charts") and not view.__dict__.get("_image_y")
-            and not view.__dict__.get("_reserve_rows")
         ):
             far = self in _SNAPSHOTS if self._parked else self._can_cache_frame(view)
         park = far and not (

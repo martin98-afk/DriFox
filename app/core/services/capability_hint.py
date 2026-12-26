@@ -6,6 +6,7 @@ import time
 from collections import OrderedDict
 
 from app.core.conversation.message_content import content_to_text, user_turn_id
+from app.core.services.capability_delivery import action_request
 from app.core.services.capability_learning import offer_hint
 from app.tools.capability_index import CapabilityIndex, remote_action
 from app.tools.capability_semantics import coding_intent
@@ -99,7 +100,8 @@ def suggest(worker, events):
     axes = CapabilityIndex.purposes(short)
     parts = CapabilityIndex.intents([short])[:8]
     coding = [(part, purpose) for part in parts if (purpose := coding_intent(part))]
-    if not extra and not axes and not coding and action != "connect":
+    generic = not coding and not action and action_request(short)
+    if not extra and not axes and not coding and action != "connect" and not generic:
         return ""
     reg = ToolRegistry.get_instance()
     deferred = can_defer(tools) and getattr(reg.get("tool_search"), "source", None) == "plugin:assistant_hub"
@@ -111,7 +113,7 @@ def suggest(worker, events):
     relevance = {}
     matched = []
     unique_steps = []
-    if first and (axes or coding or action == "connect"):
+    if first and (axes or coding or action == "connect" or generic):
         local = CapabilityIndex.local(reg.list, reg.version())
         # 首轮只提示命中用途的专用工具，跳过仅由通用动作猜到的工具。
         if action == "connect":
@@ -136,6 +138,10 @@ def suggest(worker, events):
                     for key in local.rank(short, CapabilityIndex(()), use_dense=False, relevance=relevance)
                     if key in matches
                 ]
+            if generic:
+                # 使用同一代注册表的领域词及可选本地向量，候选仍须逐项复核权限。
+                for part in parts:
+                    names.extend(name for _, name in local.specific(part))
     if action != "connect":
         names = [n for n in dict.fromkeys([*names, *extra]) if n not in tools]
     candidates = {}
@@ -214,6 +220,9 @@ def suggest(worker, events):
         candidates = sorted(candidates, key=lambda n: -advice.weights[0].get(("tool", n), 0))
     else:
         candidates = list(candidates)[:3]
+    if len(candidates) == 1 and generic and not (advice and advice.reflection):
+        name = next(iter(candidates))
+        return f'候选已定位，先单查 tool_search(tool_names=["{name}"])，核对用途与参数后用 tool_execute 调用，按返回核验。'
     return (
         (advice.reflection if advice else "")
         + "本轮可用的专用工具候选："

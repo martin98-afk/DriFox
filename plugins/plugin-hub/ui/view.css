@@ -11,20 +11,20 @@ html, body { overflow: hidden; }
 .hub-grid.list-virtual { position: relative; overflow: auto; min-height: 120px; }
 .hub-grid .hub-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; min-width: 0; min-height: 58px; }
 .hub-grid .hub-row.virtual { position: absolute; left: 0; right: 0; }
-.hub-card { position: relative; display: flex; align-items: center; gap: 8px; min-width: 0; height: 56px; padding: 0 8px; border: 1px solid var(--border); border-radius: 11px; background: radial-gradient(ellipse at top left, color-mix(in srgb, var(--accent) 11%, transparent), transparent 75%), var(--sunken); color: var(--text); text-align: left; transition: border-color .16s, box-shadow .16s, transform var(--dur-press) var(--ease-press); }
-.hub-card:hover { border-color: var(--accent); box-shadow: inset 0 0 22px color-mix(in srgb, var(--accent) 9%, transparent); }
+.hub-card { position: relative; display: flex; align-items: center; gap: 8px; min-width: 0; height: 56px; padding: 0 8px; border: 1px solid transparent; border-radius: var(--r-control); background: transparent; color: var(--text); text-align: left; transition: background var(--dur-hover), transform var(--dur-press) var(--ease-press); }
+.hub-card:hover, .hub-card:focus-within { background: var(--hover); }
 .hub-card:active { transform: scale(.985); }
 .hub-create { border-style: dashed; border-color: var(--border-strong); background: color-mix(in srgb, var(--accent) 6%, var(--sunken)); cursor: pointer; }
 .hub-create:hover { background: color-mix(in srgb, var(--accent) 12%, var(--sunken)); }
 .hub-create-icon { flex: none; display: grid; place-items: center; width: 25px; height: 25px; border-radius: 50%; background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent); font-size: 1.25em; line-height: 1; }
 .hub-icon { flex: none; display: grid; place-items: center; width: 25px; height: 25px; overflow: hidden; color: var(--text-secondary); font-size: .95em; font-weight: var(--fw-semibold); }
 .hub-icon img { display: block; width: 23px; height: 23px; object-fit: contain; }
-.hub-title { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: .88em; font-weight: var(--fw-medium); }
+.hub-title { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: .96em; font-weight: var(--fw-medium); }
 .hub-badge, .hub-pin { flex: none; max-width: 48px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; padding: 1px 6px; border-radius: 6px; background: var(--sunken); color: var(--text-secondary); font-size: .68em; }
 .hub-more { position: absolute; right: 3px; top: 50%; transform: translateY(-50%); width: 25px; min-width: 25px !important; height: 26px; min-height: 26px !important; padding: 0 !important; opacity: 0; }
 .hub-more:active:not(:disabled) { transform: translateY(-50%) scale(.97); }
-.hub-card:hover .hub-more, .hub-more:focus-visible { opacity: 1; }
-.hub-card:has(.hub-more:hover) .hub-title { padding-right: 20px; }
+.hub-card:hover .hub-more, .hub-card:focus-within .hub-more { opacity: 1; }
+.hub-card:hover .hub-title, .hub-card:focus-within .hub-title { padding-right: 24px; }
 .hub-empty { min-height: 160px; display: grid; place-items: center; text-align: center; color: var(--text-muted); font-size: .92em; padding: 20px; }
 .hub-error { color: var(--danger); padding: 16px; }
 @media (max-width: 360px) { .hub-grid .hub-row { grid-template-columns: minmax(0, 1fr); } }

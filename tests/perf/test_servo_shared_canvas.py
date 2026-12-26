@@ -386,6 +386,11 @@ def test_history_scroll_and_stream(qtbot):
         if peak:
             peak.finish()
             assert set(peak.samples) == {"load", "scroll", "stream"}
+        if os.getenv("DRIFOX_CANVAS_GPU_STATS") == "1":
+            replies = []
+            marker.requestDebugStats(replies.append)
+            qtbot.waitUntil(lambda: bool(replies), timeout=3000)
+            print("GPU_RESULT", json.dumps(replies[0]["gpu_stats"]), flush=True)
         print(
             "CANVAS_RESULT",
             json.dumps(

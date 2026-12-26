@@ -876,6 +876,19 @@ class Shadows:
 #
 # 统一节奏：4 / 6 / 10 / 14 / 18 —— 相邻档位比值接近 1.5，视觉层级可辨且不跳。
 # 旧代码的圆角值散落在 3/4/5/6/8/9/10/18/999 之间，缺乏节奏感，正逐步收敛到本表。
+class ControlMetrics:
+    """Qt 与嵌入页共享的控件几何，均为逻辑像素。"""
+
+    RADIUS = 8
+    HEIGHT = 32
+    SWITCH_W = 38
+    SWITCH_H = 22
+    CSS_VARS = (
+        f"--r-control: {RADIUS}px; --control-h: {HEIGHT}px; "
+        f"--switch-w: {SWITCH_W}px; --switch-h: {SWITCH_H}px;"
+    )
+
+
 class BorderRadius:
     """圆角 Token"""
 
@@ -893,7 +906,7 @@ class BorderRadius:
 
     # CSS 变量声明串：供 QWebEngine 正文样式注入，保证 Web 侧与 Qt 侧同源。
     # 用法：在 :root 中插入 BORDER_RADIUS_CSS_VARS，正文 CSS 用 var(--r-md) 引用。
-    CSS_VARS = "--r-xs: 4px; --r-sm: 6px; --r-md: 10px; --r-lg: 14px; --r-xl: 18px; --r-pill: 999px;"
+    CSS_VARS = "--r-xs: 4px; --r-sm: 6px; --r-md: 10px; --r-lg: 14px; --r-xl: 18px; --r-pill: 999px;" + ControlMetrics.CSS_VARS
 
 
 # ============ 间距系统 ============

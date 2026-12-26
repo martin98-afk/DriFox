@@ -309,6 +309,8 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
         replies = []
         visible_viewers()[-1].requestDebugStats(replies.append)
         qtbot.waitUntil(lambda: bool(replies), timeout=3000)
+        if os.getenv("DRIFOX_CANVAS_GPU_STATS") == "1":
+            print("GPU_RESULT", json.dumps(replies[0]["gpu_stats"]), flush=True)
         slots = [slot for slot in replies[0]["views"] if slot["shared_canvas"]]
         if enabled and "canvas_count" in replies[0]:
             assert slots and all(slot["canvas_capacity"] == 4 for slot in slots)

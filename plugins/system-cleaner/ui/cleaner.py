@@ -124,7 +124,7 @@ class _CacheItemRow(QWidget):
 
         self._checkbox = QCheckBox(self)
         self._checkbox.setChecked(self._checked)
-        self._checkbox.setFixedSize(18, 18)
+        self._checkbox.setFixedSize(20, 20)
         self._checkbox.stateChanged.connect(self._on_toggled)
         self._update_checkbox_style()
         layout.addWidget(self._checkbox)
@@ -232,6 +232,7 @@ class _CacheItemRow(QWidget):
 
     def _update_checkbox_style(self):
         c = self._accent_color
+        icon_set = "icons" if _on_accent_text(c) == "#ffffff" else "icons_light"
         self._checkbox.setStyleSheet(f"""
             QCheckBox::indicator {{
                 width: 17px;
@@ -242,7 +243,8 @@ class _CacheItemRow(QWidget):
             }}
             QCheckBox::indicator:checked {{
                 background-color: {c};
-                border: 1.5px solid {c};
+                image: url(:/{icon_set}/check.svg);
+                border: 1px solid {c};
             }}
             QCheckBox::indicator:hover {{
                 border: 1.5px solid {c};

@@ -316,10 +316,12 @@ class ComboBox(_Field, QComboBox):
 
     @staticmethod
     def _popup_style(c):
+        from app.utils.design_tokens import BorderRadius
+
         return f"""
         QAbstractItemView {{
             background: {c.CONTENT_BG}; color: {c.TEXT_PRIMARY}; outline: none;
-            border: 1px solid {c.BORDER}; border-radius: 8px; padding: 4px;
+            border: 1px solid {c.BORDER}; border-radius: {BorderRadius.MD}; padding: 4px;
             selection-background-color: {c.SELECTED_BG}; selection-color: {c.TEXT_PRIMARY};
         }}
         QAbstractItemView::item {{ padding: 6px 10px; border-radius: 5px; }}
@@ -508,25 +510,27 @@ class SwitchButton(QAbstractButton):
         if not self.isEnabled():
             painter.setOpacity(0.45)
 
+        from app.utils.design_tokens import ControlMetrics
+
         progress = self._position
-        y = (self.height() - 20) / 2
-        track = QRectF(1, y, 40, 20)
-        accent = qcolor_from_token(Colors.INFO)
-        neutral = qcolor_from_token(Colors.TEXT_SECONDARY)
-        painter.setPen(QPen(neutral, 1))
-        painter.setBrush(QColor(128, 128, 128, 25))
-        painter.drawRoundedRect(track, 10, 10)
-        if progress:
-            accent.setAlphaF(progress)
-            painter.setPen(QPen(accent, 1))
-            painter.setBrush(accent)
-            painter.drawRoundedRect(track, 10, 10)
+        width, height = ControlMetrics.SWITCH_W, ControlMetrics.SWITCH_H
+        y = (self.height() - height) / 2
+        track = QRectF(2, y, width, height)
         painter.setPen(Qt.NoPen)
-        thumb = QRectF(5 + 19 * progress, y + 4, 12, 12)
-        painter.setBrush(neutral)
+        painter.setBrush(QColor(119, 127, 141, 116))
+        painter.drawRoundedRect(track, height / 2, height / 2)
+        if progress:
+            accent = qcolor_from_token(Colors.TEXT_ACCENT)
+            accent.setAlphaF(progress)
+            painter.setBrush(accent)
+            painter.drawRoundedRect(track, height / 2, height / 2)
+        thumb = QRectF(5 + (width - height) * progress, y + 3, height - 6, height - 6)
+        painter.setBrush(Qt.white)
         painter.drawEllipse(thumb)
         if progress:
-            painter.setBrush(QColor(255, 255, 255, round(255 * progress)))
+            ink = qcolor_from_token(Colors.BUTTON_TEXT_ON_ACCENT)
+            ink.setAlphaF(progress)
+            painter.setBrush(ink)
             painter.drawEllipse(thumb)
 
 

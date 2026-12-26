@@ -291,6 +291,9 @@ def _ranked_page(ctx, schemas, steps, denied, in_team, discover, skip, page, siz
         ranked = local.rank(step, dynamic, strict=not discover, feedback=weights, relevance=relevance)
         if explore:
             _surface_alternative(ranked, relevance, learning, size, get, resolve, skip)
+        # 只在没有可见结果时扩大一次。精确名不参与回退，不把近似命中当成定义。
+        if discover and not any(resolve(key) for key in ranked):
+            ranked = list(dict.fromkeys((*local.expanded(step), *dynamic.expanded(step))))
         rankings.append((i + 1, iter(ranked)))
     start = (page - 1) * size
     results = []
@@ -659,6 +662,7 @@ def _search_impl(tool_ctx=None, **kw):
                 results.append(hit)
                 seen.add(_fname(hit))
 
+    hint = "" if discover or not (queries or candidates) else _offline_hint(services, queries + tool_names, denied)
     detail_count = len(results)
     more = False
     if queries:
@@ -687,8 +691,20 @@ def _search_impl(tool_ctx=None, **kw):
         results.extend(schema for _, _, schema in matches)
         if matches:
             detail_count += 1
+        elif not names and page == 1 and not hint:
+            # 短关键词 AND 落空后，使用跨类型语义检索，只返回小页供核对。
+            steps = CapabilityIndex.intents(queries)[:8]
+            if steps:
+                matches, more, advice = _ranked_page(
+                    tool_ctx or {}, mcp_schemas, steps, denied, in_team, True, set(), 1, min(top_k, 3), None
+                )
+                if matches:
+                    output = _discover_result(matches, more, 1, steps, advice)
+                    return ToolResult(
+                        True,
+                        content="未精确匹配，以下是扩展候选。请核对用途，翻页用 mode=discover。\n" + output.content,
+                    )
 
-    hint = _offline_hint(services, queries + tool_names, denied) if queries or candidates else ""
     if not results:
         return ToolResult(
             True,
@@ -771,7 +787,7 @@ _SCHEMA = {
         "name": _SELF_NAME,
         "description": (
             "已加载工具直接调用。多个工具难选时先用 mode=experience 查历史方法，按需展开。未知能力用 mode=discover 按任务步骤找工具、技能、MCP、子代理。"
-            "未加载时用 tool_names 查参数，tool_execute 调用。DriFox 用法查 drifox-help。"
+            "未加载时用 tool_names 查参数，tool_execute 调用。检索不等于执行，按实际结果答复。DriFox 用法查 drifox-help。"
         ),
         "parameters": {
             "type": "object",
@@ -813,6 +829,7 @@ def register(registry):
         _SELF_NAME,
         _SCHEMA,
         impl=_search_impl,
+        metadata={"discovery_only": True},
         danger="safe",
         icon="search",
         cn_name="搜索工具",

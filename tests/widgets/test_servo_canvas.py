@@ -158,11 +158,12 @@ def test_empty_slot_only_parks_before_first_message(page, reason):
     assert not view._frames_paused
 
 
+@pytest.mark.parametrize("paired", (True, False))
 @pytest.mark.parametrize("enough", (True, False))
-def test_snapshot_credit_tracks_decode_and_release(page, monkeypatch, enough):
+def test_snapshot_credit_tracks_decode_and_release(page, monkeypatch, enough, paired):
     view, control, _ = page
     view._sparse_canvas = view._compact_canvas = view._frame_budget = view._retained_scene = True
-    view._paired_surface = False
+    view._paired_surface = view._incremental_canvas = view._scene_replay = paired
     view.settled = True
     original = view._image.convertToFormat(QImage.Format_RGBA8888_Premultiplied)
     view._image = original
@@ -212,6 +213,31 @@ def test_reverse_scroll_preserves_large_verified_page(page, monkeypatch, reason)
     control._settled()
     assert view._frames_paused
     assert (view._image == original) == (reason == "verified")
+
+
+def test_incremental_growth_releases_before_next_wave(page, qtbot):
+    view, control, _ = page
+    watch = control._scroll
+    view.settled = view._incremental_canvas = True
+    watch.inflight.add(control)
+    view._last_resize = (view._image.width(), view._image.height(), view.devicePixelRatioF())
+    control.frame_arrived(view)
+    assert control in watch.inflight and not view._frames_paused
+    qtbot.waitUntil(lambda: control not in watch.inflight)
+    assert view._frames_paused and control.has_snapshot()
+
+
+def test_incremental_exposure_preempts_pending_growth(page):
+    view, control, bar = page
+    view._incremental_canvas = view._full_card_height = True
+    view._last_resize = (250, 40, view.devicePixelRatioF())
+    view._has_charts = False
+    view._paint_y = 0
+    view.move(0, 260)
+    assert control.defer_growth(view, 250, 160)
+    bar.setValue(120)
+    assert not control.defer_growth(view, 250, 160)
+    assert control not in control._scroll.pending
 
 
 def test_growth_waits_for_matching_frame(page):

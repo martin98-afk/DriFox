@@ -2084,9 +2084,12 @@ class OpenAIChatWorker(QThread):
             *args: 传递给回调/信号的参数
         """
         try:
+            # 待核验时复用本轮已有文本缓冲，避免不实完成声明提前流向界面和网关。
+            if signal_name == "content_received" and self.__dict__.get("_hold_delivery"):
+                return
             if signal_name in ("finished_with_content", "error_occurred"):
                 self._finish_turn_snapshot()
-                events = getattr(self, "_session_events", None)
+                events = self.__dict__.get("_session_events")
                 if events and not getattr(self, "_is_cancelled", False):
                     events.emit(
                         "finish", error=str(args[0]) if args and signal_name == "error_occurred" else None,
@@ -3149,7 +3152,13 @@ class OpenAIChatWorker(QThread):
                 self._last_llm_elapsed_ms = 0.0
                 self._last_ttft_ms = 0.0
                 _llm_t0 = time.monotonic()
-                tool_calls_found, tool_args_pending = self._make_api_call(current_messages, use_cache=True)
+                review = getattr(self._session_events, "review", None)
+                held = bool(review and not self._stop_hook_active and review.needs_proof(self._session_events))
+                self._hold_delivery = held
+                try:
+                    tool_calls_found, tool_args_pending = self._make_api_call(current_messages, use_cache=True)
+                finally:
+                    self._hold_delivery = False
                 self._last_llm_elapsed_ms = round((time.monotonic() - _llm_t0) * 1000, 1)
                 if self._is_cancelled:
                     self._cancel_with_stop_hook(current_messages, current_session_messages)
@@ -3166,6 +3175,14 @@ class OpenAIChatWorker(QThread):
                 if events.state:
                     reason = events.emit("usage", usage=self._last_usage, stats=self._cache_tracker.get_last_stats(),
                                          has_tools=bool(tool_calls_found))
+                if tool_calls_found and review and review.rewrite and not self._has_pending_interject():
+                    # 字段抄录纠正只允许改答复，模型再次发起调用也不能重放操作。
+                    self._skip_tool_calls_for_interject("仅核对已有结果，跳过重复调用")
+                    self._clear_pending_response_state()
+                    notice = "未能核实指定字段的原值，本次没有重复执行操作。"
+                    self._response_chunks.append(notice)
+                    self._response_content_blocks.append({"type": "text", "text": notice})
+                    tool_calls_found = tool_args_pending = False
                 if tool_calls_found and events.allowed_tools is not None and not events.steering:
                     if all(tc["function"]["name"] in events.allowed_tools for tc in self._current_tool_calls.values()):
                         reason = ""
@@ -3241,6 +3258,27 @@ class OpenAIChatWorker(QThread):
                     resp_blocks=len(self._response_content_blocks),
                     msg_count=len(current_messages),
                 )
+
+                if held:
+                    draft = "".join(self._response_chunks)
+                    answer = draft
+                    if (
+                        not tool_calls_found and not self._has_pending_interject() and not events.steering
+                        and events.allowed_tools is None and not reason and not events.closed
+                    ):
+                        answer = review.check(events, draft)
+                        if answer is None:
+                            # 不把被拒草稿拼入 API 缓存、会话或 Stop hook。下轮仍走正常预算和审批。
+                            self._continuation_count = getattr(self, "_continuation_count", 0) + 1
+                            continue
+                        if answer != draft:
+                            self._response_chunks.clear()
+                            self._response_chunks.append(answer)
+                            self._response_content_blocks.clear()
+                            self._response_content_blocks.append({"type": "text", "text": answer})
+                            self._chunks_total_len = len(answer)
+                    if answer:
+                        self._emit_with_callback("content_received", self.content_received, answer)
 
                 phase = "process" if tool_calls_found else "final"
                 if self._stop_hook_active:
@@ -3490,6 +3528,8 @@ class OpenAIChatWorker(QThread):
                 # 现经 ContextPipeline 的 ingest stage 执行：落盘逻辑已迁移为
                 # tool_offload tier（order 15，先于截断层：可回读优于有损截断）。
                 # ingest stage 允许副作用（写盘），send/ui 两个投影入口不会触发本层。
+                if review and tool_results and interject_tool_results is None:
+                    review.observe(tool_results)
                 self._last_persist_stats = None
                 try:
                     if tool_results:
@@ -3674,7 +3714,7 @@ class OpenAIChatWorker(QThread):
             self._live_session_messages = None
 
     def _finish_turn_snapshot(self):
-        snapshot = getattr(self, "_turn_snapshot", None)
+        snapshot = self.__dict__.get("_turn_snapshot")
         if snapshot:
             self._turn_snapshot = None
             store, before = snapshot

@@ -19,7 +19,7 @@ class _Strip:
         self.data = data
         self.source = None
 
-    def copy_rows(self, bits, offset, size):
+    def borrowed_rows(self, size):
         # 相邻停放页可能共用完全相同的行带。只借用仍存活且未被改写的原图，
         # 返回时立即拷入目标图，不额外常驻一份解码数据。
         if self.source is not None:
@@ -28,9 +28,13 @@ class _Strip:
             if size == length and image is not None and image.cacheKey() == key:
                 pixels = image.constBits()
                 pixels.setsize(image.sizeInBytes())
-                bits[offset : offset + size] = memoryview(pixels)[start : start + size]
-                return
-        bits[offset : offset + size] = codec.decompress(self.data)
+                # 保留强引用直到目标拷贝或同步绘制结束。
+                return image, memoryview(pixels)[start : start + size]
+        return None, codec.decompress(self.data)
+
+    def copy_rows(self, bits, offset, size):
+        owner, rows = self.borrowed_rows(size)
+        bits[offset : offset + size] = rows
 
 
 # 压缩结果完全相同才合并，弱索引不延长资源生命期。每条指令自带行号和行数。
@@ -38,8 +42,11 @@ _strips = WeakValueDictionary()
 
 
 class RasterScene:
-    def __init__(self, pixels, width, height, image_format=QImage.Format_RGBA8888_Premultiplied):
+    def __init__(self, pixels, width, height, image_format=QImage.Format_RGBA8888_Premultiplied, *, incremental=False):
         self.image_format = image_format
+        self.incremental = incremental
+        # 一张原图只申请一次压缩工作区。每个行带单独结束帧，仍可乱序解码。
+        encoder = codec.ZstdCompressor(level=1) if incremental and hasattr(codec, "ZstdCompressor") else None
         stride = width * 4
         self.commands = []
         self.length = 0
@@ -47,7 +54,8 @@ class RasterScene:
         rows = max(1, min(128, 512 * 1024 // stride))
         for y in range(0, height, rows):
             end = min(y + rows, height)
-            data = codec.compress(pixels[y * stride : end * stride], level=1)
+            strip = pixels[y * stride : end * stride]
+            data = encoder.compress(strip, encoder.FLUSH_FRAME) if encoder else codec.compress(strip, level=1)
             resource = _strips.get(data)
             if resource is None:
                 resource = _Strip(data)
@@ -83,7 +91,10 @@ class RasterScene:
                 break
             if end <= top:
                 continue
-            data = codec.decompress(resource.data)
+            if self.incremental:
+                owner, data = resource.borrowed_rows((end - y) * width * 4)
+            else:
+                data = codec.decompress(resource.data)
             image = QImage(data, width, end - y, self.image_format)
             image.setDevicePixelRatio(ratio)
             painter.drawImage(QPointF(0, y / ratio), image)
@@ -101,6 +112,38 @@ def can_reserve(message):
 def mixed_rows(batches):
     lengths = [len(batch[0]["content"]) for batch in batches if len(batch) == 1 and can_reserve(batch[0])]
     return bool(lengths and max(lengths) - min(lengths) > 2)
+
+
+def _covered_ahead(chat, viewport, view):
+    """只在前面两组短正文均有真实像素时，免去整组恢复。"""
+    from app.widgets.history_frame import HistoryFrame
+
+    motion = chat.__dict__.get("_history_motion")
+    if not motion or not motion[1] or chat.__dict__.get("_message_search_query"):
+        return False
+    step = -1 if motion[1] > 0 else 1
+    edge = viewport[0] if step < 0 else viewport[1]
+    covered = 0
+    for distance in range(1, 17):
+        index = edge + step * distance
+        if not 0 <= index < len(chat._message_batch):
+            break
+        batch = chat._message_batch[index]
+        if len(batch) != 1:
+            return False
+        if batch[0].get("role") == "user":
+            continue
+        if not can_reserve(batch[0]):
+            return False
+        slot = chat._batch_placeholders.get(index)
+        if slot is None:
+            if not chat._batch_cards[index]:
+                return False
+            continue
+        if not HistoryFrame.available(slot, batch[0], view.width(), view.devicePixelRatioF()):
+            return False
+        covered += 1
+    return covered > 0
 
 
 def reserve_mixed_rows(chat, viewport):
@@ -127,10 +170,14 @@ def reserve_mixed_rows(chat, viewport):
     if watch._mixed_rows and chat.chat_container.__dict__.get("_frame_budget"):
         # 在边界上收到物理输入时未必有 Move 事件，容量仍须归还。
         watch._idle.start(90)
+    replay = bool(views and views[0].__dict__.get("_incremental_canvas") and _covered_ahead(chat, viewport, views[0]))
     for view in views:
         view._reserve_rows = watch._mixed_rows
         if not view._frames_paused:
             view._resize_page()
+        elif replay:
+            # 前方占位均有已经核验的真实帧，保留页面状态但不唤醒离屏分区。
+            continue
         elif view.__dict__.get("_frame_budget") and len(views) <= 8:
             # 快滚已经开始，成组恢复已验收的短页，避免后续跨卡逐页扩容。
             control = view.__dict__.get("_canvas_visibility")

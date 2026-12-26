@@ -3605,7 +3605,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             },
             {
                 "type": "status",
-                "key": "render_detail",
+                "key": "render_options",
                 "text": "",
                 "mono": True,
             },
@@ -3678,6 +3678,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         return {
             "render_summary": f"默认网页内核 Servo · Qt 桌面图形 {backend_text}",
             "render_detail": "\n".join(detail_lines),
+            "render_options": "\n".join(detail_lines[1:]),
             "render_backend": str(self.cfg.render_backend.value or "auto"),
             "share_gl": bool(self.cfg.render_share_gl_contexts.value),
         }
@@ -4024,7 +4025,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                         {
                             "type": "badge",
                             "key": "sandbox_state",
-                            "label": "执行前检查",
+                            "label": "执行前检查（关闭时下方检查项仅保留配置）",
                             "text": "已开启" if enabled else "已关闭",
                             "tone": "ok" if enabled else "off",
                         }

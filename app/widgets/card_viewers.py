@@ -1629,6 +1629,7 @@ class CodeWebViewer(ServoView):
             self._retained_handoff = bool(event.get("retained_handoff") and self._frame_budget)
             self._retained_frontier = bool(event.get("retained_frontier") and self._retained_handoff)
             self._sparse_canvas = bool(event.get("sparse_canvas") and self._retained_frontier)
+            self._incremental_canvas = bool(event.get("incremental_canvas") and self._sparse_canvas)
             if self._frame_budget:
                 cover = self.page().__dict__.get("_history_cover")
                 if cover is not None and cover.__dict__.get("_reserve_rows"):

@@ -300,6 +300,7 @@ class Discovery:
         self.vectors = [_vector(step, scope) for step in steps]
         self.offered = {}
         self.completed = []
+        self.unresolved = False
         self.pending = set()
         self.retried = set()
         self.answers = []
@@ -455,6 +456,7 @@ class Attempt:
                 events._mcp_problem = None
         # 派发成功只能说明代理接受了任务，不能当作后台任务已完成。
         if reason := quality.negative(event):
+            run.unresolved = True
             quality.request_correction(events, run.trace, self.step, reason)
             # 允许模型修正参数后复核一次。只恢复观察资格，宿主不重放调用。
             if (
@@ -465,6 +467,7 @@ class Attempt:
                 run.retried.add(self.key)
                 run.offered[self.key] = (self.step, self.revision)
         elif self.serial and self.key[0] != "agent" and self.step == len(run.completed):
+            run.unresolved = False
             quality.clear_correction(events, run.trace, self.step)
             run.answers.extend(answers)
             run.completed.append(item)
@@ -588,6 +591,9 @@ def _turn_context(events, executor):
 
 def offer_hint(events, executor, denied, entries, steps, serial=False, relevance=None):
     """首轮提示同样只学习模型随后真正使用的候选。显式搜索会替换提示。"""
+    if review := getattr(events, "review", None):
+        if serial or len(entries) == 1:
+            review.expected = tuple(e.name for e in entries)
     if getattr(events, "_capability_discovery", None):
         return None
     try:

@@ -11,7 +11,7 @@ html, body { overflow: hidden; }
 .app-body.mk-locked .mk-scroll { overflow: hidden; }
 
 /* ── 顶栏：标题 / 页签胶囊 / 搜索 / 动作合并为一行 ─── */
-.app-head.mk-head-merged { padding: 5px 0; gap: 10px; border-bottom: 1px solid var(--border); }
+.app-head.mk-head-merged { padding: 9px 0 11px; gap: 10px; border-bottom: 1px solid var(--border); }
 .mk-head-merged .app-nav {
     gap: 2px;
     padding-left: 10px;
@@ -38,6 +38,17 @@ html, body { overflow: hidden; }
 .mk-head-merged .search .hint { left: 30px; right: 28px; font-size: .9em; }
 /* 顶栏图标按钮与能力管理关闭按钮同规格：32×32、8px 圆角 */
 .app-head .btn.icon.sm { width: 32px; height: 32px; min-height: 32px; border-radius: 8px; }
+
+@media (max-width: 899px) {
+    .app-head.mk-head-merged { padding-left: 26px; gap: 6px; flex-wrap: wrap; }
+    .mk-head-merged .tab { padding: 4px 7px; }
+    .mk-head-merged .search { min-width: 96px; }
+}
+@media (max-width: 620px) {
+    .app-head.mk-head-merged .app-slot:not(.end) { flex-basis: 100%; order: 4; }
+    .mk-head-merged .search { flex: 1; }
+    .mk-head-merged .app-nav { flex-wrap: wrap; }
+}
 
 /* ── 顶栏附加元素 ─────────────────────────────────── */
 .mk-bub {
@@ -220,21 +231,21 @@ html, body { overflow: hidden; }
     position: relative;
     display: flex;
     flex-direction: column;
-    gap: 9px;
+    gap: 11px;
     min-height: 132px;
-    padding: 14px 14px 12px;
+    padding: 15px 15px 12px;
     border: 1px solid var(--border);
     border-radius: 11px;
-    background: radial-gradient(ellipse at top left, color-mix(in srgb, var(--accent) 11%, transparent), transparent 75%), var(--sunken);
+    background: var(--surface);
     color: var(--text);
     overflow: hidden;
     cursor: pointer;
-    transition: border-color .16s, box-shadow .16s, transform var(--dur-press) var(--ease-press);
+    transition: border-color var(--dur-hover), transform var(--dur-press) var(--ease-press);
 }
-.mk-card:hover { border-color: var(--accent); box-shadow: inset 0 0 22px color-mix(in srgb, var(--accent) 9%, transparent); }
+.mk-card:hover { border-color: var(--accent); background: var(--hover); }
 .mk-card:active { transform: scale(.985); }
 .mk-card:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-.mk-ctop { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.mk-ctop { display: flex; align-items: center; gap: 11px; min-width: 0; }
 .mk-ic {
     flex: none;
     display: grid;
@@ -250,11 +261,11 @@ html, body { overflow: hidden; }
 .mk-ic.big { width: 42px; height: 42px; font-size: 1.35em; }
 .mk-ic img { display: block; width: 100%; height: 100%; object-fit: contain; }
 .mk-id { flex: 1; min-width: 0; }
-.mk-name { font-size: 1em; font-weight: var(--fw-semibold); letter-spacing: -.01em; white-space: nowrap; overflow: hidden; }
+.mk-name { font-size: 1.04em; text-overflow: ellipsis; font-weight: var(--fw-semibold); letter-spacing: -.01em; white-space: nowrap; overflow: hidden; }
 .mk-name.lg { font-size: 1.18em; }
-.mk-author { font-size: .78em; color: var(--text-muted); white-space: nowrap; overflow: hidden; margin-top: 1px; }
+.mk-author { font-size: .84em; text-overflow: ellipsis; color: var(--text-muted); white-space: nowrap; overflow: hidden; margin-top: 3px; }
 .mk-dl { flex: none; font-size: .78em; color: var(--text-secondary); white-space: nowrap; font-variant-numeric: tabular-nums; }
-.mk-desc { font-size: .86em; color: var(--text-secondary); line-height: 1.55; max-height: 3.1em; overflow: hidden; flex: 1; }
+.mk-desc { font-size: .91em; color: var(--text-secondary); line-height: 1.55; max-height: 3.1em; overflow: hidden; flex: 1; }
 .mk-cfoot { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; min-height: 26px; }
 .mk-tag {
     display: inline-block;
@@ -268,7 +279,12 @@ html, body { overflow: hidden; }
 }
 .mk-ok { font-size: .78em; color: var(--accent); white-space: nowrap; }
 .mk-ok.off { color: var(--danger); }
-.mk-card .btn.mk-act { margin-left: auto; min-height: 28px; padding: 0 11px; font-size: .84em; }
+.mk-card .btn.mk-act {
+    margin-left: auto; min-height: 28px; padding: 0 12px; font-size: .86em;
+    border-radius: var(--r-control); border-color: transparent; background: var(--selected);
+    color: var(--accent); font-weight: var(--fw-semibold);
+}
+.mk-card .btn.mk-act:hover { border-color: var(--accent); }
 
 /* 卡片底部进度条 */
 .mk-prog {

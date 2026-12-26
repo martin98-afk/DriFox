@@ -68,9 +68,12 @@ class HistoryFrame:
             )
         ):
             return None
-        return cls(image, text, replay=view.__dict__.get("_scene_replay", False), rows=height)
+        return cls(
+            image, text, replay=view.__dict__.get("_scene_replay", False), rows=height,
+            incremental=view.__dict__.get("_incremental_canvas", False),
+        )
 
-    def __init__(self, image, text, *, replay=False, rows=None):
+    def __init__(self, image, text, *, replay=False, rows=None, incremental=False):
         self.ratio = image.devicePixelRatioF()
         self.size = image.size()
         self.image_format = image.format()
@@ -84,7 +87,7 @@ class HistoryFrame:
         pixels = image.constBits()
         pixels.setsize(image.bytesPerLine() * self.size.height())
         self.data = (
-            RasterScene(memoryview(pixels), image.width(), self.size.height(), self.image_format)
+            RasterScene(memoryview(pixels), image.width(), self.size.height(), self.image_format, incremental=incremental)
             if replay else codec.compress(memoryview(pixels), level=1)
         )
 
@@ -95,6 +98,16 @@ class HistoryFrame:
         while total + len(self.data) > _LIMIT and _frames:
             total -= len(_frames.pop(next(iter(_frames))).data)
         _frames[slot] = self
+
+    @staticmethod
+    def available(slot, message, width, ratio):
+        """预判行进方向是否可回放，不取走占位的唯一成品。曝光时仍须重新核对尺寸。"""
+        frame = _frames.get(slot)
+        return bool(
+            frame and isinstance(frame.data, RasterScene) and frame.text == message.get("content")
+            and frame.style == _style() and frame.ratio == ratio
+            and frame.size.width() == round(width * ratio)
+        )
 
     @staticmethod
     def take(slot, message):

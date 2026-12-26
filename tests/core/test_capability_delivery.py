@@ -1,0 +1,177 @@
+"""只替换模型传输，覆盖推荐、搜索、中转、执行、流式交付及落库。"""
+
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from app.core.conversation.chat_session import ChatSession
+from app.core.services.capability_delivery import DeliveryReview, action_request
+from app.core.workers.chat_worker import OpenAIChatWorker
+from app.plugins import sdk
+from app.plugins.session_events import TurnEvents
+from tests.core.test_capability_hint import _ssh, _worker
+from tests.core.test_capability_learning import lab as lab
+
+TASK = "查询辰砂仓的实时余量"
+TARGET = "vendor_z81"
+EXEC = ("tool_execute", {"tool_name": TARGET})
+SEARCH = ("tool_search", {"tool_names": [TARGET]})
+
+
+@pytest.fixture
+def run(lab, monkeypatch, tmp_path, qapp):
+    lab.ex._workdir = str(tmp_path)
+    for i in range(60):
+        lab.add(f"aaa_{i}", "查询其他项目")
+    lab.add(TARGET, "查询辰砂仓的余量")
+    lab.setting.value = False
+
+    def execute(sequence, task=TASK):
+        prepared, _ = _worker(lab, task)
+        session = ChatSession(messages=prepared.session_messages)
+        worker = OpenAIChatWorker(
+            messages=session.get_context_messages(), session_messages=session.get_context_messages(),
+            session_id=session.session_id, tool_executor=lab.ex, tools=prepared.tools,
+            llm_config={"模型名称": "gpt-4", "context_limit": 8192},
+        )
+        before = json.dumps(worker.tools)
+        assert TARGET not in before
+        requests, streamed, errors, final = [], [], [], []
+
+        def model(messages, **kwargs):
+            requests.append(str(messages))
+            item = sequence[len(requests)-1]
+            if isinstance(item, str):
+                worker._response_chunks.append(item)
+                worker._response_content_blocks.append({"type": "text", "text": item})
+                worker._emit_with_callback("content_received", worker.content_received, item)
+                return False, False
+            name, args = item
+            worker._current_tool_calls["0"] = {
+                "id": f"c{len(requests)}", "type": "function",
+                "function": {"name": name, "arguments": json.dumps(args)},
+            }
+            return True, False
+
+        monkeypatch.setattr(worker, "_make_api_call", model)
+        monkeypatch.setattr(worker, "_serialize_for_api", lambda msgs: SimpleNamespace(messages=list(msgs)))
+        monkeypatch.setattr(worker, "_trigger_worker_hook", lambda *a, **kw: None)
+        worker.finished_with_messages.connect(session.set_messages)
+        worker.finished_with_content.connect(final.append)
+        worker.content_received.connect(streamed.append)
+        worker.error_occurred.connect(errors.append)
+        worker.run()
+        assert not errors and len(final) == 1
+        assert "".join(streamed) == session.messages[-1]["content"] == final[0]
+        assert "capability-delivery" not in str(session.messages)
+        assert before == json.dumps(worker.tools)
+        return SimpleNamespace(requests=requests, answer=final[0], saved=str(session.messages))
+
+    return execute
+
+
+@pytest.mark.parametrize("management", [True, False])
+def test_hint_ignored_then_recovers_once(lab, run, management):
+    lab.setting.value = management
+    result = run(["已成功查询错误草稿", SEARCH, EXEC, "实际值"])
+    assert TARGET in result.requests[0]
+    assert all(r.count("capability-delivery") == 1 for r in result.requests[1:])
+    assert "错误草稿" not in result.saved + str(result.requests)
+    assert result.answer == "实际值" and lab.calls == [TARGET]
+
+
+def test_original_false_success_reproduction(lab, run):
+    _ssh(lab)
+    lab.setting.value = True
+    result = run(["已连接 110"] * 2, "连接下110服务器")
+    assert "ssh_connect" in result.requests[0]
+    assert len(result.requests) == 2 and "已连接 110" not in result.saved
+    assert "无法确认" in result.answer and not lab.calls
+
+
+def test_search_alone_is_not_execution(lab, run):
+    result = run([SEARCH, "26", "26"])
+    assert len(result.requests) == 3 and "无法确认" in result.answer and not lab.calls
+
+
+def test_unrelated_success_is_not_proof(lab, run):
+    result = run([("tool_execute", {"tool_name":"aaa_1"}), "已查询成功"])
+    assert len(result.requests) == 2 and "无法确认" in result.answer
+    assert lab.calls == ["aaa_1"]
+
+
+@pytest.mark.parametrize("deny", [True, False])
+def test_no_replay_after_failure_or_denial(lab, run, deny):
+    (lab.denied if deny else lab.failed).add(TARGET)
+    result = run([EXEC, "已查询成功"])
+    assert len(result.requests) == 2 and "无法确认" in result.answer
+    assert lab.calls == ([] if deny else [TARGET])
+    assert (TARGET in result.requests[0]) is not deny
+
+
+@pytest.mark.parametrize("response", ["请提供目标编号", "未执行，权限被拒绝", "需要确认目标吗？"])
+def test_clarification_is_not_replayed(run, response):
+    result = run([response])
+    assert result.answer == response and len(result.requests) == 1
+
+
+@pytest.mark.parametrize("text", ["不要查询辰砂仓", "如何连接设备", "解释如何运行任务", "do not send anything", "你好"])
+def test_non_action(text):
+    assert not action_request(text)
+
+
+def test_no_cross_turn_or_restricted_review(lab):
+    worker, events = _worker(lab, TASK)
+    events.before_request(worker, [])
+    assert events.review
+    worker.session_messages.append({"role":"user", "content":"你好", "_turn_id":"other"})
+    events.before_request(worker, [])
+    assert events.review is None
+    for events in [TurnEvents("s", child=True), TurnEvents("s")]:
+        if not events.child:
+            events.allowed_tools = {"tool_search"}
+        events.before_request(_worker(lab, TASK)[0], [])
+        assert events.review is None
+
+
+def test_answer_needs_observed_value():
+    events = TurnEvents("s")
+    events._quality_latest = SimpleNamespace(answers=[42], completed=[{}], vectors=[{}])
+    review = DeliveryReview("t", attempted=True, successful=True)
+    assert review.needs_proof(events)
+    assert review.check(events, "142") is None and review.rewrite
+    assert "未通过" in review.check(events, "142")
+    assert review.check(events, "42") == "42"
+
+
+@pytest.mark.parametrize("second", ["42", EXEC, "142"])
+def test_worker_repairs_public_field_without_replay(lab, run, second):
+    calls = []
+
+    def read():
+        calls.append(True)
+        return sdk.ToolResult(True, content='{"stock_level":42}')
+
+    lab.reg.get(TARGET).impl = read
+    result = run([EXEC, "142", second], TASK + "并返回 JSON 字段 stock_level 的原值")
+    assert len(result.requests) == 3 and calls == [True]
+    assert "142" not in result.saved
+    assert (result.answer == "42") is (second == "42")
+
+
+def test_extension_terms_and_bounded_fallback(lab):
+    lab.add("z_custom", "业务接口")
+    lab.reg.get("z_custom").metadata["discovery_terms"] = ["星环粉末", "spectrometer"]
+    for task in ("请查询星环粉末", "query spectrometer"):
+        worker, events = _worker(lab, task)
+        notes = []
+        events.before_request(worker, notes)
+        assert "z_custom" in str(notes) and len(str(notes)) < 380
+    result = lab.call("tool_search", queries=["spectromter missing"])
+    assert "扩展候选" in result.content and "z_custom" in result.content and "Parameters" not in result.content
+    assert "z_custom" in lab.search("星 环 粉 末")
+    assert "z_custom" not in lab.call("tool_search", tool_names=["spectromter"]).content
+    lab.denied.add("z_custom")
+    assert "z_custom" not in lab.search("星 环 粉 末")
+    assert "z_custom" not in lab.call("tool_search", queries=["spectromter missing"]).content
