@@ -311,6 +311,8 @@ class Controller(QObject):
                         row["text"] = value
                     elif event == "thinking":
                         row["thinking"] = row.get("thinking", "") + value
+                    elif event == "tool_stop":
+                        row["toolStop"] = value
                     elif event == "tool_end":
                         preview = value.pop("preview", None)
                         # 只缓存上下文管线处理过的近期输出。大结果不再复制到网页或写进团队快照。

@@ -97,10 +97,13 @@ macOS、Python 3.14.6、Qt offscreen。按旧、新、新、旧顺序启动独�
 
 500 字符加 `@app` 的打字探针有一次在写出结果后异常退出（139）。与整窗夹具对齐后，探针跳过联网更新、等待监测线程停止，在 QApplication 销毁前处理延迟删除。开启 faulthandler 后连续 5 次正常退出，普通输入单键 P95 为 1.44–1.82 ms，初测为 1.49 ms，未观察到稳定加速。原始异常没有足够的栈信息确认原因。调整仅作用于基准，不改变正式客户端的更新策略。
 
+搜索回归使用本地 Servo 宿主。长日志只有一个文本节点且未发生变更时，清空高亮可一次合并标记。若存在其他子节点、跨标签匹配或观察到正文更新，沿用逐节点还原，保留链接和新增内容。对 10,000 个匹配在多处定位后清空，旧、新、新、旧四轮脚本耗时分别为 9.19、4.72、4.34、10.43 ms，未计清空后的排版。首次定位末尾附近的匹配仍然偏慢，一次分段采样总计 67.0 ms，其中滚入视口时同步布局占 57.5 ms。最后一轮独立基准首次 76.7 ms，连续定位中位 0.85 ms。未通过跳过滚动或减少标记来降低测量值。
+
 ```bash
 export QT_QPA_PLATFORM=offscreen DRIFOX_UI_VISIBLE=0
 .venv/bin/python -m pytest -q tests/widgets/test_{grid_navigation,popup_feedback,model_list_editor,model_list_editor_batch,simple_hover_tooltip,scroll_native_bar_policy}.py
 .venv/bin/python -m pytest -qs tests/perf/test_{grid_navigation,command_and_model_scroll,tooltip_costs}.py
+.venv/bin/python -m pytest -qs tests/widgets/test_message_search.py tests/ui/test_message_search_flow.py tests/perf/test_chat_interaction_costs.py
 .venv/bin/python benchmarks/bench_scene_fluency.py --scenes first_paint,switch,scroll,stream,history,layout --session-rounds 180 --stream-chars 96000 --rounds 4 --repeat 2
 .venv/bin/python benchmarks/bench_typing.py --chars 500 --with-mention
 ```
@@ -2594,3 +2597,19 @@ export QT_QPA_PLATFORM=offscreen DRIFOX_UI_VISIBLE=0
 .venv/bin/python -m pytest -qs tests/perf/test_bulk_ui_actions.py tests/perf/test_file_changes_interaction.py tests/perf/test_picker_and_find_navigation.py
 .venv/bin/python -m pytest -q tests/widgets/test_search_and_candidates.py tests/widgets/test_file_review_interaction.py
 ```
+
+## 2026-12-26 · 页签调度、长回复末帧与模型列表
+
+- 页签切换排入下一轮事件循环。高亮在布局变化时沿用当前位置和结束时间。按压只改主题色，不移动图标文字。滚入长会话占位区时将过晚的同步提前至 16 ms，保留已经更早的同步。
+- 同一轮连续 8 次改宽仅校正一次绘制带。48000 字流式样本中，检查像素映射的调用从 1930 次降到 18 次，实际换代为 18 和 15 次。停止贴底长回复时核对合成偏移和末带排版标记，丢弃错位帧。连续 15 次停止测试中，出现末行缺失的次数从 6 降到 0。
+- 选模按可见范围挂载，换目录清空缓存。筛选保留匹配行，排序保留表头焦点并跳过重复测宽。旧 JS 与 CSS 来自 `f6b08001d` 中的 `model_selector.py` 和 `models.py`，其他依赖相同。按先后次序交替执行 24 对，另有 2 对预热。下表均包含同步读布局，时间单位为 ms。
+
+| 操作 | 原中位数 | 新中位数 | 原 P95 | 新 P95 |
+| --- | ---: | ---: | ---: | ---: |
+| 80 个长名称模型切换仅启用 | 26.61 | 10.77 | 31.50 | 14.97 |
+| 80 个长名称模型排序 | 30.11 | 25.10 | 31.66 | 26.72 |
+| 600 个模型方向键下移 | 5.63 | 2.78 | 7.04 | 6.94 |
+| 600 个模型滚动 120 px | 7.24 | 6.18 | 10.00 | 7.51 |
+| 600 个模型首尾往返两步 | 65.98 | 31.26 | 82.27 | 35.35 |
+
+同机独立进程中，回到聊天的点击派发中位数由 17.66 ms 降到 0.61 ms，仅计到开始执行切页。以上均为 macOS Qt 离屏测量，受同期改动和机器负载影响。排序含排版仍超过 60 Hz 单帧预算。复测入口为 `tests/perf/test_desktop_transitions.py`、`tests/perf/test_history_interaction.py`、`tests/perf/test_picker_and_find_navigation.py`、`tests/ui/test_message_stop_frames.py` 和 `tests/widgets/test_servo_band_switch.py`。

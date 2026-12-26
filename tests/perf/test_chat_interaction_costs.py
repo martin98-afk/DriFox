@@ -114,6 +114,17 @@ def test_repeat_find_in_detailed_reply(qtbot, html, query, start):
         assert results[0][0] is not None
         samples.append(results[0][1])
     print(f"{html.count(query)} 个匹配 首次 {samples[0]:.1f} ms  连续定位中位 {median(samples[1:]):.3f} ms")
+    result = []
+    clear = search_highlight_script("", -1)
+    view.page().runJavaScript(
+        "(()=>{const t=performance.now();"
+        + clear
+        + ";return [performance.now()-t,document.querySelectorAll('mark').length]})()",
+        result.append,
+    )
+    qtbot.waitUntil(lambda: bool(result), timeout=15000)
+    assert result[0][1] == 0
+    print(f"{html.count(query)} 个匹配 清除标记脚本 {result[0][0]:.2f} ms")
 
 
 def test_repeat_find_in_user_text(qtbot):

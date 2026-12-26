@@ -62,6 +62,11 @@ class CapabilityPoolView(Protocol):
 
     def group(self, group: str) -> Dict[str, Any]: ...
 
+
+@runtime_checkable
+class ScopedCapabilityPoolView(CapabilityPoolView, Protocol):
+    """支持必需能力批量取用和卸载清理的扩展视图，保留原有最小协议。"""
+
     def require(self, *cap_ids: str) -> Dict[str, Any]: ...
 
     def on_dispose(self, callback: Callable[[], object]) -> Callable[[], None]: ...

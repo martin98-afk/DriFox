@@ -151,7 +151,8 @@ def test_sort_reuses_fitted_labels_without_forcing_layout(model_list):
         window.beforeHeight = label.closest('.models-list').offsetHeight;
         header.focus();
     """)
-    assert js("""(() => {
+    assert (
+        js("""(() => {
         const fit = fitAll, report = reportHeight;
         let calls = 0;
         fitAll = (...args) => { calls++; return fit(...args); };
@@ -164,7 +165,9 @@ def test_sort_reuses_fitted_labels_without_forcing_layout(model_list):
             fitAll = fit;
             reportHeight = report;
         }
-    })()""") == 0
+    })()""")
+        == 0
+    )
     assert js("document.activeElement === header && header.dataset.order === 'desc'")
     assert js("label.isConnected && label.textContent === beforeText && label.scrollWidth <= label.clientWidth + 1")
     assert js("beforeHeight === label.closest('.models-list').offsetHeight")

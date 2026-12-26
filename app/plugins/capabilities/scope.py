@@ -14,6 +14,7 @@ class PluginScope:
         self._lock = threading.Lock()
         self._callbacks: dict[object, Callable[[], object]] = {}
         self.closed = False
+        self.policy_version = 0
 
     def on_dispose(self, callback: Callable[[], object]) -> Callable[[], None]:
         """返回可提前执行的清理函数。手动释放与卸载并发时，只有一个调用方能取到动作。"""

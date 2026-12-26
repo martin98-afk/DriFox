@@ -46,7 +46,7 @@ class CapabilityRegistry:
         # 一个能力（授权单位）可对应多个语义不同的旧键（API 单位）：
         # 例如 agent.read 同时映射 get_agent_manager（取对象）与 get_agent_prompt
         # （按名取字符串），两者投影若取同一值会直接报错。
-        self._legacy_entries: Dict[Tuple[str, str], CapabilityProvider] = {}
+        self._legacy_entries: Dict[Tuple[str, str], tuple[str, CapabilityProvider]] = {}
         self._declared_cache: Dict[str, tuple] = {}
         self._plugin_subs: Dict[str, List[Tuple[Any, Any]]] = {}
         # host 无关的瞬时池缓存：(plugin, surface, declared 签名) -> pool。
@@ -59,6 +59,7 @@ class CapabilityRegistry:
         # S2：注册表版本戳——register/unregister/clear 任一注册面变化即递增，
         # _pool_specs 缓存键含它，能力注册面变化即刻失效全部池规格。
         self._entries_version: int = 0
+        self._surface_versions: dict[str, int] = {}
         # S3：host 无关池规格缓存 (plugin, surface, declared 签名, 版本戳)
         #     → (declared_for_pool, providers, ungated, legacy)。
         # providers/allowed/legacy 只依赖 surface+declared，与 host 无关，
@@ -110,26 +111,31 @@ class CapabilityRegistry:
             logger.warning(f"[CapabilityExperimental] 注册未登记能力 cap={cap_id} owner={owner}")
         self._arity(provider)
         if legacy_key:
-            self._legacy_entries[(legacy_key, surface)] = provider
-            # S2：注册面变化递增版本戳，_pool_specs 全量失效
-            self._entries_version += 1
-            return
-        self._entries[(cap_id, surface)] = _Entry(provider, owner, experimental)
-        # S2：注册面变化递增版本戳，_pool_specs 全量失效
+            self._legacy_entries[(legacy_key, surface)] = (cap_id, provider)
+        else:
+            self._entries[(cap_id, surface)] = _Entry(provider, owner, experimental)
+        self._providers_changed({surface})
+
+    def _providers_changed(self, surfaces: set[str]) -> None:
         self._entries_version += 1
+        for surface in surfaces:
+            self._surface_versions[surface] = self._entries_version
+        for cache in (self._hostless_pools, self._pool_specs):
+            for key in tuple(cache):
+                if key[1] in surfaces:
+                    cache.pop(key, None)
 
     def unregister(self, cap_id: str, *, surface: Optional[str] = None) -> None:
-        if surface is None:
-            for key in [k for k in self._entries if k[0] == cap_id]:
+        affected = set()
+        for key in tuple(self._entries):
+            if key[0] == cap_id and (surface is None or surface == key[1]):
                 self._entries.pop(key, None)
-            for key in [k for k in self._legacy_entries if k[1] == cap_id]:
+                affected.add(key[1])
+        for key, (owner, _) in tuple(self._legacy_entries.items()):
+            if owner == cap_id and (surface is None or surface == key[1]):
                 self._legacy_entries.pop(key, None)
-        else:
-            self._entries.pop((cap_id, surface), None)
-            for key in [k for k in self._legacy_entries if k[1] == cap_id]:
-                self._legacy_entries.pop(key, None)
-        # S2：注册面变化递增版本戳（热重载卸载路径；幂等重复卸载只是多失效一次缓存，正确性无损）
-        self._entries_version += 1
+                affected.add(key[1])
+        self._providers_changed(affected)
 
     def scope_for(self, plugin: str) -> PluginScope:
         """同一插件的所有池共享资源生存期；卸载后重建不会复用旧清理动作。"""
@@ -141,6 +147,7 @@ class CapabilityRegistry:
     def clear(self) -> None:
         for plugin in set(self._scopes) | set(self._plugin_subs):
             self.release_plugin(plugin)
+        self._providers_changed(set(self._surface_versions))
         self._entries.clear()
         self._legacy_entries.clear()
         self._declared_cache.clear()
@@ -150,7 +157,6 @@ class CapabilityRegistry:
         self._hostless_pools.clear()
         self._audited.clear()
         self._pool_specs.clear()
-        self._entries_version += 1
 
     def registered(self, surface: Optional[str] = None) -> List[str]:
         ids = {k[0] for k in self._entries if surface is None or k[1] == surface}
@@ -195,7 +201,7 @@ class CapabilityRegistry:
             plugin,
             surface,
             None if decl is None else tuple(sorted(decl)),
-            self._entries_version,
+            self._surface_versions.get(surface, 0),
         )
         spec = self._pool_specs.get(spec_sig)
         if spec is None:
@@ -315,7 +321,14 @@ class CapabilityRegistry:
         """
         if plugin:
             self._declared_cache.pop(plugin, None)
+            if scope := self._scopes.get(plugin):
+                scope.policy_version += 1
+            for key in tuple(self._hostless_pools):
+                if key[0] == plugin:
+                    self._hostless_pools.pop(key, None)
             return
+        for scope in tuple(self._scopes.values()):
+            scope.policy_version += 1
         self._declared_cache.clear()
         self._hostless_pools.clear()
         self._pool_specs.clear()
@@ -338,15 +351,17 @@ class CapabilityRegistry:
 
     def release_plugin(self, plugin: str) -> int:
         """断开该插件登记的全部订阅，返回成功断开数。卸载插件时调用。"""
+        if plugin:
+            self.invalidate_declared(plugin)
         scope = self._scopes.pop(plugin or "", None)
         pairs = self._plugin_subs.pop(plugin or "", [])
         if scope is not None:
             scope.close()
         n = 0
-        for signal, slot in pairs:
+        for signal, slot in reversed(pairs):
             try:
                 signal.disconnect(slot)
                 n += 1
-            except (TypeError, RuntimeError):
-                pass
+            except Exception as exc:
+                logger.debug(f"[Capability] 插件 {plugin} 断开订阅失败: {exc}")
         return n

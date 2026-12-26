@@ -1,9 +1,45 @@
 """首屏落定后，用空闲配额准备历史方向的第一组真实页面。"""
 
+import os
 from weakref import ref
 
 from PyQt5 import sip
 from PyQt5.QtCore import QTimer
+
+
+def _bank_page(window, viewport, start, depth):
+    """把首屏保护区之外的一张已验收页面交给会话，再借同一个宿主页准备远端。"""
+    from app.main_widget import _defer_placeholder_layout
+    from app.widgets.history_scene import can_reserve
+
+    above, _ = window._restore_batch_margins(*viewport)
+    # 绝不触碰恢复圈。会话场景保存的是同一个等高槽位的真实像素。
+    for index in range(start - above - 1, max(-1, start - depth - 1), -1):
+        cards = window._batch_cards[index]
+        batch = window._message_batch[index]
+        if not cards or len(cards) != 1 or len(batch) != 1 or not can_reserve(batch[0]):
+            continue
+        card = cards[0]
+        if not window._is_widget_alive(card) or window._batch_must_stay_loaded(index):
+            continue
+        view = card.__dict__.get("viewer")
+        if (
+            view is None or sip.isdeleted(view) or not view.__dict__.get("_history_frame_verified")
+            or not card.visibleRegion().isEmpty() or not window._batch_fully_rendered(cards)
+            or view._frames_paused or not view._is_js_ready or view._band_pending is not None
+            or view._image.isNull() or view._image_generation != view._frame_generation
+            or view._image_y or view.hasFocus() or view.page().selectedText()
+        ):
+            continue
+        with _defer_placeholder_layout(window):
+            window._unload_batch(index)
+        slot = window._batch_placeholders.get(index)
+        scene = window.chat_container.__dict__.get("_session_scene")
+        if slot is not None and scene is not None and id(slot) in scene.store.items:
+            scene.prepared += 1
+            return True
+        return False
+    return False
 
 
 def seed_history(chat):
@@ -44,7 +80,11 @@ def seed_history(chat):
         batches = window._message_batch
         # 短正文混排时再多准备一个网页，不跨越两个四页脚本组。
         reserve = window.chat_container.__dict__.get("_seed_reserve", 0)
-        if window._rendered_card_count >= min(6 + reserve, window._effective_max_rendered_cards()):
+        body = window.chat_container
+        bank = bool(body.__dict__.get("_session_replay") and os.getenv("DRIFOX_STAGE17") == "1"
+                    and not window.__dict__.get("_message_search_query") and body.devicePixelRatioF().is_integer())
+        full = window._rendered_card_count >= min(6 + reserve, window._effective_max_rendered_cards())
+        if full and not bank:
             return
         viewport = window._viewport_batch_range()
         if not viewport:
@@ -54,11 +94,28 @@ def seed_history(chat):
         # 单拍至多一张网页，每轮只看相邻的两个槽位。
         start = viewport[0]
         depth = window._virtual_buffer_batches() + 2 * reserve
+        if bank:
+            # 只提前一个物理组，且最多再走当前视口的五屏，避免长历史无限预渲染。
+            depth += min(16, 5 * window.chat_scroll_area.viewport().height() // 80)
         for idx in range(start - 1, max(-1, start - depth - 1), -1):
             if window._batch_cards[idx] is not None:
                 continue
             if len(batches[idx]) != 1 or batches[idx][0].get("role") not in ("assistant", "user"):
                 break
+            if bank:
+                from app.widgets.history_scene import can_reserve
+
+                slot = window._batch_placeholders.get(idx)
+                scene = body.__dict__.get("_session_scene")
+                if slot is not None and scene is not None and id(slot) in scene.store.items:
+                    continue
+                if batches[idx][0].get("role") == "assistant":
+                    if not can_reserve(batches[idx][0]) or (scene is not None and scene.prepared >= 8):
+                        return
+                    if full and not _bank_page(window, viewport, start, depth):
+                        if retries:
+                            QTimer.singleShot(16, lambda: advance(remaining, retries - 1))
+                        return
             window._expand_history_at(idx)
             ph = window._batch_placeholders.get(idx)
             if ph is None or not window._is_widget_alive(ph):
@@ -97,7 +154,8 @@ def seed_history(chat):
         if container.__dict__.get("_scene_replay"):
             reserve = 1 + int(mixed_rows(window._message_batch[-24:]))
         container._seed_reserve = reserve
-        QTimer.singleShot(32, lambda: advance(5 + reserve))
+        extra = 8 if container.__dict__.get("_session_replay") and os.getenv("DRIFOX_STAGE17") == "1" else 0
+        QTimer.singleShot(32, lambda: advance(5 + reserve + extra))
 
     body = chat.chat_container
     if body.__dict__.get("_servo_paired_surface"):

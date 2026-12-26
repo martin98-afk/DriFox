@@ -217,6 +217,14 @@ def test_wrong_raw_answer_gets_one_text_only_correction(lab, run):
     assert lab.calls == [TARGET]
 
 
+def test_labelled_raw_answer_explicitly_requests_only_the_value(lab, run):
+    result = run([EXEC, "查询结果为 **sensitive-result**", "sensitive-result"], TASK + "，只返回余量原值")
+    assert result.answer == "sensitive-result" and lab.calls == [TARGET]
+    assert "不要添加标签" in result.requests[-1] and "Markdown" in result.requests[-1]
+    assert "查询结果为" not in result.saved
+    assert result.requests[-1].count("sensitive-result") == 1
+
+
 def test_uncertain_query_after_permission_denial(lab, run):
     lab.denied.add(TARGET)
     result = run([EXEC, "78203"])

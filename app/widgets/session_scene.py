@@ -132,7 +132,7 @@ class SessionScene(QObject):
         self.owner = ref(chat)
         self.store = SceneStore()
         self.active = {}
-        self.paints = self.hits = self.saved = 0
+        self.prepared = self.paints = self.hits = self.saved = 0
         self.idle = QTimer(self)
         self.idle.setSingleShot(True)
         self.idle.timeout.connect(self.restore)

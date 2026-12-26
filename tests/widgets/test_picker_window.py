@@ -144,9 +144,7 @@ def test_filter_roundtrip_reuses_rows_and_resets_selection(page, qtbot):
     assert js("visible.length === 3 && active.node.classList.contains('pointed')")
     js("setQuery('nothing');")
     assert js("!beforeRow.isConnected && !input.hasAttribute('aria-activedescendant')")
-    card.set_providers_data(
-        [(p, [f"model-{i:03}" for i in range(200)], p == "B") for p in "ABC"], "B", "model-165"
-    )
+    card.set_providers_data([(p, [f"model-{i:03}" for i in range(200)], p == "B") for p in "ABC"], "B", "model-165")
     js("setQuery('model-16'); point(visible[16])")
     assert js("byId('row-366') === beforeRow && !beforeRow.querySelector('.tick svg')")
     assert js("byId('row-365').getAttribute('aria-selected') === 'true'")

@@ -2122,3 +2122,77 @@ def test_recovery_receipt_and_attention(bot, qtbot, monkeypatch, tmp_path):
     assert c.start(b, "单独的新任务")
     qtbot.waitUntil(lambda: not c.active)
     assert api("team.attention", {"category": "done"})["total"] == 1
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_web_preset_team_to_summary(bot, qtbot, monkeypatch):
+    c = bot.controller()
+    chat = bot.webview.Chat()
+    qtbot.addWidget(chat)
+    chat.resize(650, 715)
+    chat.show()
+    wait_web(qtbot, chat)
+    calls = {}
+    ready = threading.Barrier(2)
+
+    def js(code):
+        return evaluate(qtbot, chat, "const input=root.getElementById('content');" + code)
+
+    def stream(cfg, history, tools, *args):
+        name = cfg["模型名称"]
+        assert not tools
+        calls[name] = json.dumps(history, ensure_ascii=False)
+        if name != "评审主持":
+            ready.wait(5)
+        yield StreamEvent("content_delta", text="交付-" + name)
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    js("root.getElementById('new').click();return true")
+    qtbot.waitUntil(lambda: js("""return !!root.querySelector('[data-id="组建工作组"]')"""))
+    js("""root.querySelector('[data-id="组建工作组"]').click();return true""")
+    qtbot.waitUntil(lambda: js("return !!root.querySelector('[data-create-team=review]')"))
+    js("root.querySelector('.dri-team-options [data-preset=project]').click();return true")
+    assert js("return root.querySelector('.dri-team-preview').textContent.includes('只读文件')")
+    assert len(c.data["bots"]) == 1 and not c.data["rooms"]
+    js("root.querySelector('.dri-team-options [data-preset=review]').click();return true")
+    js("root.querySelector('[data-create-team=review]').click();return true")
+    qtbot.waitUntil(lambda: js("return !!root.querySelector('#dri-run-team') && !root.querySelector('dialog[open]')"))
+    assert c.current["name"] == "方案评审"
+    js("input.value='是否分批上线';root.getElementById('dri-run-team').click();return true")
+    qtbot.waitUntil(lambda: js("return input.value") == "/team 是否分批上线")
+    assert not c.data["jobs"]
+    js("root.getElementById('submit').click();return true")
+    qtbot.waitUntil(lambda: bool(c.data["jobs"]) and not c.active)
+    assert c.data["jobs"][-1]["status"] == "completed"
+    assert len(calls) == 3 and "交付-风险审查" in calls["评审主持"] and "交付-可行性分析" in calls["评审主持"]
+    assert c.current["log"][-1]["kind"] == "summary"
+    qtbot.waitUntil(lambda: js("return root.querySelectorAll('.dri-step[data-status=completed]').length") == 2)
+
+
+def test_preset_restrictions_and_handoffs(bot, qtbot, monkeypatch):
+    c = bot.controller()
+    with pytest.raises(ValueError):
+        c.api.invoke("team.presets", dict(key="project", action="create"))
+    assert not c.data["rooms"]
+    c.api.invoke("team.presets", dict(key="project", action="create", confirm=True))
+    room = c.current
+    people = c.members(room)
+    assert not people[0]["hostTools"] and set(people[1]["hostTools"]) == {"read", "list", "grep", "scan_repo", "glob"}
+    requests = []
+
+    def stream(cfg, messages, tools, *args):
+        requests.append((cfg["模型名称"], json.dumps(messages, ensure_ascii=False), [t["function"]["name"] for t in tools]))
+        yield StreamEvent("content_delta", text="交付-" + cfg["模型名称"])
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    assert c.start(room, "/team 检查项目")
+    qtbot.waitUntil(lambda: not c.active)
+    assert [r[0] for r in requests] == ["代码走查", "回归复核", "巡检负责人"]
+    assert "交付-代码走查" in requests[1][1] and "交付-回归复核" in requests[2][1]
+    assert all(not set(r[2]) - set(people[1]["hostTools"]) for r in requests)
+    room["members"].pop()
+    with pytest.raises(ValueError, match="成员已变化"):
+        c.start(room, "/team 重新检查")
+    c.api.invoke("team.presets", dict(key="research", action="create", confirm=True))
+    assert set(c.members(c.current)[1]["hostTools"]) == {"websearch", "webfetch"}
+    assert len(c.data["jobs"]) == 1 and len(c.data["rooms"]) == 2

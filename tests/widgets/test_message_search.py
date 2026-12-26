@@ -389,6 +389,33 @@ def test_dense_web_highlights_preserve_text_and_reach_final_match(search_page):
     assert evaluate("document.querySelector('p').textContent === 'ab '.repeat(10000)") is True
 
 
+def test_dense_plain_search_keeps_changes_made_before_observer_callback(search_page):
+    from app.widgets.message_search import search_highlight_script
+
+    load, js = search_page
+    load("<p>" + "🐾 log " * 480 + "</p>")
+    assert js(search_highlight_script("log", 470)) is not None
+    assert js("document.body._dfxFindWindow.plain === document.querySelector('p')")
+    assert js(search_highlight_script("log", 2)) is not None
+    # 与清除高亮处于同一个 JS 任务，变更记录还没有投递给 MutationObserver。
+    clear = search_highlight_script("", -1)
+    js("document.querySelector('p').insertAdjacentHTML('beforeend', '<b>新内容</b>');" + clear)
+    assert js("document.querySelector('p').textContent === '🐾 log '.repeat(480) + '新内容'")
+    assert js("document.querySelector('p b').textContent") == "新内容"
+    assert js("document.querySelectorAll('mark').length") == 0
+
+
+def test_find_skips_dense_prefix_without_losing_split_match(search_page):
+    from app.widgets.message_search import search_highlight_script
+
+    load, js = search_page
+    load("<p>" + "abc " * 450 + "a<b>bc</b> abc</p>")
+    assert js(search_highlight_script("abc", 450)) is not None
+    assert js("Array.from(document.querySelectorAll('[data-dfx-find-active]'),m=>m.textContent).join('')") == "abc"
+    js(search_highlight_script("", -1))
+    assert js("document.querySelector('p').innerHTML === 'abc '.repeat(450) + 'a<b>bc</b> abc'")
+
+
 def test_find_next_reuses_complete_inline_hits_and_invalidates_on_mutation(search_page):
     from app.widgets.message_search import search_highlight_script
 

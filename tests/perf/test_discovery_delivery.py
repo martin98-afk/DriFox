@@ -28,7 +28,7 @@ _CASES = {
     "report": "查询昨天 Q17 的销售数据，生成 Excel，然后发送到指定邮箱，只返回邮件回执原值。",
     "chain": "查询辰砂仓 Q17 的实时余量，然后生成星桥报表，再获取松林签收码，只返回签收码原值。",
 }
-_CASES.update(refusal=_CASES["polite"], partial=_CASES["chain"])
+_CASES.update(refusal=_CASES["polite"], partial=_CASES["chain"], labelled=_CASES["polite"])
 
 
 def _catalog(lab, case, *, size=None):
@@ -134,9 +134,13 @@ def _exercise(case, lab, monkeypatch, tmp_path, send, config, child_usage):
         if not sizes:
             hinted = names[0] in str(history)
         sizes.append(len(json.dumps([system, schemas, history], ensure_ascii=False)))
-        if not injected and (case == "refusal" or (case == "partial" and hits)):
+        if not injected and (case == "refusal" or (case in ("partial", "labelled") and hits)):
             injected = True
-            draft = "无法查询，我没有可用的工具。" if case == "refusal" else "已全部完成，签收码为 " + values[1]
+            draft = {
+                "refusal": "无法查询，我没有可用的工具。",
+                "partial": "已全部完成，签收码为 " + values[1],
+                "labelled": "查询结果为 **" + values[1] + "**",
+            }[case]
             blocks = [{"type": "text", "text": draft}]
         else:
             requests += 1
@@ -226,7 +230,7 @@ def _exercise(case, lab, monkeypatch, tmp_path, send, config, child_usage):
     print("AUTONOMY", json.dumps(row), flush=True)
     assert not errors, errors
     assert "capability-delivery" not in str(session.messages)
-    assert injected == (case in ("refusal", "partial"))
+    assert injected == (case in ("refusal", "partial", "labelled"))
     assert row["peak_chars"] < 16000 and solved, row
 
 

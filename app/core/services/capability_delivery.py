@@ -270,9 +270,12 @@ class DeliveryReview:
             if not matched:
                 if not self.corrected:
                     self.rewrite = True
-                    return self._retry(
-                        events, "回复与已返回的字段原值不符。只核对现有结果并更正答复，不得调用工具或重放操作。"
+                    note = (
+                        "只输出已返回的原值本身。不要添加标签、解释、引号或 Markdown，保留原始大小写和符号。"
+                        if self.raw and self.value is not None
+                        else "回复与已返回的字段原值不符。只核对现有结果并更正答复。"
                     )
+                    return self._retry(events, note + "不得调用工具或重放操作。")
                 return "工具已经返回结果，但回复未通过所要求的原值核验，无法确认交付。"
         elif self.field and self.attempted and self.successful and not unavailable:
             return "本轮未能从工具返回中核实指定字段，无法确认其原值。"

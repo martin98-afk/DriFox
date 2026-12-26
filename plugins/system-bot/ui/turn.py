@@ -14,6 +14,8 @@ from .presets import fixed_steps
 from .store import line, now, uid
 from .teamwork import PLAN, SUMMARY, execute_steps, plan_from
 
+MAX_TOOL_ROUNDS = 10
+
 
 def file_path(home, file):
     path = Path(file["path"]).resolve()
@@ -221,7 +223,17 @@ class Turn:
         began = time.monotonic()
         answer = ""
         granted_root = None  # 仅当前成员的本次执行，结束或停止即失效。
-        for _ in range(10):
+        refused = set()
+        last_failures = set()
+        closing = ""
+        for round_index in range(MAX_TOOL_ROUNDS + 1):
+            if closing:
+                # 最后一轮只允许交付已有成果，保留完整且成对的工具请求与返回。
+                tools = []
+                history[0] = dict(
+                    role="system",
+                    content=system + "\n" + closing + "。现在不能调用工具或分派。根据已有结果交付，说明缺口，不能声称未完成的操作已成功。",
+                )
             calls = model.Calls()
             raw = ""
             reasoning = ""
@@ -269,21 +281,31 @@ class Turn:
             if not calls.rows:
                 if not raw.strip():
                     raise ValueError(f"{bot['name']} 没有返回正文")
+                if closing and kind == "plan":
+                    reply, _ = plan_from(answer, [])
+                    answer = json.dumps(dict(reply=reply, assignments=[]), ensure_ascii=False)
                 self.send("settled", rid, int((time.monotonic() - began) * 1000))
                 return answer, rid
             if not tools:
-                raise ValueError("模型请求了未启用的工具")
+                raise ValueError(closing or "模型请求了未启用的工具")
             history.append(
                 dict(role="assistant", content=raw, tool_calls=list(calls.rows.values()), reasoning_content=reasoning)
             )
+            failures = set()
+            succeeded = False
             for call in calls.rows.values():
                 self.token.check()
                 func = call["function"]
                 self.send("tool", rid, func["name"])
+                signature = (func["name"], func["arguments"])
                 try:
                     args = json.loads(func["arguments"] or "{}")
                     if not isinstance(args, dict):
                         raise ValueError("工具参数必须为对象")
+
+                    signature = (func["name"], json.dumps(args, sort_keys=True, ensure_ascii=False))
+                    if signature in refused:
+                        raise ValueError("用户本轮已拒绝此操作，已跳过重复请求")
 
                     def ask(name, detail):
                         nonlocal granted_root
@@ -292,6 +314,8 @@ class Turn:
                             return True
                         label = host[name][1].display_cn_name if name in host else name
                         decision = self.ask(bot, name, detail, scope, label)
+                        if decision is False:
+                            refused.add(signature)
                         if scope is not None and decision == "read-task":
                             granted_root = scope
                             return True
@@ -315,6 +339,10 @@ class Turn:
                 except (ValueError, KeyError, OSError, TypeError) as exc:
                     output = model.ToolFailure(f"工具无法执行：{exc}")
                 failed = isinstance(output, model.ToolFailure)
+                if failed:
+                    failures.add(signature)
+                else:
+                    succeeded = True
                 result = dict(role="tool", tool_call_id=call["id"], content=str(output))
                 ingested = ContextPipeline().ingest_tool_results([result], config, session)
                 history.extend(ingested)
@@ -325,7 +353,14 @@ class Turn:
                 if not failed and ingested and isinstance(preview := ingested[0].get("content"), str):
                     record["preview"] = preview
                 self.send("tool_end", rid, record)
-        raise ValueError("本轮已达到 10 次工具调用上限")
+            if not succeeded and failures and failures <= last_failures:
+                closing = "相同工具请求连续失败，已停止重试"
+            elif round_index + 1 == MAX_TOOL_ROUNDS:
+                closing = f"已完成 {MAX_TOOL_ROUNDS} 轮工具请求"
+            if closing:
+                self.send("tool_stop", rid, closing)
+            last_failures = set() if succeeded else failures
+        raise ValueError("工具调用未能正常结束")
 
     def dispatch(self):
         lead = next(

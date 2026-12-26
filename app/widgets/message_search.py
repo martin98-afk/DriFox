@@ -504,7 +504,8 @@ _SEARCH_JS = r"""((q, index, toolId) => {
     if (cache) {
         // 切出回复只撤掉当前强调。首轮批量标记和切回时的首次定位也可共用这一组节点。
         const next = index < 0 ? null : cache.hits.get(index);
-        if (cache.query === q && cache.tool === toolId && next !== undefined && !cache.observer.takeRecords().length) {
+        const intact = !cache.observer.takeRecords().length;
+        if (intact && cache.query === q && cache.tool === toolId && next !== undefined) {
             if (next !== cache.current) {
                 if (cache.current) for (const mark of cache.current) highlight(mark, false);
                 if (next) for (const mark of next) highlight(mark, true);
@@ -514,6 +515,13 @@ _SEARCH_JS = r"""((q, index, toolId) => {
         }
         cache.observer.disconnect();
         delete root._dfxFindWindow;
+        // 高密度纯文本的父节点原来只有一个文本子节点。内容没变时一次还原，
+        // 避免逐一拆掉数百处标记再 normalize。含链接或发生过流式更新仍按节点清理。
+        if (intact && cache.plain) {
+            // 现读合并后的文本，避免缓存另一份完整长日志。
+            const text = cache.plain.textContent;
+            cache.plain.textContent = text;
+        }
     }
     const parents = new Set();
     for (const mark of root.querySelectorAll('mark.dfx-find-hit')) {
@@ -599,7 +607,7 @@ _SEARCH_JS = r"""((q, index, toolId) => {
     if (!match) return null;
     const first = Math.max(0, index - 128);
     const hits = new Map();
-    let pieces = [];
+    let pieces = [], plain = null;
     // 同一批命中复用样式，避免每个标记在 Servo 中重复解析颜色。
     const passive = document.createElement('mark');
     passive.className = 'dfx-find-hit';
@@ -609,6 +617,14 @@ _SEARCH_JS = r"""((q, index, toolId) => {
         const end = start + source.length;
         if (!match || (painted >= 256 && count > index)) break;
         if (match.index >= end) continue;
+        // 跳过当前高亮窗口之前、完整落在本节点的命中。跨节点匹配仍逐片处理。
+        if (eligible && count < first && match.index >= start) {
+            while (count < first && match && re.lastIndex <= end) {
+                count++;
+                match = re.exec(text);
+            }
+            if (!match || match.index >= end) continue;
+        }
         let replacement = null;
         let pos = 0;
         while (match && match.index < end) {
@@ -651,6 +667,9 @@ _SEARCH_JS = r"""((q, index, toolId) => {
         }
         if (!replacement) continue;
         if (pos < source.length) replacement.append(source.slice(pos));
+        if (parts.length === 1 && painted >= 16 && node.parentNode.childNodes.length === 1) {
+            plain = node.parentNode;
+        }
         node.replaceWith(replacement);
     }
     if (hits.size && (index < 0 || hits.has(index)) && typeof MutationObserver === 'function') {
@@ -663,7 +682,7 @@ _SEARCH_JS = r"""((q, index, toolId) => {
             subtree:true, childList:true, characterData:true, attributes:true,
             attributeFilter:['class', 'aria-hidden', 'data-tool-call-id', 'data-lazy-body']
         });
-        root._dfxFindWindow = {query:q, tool:toolId, hits, current:hits.get(index) || null, observer};
+        root._dfxFindWindow = {query:q, tool:toolId, hits, current:hits.get(index) || null, observer, plain};
     }
     return active ? position(active) : null;
 })"""

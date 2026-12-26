@@ -961,7 +961,7 @@
     const complete = line.toolEvents.every(e => done.has(e.status));
     const status = pending ? (last.status === "waiting" ? "待确认" : "进行中") : stopped ? "已停止" : failures ? failures + " 次失败" : complete ? "已完成" : "工具记录";
     tools2.dataset.outcome = pending ? "running" : failures ? "failed" : complete ? "completed" : "";
-    tools2.append(el("summary", (count > 1 ? count + " 次调用 · " : "") + title + " · " + status));
+    tools2.append(el("summary", (count > 1 ? count + " 次调用 · " : "") + title + " · " + (line.toolStop || status)));
     const list = el("div", "", "pi-tool-list");
     for (const [index, event] of line.toolEvents.entries()) {
       const info = describeTool(event), entry = el("details", "", "pi-tool-step"), summary = el("summary"), body = el("div", "", "pi-tool-body");

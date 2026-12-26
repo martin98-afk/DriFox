@@ -83,6 +83,8 @@ class CapabilityPool(Mapping):
         self._legacy_providers = dict(legacy_providers or {})
         self._registry = registry
         self._scope = registry.scope_for(self._plugin) if registry is not None and self._plugin else None
+        self._policy_version = self._scope.policy_version if self._scope else 0
+        self._surface_version = registry._surface_versions.get(surface, 0) if registry is not None else 0
         # 优化点 S4：允许集合由 providers 键与 ungated 求并集，构造期只算一次，
         # 冻结成 frozenset 预算。_allowed() 原先每次都 set(providers)|ungated
         # 重分配两个临时集合；这些成员在构造后不再改写，可安全共享只读副本。
@@ -151,25 +153,45 @@ class CapabilityPool(Mapping):
 
         权限判定统一走 cap_id：旧键只是 API 形状，不是权限单位。
         """
-        cache_key = f"\x00legacy::{key}"
-        if cache_key in self._values:
-            return self._values[cache_key]
+        allowed = self._allowed()
         provider = self._legacy_providers.get(key)
         if provider is None:
-            value = self[cap_id] if cap_id in self else None
-        else:
-            if cap_id not in self._allowed():
-                raise CapabilityDenied(self._plugin, cap_id, self._declared)
+            return self[cap_id] if cap_id in allowed else None
+        owner = cap_id
+        if isinstance(provider, tuple):
+            owner, provider = provider
+        if owner != cap_id or owner not in allowed:
+            raise CapabilityDenied(self._plugin, owner, self._declared)
+        cache_key = f"\x00legacy::{key}"
+        if cache_key not in self._values:
             self._audit(cap_id)
-            value = self._call(provider)
-        self._values[cache_key] = value
-        return value
-
-    # ── 内部 ──
+            self._values[cache_key] = self._call(provider)
+        return self._values[cache_key]
 
     def _allowed(self) -> frozenset[str]:
-        # 优化点 S4：直接返回构造期预算的 frozenset，调用点全是只读
-        # （in / iter / len / sorted / for），无原地修改，行为逐值不变。
+        reg, scope = self._registry, self._scope
+        if reg is None:
+            return self._allowed_set
+        if scope is not None and scope.closed:
+            self._values.clear()
+            return frozenset()
+        version = reg._surface_versions.get(self._surface, 0)
+        changed = scope is not None and scope.policy_version != self._policy_version
+        if changed or self._surface_version != version:
+            if changed:
+                self._policy_version = scope.policy_version
+                current = reg.resolve_declared(self._plugin)
+                if current is not None:
+                    # 旧池只随声明收窄，新增权限必须重新从宿主取池。
+                    self._declared = set(current) if self._declared is None else self._declared.intersection(current)
+            fresh = reg.build_pool(
+                surface=self._surface, plugin=self._plugin, host=self._host, declared=self._declared
+            )
+            self._values.clear()
+            self._providers = fresh._providers
+            self._legacy_providers = fresh._legacy_providers
+            self._allowed_set = fresh._allowed_set
+            self._surface_version = version
         return self._allowed_set
 
     def _call(self, provider: Any) -> Any:

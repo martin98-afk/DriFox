@@ -77,3 +77,20 @@ def test_format_switch_retargets_and_respects_motion(qapp, qtbot, monkeypatch):
     buttons["html"].click()
     assert not control.running and control.indicator.geometry() == buttons["html"].geometry()
     assert buttons["html"].isChecked() and card._upload_btn.isVisible()
+
+
+def test_new_format_starts_at_top_and_same_content_preserves_position(qapp, qtbot):
+    card = ui.ShareCardContent()
+    qtbot.addWidget(card)
+    card.set_messages({"messages": [{"role": "user", "content": "内容"}] * 40})
+    card._preview_toggle.click()
+    card.resize(460, 315)
+    card.show()
+    bar = card._preview_area.verticalScrollBar()
+    qtbot.waitUntil(lambda: bar.maximum() > 0)
+    bar.setValue(bar.maximum())
+    card._format_btns["json"].click()
+    assert bar.value() == bar.maximum() > 0
+    card._format_btns["markdown"].click()
+    qapp.processEvents()
+    assert bar.value() == 0 and bar.maximum() > 0

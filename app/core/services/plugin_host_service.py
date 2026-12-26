@@ -779,7 +779,7 @@ class PluginHostService(QObject):
             user_plugin_dir.mkdir(parents=True, exist_ok=True)
             watch_paths.append(str(user_plugin_dir.resolve()))
         # Claude Code 插件目录（同时支持两种生态）
-        claude_skills_dir = _Path.home() / ".claude" / "skills"
+        claude_skills_dir = getattr(pm, "_CLAUDE_USER_SKILLS_DIR", _Path.home() / ".claude" / "skills")
         claude_skills_dir.mkdir(parents=True, exist_ok=True)
         watch_paths.append(str(claude_skills_dir.resolve()))
         # [T28 L2] 不再监听 ~/.claude/plugins/cache：该目录是插件安装缓存，

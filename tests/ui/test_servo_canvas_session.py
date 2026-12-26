@@ -52,7 +52,9 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
     host = psutil.Process(int(view._process.processId()))
     assert Path(host.exe()).samefile(servo_host_path())
     processes = (host, psutil.Process())
+    prep_before = [cpu_ms(p) for p in processes]
     qtbot.wait(500)
+    prep_cpu = [cpu_ms(p) - before for p, before in zip(processes, prep_before)]
 
     def usage():
         return [cpu_ms(p) for p in processes]
@@ -399,7 +401,10 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
         )
     if os.getenv("DRIFOX_CANVAS_VERIFY_READ"):
         assert "画布逐字节一致" in view._process.stderr
+    warmed = body.__dict__.get("_session_scene")
+    prep = dict(cpu_ms=prep_cpu, mib=footprint(), prepared=warmed.prepared if warmed else 0)
     scroll = run_wheel()
+    scroll["preparation"] = prep
     if scene := body.__dict__.get("_session_scene"):
         assert not scene.active
         scroll["session_scene"] = [scene.saved, scene.hits, scene.paints, scene.store.used]

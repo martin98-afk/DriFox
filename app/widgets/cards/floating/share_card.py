@@ -906,12 +906,17 @@ class ShareCardContent(QWidget):
         self._title.setStyleSheet(f"{font_size_css(16)} font-weight: 600;")
         self._meta.setStyleSheet(f"{font_size_css(12)} color: {Colors.TEXT_MUTED};")
         self._preview_area.setStyleSheet(
-            f"QScrollArea {{ border: none; background: {Colors.CONTENT_BG}; }}" + get_unified_scrollbar_style(4)
+            f"QScrollArea {{ border: none; background: {Colors.HOVER_BG}; border-radius: 6px; }}"
+            + get_unified_scrollbar_style(4)
         )
+        self._preview_area.viewport().setAutoFillBackground(False)
         self._preview_content.setStyleSheet(
-            f"color: {Colors.TEXT_SECONDARY}; background: {Colors.HOVER_BG}; border-radius: 5px; padding: 8px 12px;"
+            f"color: {Colors.TEXT_SECONDARY}; background: transparent; padding: 0 12px;"
         )
-        self._preview_area.setFixedHeight(self._preview_content.fontMetrics().height() * 4 + 20)
+        # 留白固定在视口两端，预览滚动时边缘仍有间距，首帧只显示完整行。
+        self._preview_area.setViewportMargins(0, 8, 0, 8)
+        self._preview_content.ensurePolished()
+        self._preview_area.setFixedHeight(self._preview_content.fontMetrics().lineSpacing() * 5 + 20)
 
     def _toggle_preview(self, expanded: bool):
         self._preview_toggle.setArrowType(Qt.DownArrow if expanded else Qt.RightArrow)
@@ -954,6 +959,8 @@ class ShareCardContent(QWidget):
     def _select_format(self, fmt_id: str):
         changed = self._selected_format != fmt_id
         self._selected_format = fmt_id
+        if changed:
+            self._preview_area.verticalScrollBar().setValue(0)
         button = self._format_btns[fmt_id]
         button.setChecked(True)
         self._format_indicator.move_to(button.geometry(), animate=changed and self.isVisible())
