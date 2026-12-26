@@ -25,18 +25,21 @@
 from typing import Optional
 
 from PyQt5 import sip
-from PyQt5.QtCore import QEvent, QObject, QPoint, QRect, QRectF, QSize, Qt, QTimer
+from PyQt5.QtCore import QEvent, QObject, QPoint, QRect, QRectF, QSize, Qt, QTimer, QVariantAnimation
 from PyQt5.QtGui import (
     QColor,
     QCursor,
     QFont,
     QFontMetrics,
+    QImage,
     QImageReader,
     QPainter,
-    QPainterPath,
     QPixmap,
 )
 from PyQt5.QtWidgets import QApplication, QWidget
+
+from app.utils.design_tokens import Animations, ControlMetrics
+from app.utils.motion import retarget
 
 # ── 泄漏修复（6a）：_filters 缓存改弱值字典 ──
 # filter 实例由 widget.installEventFilter 以 parent 链持有（widget 销毁即释放），
@@ -189,7 +192,10 @@ def refresh_all_tooltips():
     _prune_dead_tooltips()
     for tt in _tooltip_instances:
         try:
-            tt._refresh_theme()
+            if tt.isVisible():
+                tt._refresh_theme()
+            else:
+                tt._theme_dirty = True
         except Exception:
             pass
 
@@ -222,7 +228,10 @@ class SimpleHoverTooltip(QWidget):
         self._font: QFont = _get_tooltip_font()
         self._padding_h: int = 8
         self._padding_v: int = 4
-        self._border_radius: int = 6
+        self._border_radius = ControlMetrics.RADIUS
+        self._theme_dirty = False
+        self._opacity = 1.0
+        self._fade: Optional[QVariantAnimation] = None
         self._wrap_w: Optional[int] = None  # 非空表示文本已超限折行，值为折行宽度
 
         # 🛡️ 残留修复（R3）：自动收起守卫下沉到窗口自身。此前守卫只存在于
@@ -268,12 +277,18 @@ class SimpleHoverTooltip(QWidget):
         self._bg = _hex_to_qcolor(t["bg"])
         self._tc = _hex_to_qcolor(t["tc"])
         self._border = _hex_to_qcolor(t["border"])
-        self._font = _get_tooltip_font()
-        if self._text:
+        font = _get_tooltip_font()
+        changed = font != self._font
+        self._font = font
+        self._theme_dirty = False
+        if changed and (self._text or self._pixmap is not None):
             self._recalc_size()
+        self.update()
 
     def set_text(self, text: str):
         """设置显示文本并重算尺寸（清除可能残留的图像预览）。"""
+        if self._theme_dirty:
+            self._refresh_theme()
         if self._pixmap is None and self._text == text and self._width_limit == _max_tip_text_width():
             return
         self._pixmap = None
@@ -283,6 +298,8 @@ class SimpleHoverTooltip(QWidget):
 
     def set_pixmap(self, pixmap: Optional[QPixmap], text: str):
         """设置图像预览 + 文本并重算尺寸（pixmap 无效时回退纯文本）。"""
+        if self._theme_dirty:
+            self._refresh_theme()
         if pixmap is not None and not pixmap.isNull():
             self._pixmap = pixmap
         else:
@@ -295,38 +312,27 @@ class SimpleHoverTooltip(QWidget):
         """根据文本（支持多行 \\n）/ 图像预览 + padding 计算 widget 尺寸。"""
         fm = QFontMetrics(self._font)
         lines = self._text.split("\n") if self._text else [""]
-        max_w = max((fm.width(line) for line in lines), default=0)
-        line_h = fm.lineSpacing()  # 含行间距，多行不挤
+        max_w = max((fm.horizontalAdvance(line) for line in lines), default=0)
         self._width_limit = limit = _max_tip_text_width()
-        if self._pixmap is not None:
-            # 图像预览模式：图在上居中，文本在下；宽度取图与文本较大者
-            if max_w > limit:
-                self._wrap_w = limit
-                text_rect = fm.boundingRect(QRect(0, 0, limit, 0), Qt.TextFlag.TextWordWrap, self._text)
-                text_h = text_rect.height()
-            else:
-                self._wrap_w = None
-                text_h = line_h * len(lines)
-            w = max(self._pixmap.width(), min(max_w, limit)) + self._padding_h * 2
-            h = self._padding_v + self._pixmap.height() + self._TEXT_GAP + text_h + self._padding_v
-            self.setFixedSize(max(w, 20), max(h, 20))
-            return
-        if max_w > limit:
-            # 超限：按限宽折行重算尺寸（绘制端用同一折行规则）
-            self._wrap_w = limit
-            rect = fm.boundingRect(QRect(0, 0, limit, 0), Qt.TextFlag.TextWordWrap, self._text)
-            w = limit + self._padding_h * 2
-            h = rect.height() + self._padding_v * 2
+        self._wrap_w = limit if max_w > limit else None
+        if self._wrap_w:
+            # 长文件路径也能在没有空格的位置换行，绘制和测量使用相同规则。
+            text_h = fm.boundingRect(QRect(0, 0, limit, 0), Qt.TextWrapAnywhere, self._text).height()
         else:
-            self._wrap_w = None
-            w = max_w + self._padding_h * 2
-            h = line_h * len(lines) + self._padding_v * 2
-        self.setFixedSize(max(w, 20), max(h, 20))
+            text_h = fm.height() + fm.lineSpacing() * (len(lines) - 1)
+        w, h = min(max_w, limit), text_h
+        if self._pixmap is not None:
+            pm = self._pixmap
+            w = max(w, round(pm.width() / pm.devicePixelRatioF()))
+            h += round(pm.height() / pm.devicePixelRatioF()) + self._TEXT_GAP
+        self.setFixedSize(max(w + self._padding_h * 2, 20), max(h + self._padding_v * 2, 20))
 
     def show_above(self, target: QWidget):
         """将 tooltip 定位到 target 正上方并显示。"""
         if not self._text:
             return
+        if self._theme_dirty:
+            self._refresh_theme()
         # 定位：水平居中于 target，垂直在 target 上方
         target_global = target.mapToGlobal(QPoint(0, 0))
         cx = target_global.x() + target.width() // 2
@@ -334,7 +340,7 @@ class SimpleHoverTooltip(QWidget):
         ty = target_global.y() - self.height() - self._gap
 
         # 屏幕边界约束
-        screen = self.screen() if self.screen() else QApplication.primaryScreen()
+        screen = QApplication.screenAt(target_global) or target.screen() or QApplication.primaryScreen()
         if screen:
             sg = screen.geometry()
             if tx < sg.left():
@@ -359,13 +365,37 @@ class SimpleHoverTooltip(QWidget):
 
     def showEvent(self, a0):
         """兜底启动自看护（覆盖不经 show_above 的 move+show 用法）。"""
+        if self._theme_dirty:
+            self._refresh_theme()
         super().showEvent(a0)
+        # 只在窗口首次可见时轻淡入，文字实时更新不重播。隐藏时立即撤掉提示。
+        if Animations.motion_enabled():
+            if self._fade is None:
+                self._fade = QVariantAnimation(self)
+                self._fade.valueChanged.connect(self._set_opacity)
+            self._opacity = 0.65
+            if not retarget(
+                self._fade,
+                self._opacity,
+                1.0,
+                duration=Animations.HOVER_MS,
+                curve=Animations.EASE_HOVER,
+                epsilon=1 / 255,
+            ):
+                self._opacity = 1.0
         if not self._selfguard.isActive():
             self._selfguard.start()
 
+    def _set_opacity(self, value):
+        self._opacity = value
+        self.update()
+
     def hideEvent(self, a0):
-        super().hideEvent(a0)
+        if self._fade is not None:
+            self._fade.stop()
+        self._opacity = 1.0
         self._selfguard.stop()
+        super().hideEvent(a0)
 
     def _self_guard_check(self):
         """自看护：失焦/锚点失效/光标离开锚点时强制收起，杜绝永久残留。
@@ -397,32 +427,22 @@ class SimpleHoverTooltip(QWidget):
     def paintEvent(self, a0):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
-        painter.setPen(Qt.PenStyle.NoPen)
-
+        painter.setOpacity(self._opacity)
         rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-        r = self._border_radius
-
-        # 背景
-        path = QPainterPath()
-        path.addRoundedRect(rect, r, r)
-        painter.setBrush(self._bg)
-        painter.drawPath(path)
-
-        # 边框
         painter.setPen(self._border)
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawRoundedRect(rect, r, r)
+        painter.setBrush(self._bg)
+        painter.drawRoundedRect(rect, self._border_radius, self._border_radius)
 
-        # 图像预览（图上文本下）→ 纯文本（逐行绘制，行间距与 _recalc_size 一致；
-        # 超限折行走整体 drawText）
         pm = self._pixmap
+        text_top = self._padding_v
         if pm is not None:
-            painter.drawPixmap((self.width() - pm.width()) // 2, self._padding_v, pm)
+            dpr = pm.devicePixelRatioF()
+            painter.drawPixmap(round((self.width() - pm.width() / dpr) / 2), text_top, pm)
+            text_top += round(pm.height() / dpr) + self._TEXT_GAP
         if self._text:
             painter.setPen(self._tc)
             painter.setFont(self._font)
             fm = QFontMetrics(self._font)
-            text_top = self._padding_v + (pm.height() + self._TEXT_GAP if pm else 0)
             if self._wrap_w is not None:
                 # 折行分支：与 _recalc_size 同宽度同规则，交由 Qt 折行
                 text_rect = QRect(self._padding_h, text_top, self._wrap_w, self.height() - text_top - self._padding_v)
@@ -430,13 +450,13 @@ class SimpleHoverTooltip(QWidget):
                     text_rect,
                     Qt.AlignmentFlag.AlignLeft
                     | (Qt.AlignmentFlag.AlignTop if self._pixmap else Qt.AlignmentFlag.AlignVCenter)
-                    | Qt.TextFlag.TextWordWrap,
+                    | Qt.TextFlag.TextWrapAnywhere,
                     self._text,
                 )
                 return
             lines = self._text.split("\n")
             line_h = fm.lineSpacing()
-            y = text_top + self._padding_v + fm.ascent() if not self._pixmap else text_top + fm.ascent()
+            y = text_top + fm.ascent()
             for line in lines:
                 painter.drawText(self._padding_h, y, line)
                 y += line_h
@@ -494,6 +514,12 @@ class _HoverTooltipFilter(QObject):
     def set_image_loader(self, loader):
         """设置图像预览加载回调（返回 QPixmap；None/异常自动回退纯文本）。"""
         self._image_loader = loader
+
+    def refresh_visible_image(self):
+        """后台预览到达时只刷新仍在显示的气泡，不重新触发悬停。"""
+        tip = self._tooltip
+        if tip is not None and not sip.isdeleted(tip) and tip.isVisible():
+            self._on_timeout()
 
     def eventFilter(self, a0, a1):
         obj, event = a0, a1
@@ -615,6 +641,7 @@ class _HoverTooltipFilter(QObject):
         # 方案 B 兜底：cleanup 触发即断环，避免 _parent 弱引用 / _tooltip 残留
         self._parent = None
         self._tooltip = None
+        self._image_loader = None
 
     def refresh_theme(self):
         if self._tooltip is not None and not sip.isdeleted(self._tooltip):
@@ -637,8 +664,8 @@ def get_hover_filter(widget: QWidget) -> Optional["_HoverTooltipFilter"]:
 _PREVIEW_MAX_SIDE = 220
 
 
-def load_preview_pixmap(path: str, max_side: int = _PREVIEW_MAX_SIDE) -> Optional[QPixmap]:
-    """读图像文件并降采样为预览 pixmap；失败返回 None（调用方回退纯文本）。
+def load_preview_image(path: str, max_side: int = _PREVIEW_MAX_SIDE) -> Optional[QImage]:
+    """只读缩小后的 QImage，允许在工作线程调用。
 
     - QImageReader 先只读尺寸，超过 max_side 时先设目标尺寸再解码，避免大图全量解码占内存
     - autoTransform 处理 JPEG EXIF 旋转（手机拍摄的竖图不歪）
@@ -650,13 +677,26 @@ def load_preview_pixmap(path: str, max_side: int = _PREVIEW_MAX_SIDE) -> Optiona
         sz = reader.size()
         if sz.isValid() and max(sz.width(), sz.height()) > max_side:
             scale = max_side / max(sz.width(), sz.height())
-            reader.setScaledSize(QSize(round(sz.width() * scale), round(sz.height() * scale)))
+            reader.setScaledSize(QSize(max(1, round(sz.width() * scale)), max(1, round(sz.height() * scale))))
         img = reader.read()
         if img is None or img.isNull():
             return None
-        return QPixmap.fromImage(img)
+        if max(img.width(), img.height()) > max_side:
+            img = img.scaled(max_side, max_side, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        return img
     except Exception:
         return None
+
+
+def load_preview_pixmap(path: str, max_side: int = _PREVIEW_MAX_SIDE) -> Optional[QPixmap]:
+    """主线程同步读取预览，兼容已有调用方。"""
+    image = load_preview_image(path, max_side)
+    return QPixmap.fromImage(image) if image is not None else None
+
+
+def set_initial_hover_text(widget: QWidget, text: str):
+    """供自行在 enterEvent 安装提示的控件预写原生文本，辅助技术可立即读取。"""
+    _original_setToolTip(widget, text)
 
 
 def install_hover_tooltip(widget: QWidget, text: str = "", delay_ms: int = 400):
@@ -670,13 +710,11 @@ def install_hover_tooltip(widget: QWidget, text: str = "", delay_ms: int = 400):
     # 避免重复安装
     if id(widget) in _filters:
         return
+    # 先登记显式时长。否则 setToolTip 会递归进入自动安装路径，丢失调用方传入的时长。
+    f = _HoverTooltipFilter(widget, text or widget.toolTip() or "", delay_ms)
+    _filters[id(widget)] = f
     if text:
         widget.setToolTip(text)
-        # setToolTip 可能触发 _patched_setToolTip 已安装 filter，此时直接返回
-        if id(widget) in _filters:
-            return
-    f = _HoverTooltipFilter(widget, widget.toolTip() or "", delay_ms)
-    _filters[id(widget)] = f
     return f
 
 

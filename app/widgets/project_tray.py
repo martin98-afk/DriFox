@@ -8,8 +8,6 @@ from PyQt5.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
-    QLineEdit,
-    QListWidgetItem,
     QPushButton,
     QSizePolicy,
     QVBoxLayout,
@@ -18,7 +16,7 @@ from PyQt5.QtWidgets import (
 
 from app.utils.design_tokens import Colors, font_size_css, get_unified_scrollbar_style
 from app.utils.utils import get_font_family_css, get_icon
-from app.widgets.choice_list import ChoiceList
+from app.widgets.choice_list import ChoiceList, ChoiceSearch
 
 
 def add_tray_actions(layout, buttons):
@@ -117,17 +115,8 @@ class TrayMenu(QWidget):
         layout = self.panel_layout = QVBoxLayout(panel)
         layout.setContentsMargins(7, 7, 7, 7)
         layout.setSpacing(3)
-        self.search = QLineEdit(panel)
-        self.search.setPlaceholderText(f"搜索{noun}")
-        self.search.setAccessibleName(f"搜索{noun}")
-        search_row = QHBoxLayout()
-        search_row.setContentsMargins(8, 0, 0, 0)
-        search_icon = QLabel(panel)
-        search_icon.setPixmap(get_icon("Search").pixmap(14, 14))
-        search_row.addWidget(search_icon)
-        search_row.addWidget(self.search)
-        layout.addLayout(search_row)
-        layout.addWidget(self._divider(panel))
+        self.search = ChoiceSearch(f"搜索{noun}", panel)
+        layout.addWidget(self.search)
         self.projects = ChoiceList(panel)
         self.projects.setAccessibleName(noun)
         self.projects.setFrameShape(QFrame.NoFrame)
@@ -160,7 +149,8 @@ class TrayMenu(QWidget):
         """)
         self.projects.verticalScrollBar().setStyleSheet(get_unified_scrollbar_style(4))
         self.ensurePolished()
-        self._row_height = max(self.projects.sizeHintForRow(0), self.search.sizeHint().height())
+        # 固定显示整行，搜索框字号较大时也不在列表下缘截断下一项。
+        self._row_height = self.projects.sizeHintForRow(0) if self.projects.count() else self.search.height()
         self.empty.setFixedHeight(self._row_height)
         self._filter("")
 
@@ -183,6 +173,7 @@ class TrayMenu(QWidget):
 
     def _filter(self, query):
         count = self.projects.filter_rows(query)
+        self.search.set_match_count(count, self.projects.count())
         self.projects.setVisible(count > 0)
         self.empty.setVisible(count == 0)
         self.projects.setFixedHeight(self._row_height * max(1, min(count, 7)))
@@ -216,7 +207,9 @@ class TrayMenu(QWidget):
         super().hideEvent(event)
 
     def eventFilter(self, watched, event):
-        if watched is self.search and event.type() == QEvent.KeyPress and event.key() in (Qt.Key_Down, Qt.Key_Up):
+        if watched is self.search and event.type() == QEvent.Type.KeyPress and event.key() in (
+            Qt.Key.Key_Down, Qt.Key.Key_Up, Qt.Key.Key_PageDown, Qt.Key.Key_PageUp
+        ):
             QApplication.sendEvent(self.projects, event)
             return True
         kind = event.type()
@@ -240,10 +233,8 @@ class TrayMenu(QWidget):
 class _ProjectMenu(TrayMenu):
     def _populate(self, panel, layout):
         tray = self.tray
-        folder = get_icon("folder")
-        for name in dict.fromkeys([tray.project, *tray.list_projects()]):
-            item = QListWidgetItem(folder, name, self.projects)
-            item.setData(Qt.UserRole, not tray.temporary and name == tray.project)
+        names = list(dict.fromkeys([tray.project, *tray.list_projects()]))
+        self.projects.set_names(names, get_icon("folder"), checked=-1 if tray.temporary else 0)
         layout.addWidget(self._divider(panel))
         buttons = []
         for text, signal in (

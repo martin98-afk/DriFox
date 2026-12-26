@@ -92,3 +92,49 @@ def test_refresh_applies_metadata_badge_without_rebuild(panel, fresh_registry):
     row2 = next(r for r in panel._system_plugin_buttons if r._card_id == "s1")
     assert row2 is row, "胶囊变化不得重建行"
     assert row._badge_spec.dot is True
+
+
+def test_sidebar_action_uses_latest_registration(panel, fresh_registry, monkeypatch):
+    calls = []
+    monkeypatch.setattr(panel, "_on_sidebar_item_clicked", lambda info: info.on_click({}))
+    for label in ("old", "new"):
+        fresh_registry.register_sidebar_item(
+            "demo", "s1", "系统项", group="system", on_click=lambda ctx, label=label: calls.append(label)
+        )
+        panel.refresh_ui_plugins()
+    panel._system_plugin_buttons[0].clicked.emit()
+    assert calls == ["new"]
+
+
+def test_reorder_add_remove_preserve_neighbouring_entries(panel, fresh_registry, monkeypatch):
+    from PyQt5 import sip
+    from PyQt5.QtCore import QCoreApplication, QEvent
+
+    pinned = set()
+    monkeypatch.setattr("app.plugins.registries.sidebar_entries.get_pinned_plugins", lambda: pinned)
+    calls = []
+    monkeypatch.setattr(panel, "_on_sidebar_item_clicked", lambda info: calls.append(info.item_id))
+    for key in ("a", "b", "c"):
+        fresh_registry.register_sidebar_item(key, key, key, group="system", on_click=lambda ctx: None)
+    panel.refresh_ui_plugins()
+    a, b, c = panel._system_plugin_buttons
+    panel.set_collapsed(True)
+    pinned.add("c")
+    panel.refresh_ui_plugins()
+    assert panel._system_plugin_buttons == [c, a, b]
+    assert panel._system_plugin_layout.itemAt(1).widget() is panel._plugin_divider
+    fresh_registry.register_sidebar_item("b", "b", "改名", group="system", on_click=lambda ctx: None)
+    fresh_registry.register_sidebar_item("d", "d", "d", group="system", on_click=lambda ctx: None)
+    panel.refresh_ui_plugins()
+    assert panel._system_plugin_buttons[:2] == [c, a]
+    assert all(row._compact for row in panel._system_plugin_buttons)
+    assert next(row for row in panel._system_plugin_buttons if row._card_id == "b")._title == "改名"
+    pinned.clear()
+    fresh_registry.unload_plugin("a")
+    panel.refresh_ui_plugins()
+    QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+    assert sip.isdeleted(a)
+    assert panel._plugin_divider is None
+    assert panel._system_plugin_layout.count() == 3
+    c.clicked.emit()
+    assert calls == ["c"]

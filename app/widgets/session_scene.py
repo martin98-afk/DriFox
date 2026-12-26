@@ -6,7 +6,7 @@ from weakref import ref
 
 from PyQt5 import sip
 from PyQt5.QtCore import QEvent, QObject, QPoint, QRect, Qt, QTimer
-from PyQt5.QtGui import QImage, QPainter, QRegion
+from PyQt5.QtGui import QCursor, QImage, QPainter, QRegion
 from PyQt5.QtWidgets import QApplication, QWidget
 
 from app.widgets.history_frame import MAX_HISTORY_IMAGE_BYTES, _style
@@ -27,7 +27,7 @@ class SceneStore:
         if item is None:
             return
         self.used -= item.cost
-        for _, _, resource in item.scene.commands:
+        for resource in item.resources():
             self.users[resource] -= 1
             if not self.users[resource]:
                 self.used -= len(resource.data)
@@ -36,12 +36,12 @@ class SceneStore:
     def put(self, slot, item):
         key = id(slot)
         self.drop(key)
-        if len(item.scene) + item.cost > self.budget:
+        if item.cost + sum(len(resource.data) for resource in set(item.resources())) > self.budget:
             return
         item.slot = ref(slot, lambda _: self.drop(key))
         self.items[key] = item
         self.used += item.cost
-        for _, _, resource in item.scene.commands:
+        for resource in item.resources():
             if not self.users[resource]:
                 self.used += len(resource.data)
             self.users[resource] += 1
@@ -50,26 +50,43 @@ class SceneStore:
 
 
 class StaticCard:
-    def __init__(self, image, message, card):
+    def __init__(self, image, message, card, rect, frame):
+        self.rect = rect
+        self.body = frame.data
+        self.width = frame.size.width()
         self.x = card.x()
         self.body_width = card.parentWidget().width()
         self.style = _style()
         self.ratio = image.devicePixelRatioF()
         self.size = image.size()
-        self.message = message
+        self.identity = id(message)
         self.text = message["content"]
         pixels = image.constBits()
         pixels.setsize(image.sizeInBytes())
         self.scene = RasterScene(
             memoryview(pixels), image.width(), image.height(), image.format(), incremental=True
         )
-        self.cost = 256 + 128 * len(self.scene.commands)
+        self.cost = 512 + 4 * len(self.text) + 128 * (len(self.scene.commands) + len(self.body.commands))
+
+    def resources(self):
+        for scene in (self.scene, self.body):
+            for _, _, resource in scene.commands:
+                yield resource
+
+    def paint(self, painter, clip):
+        self.scene.paint(painter, clip, self.size.width(), self.ratio)
+        exposed = clip.intersected(self.rect)
+        if not exposed.isEmpty():
+            origin = self.rect.topLeft()
+            painter.translate(origin)
+            self.body.paint(painter, exposed.translated(-origin), self.width, self.ratio)
 
     def matches(self, slot, message):
         return (
-            message is self.message and message.get("content") == self.text and self.style == _style()
+            id(message) == self.identity and message.get("content") == self.text and can_reserve(message)
+            and self.style == _style()
             and slot.devicePixelRatioF() == self.ratio
-            and slot.parentWidget().width() == self.body_width
+            and slot.parentWidget() is not None and slot.parentWidget().width() == self.body_width
             and slot.x() <= self.x and self.x + self.size.width() / self.ratio <= slot.x() + slot.width()
             and round(slot.height() * self.ratio) == self.size.height()
         )
@@ -81,7 +98,8 @@ def capture_card(chat, index, cards, frame):
     message = chat._message_batch[index][0]
     card = cards[0]
     if (
-        card.role != "assistant" or frame is None or not can_reserve(message)
+        card.role != "assistant" or frame is None or not isinstance(frame.data, RasterScene)
+        or not can_reserve(message)
         or card.error or card._streaming or card.underMouse() or card.hasFocus()
         or not card.isVisible() or not card.visibleRegion().isEmpty()
         or not card.viewer.__dict__.get("_settled_canvas")
@@ -100,10 +118,7 @@ def capture_card(chat, index, cards, frame):
     image.setDevicePixelRatio(scale)
     image.fill(Qt.transparent)
     card.render(image, QPoint(), QRegion(card.rect()).subtracted(QRegion(rect)), QWidget.DrawChildren)
-    painter = QPainter(image)
-    painter.drawImage(rect.topLeft(), frame.decode(view))
-    painter.end()
-    return StaticCard(image, message, card)
+    return StaticCard(image, message, card, rect, frame)
 
 
 class SessionScene(QObject):
@@ -120,7 +135,10 @@ class SessionScene(QObject):
         self.idle.setSingleShot(True)
         self.idle.timeout.connect(self.restore)
         self.restoring = False
+        self.last_wheel = 0.0
+        chat.chat_scroll_area.viewport().installEventFilter(self)
         body.installEventFilter(self)
+        body.setAttribute(Qt.WA_Hover)
 
     def remember(self, slot, item):
         self.store.put(slot, item)
@@ -132,24 +150,36 @@ class SessionScene(QObject):
             item is None or self.restoring or item.slot() is not slot
             or chat.__dict__.get("_message_search_query") or chat._is_jump_in_flight()
             or QApplication.mouseButtons() or not chat._has_recent_user_scroll_input()
-            or monotonic() - chat.__dict__.get("_history_motion", (0, 0))[0] > 0.1
+            or monotonic() - max(self.last_wheel, chat.__dict__.get("_history_motion", (0, 0))[0]) > 0.1
+            or len(chat._message_batch[index]) != 1 or slot.parentWidget() is not self.parent()
             or not item.matches(slot, chat._message_batch[index][0])
         ):
             return False
         # 输入指针下方始终由原始控件负责，移动或停滚也立即归还。
-        if slot.underMouse():
+        if slot.underMouse() or (
+            chat.chat_scroll_area.viewport().underMouse() and slot.rect().contains(slot.mapFromGlobal(QCursor.pos()))
+        ):
             return False
         self.store.items.move_to_end(id(slot))
-        if index not in self.active:
+        if self.active.get(index) is not item.slot:
+            # 只保留来自本次视口和前探区的候选。反向时会按当前占位重新进入。
+            if len(self.active) >= 16:
+                self.active = {
+                    i: handle for i, handle in self.active.items()
+                    if (old := handle()) is not None and not sip.isdeleted(old) and not old.visibleRegion().isEmpty()
+                }
             self.hits += 1
-            self.active[index] = item.slot
             self.parent().update(slot.geometry())
+        self.active[index] = item.slot
         self.idle.start(90)
         return True
 
     def restore(self):
         chat = self.owner()
         if chat is None or sip.isdeleted(chat) or chat.chat_container is not self.parent():
+            self.active.clear()
+            return
+        if not self.parent().isVisible():
             self.active.clear()
             return
         self.restoring = True
@@ -159,17 +189,32 @@ class SessionScene(QObject):
             self.restoring = False
         for index, handle in list(self.active.items()):
             slot = handle()
-            if slot is None or sip.isdeleted(slot) or slot.visibleRegion().isEmpty():
+            if (
+                slot is None or sip.isdeleted(slot) or chat._batch_placeholders.get(index) is not slot
+                or slot.visibleRegion().isEmpty()
+            ):
                 self.active.pop(index, None)
         if self.active:
             self.idle.start(16)
 
     def eventFilter(self, body, event):
+        kind = event.type()
+        if body is not self.parent():
+            # Windows 和 Linux 的普通滚轮可只有角度增量。只记录输入时刻，
+            # 不将角度当成物理像素，也不修改原滚动距离或方向。
+            if kind == QEvent.Wheel and event.pixelDelta().isNull() and event.angleDelta().y():
+                self.last_wheel = monotonic()
+            return False
         if not self.active:
             return False
-        kind = event.type()
-        if kind in (QEvent.Resize, QEvent.MouseMove, QEvent.MouseButtonPress, QEvent.Hide, QEvent.StyleChange):
+        if kind in (QEvent.Resize, QEvent.MouseButtonPress, QEvent.Hide, QEvent.StyleChange):
             self.idle.start(0)
+        elif kind in (QEvent.HoverMove, QEvent.MouseMove):
+            for handle in self.active.values():
+                slot = handle()
+                if slot is not None and not sip.isdeleted(slot) and slot.geometry().contains(event.pos()):
+                    self.idle.start(0)
+                    break
         elif kind == QEvent.Paint:
             chat = self.owner()
             if chat is None or sip.isdeleted(chat) or chat.chat_container is not body:
@@ -185,7 +230,11 @@ class SessionScene(QObject):
                     if rect.isEmpty():
                         continue
                     item = self.store.items.get(id(slot))
-                    if item is None or not item.matches(slot, chat._message_batch[index][0]):
+                    if (
+                        item is None or index >= len(chat._message_batch) or len(chat._message_batch[index]) != 1
+                        or chat.__dict__.get("_message_search_query")
+                        or not item.matches(slot, chat._message_batch[index][0])
+                    ):
                         self.idle.start(0)
                         continue
                     if painter is None:
@@ -193,7 +242,7 @@ class SessionScene(QObject):
                     painter.save()
                     origin = QPoint(item.x, slot.y())
                     painter.translate(origin)
-                    item.scene.paint(painter, rect.translated(-origin), item.size.width(), item.ratio)
+                    item.paint(painter, rect.translated(-origin))
                     painter.restore()
                     self.paints += 1
             finally:

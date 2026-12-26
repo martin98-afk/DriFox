@@ -84,3 +84,54 @@ def test_large_fuzzy_search_matches_literal_subsequence(qtbot):
 
         expected = [item for item in sorted(files, key=score, reverse=True) if score(item)]
         assert card._search_files(term) == expected
+
+
+def test_large_live_query_yields_and_confirmation_uses_latest(qtbot, monkeypatch, tmp_path):
+    card = FileMentionCard()
+    qtbot.addWidget(card)
+    card.set_root_dir(str(tmp_path))
+    card._cache_dirty = False
+    card._file_cache = _items(*(f"component-{i:05}.py" for i in range(30000)))
+    card._collect_session_items = lambda: []
+    card._collect_mention_items = lambda: []
+    calls = []
+    score = card._score_item
+
+    def counted(item, query, fuzzy=None):
+        calls.append(query)
+        return score(item, query, fuzzy)
+
+    monkeypatch.setattr(card, "_score_item", counted)
+    card.show_card(str(tmp_path), "cmp")
+    assert len(calls) < 30000
+    previous = len(calls)
+    card.show_card(str(tmp_path), "component-29999")
+    with qtbot.waitSignal(card.fileSelected) as chosen:
+        card.select_current()
+    assert chosen.args == ["/src/component-29999.py"]
+    assert calls.count("cmp") == previous
+    assert not card._filter_timer.isActive()
+    card.show_card(str(tmp_path), "cmp")
+    card.dismiss()
+    count = len(calls)
+    qtbot.wait(30)
+    assert not card.isVisible() and len(calls) == count
+
+
+def test_sliced_search_preserves_global_ranking_and_boolean_order(qtbot, tmp_path):
+    card = FileMentionCard()
+    qtbot.addWidget(card)
+    card.set_root_dir(str(tmp_path))
+    card._cache_dirty = False
+    files = card._file_cache = _items(*(f"a-b-c-{i}" for i in range(25000)), "abc-only", "abc", "end-abc")
+    card._collect_session_items = lambda: []
+    card._collect_mention_items = lambda: []
+    for query in ("abc", "abc&only|a-b-c-2"):
+        card.show_card(str(tmp_path), query)
+        qtbot.waitUntil(lambda: not card._filter_timer.isActive())
+        assert not card._indicator.isVisible()
+        matches = [it for it in card._filtered_items if it["type"] == "file"]
+        if query == "abc":
+            assert matches == sorted(files, key=lambda it: -card._score_item(it, query))
+        else:
+            assert matches == [it for it in files if "only" in it["name"] or "a-b-c-2" in it["name"]]

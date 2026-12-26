@@ -1,12 +1,100 @@
 """短菜单共用的单选列表，焦点标记只在相邻行间平移。"""
 
-from PyQt5.QtCore import QEvent, QRect, QRectF, Qt, QVariantAnimation
-from PyQt5.QtGui import QPainter
-from PyQt5.QtWidgets import QListWidget, QStyle, QStyledItemDelegate, QStyleOptionViewItem, QToolTip
+from PyQt5.QtCore import QEvent, QRect, QRectF, QSize, Qt, QVariantAnimation
+from PyQt5.QtGui import QIcon, QPainter, QPen
+from PyQt5.QtWidgets import QLineEdit, QListWidget, QSizePolicy, QStyle, QStyledItemDelegate, QStyleOptionViewItem, QToolTip
 
-from app.utils.design_tokens import Animations, Colors, qcolor_from_token
+from app.utils.design_tokens import Animations, Colors, ControlMetrics, qcolor_from_token, scale_font_size
 from app.utils.motion import retarget
 from app.utils.utils import get_icon
+from app.widgets.composer_buttons import ComposerButton
+
+
+class ChoiceSearch(QLineEdit):
+    """菜单搜索。焦点只改变描边，候选数与清除键不挤动输入文字。"""
+
+    def __init__(self, placeholder, parent):
+        super().__init__(parent)
+        self.setPlaceholderText(placeholder)
+        self.setAccessibleName(placeholder)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.setFixedHeight(max(ControlMetrics.HEIGHT, scale_font_size(13) + 18))
+        self._lens = get_icon("Search")
+        self._count = ""
+        self._focus_level = 0.0
+        self._focus_anim = QVariantAnimation(self)
+        self._focus_anim.valueChanged.connect(self._set_level)
+        button = self.clear_button = ComposerButton(self)
+        button.setIcon(get_icon("关闭"))
+        button.setIconSize(QSize(12, 12))
+        button.setAccessibleName("清空搜索")
+        button.setToolTip("清空搜索")
+        button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        button.clicked.connect(self._clear_query)
+        button.hide()
+
+    def _clear_query(self):
+        self.clear()
+        self.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    def set_match_count(self, count, total):
+        self.clear_button.setVisible(bool(self.text()))
+        self._count = str(count)
+        self.setAccessibleDescription(f"共 {total} 项，匹配 {count} 项")
+        # 为最大位数预留空间，连续输入时不反复改变编辑区宽度。
+        width = self.fontMetrics().horizontalAdvance("8" * len(str(total))) + 44
+        if self.textMargins().right() != width:
+            self.setTextMargins(24, 0, width, 0)
+        self.update()
+
+    def resizeEvent(self, a0):
+        super().resizeEvent(a0)
+        self.clear_button.move(self.width() - 31, (self.height() - 28) // 2)
+
+    def _set_level(self, value):
+        self._focus_level = value
+        self.update()
+
+    def _focus_to(self, target):
+        if not retarget(
+            self._focus_anim, self._focus_level, target, epsilon=1 / 255,
+            duration=Animations.HOVER_MS if self.isVisible() else 0, curve=Animations.EASE_HOVER,
+        ):
+            self._set_level(target)
+
+    def focusInEvent(self, a0):
+        super().focusInEvent(a0)
+        self._focus_to(1.0)
+
+    def focusOutEvent(self, a0):
+        super().focusOutEvent(a0)
+        self._focus_to(0.0)
+
+    def hideEvent(self, a0):
+        super().hideEvent(a0)
+        self._focus_anim.stop()
+        self._focus_level = 0.0
+
+    def paintEvent(self, a0):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        radius = ControlMetrics.RADIUS
+        painter.setBrush(qcolor_from_token(Colors.CARD_BG_DIM))
+        painter.setPen(QPen(qcolor_from_token(Colors.BORDER)))
+        painter.drawRoundedRect(rect, radius, radius)
+        if self._focus_level:
+            accent = qcolor_from_token(Colors.TEXT_ACCENT)
+            accent.setAlpha(round(200 * self._focus_level))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(accent))
+            painter.drawRoundedRect(rect, radius, radius)
+        self._lens.paint(painter, 9, (self.height() - 14) // 2, 14, 14)
+        painter.setPen(qcolor_from_token(Colors.TEXT_SECONDARY))
+        right = self.width() - (34 if self.text() else 10)
+        painter.drawText(QRect(0, 0, right, self.height()), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, self._count)
+        painter.end()
+        super().paintEvent(a0)
 
 
 class _ChoiceRow(QStyledItemDelegate):
@@ -15,6 +103,13 @@ class _ChoiceRow(QStyledItemDelegate):
     def __init__(self, parent: "ChoiceList"):
         super().__init__(parent)
         self._checked_role = parent.checked_role
+        self.shared_icon = QIcon()
+
+    def initStyleOption(self, option, index):
+        super().initStyleOption(option, index)
+        if option is not None and not self.shared_icon.isNull() and option.icon.isNull():
+            option.icon = self.shared_icon
+            option.features |= QStyleOptionViewItem.HasDecoration
 
     def paint(self, painter, option, index):
         opt = QStyleOptionViewItem(option)
@@ -46,7 +141,8 @@ class ChoiceList(QListWidget):
     def __init__(self, parent=None, *, checked_role=Qt.ItemDataRole.UserRole):
         super().__init__(parent)
         self.checked_role = checked_role
-        self.setItemDelegate(_ChoiceRow(self))
+        self._choice_delegate = _ChoiceRow(self)
+        self.setItemDelegate(self._choice_delegate)
         self.setUniformItemSizes(True)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setVerticalScrollMode(self.ScrollPerPixel)
@@ -65,8 +161,19 @@ class ChoiceList(QListWidget):
     def _invalidate_search(self):
         self._search_rows = None
 
-    def filter_rows(self, query: str, *, keep_current=False) -> int:
-        """同步筛选，回车总是选择最新匹配。动态成员、异步分支入列后重新取文本。"""
+    def set_names(self, names: list[str], icon: QIcon, checked: int = -1):
+        """同图标的纯文字列表一次交给 Qt。搜索直接沿用输入数据，不逐行取回。"""
+        self.clear()
+        self._choice_delegate.shared_icon = icon
+        self.addItems(names)
+        if 0 <= checked < len(names):
+            item = self.item(checked)
+            assert item is not None
+            item.setData(self.checked_role, True)
+        self._watch_rows()
+        self._search_rows = [(name.casefold(), i == checked) for i, name in enumerate(names)]
+
+    def _watch_rows(self):
         if not self._index_connected:
             model = self.model()
             assert model is not None
@@ -80,29 +187,32 @@ class ChoiceList(QListWidget):
             ):
                 signal.connect(self._invalidate_search)
             self._index_connected = True
+
+    def filter_rows(self, query: str, *, keep_current=False) -> int:
+        """同步筛选，回车总是选择最新匹配。动态成员、异步分支入列后重新取文本。"""
+        self._watch_rows()
         if self._search_rows is None:
             self._search_rows = []
             for index in range(self.count()):
                 item = self.item(index)
-                if item is None:
-                    continue
-                self._search_rows.append((item, item.text().casefold(), bool(item.data(self.checked_role))))
+                assert item is not None
+                self._search_rows.append((item.text().casefold(), bool(item.data(self.checked_role))))
         needle = query.strip().casefold()
-        current = self.currentItem() if keep_current else None
-        first = checked = None
+        current = self.currentRow() if keep_current else -1
+        first = checked = -1
         count = 0
-        for item, text, preferred in self._search_rows:
+        for index, (text, preferred) in enumerate(self._search_rows):
             hidden = needle not in text
-            if hidden != item.isHidden():
-                item.setHidden(hidden)
+            if hidden != self.isRowHidden(index):
+                self.setRowHidden(index, hidden)
             if not hidden:
                 count += 1
-                if first is None:
-                    first = item
+                if first < 0:
+                    first = index
                 if preferred:
-                    checked = item
-        if current is None or current.isHidden():
-            self.setCurrentItem(checked or first)
+                    checked = index
+        if current < 0 or self.isRowHidden(current):
+            self.setCurrentRow(checked if checked >= 0 else first)
         self._snap_mark()
         return count
 

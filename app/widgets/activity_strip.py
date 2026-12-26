@@ -16,6 +16,7 @@ TabPanel 的原生 tab 列表。
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from typing import Callable, Iterable, Optional
 
 from app.core.conversation.activity import ActivityRow, ActivityState
@@ -65,8 +66,14 @@ class ActivityStrip:
             if row is None:
                 self._on_removed(session_id)
                 return
-            self._unread.discard(session_id)
+            previous = self._rows.get(session_id)
             self._rows[session_id] = row
+            if previous is not None and (previous.state, previous.title, previous.project) == (
+                row.state, row.title, row.project
+            ):
+                # 不让请求序号和时间戳变化触发整行的图标和排版更新。
+                return
+            self._unread.discard(session_id)
             idx = self.index_of(session_id)
             if idx < 0:
                 # 行 ↔ session_id 随 add_tab 一起登记（add_tab 内会同步重建工作区树）
@@ -76,15 +83,36 @@ class ActivityStrip:
         finally:
             self._muted = prev_muted
 
+    @contextmanager
+    def _batch(self, action: str, count: int):
+        """真实面板支持合并布局，轻量宿主仍可只提供逐项接口。"""
+        begin = getattr(self._panel, f"begin_batch_{action}", None)
+        end = getattr(self._panel, f"end_batch_{action}", None)
+        if count < 2 or not callable(begin) or not callable(end):
+            yield
+            return
+        prev_muted = self._muted
+        self._muted = True
+        try:
+            begin()
+            try:
+                yield
+            finally:
+                end()
+        finally:
+            self._muted = prev_muted
+
     def sync(self, rows: Iterable[ActivityRow]) -> None:
         """全量对齐（绑定活动表监听器时的初始快照 / 修正用）。"""
         rows = list(rows)
         wanted = {r.session_id for r in rows}
-        for sid in list(self._ids):
-            if sid not in wanted and sid not in self._unread:
+        removed = [sid for sid in reversed(self._ids) if sid not in wanted and sid not in self._unread]
+        with self._batch("remove", len(removed)):
+            for sid in removed:
                 self._remove(sid)
-        for row in rows:
-            self.apply(row.session_id, row)
+        with self._batch("add", len(wanted.difference(self._ids))):
+            for row in rows:
+                self.apply(row.session_id, row)
         for sid in list(self._unread):
             if sid == self._active_session or self.index_of(sid) < 0:
                 self._mark_read(sid)

@@ -85,10 +85,13 @@ def _bounded_call(config, sid, messages, cancelled, deadline):
     if remaining <= 0 or cancelled() or not _SLOTS.acquire(blocking=False):
         return ""
 
+    def expired():
+        return cancelled() or time.monotonic() >= deadline
+
     def run():
         try:
-            if not cancelled():
-                result.append(_complete(config, sid, messages, cancelled, remaining))
+            if not expired():
+                result.append(_complete(config, sid, messages, expired, deadline - time.monotonic()))
         except Exception as exc:
             logger.debug(f"[ToolSelection] 模型不可用 {type(exc).__name__}")
         finally:
@@ -101,9 +104,9 @@ def _bounded_call(config, sid, messages, cancelled, deadline):
         _SLOTS.release()
         raise
     while not done.wait(0.05):
-        if cancelled() or time.monotonic() >= deadline:
+        if expired():
             return ""
-    return result[0] if result and not cancelled() and time.monotonic() < deadline else ""
+    return result[0] if result and not expired() else ""
 
 
 def _brief(row, index, failed):

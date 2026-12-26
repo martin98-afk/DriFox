@@ -113,3 +113,59 @@ def test_change_root_clears_previous_keyboard_target_and_recovers(qtbot, tmp_pat
     qtbot.waitUntil(lambda: not card._cache_dirty)
     card.select_current()
     assert chosen == [str(new / "new.py")]
+
+
+def test_browse_after_scan_only_reads_direct_children(qtbot, monkeypatch, tmp_path):
+    from app.widgets.cards.floating import file_mention_card as mention
+
+    visits = []
+
+    class FileList(list):
+        def __iter__(self):
+            visits.append(threading.current_thread())
+            return super().__iter__()
+
+    def entry(rel, kind="file"):
+        return dict(type=kind, name=rel.rsplit("/", 1)[-1], relative_path=rel, path=str(tmp_path / rel))
+
+    files = FileList([entry("src", "dir"), entry("docs", "dir"), entry("src/last.py"), entry("src/A.py")])
+    files.extend(entry(f"docs/{i}.md") for i in range(2000))
+    monkeypatch.setattr(mention, "_scan_tree", lambda *args: (files, {}, set(), False))
+    card = FileMentionCard()
+    qtbot.addWidget(card)
+    monkeypatch.setattr(card, "_fetch_session_items", lambda project: [])
+    monkeypatch.setattr(card, "_collect_mention_items", lambda: [])
+    card.show_card(str(tmp_path))
+    qtbot.waitUntil(lambda: not card._cache_dirty)
+    card._enter_dir("src")
+    assert [row["name"] for row in card._filtered_items if row["type"] == "file"] == ["A.py", "last.py"]
+    assert threading.main_thread() not in visits
+    # 同一目录里替换一个文件，条目数不变，增量刷新仍应失效。
+    files.remove(next(item for item in files if item["name"] == "A.py"))
+    files.append(entry("src/B.py"))
+    card._sort_file_cache()
+    card.load_items("")
+    assert [row["name"] for row in card._filtered_items if row["type"] == "file"] == ["B.py", "last.py"]
+    card.load_items("1999")
+    assert card._filtered_items[-1]["relative_path"] == "docs/1999.md"
+
+
+def test_first_pasted_folder_and_interrupted_scan(qtbot, monkeypatch, tmp_path):
+    card = FileMentionCard()
+    qtbot.addWidget(card)
+    monkeypatch.setattr(card, "_fetch_session_items", lambda project: [])
+    monkeypatch.setattr(card, "_collect_mention_items", lambda: [])
+    subdir = tmp_path / "Code" / "ui"
+    subdir.mkdir(parents=True)
+    (subdir / "button.py").touch()
+    card.show_card(str(tmp_path), "code/UI/")
+    qtbot.waitUntil(lambda: not card._cache_dirty)
+    assert card._browse_rel == "Code/ui"
+    assert card._filtered_items[-1]["name"] == "button.py"
+    card.dismiss()
+    card.invalidate_cache()
+    card.show_card(str(tmp_path), "Code/")
+    card.show_card(str(tmp_path), "")
+    qtbot.waitUntil(lambda: not card._cache_dirty)
+    assert card._browse_rel == ""
+    assert card._filtered_items[-1]["name"] == "Code"

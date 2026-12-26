@@ -121,6 +121,7 @@ _SYMBOLS: dict[str, tuple[str, str]] = {
     "estimate_tokens": ("app.core.infra.token_estimator", "estimate_tokens"),
     "count_messages_tokens": ("app.core.infra.token_estimator", "count_messages_tokens"),
     "clear_cache": ("app.core.infra.message_identity", "clear_cache"),
+    "build_model_http_client": ("app.utils.model_http", "build_model_http_client"),
     "build_openai_client": ("app.utils.http_client", "build_openai_client"),
     "chat_completion_text": ("app.utils.http_client", "chat_completion_text"),
     "format_relative_time": ("app.utils.session_preview", "format_relative_time"),
@@ -162,6 +163,7 @@ _SYMBOLS: dict[str, tuple[str, str]] = {
     # ── 可继承 UI 基类 ──
     "BoundedLRUCache": ("app.widgets._bounded_caches", "_BoundedLRUCache"),
     "ChoiceList": ("app.widgets.choice_list", "ChoiceList"),
+    "ChoiceSearch": ("app.widgets.choice_list", "ChoiceSearch"),
     "add_tray_actions": ("app.widgets.project_tray", "add_tray_actions"),
     "position_tray_menu": ("app.widgets.project_tray", "position_tray_menu"),
     "WorkspaceSelector": ("app.widgets.workspace_selector", "WorkspaceSelector"),

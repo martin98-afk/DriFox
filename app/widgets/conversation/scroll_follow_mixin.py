@@ -155,11 +155,15 @@ class ScrollFollowMixin:
                 self._scroll_sync_timer.start(0)
                 if (idle := self.chat_container.__dict__.get("_scene_idle")) is not None and idle.isActive():
                     idle.start()
-        elif not self._scroll_sync_timer.isActive():
-            # 长会话滚入占位区时尽早补上真实卡片，建卡自身受 4ms 预算限制。
-            # 普通布局更新维持低频，连续滚轮不重启已有计时器。
+        else:
+            # 布局可能已预约了 100ms 后的同步。滚进占位区时只提前截止时间，
+            # 不推迟正在等待的滚轮帧、松手定位或首屏交接。
+            timer = self._scroll_sync_timer
             restore = self.__dict__.get("_batch_placeholders") and self._has_recent_user_scroll_input()
-            self._scroll_sync_timer.start(16 if restore else 100)
+            if not timer.isActive():
+                timer.start(16 if restore else 100)
+            elif restore and timer.remainingTime() > 16:
+                timer.start(16)
         # 用户刚移动视口后，把当前可见消息的位置记为锚点。后续 WebEngine
         # 高度回报、懒加载重建或列表回收改变布局时，按这条消息复位视口，避免
         # 用「距底距离」猜测收缩发生在哪一侧。输入钩子先于 setValue 调用，

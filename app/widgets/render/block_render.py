@@ -67,6 +67,22 @@ CHAR_COUNT_HTML = _CHAR_COUNT_HTML
 _tls = threading.local()
 
 
+# 仅用于下面这套固定的 Markdown 扩展。保留转义、占位符、链接、强调、HTML 和 nl2br。
+_INLINE_SYNTAX = re.compile(r"[\\\x02\x03\[\x60*_<&\n]")
+
+
+class _PlainTextNodes:
+    """块解析后，纯文字节点不必再逐条运行行内规则。"""
+
+    def run(self, root):
+        from markdown.util import AtomicString
+
+        for node in root.iter():
+            text = node.text
+            if type(text) is str and not _INLINE_SYNTAX.search(text):
+                node.text = AtomicString(text)
+
+
 def _thread_markdown():
     """线程局部 Markdown 实例（配置与全局实例一致）。"""
     md = getattr(_tls, "md", None)
@@ -74,6 +90,8 @@ def _thread_markdown():
         from markdown import Markdown
 
         md = Markdown(extensions=["fenced_code", "nl2br", "tables"], output_format="html5", safe=False)
+        # inline 的优先级为 20。保留原解析器处理所有可能包含语法的节点。
+        md.treeprocessors.register(_PlainTextNodes(), "drifox_plain_text", 21)
         _tls.md = md
     return md
 
@@ -128,6 +146,9 @@ def _prepare_text(md_text: str, ctx: RenderCtx, completed: bool, flip_offset: in
     safe_md = _extract_formulas(safe_md)
     safe_md = _unwrap_code_blocks_with_context_links(safe_md)
     safe_md = _inject_context_links(safe_md)
+    # 注入器只识别 <...>。没有标签时无需拆出每段代码再原样拼回。
+    if "<" not in safe_md:
+        return safe_md, 0
     fences, safe_md = _extract_fenced_code(safe_md)
     safe_md, think_count = _inject_numbered_think_cards(safe_md, completed, ctx.compact, flip_offset)
     safe_md = _inject_tool_blocks(

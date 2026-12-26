@@ -14,6 +14,7 @@ models.dev 模型元数据同步模块。
 
 import codecs
 import json
+import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
@@ -119,8 +120,13 @@ def _save_cache(data: Dict[str, Any], cache_path: Optional[Path] = None) -> None
     path = cache_path or _get_cache_path()
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+        # 批量编码，避免缩进输出时逐字段占用解释器。保留旧目录允许的非有限数与代理码点。
+        payload = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "backslashreplace")
+        # 启动同步和前台读取可重叠。关闭文件后再原子替换，失败时仍可使用旧目录。
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete_on_close=False) as pending:
+            pending.write(payload)
+            pending.close()
+            Path(pending.name).replace(path)
     except Exception as e:
         logger.warning(f"[models.dev] 保存缓存失败: {e}")
 

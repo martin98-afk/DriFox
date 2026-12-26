@@ -48,7 +48,6 @@ to_remove_linux = [
     "PyQt5/Qt5/lib/libQt5QuickTemplates2.so*",
     "PyQt5/Qt5/lib/libQt5QuickShapes.so*",
     "PyQt5/Qt5/lib/libQt5Location.so*",
-    "PyQt5/Qt5/lib/libQt5Multimedia.so*",
     "PyQt5/Qt5/lib/libQt5Positioning.so*",
     "PyQt5/Qt5/qml/QtQuick",
     "PyQt5/Qt5/qml/QtQuick3D",
@@ -246,6 +245,7 @@ def hidden_imports():
 
 vendor_dir = "app/resources/web/vendor"
 bundle_data = [
+    ("app/resources/sounds", "app/resources/sounds"),
     ("app/resources/web/servo-scrollbars.js", "app/resources/web"),
     ("app/resources/web/servo-svg-motion.js", "app/resources/web"),
     ("plugins", "plugins"),

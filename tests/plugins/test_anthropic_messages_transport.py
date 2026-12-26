@@ -15,8 +15,8 @@ import importlib.util
 import json
 from pathlib import Path
 
+import httpx
 import pytest
-import requests
 
 _PLUGIN = Path(__file__).resolve().parent.parent.parent / "plugins" / "system-transports"
 _MODULE_PATH = _PLUGIN / "transports" / "anthropic_messages.py"
@@ -206,36 +206,35 @@ def test_claude_legacy_3_5_keeps_sampling_params(transport):
 
 # ---------- 6. 提示缓存断点（Anthropic 前缀缓存 opt-in，不发断点命中恒 0） ----------
 
-class _FakeResp:
-    """requests.post 的最小替身：create_stream 不迭代响应，只要 status_code。"""
-
-    def __init__(self, status_code=200, text=""):
-        self.status_code = status_code
-        self.text = text
-        self.closed = False
-
-    def close(self):
-        self.closed = True
+def _FakeResp(status_code=200, text=""):
+    return httpx.Response(status_code, text=text)
 
 
 def _capture_post(monkeypatch, responses):
-    """按 requests 实际准备的字节流取证，消费文件指针以检查重发是否从头开始。"""
+    """检查 httpx 实际交到传输层的请求头、分块与重发内容。"""
     calls = []
     seq = iter(responses)
 
-    def fake_post(url, *, headers, data, stream, timeout):
-        assert stream is True
-        req = requests.Request("POST", url, headers=headers, data=data).prepare()
-        raw = req.body.read()
-        assert req.headers["Content-Length"] == str(len(raw))
-        assert "Transfer-Encoding" not in req.headers
-        calls.append({"url": url, "json": json.loads(raw), "raw": raw, "headers": req.headers, "timeout": timeout})
+    def send(_transport, request):
+        chunks = list(request.stream)
+        raw = b"".join(chunks)
+        assert request.headers["Content-Length"] == str(len(raw))
+        assert "Transfer-Encoding" not in request.headers
+        timeouts = request.extensions["timeout"]
+        calls.append({
+            "url": str(request.url),
+            "json": json.loads(raw),
+            "raw": raw,
+            "chunks": chunks,
+            "headers": request.headers,
+            "timeout": (timeouts["write"], timeouts["read"]),
+        })
         result = next(seq)
         if isinstance(result, Exception):
             raise result
         return result
 
-    monkeypatch.setattr(requests, "post", fake_post)
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", send)
     monkeypatch.setattr("time.sleep", lambda _: None)
     return calls
 
@@ -336,31 +335,18 @@ def test_prompt_cache_enabled_defaults_true_and_reads_off_values(mod):
 
 
 def _write_timeout():
-    return requests.ConnectionError("Connection aborted.", TimeoutError("The write operation timed out"))
+    return httpx.WriteTimeout("The write operation timed out")
 
 
 def test_upload_streams_compact_utf8_with_length(transport, monkeypatch):
-    # 真正经过 requests 的请求准备和 urllib3 的分块逻辑，仅替换底层 send，不建网络连接。
-    from urllib3.connection import HTTPConnection
-
-    writes = []
-
-    def send(_session, request, **kwargs):
-        assert request.headers["Content-Type"] == "application/json"
-        assert "Transfer-Encoding" not in request.headers
-        conn = HTTPConnection("example.invalid")
-        monkeypatch.setattr(conn, "send", writes.append)
-        conn.request(request.method, request.path_url, body=request.body, headers=request.headers)
-        assert int(request.headers["Content-Length"]) == sum(map(len, writes[1:]))
-        return _FakeResp()
-
-    monkeypatch.setattr(requests.Session, "send", send)
+    calls = _capture_post(monkeypatch, [_FakeResp()])
     text = "上传测试🦊" * 10000
-    cfg = {**_CACHE_CFG, "API_URL": "https://example.invalid"}
-    transport.create_stream(cfg, [{"role": "user", "content": text}]).close()
-    assert writes[0].startswith(b"POST /v1/messages ")
-    assert len(writes[1:]) > 1
-    raw = b"".join(writes[1:])
+    transport.create_stream(_CACHE_CFG, [{"role": "user", "content": text}]).close()
+    sent = calls[0]
+    assert sent["url"].endswith("/v1/messages")
+    assert sent["headers"]["Content-Type"] == "application/json"
+    assert len(sent["chunks"]) > 1
+    raw = sent["raw"]
     assert json.loads(raw)["messages"][0]["content"][0]["text"] == text
     assert text.encode("utf-8") in raw
     assert len(raw) < len(text.encode("utf-8")) + 512
@@ -379,7 +365,7 @@ def test_cache_fallback_retries_only_the_unmarked_payload(transport, monkeypatch
     rejected = _FakeResp(400, "cache_control: unsupported")
     calls = _capture_post(monkeypatch, [rejected, _write_timeout(), _FakeResp()])
     transport.create_stream(_CACHE_CFG, _CACHE_MESSAGES, tools=_CACHE_TOOLS).close()
-    assert rejected.closed
+    assert rejected.is_closed
     assert b"cache_control" in calls[0]["raw"]
     assert b"cache_control" not in calls[1]["raw"]
     assert calls[1]["raw"] == calls[2]["raw"]
@@ -405,15 +391,15 @@ def test_worker_reports_write_timeout_without_outer_replays(transport, monkeypat
         worker._make_api_call(_CACHE_MESSAGES, use_cache=False)
     worker._handle_error(caught.value)
     assert len(calls) == 2
-    assert isinstance(caught.value.__cause__, requests.ConnectionError)
+    assert isinstance(caught.value.__cause__, httpx.WriteTimeout)
     assert len(errors) == 1
     assert errors[0].startswith("[超时] Anthropic 通道上传超时")
     assert "KiB" in errors[0] and "代理" in errors[0]
     assert "sk-test" not in errors[0] and "你好" not in errors[0]
 
 
-def test_read_timeout_does_not_increase_upload_timeout(transport, monkeypatch):
-    calls = _capture_post(monkeypatch, [requests.ReadTimeout(), requests.ReadTimeout()])
-    with pytest.raises(TimeoutError, match="请求超时"):
+def test_header_timeout_never_replays_delivered_request(transport, monkeypatch):
+    calls = _capture_post(monkeypatch, [httpx.ReadTimeout("timed out")])
+    with pytest.raises(TimeoutError, match="等待响应头超时"):
         transport.create_stream(_CACHE_CFG, _CACHE_MESSAGES)
-    assert [c["timeout"] for c in calls] == [(30, 180), (30, 180)]
+    assert [c["timeout"] for c in calls] == [(30, 180)]

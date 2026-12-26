@@ -36,6 +36,14 @@ from app.constants import PARAM_SCHEMA
 from app.constants import provider_quota_exclude_keys as QUOTA_EXCLUDE_KEYS
 from app.tools.result import as_image_list
 
+from app.plugins.contracts.request_control import (
+    MAX_SENDS,
+    RequestCancelled,
+    RequestControl,
+    TransportHTTPError,
+    UploadTimeout,
+    network_cause,
+)
 from app.plugins.contracts.stream_sink import StreamInterruptedError  # noqa: F401  契约层定义，此处兼容 re-export
 from app.utils.thread_guard import mark_thread_active
 from app.core.workers.tool_progress import ToolProgress
@@ -4757,6 +4765,18 @@ class OpenAIChatWorker(QThread):
         return self._resolve_transport_id(llm_config) == "openai_responses"
 
     def _make_api_call(self, messages: List[Dict], use_cache: bool = True) -> (bool, bool):
+        control = RequestControl(lambda: self._is_cancelled or self._lifetime_expired())
+        with control.activate():
+            try:
+                return self._request_with_retries(messages, use_cache, control)
+            except Exception:
+                if self._is_cancelled or self._lifetime_expired():
+                    self._restore_partial_content_backup()
+                    return None, None
+                control.remaining()
+                raise
+
+    def _request_with_retries(self, messages: List[Dict], use_cache: bool, control: RequestControl):
         """
         发起 API 调用。
 
@@ -4902,7 +4922,7 @@ class OpenAIChatWorker(QThread):
         # 认证头（bce / 服务商伪装头）：由 worker 统一算出后交给 transport/原生通道
         auth_headers = self._build_auth_headers()
 
-        max_retries = 15
+        max_retries = MAX_SENDS
         # 协议分派（Phase 3：responses 也是 transport 插件，worker 只认 id）：
         # 1) 手选 transport:<id> / 旧键 responses / 协议入口 responses
         # 2) adapter 声明（flags.protocol / extra["transport"]）
@@ -4932,6 +4952,7 @@ class OpenAIChatWorker(QThread):
             if self._is_cancelled or self._lifetime_expired():
                 logger.info("[API] 重试被用户取消")
                 return None, None
+            control.remaining()
             # 用户插话在循环顶部消费后，可能恰好在请求发出前到达。
             # 每次 attempt 都复核，避免已排队的用户消息被旧上下文请求抢先发送。
             if self._has_pending_interject():
@@ -4989,8 +5010,11 @@ class OpenAIChatWorker(QThread):
                     # 🛡️ 同线程收尾：任何路径（正常/取消/异常/重试前丢弃）都关闭响应
                     self._finish_stream_response(response)
             except Exception as e:
-                if self._lifetime_expired():
+                if self._is_cancelled or self._lifetime_expired():
+                    self._restore_partial_content_backup()
                     return None, None
+                control.remaining()
+                may_resend = attempt < max_retries - 1 and control.can_retry(e)
                 # [T16-B1] 原 except BadRequestError 独立子句合并至此：BadRequestError
                 # 是 APIError 子类，原结构从不流入 Exception 子句，守卫后语义等价。
                 # 2013 顺序修复 / Missing required arguments 恢复命中即 continue 重试，
@@ -4998,7 +5022,7 @@ class OpenAIChatWorker(QThread):
                 _OE = _get_openai_errors()
                 if isinstance(e, _OE["bad_request"]):
                     error_str = str(e)
-                    if not context_overflow_retried and _is_context_overflow_error(error_str):
+                    if may_resend and not context_overflow_retried and _is_context_overflow_error(error_str):
                         try:
                             limit = _provider_limit(error_str)
                             retry_config = self.llm_config
@@ -5035,7 +5059,7 @@ class OpenAIChatWorker(QThread):
                         or "tool_calls" in error_str.lower()
                     )
 
-                    if is_tool_call_order_error and attempt < max_retries - 1 and not _is_responses_transport:
+                    if is_tool_call_order_error and may_resend and not _is_responses_transport:
                         # 自动修复 tool result 顺序问题
                         logger.warning("[API] 检测到 tool call result 顺序错误 (2013)，尝试自动修复...")
                         # 🛡️ 仅调用一次修复：api_messages 与 messages 的 tool_call_id 集合等价
@@ -5065,7 +5089,7 @@ class OpenAIChatWorker(QThread):
                         "Missing required arguments" in error_str or "missing a required argument" in error_str.lower()
                     )
 
-                    if is_missing_args_error and attempt < max_retries - 1 and not _is_responses_transport:
+                    if is_missing_args_error and may_resend and not _is_responses_transport:
                         logger.warning("[API] 检测到工具参数丢失错误，尝试从历史消息中恢复...")
 
                         # 尝试从历史消息中恢复 tool_calls 的参数
@@ -5106,7 +5130,7 @@ class OpenAIChatWorker(QThread):
                 # （OpenCode 实测：expires_in 报 30 天，链却被提前作废），换新凭据
                 # 后重试一次。无钩子 / 刷新失败按原错误抛出，避免把填错的 key 也
                 # 反复重试。
-                if not auth_retried and getattr(e, "status_code", None) == 401:
+                if may_resend and not auth_retried and getattr(e, "status_code", None) == 401:
                     auth_retried = True
                     if self._retry_after_auth_error():
                         auth_headers = self._build_auth_headers()
@@ -5119,7 +5143,7 @@ class OpenAIChatWorker(QThread):
                 # 文本占位后重试一次（最新一张保留），不直接报错。
                 if (
                     not payload_too_large_retried
-                    and attempt < max_retries - 1
+                    and may_resend
                     and (getattr(e, "status_code", None) == 413 or _is_payload_too_large_error(error_str))
                 ):
                     payload_too_large_retried = True
@@ -5146,12 +5170,13 @@ class OpenAIChatWorker(QThread):
                 # - NetworkError: 连接失败、协议错误等
                 # - TimeoutException: 所有超时（Read/Write/Connect）
                 # - ProtocolError: 协议层错误（RemoteProtocolError, LocalProtocolError）
-                is_retryable_network = isinstance(e, (httpx.NetworkError, httpcore.NetworkError))
+                is_retryable_network = isinstance(e, (httpx.NetworkError, httpcore.NetworkError, httpx.ProxyError))
                 is_retryable_timeout = isinstance(
-                    e, (httpx.TimeoutException, httpcore.TimeoutException, _OE["timeout"])
+                    e, (httpx.TimeoutException, httpcore.TimeoutException, _OE["timeout"], UploadTimeout)
                 )
                 is_retryable_protocol = isinstance(e, (httpx.ProtocolError, httpcore.ProtocolError))
-                is_rate_limit = isinstance(e, _OE["rate_limit"])
+                status = getattr(e, "status_code", None)
+                is_rate_limit = isinstance(e, _OE["rate_limit"]) or status == 429
                 # 服务端过载/繁忙（如 MiniMax 的 2064、OpenAI 的 503）应重试。
                 # 除标准 "2064"/"overload" 信号外，还兜底识别两类透传消息：
                 # 1) SSE 流内错误事件：openai SDK 将其包装为通用 APIError（无 status_code
@@ -5168,7 +5193,9 @@ class OpenAIChatWorker(QThread):
                 )
                 is_conn_error = isinstance(e, _OE["api_connection"])
                 # 通用 5xx：服务端临时故障（如 MiniMax 的 999/1000、OpenAI 500）应重试
-                is_internal_server_error = isinstance(e, _OE["internal_server"])
+                is_internal_server_error = isinstance(e, _OE["internal_server"]) or (
+                    isinstance(status, int) and 500 <= status < 600
+                )
                 # 流内瞬态错误：transport/sink 插件在 StreamInterruptedError 上声明
                 # retryable（HTTP 200 + SSE error 事件，SDK 不抛 APIError，如网关的
                 # upstream_error / server_error）。截断/过滤/空响应默认 False。
@@ -5187,7 +5214,7 @@ class OpenAIChatWorker(QThread):
                     or is_internal_server_error
                 )
 
-                if should_retry and attempt < max_retries - 1:
+                if should_retry and may_resend:
                     # 🛡️ 已取消则不再 emit 信号也不重试
                     if self._is_cancelled:
                         logger.info("[API] 检测到取消，放弃重试")
@@ -5211,7 +5238,12 @@ class OpenAIChatWorker(QThread):
                         }
                         self._clear_pending_response_state()
 
-                    wait_time = retry_delay * (attempt + 1)
+                    from app.core.workers.error_handler.retry_helper import get_retry_delay
+
+                    wait_time = get_retry_delay(e, attempt, retry_delay)
+                    if wait_time >= control.remaining():
+                        self._restore_partial_content_backup()
+                        raise
                     if is_rate_limit:
                         retry_reason = "RateLimit"
                     elif is_server_overload:
@@ -5255,7 +5287,7 @@ class OpenAIChatWorker(QThread):
                             # 必须在此恢复备份让内容能被保存到会话。
                             self._restore_partial_content_backup()
                             return None, None
-                        time.sleep(min(step, wait_time - elapsed))
+                        time.sleep(min(step, wait_time - elapsed, control.remaining()))
                         elapsed += step
                         # [ThreadGuard] 退避等待每 0.5s 推进一次算活动；
                         # 不预支 wait_time（审阅已确认它只用于 UI 展示）。
@@ -6385,9 +6417,43 @@ class OpenAIChatWorker(QThread):
             self._emit_with_callback("error_occurred", self.error_occurred, str(error))
             return
 
-        # 部分传输器在内部完成有限重试后抛出 Python 原生超时，保留具体阶段提示。
+        # SDK 把各阶段超时包装成 APIConnectionError 子类，必须先识别内层原因。
+        import httpx
+
+        cause = network_cause(error)
+        status = getattr(error, "status_code", None)
+        message = None
+        if isinstance(error, RequestCancelled):
+            return
         if isinstance(error, TimeoutError):
-            self._emit_with_callback("error_occurred", self.error_occurred, f"[超时] {error_msg}")
+            message = f"[超时] {error_msg}"
+        elif isinstance(cause, httpx.WriteTimeout):
+            message = "[上传超时] 请求体写入超时，请检查网络或代理连接。"
+        elif isinstance(cause, httpx.ConnectTimeout):
+            message = "[连接超时] 连接 API 服务器超时，请检查网络或代理连接。"
+        elif isinstance(cause, httpx.ReadTimeout):
+            message = "[读取超时] 等待模型响应超时，服务端可能已收到请求。"
+        elif isinstance(error, (_OE["timeout"], httpx.TimeoutException)):
+            message = "[超时] 请求超时，请检查网络或模型负载。"
+        elif isinstance(cause, httpx.ProxyError):
+            message = "[代理连接失败] 无法通过代理连接 API 服务器，请检查代理配置。"
+        elif isinstance(cause, (httpx.NetworkError, httpx.ProtocolError)):
+            message = "[连接中断] 无法建立或维持模型连接，请检查网络或代理。"
+        elif status in (401, 403):
+            message = f"[认证失败] 服务商拒绝访问（HTTP {status}），请检查凭据及模型权限。"
+        elif status == 402:
+            message = "[余额不足] 服务商要求付费（HTTP 402），请检查账户余额。"
+        elif isinstance(error, TransportHTTPError):
+            if status == 429:
+                message = "[速率限制] 服务商请求过于频繁（HTTP 429），请稍后再试。"
+            elif status == 413:
+                message = "[请求体过大] 请求超出服务商大小限制（HTTP 413），请减少附件或缩短对话。"
+            elif status >= 500:
+                message = f"[服务繁忙] 模型服务暂时不可用（HTTP {status}），请稍后再试。"
+            else:
+                message = f"[请求错误] {error_msg[:300]}"
+        if message:
+            self._emit_with_callback("error_occurred", self.error_occurred, message)
             return
 
         if "peer closed connection" in error_msg.lower() or "incomplete chunked read" in error_msg.lower():
@@ -6493,12 +6559,6 @@ class OpenAIChatWorker(QThread):
                 "error_occurred",
                 self.error_occurred,
                 f"[连接失败] 无法连接到 API 服务器，请检查网络或 API_URL 设置。详情: {error_msg}",
-            )
-        elif isinstance(error, _OE["timeout"]):
-            self._emit_with_callback(
-                "error_occurred",
-                self.error_occurred,
-                f"[超时] 请求超时（300秒），请检查网络或模型负载。详情: {error_msg}",
             )
         elif isinstance(error, _OE["api"]):
             _is_413 = getattr(error, "status_code", None) == 413 or _is_payload_too_large_error(error_msg)

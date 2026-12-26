@@ -159,7 +159,12 @@ def build_openai_client(api_key: str, base_url: str, timeout=None, extra_headers
             transport=_StripAuthTransport(),
             verify=system_ssl_context(),
         )
-    return OpenAI(**kwargs)
+    # 发送次数归调用方管理，SDK 不再套第二层重试。
+    from app.utils.model_http import instrument_client
+
+    client = OpenAI(**kwargs, max_retries=0)
+    instrument_client(client._client)
+    return client
 
 
 def chat_completion_text(

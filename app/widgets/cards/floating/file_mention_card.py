@@ -42,7 +42,7 @@ from app.utils.design_tokens import (
 from app.utils.motion import LoopTimer
 from app.utils.scroll_tuning import install_fast_wheel
 from app.utils.utils import get_font_family_css, get_icon
-from app.widgets.cards.floating.completion_row import CompletionRow
+from app.widgets.cards.floating.completion_row import CompletionKey, CompletionRow
 from app.widgets.elided_label import _ElidedLabel
 from app.widgets.waiting_dots import DOTS_WIDTH, PERIOD_MS, paint_waiting_dots
 
@@ -193,6 +193,22 @@ def _get_always_ignore():
 
 def _file_sort_key(item):
     return item["type"] != "dir", item["name"].lower()
+
+
+class _DirectoryIndex:
+    """沿用扫描的目录优先顺序，按父路径保存引用。浏览和搜索共享原始文件清单。"""
+
+    def __init__(self, files):
+        self.files = files
+        self.size = len(files)
+        self.children = {}
+        self.paths = {}
+        for item in files:
+            path = item["relative_path"]
+            parent = path.rpartition("/")[0]
+            self.children.setdefault(parent, []).append(item)
+            if item["type"] == "dir":
+                self.paths.setdefault(path.lower(), path)
 
 
 def _scan_tree(root_dir: str, rules: "IgnoreRules", max_items: int):
@@ -360,18 +376,17 @@ class FileMentionItemWidget(CompletionRow):
         self._query = query
         self._path_style = None
         self.setFixedHeight(ITEM_HEIGHT)
-        self.setCursor(Qt.PointingHandCursor)
         self._setup_ui()
 
     def _setup_ui(self):
         self.setAttribute(Qt.WA_StyledBackground, True)
 
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(8, 0, 12, 0)
-        layout.setSpacing(6)
+        layout.setContentsMargins(12, 0, 12, 0)
+        layout.setSpacing(8)
 
         self._icon_label = QLabel()
-        self._icon_label.setFixedWidth(20)
+        self._icon_label.setFixedWidth(18)
         self._icon_label.setAlignment(Qt.AlignCenter)
         self._icon_label.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         # 图标静态样式——创建时设置一次，永不变化
@@ -405,23 +420,10 @@ class FileMentionItemWidget(CompletionRow):
         layout.addWidget(self._desc_label, 1)
 
         # 右侧始终预留操作提示宽度，选中时不挤动文字。
-        self._hint_label = QLabel("")
-        self._hint_label.setAttribute(Qt.WA_TransparentForMouseEvents, True)
-        self._apply_hint_style()
-        self._hint_label.setFixedWidth(58)
-        self._hint_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self._hint_label = CompletionKey(self, 58)
         layout.addWidget(self._hint_label)
 
         self._update_display()
-
-    def _apply_hint_style(self):
-        self._hint_label.setStyleSheet(f"""
-            QLabel {{
-                color: {Colors.REALTIME_TEXT_SECONDARY};
-                {get_font_family_css()} {font_size_css(11)};
-                background: transparent;
-            }}
-        """)
 
     def _apply_path_style(self, section: bool):
         """路径/标题标签样式：普通条目主色 13px；分组标题次色 12px"""
@@ -448,7 +450,6 @@ class FileMentionItemWidget(CompletionRow):
                 background: transparent;
             }}
         """)
-        self._apply_hint_style()
         # 重跑显示更新：有 query 时按当前主题色重设搜索高亮
         self._update_display()
         self.update()
@@ -485,9 +486,16 @@ class FileMentionItemWidget(CompletionRow):
 
         muted = item_type in ("section_title", "empty_hint")
         self._apply_path_style(section=muted)
+        cursor = Qt.ArrowCursor if muted else Qt.PointingHandCursor
+        if self.cursor().shape() != cursor:
+            self.setCursor(cursor)
         name = self._data.get("display_name") or self._data.get("name") or os.path.basename(rel)
         desc = self._data.get("description", "").strip()
-        if muted:
+        if item_type == "section_title":
+            icon = {"助手": "团队", "文件": "folder", "会话": "message-square"}.get(name, "folder")
+            self._icon_label.setPixmap(get_icon(icon).pixmap(15, 15))
+            desc = self._data.get("count_text", "")
+        elif muted:
             self._icon_label.clear()
         elif item_type == "mention":
             avatar = _mention_icon_pixmap(self._data.get("icon_path", ""))
@@ -500,16 +508,13 @@ class FileMentionItemWidget(CompletionRow):
             desc = rel.rpartition("/")[0] if self._query else ""
 
         for label, text in ((self._path_label, name), (self._desc_label, desc)):
-            label.setText(text)
-            if self._query:
-                matches = self._all_highlight_queries(text, self._query)
-                if matches:
-                    label.setHighlights(matches, Colors.SEARCH_HIGHLIGHT)
+            matches = [] if muted else self._all_highlight_queries(text, self._query)
+            label.set_highlighted_text(text, matches, Colors.SEARCH_HIGHLIGHT if matches else "")
         self._update_hint()
 
     def _update_hint(self):
         directory = self._data.get("type") == "dir"
-        self._hint_label.setText(("Tab  ›" if directory else "↵") if self._selected else "")
+        self._hint_label.set_action(directory=directory)
 
     def update_data(self, file_data: Dict[str, str], query: str):
         """更新 widget 数据并刷新显示（用于回收复用）
@@ -586,11 +591,14 @@ class FileMentionCard(QWidget):
         self._selected_path = None
         self._completion_budget = None
         self._item_widgets: List[FileMentionItemWidget] = []
+        # 退格时原位恢复折起的行。与可见行合计最多 INITIAL_RENDER_COUNT 个。
+        self._spare_rows: List[FileMentionItemWidget] = []
         self._visible = False
         self._current_query = ""
         self._root_dir: str = ""
         self._additional_roots: tuple[str, ...] = ()
         self._file_cache: List[Dict[str, str]] = []
+        self._directory_index = None
         self._file_search = None
         self._cache_dirty = True
         self._gitignore_patterns: List[str] = []  # .gitignore 模式缓存
@@ -780,7 +788,7 @@ class FileMentionCard(QWidget):
                         sb_style.unpolish(sb)
                         sb_style.polish(sb)
         # 已渲染条目：文字色/高亮色随主题
-        for w in list(self._item_widgets):
+        for w in (*self._item_widgets, *self._spare_rows):
             try:
                 w.refresh_theme()
             except RuntimeError:
@@ -797,6 +805,7 @@ class FileMentionCard(QWidget):
             if self._root_dir:
                 self._file_cache.clear()
             self._file_search = None
+            self._directory_index = None
             # 等待新目录时，旧行不能再响应 Enter 或继续显示。
             self._filter_timer.stop()
             self._filtered_items = []
@@ -892,6 +901,17 @@ class FileMentionCard(QWidget):
         """重新排序文件缓存（目录优先，同名不区分大小写）"""
         self._file_search = None
         self._file_cache.sort(key=_file_sort_key)
+        self._directory_index = None
+
+    def _directories(self):
+        files = self._file_cache
+        index = self._directory_index
+        if index is None or index.files is not files or index.size != len(files):
+            # 增量更新、手工装载的列表没有后台索引，首次浏览时补齐。
+            index = self._directory_index = _DirectoryIndex(files)
+            for children in index.children.values():
+                children.sort(key=_file_sort_key)
+        return index
 
     def _incremental_update_one(self, changed_dir: str) -> bool:
         """增量处理单个变化目录：diff 快照后增删缓存条目
@@ -1322,7 +1342,7 @@ class FileMentionCard(QWidget):
                     except Exception as exc:
                         logger.debug(f"[FileMention] 会话预取失败: {exc}")
                         sessions = []
-                payload = (gen, *result, patterns, rules, project, sessions)
+                payload = (gen, *result, patterns, rules, project, sessions, _DirectoryIndex(result[0]))
             except Exception as e:  # noqa: BLE001
                 logger.warning(f"[FileMention] 后台扫描异常: {e}")
                 payload = (gen, None, None, None, False)
@@ -1375,7 +1395,7 @@ class FileMentionCard(QWidget):
         self._cache_at = time.monotonic()
 
         if metadata:
-            self._gitignore_patterns, self._ignore_rules, project, sessions = metadata
+            self._gitignore_patterns, self._ignore_rules, project, sessions, self._directory_index = metadata
             if sessions is not None and project == self._session_project:
                 self._session_items_cache = sessions
                 self._session_cache_at = self._cache_at
@@ -1392,8 +1412,12 @@ class FileMentionCard(QWidget):
         if self._pending_refresh:
             self._pending_refresh = False
             self._async_pending = False
-            self._current_query = self._pending_query
-            self.load_items(self._pending_query)
+            # 冷启动时粘贴的目录可能还不在旧清单中，用最新一次输入在新索引上解析。
+            query = self._pending_query
+            if query.endswith("/"):
+                self._browse_rel = self._resolve_browse_rel(query[:-1])
+                query = ""
+            self.load_items(query)
             self._filter_timer.stop()
             self._do_filter_and_render()
             # 强制容器重算布局（扫描完成后卡片高度可能变化）
@@ -1427,16 +1451,20 @@ class FileMentionCard(QWidget):
             if reset:
                 if not preserve:
                     self._scroll_area.verticalScrollBar().setValue(0)
-                # 缩小搜索范围后只留下仍需要的行。
+                # 隐藏的布局项不占空间，按栈顺序恢复，保留原来的信号和布局位置。
                 while len(rows) > size:
                     row = rows.pop()
-                    self._scroll_layout.removeWidget(row)
                     row.hide()
-                    row.deleteLater()
+                    self._spare_rows.append(row)
                 while len(rows) < size:
-                    row = self._new_item_widget(self._filtered_items[len(rows)])
+                    item = self._filtered_items[len(rows)]
+                    if self._spare_rows:
+                        row = self._spare_rows.pop()
+                        row.reuse(item, self._current_query)
+                    else:
+                        row = self._new_item_widget(item)
+                        self._scroll_layout.addWidget(row)
                     rows.append(row)
-                    self._scroll_layout.addWidget(row)
                     row.show()
             delta = start - self._window_start
             self._window_start = start
@@ -1528,7 +1556,7 @@ class FileMentionCard(QWidget):
     def _rank_files(self, candidates, query):
         # 每个字符只消费到第一次出现的位置，等价于逐字 find。转义查询并禁止回溯。
         match = None
-        if len(candidates) >= 256 and 4 <= len(query) <= 64:
+        if len(candidates) >= 256 and 3 <= len(query) <= 64:
             chars = map(re.escape, query)
             match = re.compile("".join(f"[^{c}]*+{c}" for c in chars)).match
         buckets = {score: [] for score in (100, 80, 60, 55, 40)}
@@ -1651,11 +1679,7 @@ class FileMentionCard(QWidget):
         rel_no_slash = (rel_no_slash or "").strip("/")
         if not rel_no_slash:
             return ""
-        low = rel_no_slash.lower()
-        for item in self._file_cache:
-            if item["type"] == "dir" and item["relative_path"].lower() == low:
-                return item["relative_path"]
-        return ""
+        return self._directories().paths.get(rel_no_slash.lower(), "")
 
     def _enter_dir(self, rel_dir: str):
         """进入（或返回）某一级目录：仅浏览模式下生效，重新加载本级列表"""
@@ -1665,6 +1689,8 @@ class FileMentionCard(QWidget):
             self.load_items(self._current_query)
             return
         self._browse_rel = rel_dir
+        if self._pending_refresh:
+            self._pending_query = rel_dir + "/" if rel_dir else ""
         self._selected_index = 0
         self._last_selected_index = -1
         self.load_items("")  # 进入目录即离开搜索模式，展示本级列表
@@ -1971,13 +1997,7 @@ class FileMentionCard(QWidget):
             file_items = self._search_files(query)
         else:
             # ---- 浏览模式：只列当前浏览层的直接子项（不铺开递归）----
-            prefix = f"{self._browse_rel}/" if self._browse_rel else ""
-            file_items = [
-                item
-                for item in self._file_cache
-                if item["relative_path"].startswith(prefix) and "/" not in item["relative_path"][len(prefix) :]
-            ]
-            file_items.sort(key=lambda x: (0 if x["type"] == "dir" else 1, x["name"].lower()))
+            file_items = self._directories().children.get(self._browse_rel, ())
             # 本级目录标记「可进入」→ 行右侧显示「进入目录 Tab ›」；浏览层显示本级名称
             file_items = [
                 dict(item, display_name=item["name"], enterable=(item["type"] == "dir")) for item in file_items
@@ -2007,6 +2027,7 @@ class FileMentionCard(QWidget):
                 {
                     "type": "section_title",
                     "name": title,
+                    "count_text": str(len(entries)),
                     "path": f"section://{title}",
                     "relative_path": title,
                 }
@@ -2236,6 +2257,7 @@ class FileMentionCard(QWidget):
         # 尾缀 "/" 的 query = 目录浏览层路径（输入框联动写入，如 "src/sub/"）：
         # 解析到缓存真实目录（大小写不敏感，Windows 习惯），未命中回落根层。
         # 此后 query 置空 → 浏览模式该层。
+        requested = query
         if query.endswith("/"):
             self._browse_rel = self._resolve_browse_rel(query[:-1])
             query = ""
@@ -2265,7 +2287,7 @@ class FileMentionCard(QWidget):
             self._visible = True
             self.setVisible(True)
             self.updateGeometry()
-            self._pending_query = self._current_query
+            self._pending_query = requested
             # 首次调度前连续输入只改查询，不能掉进同步读库路径。
             if self._scanning:
                 self._pending_refresh = True

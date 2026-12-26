@@ -1,0 +1,112 @@
+"""内置模型 HTTP 客户端的定长分块上传、读写取消和剩余时间控制。"""
+
+from __future__ import annotations
+
+import os
+import ssl
+from collections.abc import Iterator
+from typing import Any
+
+import httpcore
+import httpx
+from loguru import logger
+
+from app.plugins.contracts.request_control import current_request
+
+_BLOCK_SIZE = 16 * 1024
+
+
+class _Upload(httpx.SyncByteStream):
+    """可重复迭代，原 Content-Length 不变，不启用 Transfer-Encoding: chunked。"""
+
+    def __init__(self, data: bytes):
+        self.data = data
+
+    def __iter__(self) -> Iterator[bytes]:
+        control = current_request()
+        for start in range(0, len(self.data), _BLOCK_SIZE):
+            if control:
+                control.remaining()
+            yield self.data[start : start + _BLOCK_SIZE]
+
+
+def _prepare_request(request: httpx.Request) -> None:
+    control = current_request()
+    if control:
+        remaining = control.remaining()
+        for name, value in request.extensions.get("timeout", {}).items():
+            request.extensions["timeout"][name] = min(value, remaining) if value is not None else remaining
+    if isinstance(request.stream, httpx.ByteStream) and len(request.content) > _BLOCK_SIZE:
+        request.stream = _Upload(request.content)
+
+
+class _NetworkStream(httpcore.NetworkStream):
+    """复用连接时按当前调用取控制对象，池中的连接不能持有上一次的请求状态。"""
+
+    def __init__(self, stream: httpcore.NetworkStream):
+        self._inner = stream
+
+    def get_extra_info(self, info: str) -> Any:
+        return self._inner.get_extra_info(info)
+
+    def close(self) -> None:
+        self._inner.close()
+
+    def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
+        control = current_request()
+        if not control:
+            return self._inner.read(max_bytes, timeout)
+        with control.blocking_io(self.get_extra_info("socket"), timeout) as limit:
+            return self._inner.read(max_bytes, limit)
+
+    def write(self, buffer: bytes, timeout: float | None = None) -> None:
+        control = current_request()
+        if not control:
+            return self._inner.write(buffer, timeout)
+        with control.blocking_io(self.get_extra_info("socket"), timeout) as limit:
+            self._inner.write(buffer, limit)
+
+    def start_tls(self, ssl_context, server_hostname=None, timeout=None):
+        control = current_request()
+        if control:
+            timeout = min(timeout, control.remaining()) if timeout is not None else control.remaining()
+        return _NetworkStream(self._inner.start_tls(ssl_context, server_hostname, timeout))
+
+
+class _NetworkBackend(httpcore.NetworkBackend):
+    def __init__(self, backend: httpcore.NetworkBackend):
+        self._inner = backend
+
+    def connect_tcp(self, *args, **kwargs):
+        return _NetworkStream(self._inner.connect_tcp(*args, **kwargs))
+
+    def connect_unix_socket(self, *args, **kwargs):
+        return _NetworkStream(self._inner.connect_unix_socket(*args, **kwargs))
+
+    def sleep(self, seconds: float) -> None:
+        self._inner.sleep(seconds)
+
+
+def instrument_client(client: httpx.Client) -> httpx.Client:
+    client.event_hooks["request"].append(_prepare_request)
+    # httpx 的 HTTPTransport 未公开 network_backend 入参。只在本应用自建客户端
+    # 首次使用前装饰各自的直连及代理池，保留原代理、证书、连接复用及 SDK 默认值。
+    for transport in (client._transport, *client._mounts.values()):
+        if not isinstance(transport, httpx.HTTPTransport):
+            continue
+        pool = getattr(transport, "_pool", None)
+        backend = getattr(pool, "_network_backend", None)
+        if backend is None:
+            logger.warning("[ModelHTTP] 当前连接池不支持中断阻塞读写，将按请求超时退出")
+        elif not isinstance(backend, _NetworkBackend):
+            pool._network_backend = _NetworkBackend(backend)
+    return client
+
+
+def build_model_http_client() -> httpx.Client:
+    """原生协议专用客户端，兼容 requests 既有的代理证书环境变量。"""
+    bundle = os.environ.get("REQUESTS_CA_BUNDLE") or os.environ.get("CURL_CA_BUNDLE")
+    verify = True
+    if bundle:
+        verify = ssl.create_default_context(capath=bundle) if os.path.isdir(bundle) else ssl.create_default_context(cafile=bundle)
+    return instrument_client(httpx.Client(verify=verify))

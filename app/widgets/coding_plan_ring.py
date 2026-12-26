@@ -7,26 +7,20 @@
 只有数据可用时才显示。
 
 Tooltip 改造为自定义弹出控件（带 3 个进度条），显示用量百分比、
-重置倒计时，进度条末端显示百分比数字。
+重置时刻，百分比独立右对齐。
 """
 
 import time
 from datetime import datetime, timedelta
 
-from PyQt5.QtCore import QPoint, QRectF, Qt, QTimer
-from PyQt5.QtGui import (
-    QColor,
-    QFont,
-    QFontMetrics,
-    QPainter,
-    QPainterPath,
-    QPen,
-)
-from PyQt5.QtWidgets import QApplication, QHBoxLayout, QLabel, QVBoxLayout, QWidget
+from PyQt5.QtCore import QRectF, Qt, QTimer
+from PyQt5.QtGui import QColor, QPainter, QPen
+from PyQt5.QtWidgets import QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
 from app.utils.color_parse import parse_color as _parse_color_shared
-from app.utils.design_tokens import _get_global_font, font_size_css
+from app.utils.design_tokens import font_size_css
 from app.utils.utils import get_font_family_css
+from app.widgets.usage_feedback import UsageBar, position_usage_tip
 
 # 各层对应的标签和颜色基调
 LAYER_CONFIG = [
@@ -76,105 +70,6 @@ def _format_reset_abs(reset_ts, now: float = None) -> str:
 def _parse_color(value, fallback: str = "#212126") -> QColor:
     """将主题色字符串解析为 QColor（已收敛到 color_parse.parse_color）。"""
     return _parse_color_shared(value, fallback)
-
-
-# ─── 进度条组件 ─────────────────────────────────
-
-
-class _PlanProgressBar(QWidget):
-    """单条用量进度条，末端显示百分比数字"""
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setFixedHeight(18)
-        self._percent = 0
-        self._bar_color = QColor("#5aa9ff")
-        self._track_color = self._compute_track_color()
-
-    @staticmethod
-    def _compute_track_color() -> QColor:
-        """轨道颜色：浅色用深色半透明，深色用白色半透明"""
-        try:
-            from app.utils.theme_manager import theme_manager
-            if theme_manager.is_light_theme():
-                return QColor(0, 0, 0, 28)
-        except Exception:
-            pass
-        return QColor(255, 255, 255, 28)
-
-    @staticmethod
-    def _compute_text_color(on_fill: bool) -> QColor:
-        """文字颜色"""
-        try:
-            from app.utils.theme_manager import theme_manager
-            if theme_manager.is_light_theme():
-                if on_fill:
-                    return Qt.white  # 填充区上用白字不变
-                return QColor(0, 0, 0, 180)
-        except Exception:
-            pass
-        if on_fill:
-            return Qt.white
-        return QColor(255, 255, 255, 180)
-
-    def refresh_theme(self):
-        """主题切换后刷新轨道颜色"""
-        self._track_color = self._compute_track_color()
-        self.update()
-
-    def set_data(self, percent: int, color: QColor):
-        self._percent = max(0, min(100, percent))
-        self._bar_color = color
-        self.update()
-
-    def paintEvent(self, event):
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-        painter.setPen(Qt.NoPen)
-
-        w = self.width()
-        h = self.height()
-        r = h / 2.0
-
-        # — 背景轨道 —
-        painter.setBrush(self._track_color)
-        painter.drawRoundedRect(0, 0, w, h, r, r)
-
-        # — 填充 —
-        fill_w = 0
-        if self._percent > 0:
-            fill_w = int(w * self._percent / 100.0)
-            fill_w = max(fill_w, int(r * 2))  # 最少显示圆头
-            clip = QPainterPath()
-            clip.addRoundedRect(0, 0, fill_w, h, r, r)
-            painter.setClipPath(clip)
-            painter.setBrush(self._bar_color)
-            painter.drawRoundedRect(0, 0, w, h, r, r)
-            painter.setClipping(False)
-
-        # — 百分比文字（右侧） —
-        painter.setPen(Qt.white)
-        font = QFont(_get_global_font(), 10)
-        font.setWeight(QFont.Bold)
-        painter.setFont(font)
-
-        pct_text = f"{self._percent}%"
-        fm = QFontMetrics(font)
-        text_w = fm.width(pct_text)
-        text_x = w - text_w - 6  # 距右边缘 6px
-        text_y = int((h + fm.ascent()) / 2) - 1
-
-        # 数字在进度条填充区上时用白字，否则用半透明
-        if text_x < fill_w and self._percent > 0:
-            painter.setPen(self._compute_text_color(on_fill=True))
-        else:
-            painter.setPen(self._compute_text_color(on_fill=False))
-
-        painter.drawText(text_x, text_y, pct_text)
-        painter.setPen(Qt.NoPen)
-
-
-# ─── Tooltip 弹出控件 ──────────────────────────
 
 
 class CodingPlanTooltip(QWidget):
@@ -227,7 +122,8 @@ class CodingPlanTooltip(QWidget):
 
     def _build_ui(self):
         self._layout = QVBoxLayout(self)
-        self._layout.setContentsMargins(12, 10, 12, 10)
+        self.setMinimumWidth(300)
+        self._layout.setContentsMargins(12, 14, 12, 14)
         self._layout.setSpacing(6)
 
         # 标题
@@ -236,13 +132,14 @@ class CodingPlanTooltip(QWidget):
         self._layout.addWidget(self._title)
 
         # 3 层行容器（避免每次重建整个 layout）
+        self._percent_labels = []
         self._layer_rows: list = []  # [(container, label_w, reset_w, bar), ...]
 
         for cfg in LAYER_CONFIG:
             container = QWidget(self)
             vlay = QVBoxLayout(container)
             vlay.setContentsMargins(0, 4, 0, 0)
-            vlay.setSpacing(3)
+            vlay.setSpacing(6)
 
             # 标题行：标签 + 下次重置时间
             hrow = QHBoxLayout()
@@ -257,11 +154,14 @@ class CodingPlanTooltip(QWidget):
             hrow.addWidget(label_w)
             hrow.addStretch(1)
             hrow.addWidget(reset_w)
+            percent = QLabel(container)
+            percent.setObjectName("planPercent")
+            percent.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            hrow.addWidget(percent)
+            self._percent_labels.append(percent)
             vlay.addLayout(hrow)
 
-            # 进度条
-            bar = _PlanProgressBar(container)
-            bar.set_data(0, QColor(cfg["hue"]))
+            bar = UsageBar(container)
             vlay.addWidget(bar)
 
             self._layout.addWidget(container)
@@ -293,7 +193,8 @@ class CodingPlanTooltip(QWidget):
                     reset_at = time.time() + float(reset_sec)
                 reset_w.setText(_format_reset_abs(reset_at) or "即将重置")
                 container.setVisible(True)
-                bar.set_data(pct_int, _rate_color(QColor(cfg["hue"]), pct_int))
+                self._percent_labels[i].setText(f"{pct_int}%")
+                bar.set_segments([(pct_int / 100, _rate_color(QColor(cfg["hue"]), pct_int))])
             else:
                 container.setVisible(False)
 
@@ -310,11 +211,17 @@ class CodingPlanTooltip(QWidget):
             QLabel#planLabel {{
                 color: {self._text_primary}; {get_font_family_css()} {font_size_css(12)}
             }}
+            QLabel#planPercent {{
+                color: {self._text_primary}; font-weight: 600; {get_font_family_css()} {font_size_css(12)}
+            }}
             QLabel#planReset {{
                 color: {self._text_secondary}; {get_font_family_css()} {font_size_css(11)}
             }}
         """
         )
+        for label in self._percent_labels:
+            label.ensurePolished()
+            label.setFixedWidth(label.fontMetrics().horizontalAdvance("100%") + 3)
 
     def refresh_theme(self):
         """主题切换时刷新配色（调用方已确认主题变化，无条件重建）"""
@@ -328,7 +235,7 @@ class CodingPlanTooltip(QWidget):
         painter.setPen(Qt.NoPen)
         bg = _parse_color(self._card_bg, "#212126")
         painter.setBrush(bg)
-        r = 8
+        r = 12
         painter.drawRoundedRect(self.rect().adjusted(0, 0, -1, -1), r, r)
 
         # 边框
@@ -368,8 +275,11 @@ class CodingPlanRing(QWidget):
         self.setFixedSize(self._size, self._size)
         self.setMouseTracking(True)
 
-        # 自定义 tooltip 控件
-        self._tooltip = CodingPlanTooltip()
+        self.setAccessibleName("套餐用量")
+        self._tooltip_obj = None
+        self._hide_timer = QTimer(self)
+        self._hide_timer.setSingleShot(True)
+        self._hide_timer.timeout.connect(self._hide_tooltip)
         self._tooltip_timer = QTimer(self)
         self._tooltip_timer.setSingleShot(True)
         self._tooltip_timer.timeout.connect(self._show_tooltip)
@@ -418,7 +328,7 @@ class CodingPlanRing(QWidget):
         self._has_data = False
         for key in self._layers:
             self._layers[key] = {"percent": None, "reset_sec": None, "reset_at": None}
-        self._tooltip.hide()
+        self._hide_tooltip()
         self.setVisible(False)
 
     @staticmethod
@@ -436,73 +346,59 @@ class CodingPlanRing(QWidget):
         """主题切换后刷新轨道颜色及 tooltip 主题色"""
         self._track_color = self._compute_track_color()
         # 显式强刷浮层样式：不依赖 ThemeRefreshCoordinator 版本号的推进时序
-        self._tooltip.refresh_theme()
-        self._rebuild_tooltip()
+        if self._tooltip_obj is not None:
+            self._tooltip_obj.refresh_theme()
+            self._rebuild_tooltip()
         self.update()
 
     def refresh_font_size(self):
-        """字号变化后刷新 tooltip 内 QLabel 字号
+        if self._tooltip_obj is not None:
+            self._tooltip_obj.refresh_theme()
+            self._rebuild_tooltip()
 
-        CodingPlanTooltip 不是 main_window 的子组件（独立 Tooltip 窗口），
-        apply_font_size_to_widget() 的 findChildren 找不到它，所以这里手动触发
-        _rebuild_tooltip() 让 set_data() 用新的 font_size_css(N) 重新设置 stylesheet。
-        """
-        self._rebuild_tooltip()
-        self.update()
-
-    # ── 工具提示 ─────────────────────────────────────
+    @property
+    def _tooltip(self):
+        if self._tooltip_obj is None:
+            self._tooltip_obj = CodingPlanTooltip()
+            self._tooltip_obj.set_data(self._layers)
+        return self._tooltip_obj
 
     def _rebuild_tooltip(self):
-        self._tooltip.set_data(self._layers)
+        tip = self._tooltip_obj
+        if tip is not None and tip.isVisible():
+            tip.set_data(self._layers)
+            position_usage_tip(self, tip)
 
     def _show_tooltip(self):
         if not self._has_data:
             return
+        if self._tooltip_obj is not None:
+            self._tooltip_obj.set_data(self._layers)
+        tip = self._tooltip
+        tip.ensurePolished()
+        tip.adjustSize()
+        position_usage_tip(self, tip)
+        tip.show()
 
-        # 每次显示前刷新 tooltip 数据，确保主题色/字体等与当前主题同步
-        self._rebuild_tooltip()
-        tip_size = self._tooltip.size()
-        pos_width = max(tip_size.width(), 1)
-
-        # tooltip 定位：紧贴 widget 上方或下方显示
-        widget_global = self.mapToGlobal(QPoint(0, 0))
-        widget_center_x = widget_global.x() + self.width() // 2
-
-        window = self.window()
-        window_center = window.y() + window.height() / 2
-        if widget_global.y() > window_center:
-            x = widget_center_x - pos_width // 2
-            y = widget_global.y() - tip_size.height() - 4
-        else:
-            x = widget_center_x - pos_width // 2
-            y = widget_global.y() + self.height() + 4
-
-        screen_geom = (
-            self.screen().geometry()
-            if self.screen()
-            else QApplication.primaryScreen().geometry()
-        )
-        if x < screen_geom.left():
-            x = screen_geom.left() + 5
-        if x + pos_width > screen_geom.right():
-            x = screen_geom.right() - pos_width - 5
-        if y < screen_geom.top():
-            y = screen_geom.top() + 5
-        if y + tip_size.height() > screen_geom.bottom():
-            y = screen_geom.bottom() - tip_size.height() - 5
-
-        self._tooltip.move(x, y)
-        self._tooltip.show()
-
-    # ── 鼠标事件 ─────────────────────────────────────
+    def _hide_tooltip(self):
+        self._tooltip_timer.stop()
+        self._hide_timer.stop()
+        if self._tooltip_obj is not None:
+            self._tooltip_obj.hide()
 
     def enterEvent(self, event):
-        self._tooltip_timer.start(300)
+        self._hide_timer.stop()
+        if self._tooltip_obj is None or not self._tooltip_obj.isVisible():
+            self._tooltip_timer.start(300)
 
     def leaveEvent(self, event):
         self._tooltip_timer.stop()
-        # 延迟隐藏，给鼠标从 ring 移到 tooltip 卡片 100ms 缓冲
-        QTimer.singleShot(100, self._tooltip.hide)
+        if self._tooltip_obj is not None and self._tooltip_obj.isVisible():
+            self._hide_timer.start(100)
+
+    def hideEvent(self, event):
+        self._hide_tooltip()
+        super().hideEvent(event)
 
     def wheelEvent(self, event):
         event.ignore()

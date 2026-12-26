@@ -1,0 +1,113 @@
+"""从停止按钮到 Servo 合成帧，检查中断收尾的布局和阅读位置。"""
+
+import pytest
+from PyQt5.QtCore import QEvent, QObject, QPoint, Qt
+
+from tests.perf.conftest import compact_output_plugin  # noqa: F401
+from tests.ui.test_unified_session_flow import flow  # noqa: F401
+
+pytestmark = pytest.mark.ui
+
+
+def _start_reply(flow, monkeypatch):
+    chat = flow["mw"]
+    monkeypatch.setattr(chat, "_get_session_model_config", lambda sid: {"模型名称": "ui-test-model"})
+    chat._create_new_session(close_history=True, force_in_place=True)
+    sid = chat._current_session_id
+    flow["seeded"].add(sid)
+    chat._on_send_clicked("测试中断")
+    qt = flow["qtbot"]
+    qt.waitUntil(lambda: sid in flow["engines"] and flow["engines"][sid].is_streaming)
+    qt.waitUntil(lambda: chat.input_area.send_btn.is_stop_mode() and chat._current_assistant_card._streaming)
+    card = chat._current_assistant_card
+    qt.waitUntil(lambda: bool(card.viewer and card.viewer._is_js_ready))
+    return chat, card
+
+
+@pytest.mark.parametrize("kind", ["process", "tools", "text"])
+def test_stop_keeps_reply_tail_at_footer(flow, compact_output_plugin, monkeypatch, kind):
+    qt = flow["qtbot"]
+    if kind != "tools":
+        settings = compact_output_plugin.get_settings_cards()[0].widget_class()
+        qt.addWidget(settings)
+        settings._choices["focus-summary"].click()
+    chat, card = _start_reply(flow, monkeypatch)
+    viewport = chat.chat_scroll_area.viewport()
+    bar = chat.chat_scroll_area.verticalScrollBar()
+    viewer = card.viewer
+    js = viewer._run_js_sync
+    # 在页面底部放色带，检查沿用上一张长卡绘制带时实际显示的像素。
+    js("""
+        const stripe = document.createElement('div');
+        stripe.id = 'stop-stripe';
+        stripe.style.cssText = 'position:absolute;bottom:0;left:0;width:80px;height:14px;background:#ff00ff;z-index:9999';
+        document.body.appendChild(stripe);
+    """)
+
+    def has_tail():
+        image = viewer._image
+        ratio = image.devicePixelRatioF()
+        row = round((viewer.height() - viewer._frame_draw_y() - 9) * ratio)
+        return 0 <= row < image.height() and image.pixelColor(round(40 * ratio), row).name() == "#ff00ff"
+
+    def position():
+        footer = card._footer_bar.mapTo(viewport, QPoint()).y()
+        tail = viewer.mapTo(viewport, QPoint(0, viewer.height())).y()
+        return footer, tail, bar.maximum() - bar.value()
+
+    frames = []
+
+    class Watch(QObject):
+        def eventFilter(self, obj, event):
+            if event.type() == QEvent.Paint:
+                frames.append((position(), viewer.height(), has_tail()))
+            return False
+
+    watch = Watch()
+    try:
+        if kind == "text":
+            card.append_text("这是尚未结束的长回复。\n\n" * 90 + "保留末行")
+        else:
+            for index in range(18):
+                if kind == "process":
+                    card.append_text("正在核对本轮的执行结果。\n\n" * 4, output_phase="process")
+                else:
+                    card.start_new_thinking_block()
+                    card.append_reasoning("检查工具返回的内容。")
+                card.append_tool_result(
+                    tool_call_id=f"cmd-{index}", tool_name="bash", arguments={"command": "echo ok"},
+                    result="执行完成。", success=True,
+                )
+            if kind == "process":
+                card.append_text("保留末行")
+            else:
+                card.update_tool_streaming("active", "bash", {"command": "echo working"})
+        qt.waitUntil(lambda: viewer.height() > viewport.height() and bar.maximum() > 0)
+        bar.setValue(bar.maximum())
+        qt.waitUntil(lambda: bool(
+            card.is_layout_height_settled() and card.height() == card.sizeHint().height()
+            and bar.value() == bar.maximum() and viewer._band_pending is None and has_tail()
+        ))
+        before = position()
+        opened = viewer.height()
+        viewer.installEventFilter(watch)
+        card.installEventFilter(watch)
+        qt.mouseClick(chat.input_area.send_btn, Qt.LeftButton)
+        assert not chat._is_streaming and not card._streaming
+        qt.waitUntil(lambda: bool(
+            frames and frames[-1][1] == viewer.height() < opened - 100 and not viewer._final_render_pending
+            and viewer._band_pending is None and viewer._image_y == viewer._paint_y and has_tail()
+        ))
+        qt.wait(160)
+        assert not viewer._finish_defer_timer.isActive()
+        assert {height for _, height, _ in frames} <= {opened, viewer.height()}, frames
+        assert all(pos == before and stripe for pos, _, stripe in frames), (before, frames)
+        assert bar.maximum() > 0 if kind == "text" else bar.maximum() == 0
+        if kind != "tools":
+            assert js("document.body.textContent.includes('保留末行')")
+        if kind != "text":
+            assert js("document.querySelector('.dfx-group-button').getAttribute('aria-expanded')") == "false"
+    finally:
+        viewer.removeEventFilter(watch)
+        card.removeEventFilter(watch)
+        js("document.getElementById('stop-stripe')?.remove()")

@@ -32,7 +32,7 @@ from app.utils.design_tokens import CardStyles, Colors, font_size_css, get_unifi
 from app.utils.scroll_tuning import install_fast_wheel
 from app.utils.utils import get_font_family_css, get_icon, get_local_skills, get_skill_by_name
 from app.widgets.cards.card_container import CardContainer
-from app.widgets.cards.floating.completion_row import CompletionRow
+from app.widgets.cards.floating.completion_row import CompletionKey, CompletionRow
 from app.widgets.elided_label import _ElidedLabel
 
 ITEM_HEIGHT = 36  # 每个 item 高度
@@ -195,6 +195,22 @@ class _DescTooltipBubble(QLabel):
         super().paintEvent(event)
 
 
+class _CommandTag(QLabel):
+    """以类型色区分来源。背景只占文字附近，不改变行高和点击范围。"""
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        tint = self.palette().color(self.foregroundRole())
+        tint.setAlpha(23)
+        painter.setBrush(tint)
+        painter.setPen(Qt.NoPen)
+        height = min(self.height(), self.fontMetrics().height() + 4)
+        painter.drawRoundedRect(0, (self.height() - height) // 2, self.width(), height, 6, 6)
+        painter.end()
+        super().paintEvent(event)
+
+
 class CommandItemWidget(CompletionRow):
     """命令/技能列表单项"""
 
@@ -247,6 +263,9 @@ class CommandItemWidget(CompletionRow):
         self._pinned = False
         self._pin_btn = TransparentToolButton(get_icon("置顶"), self)
         self._pin_btn.setFixedSize(20, 20)
+        policy = self._pin_btn.sizePolicy()
+        policy.setRetainSizeWhenHidden(True)
+        self._pin_btn.setSizePolicy(policy)
         self._pin_btn.setIconSize(self._pin_btn.size() * 0.62)
         self._pin_btn.clicked.connect(self._on_pin_clicked)
         layout.addWidget(self._pin_btn)
@@ -258,13 +277,13 @@ class CommandItemWidget(CompletionRow):
         self._shortcut_label.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Preferred)
         layout.addWidget(self._shortcut_label)
 
-        self._enter = QLabel("↵", self)
-        self._enter.setObjectName("shortcutLabel")
-        self._enter.setFixedWidth(18)
+        self._enter = CompletionKey(self, 26)
         layout.addWidget(self._enter)
 
         # 类型标签（始终创建，根据 item 类型动态显示/隐藏）
-        self._tag_label = QLabel()
+        self._tag_label = _CommandTag()
+        self._tag_label.setContentsMargins(6, 0, 6, 0)
+        self._tag_label.setAlignment(Qt.AlignCenter)
         self._tag_label.setObjectName("tagLabel")
         self._tag_label.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         self._tag_label.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Preferred)
@@ -290,7 +309,7 @@ class CommandItemWidget(CompletionRow):
         """按当前数据 + AppState 同步置顶状态与按钮显隐
 
         显隐策略（与历史会话卡同范式）：已置顶常显；未置顶仅 hover 浮现。
-        未置顶且非 hover 时 hide()（不占布局空间，desc 恢复全宽）。
+        未置顶且非 hover 时隐藏按钮，保留占位以免描述在鼠标经过时反复缩放。
         """
         self._pinned = _pin_key(self._data) in get_pinned_keys()
         # 已置顶显示带右下划线的「取消置顶」图标，直观表达「点击=取消」
@@ -302,7 +321,7 @@ class CommandItemWidget(CompletionRow):
         self.pinToggled.emit(self)
 
     def _sync_hint(self):
-        self._enter.setText("↵" if self._selected else "")
+        self._enter.set_action()
         item_type = self._data["type"]
         is_ui_plugin = item_type == "command" and self._data.get("subtype") == "ui_plugin"
 
@@ -442,27 +461,24 @@ class CommandItemWidget(CompletionRow):
 
         # 描述标签也应用多关键字搜索高亮
         desc = self._data.get("description", "")
-        self._desc_label.setText(desc)
-        if query:
-            hls = self._all_highlight_queries(desc, query)
-            if hls:
-                self._desc_label.setHighlights(hls, Colors.SEARCH_HIGHLIGHT)
+        hls = self._all_highlight_queries(desc, query)
+        self._desc_label.set_highlighted_text(desc, hls, Colors.SEARCH_HIGHLIGHT if hls else "")
 
     def _update_tag_visibility(self):
         """根据 item 类型和 subtype 更新标签文本和可见性"""
         item_type = self._data["type"]
         is_ui_plugin = item_type == "command" and self._data.get("subtype") == "ui_plugin"
         if is_ui_plugin:
-            self._tag_label.setText("【UI】")
+            self._tag_label.setText("UI")
             self._tag_label.setVisible(True)
         elif item_type == "skill":
-            self._tag_label.setText("【技能】")
+            self._tag_label.setText("技能")
             self._tag_label.setVisible(True)
         elif item_type == "agent":
-            self._tag_label.setText("【智能体】")
+            self._tag_label.setText("智能体")
             self._tag_label.setVisible(True)
         elif item_type == "prompt":
-            self._tag_label.setText("【提示词】")
+            self._tag_label.setText("提示词")
             self._tag_label.setVisible(True)
         else:
             self._tag_label.setVisible(False)
@@ -777,13 +793,14 @@ class CommandCard(QWidget):
         self._divider_count: int = 0  # 分区分隔线数量
         self._group_starts: list[int] = []
         self._rendered_pins: frozenset[str] = frozenset()
-        self._last_render_keys: Optional[List[tuple]] = None  # 上次渲染的 (name,type,subtype) 列表
+        self._rendered_items = None  # 上次排布的条目引用，目录刷新后重新绑定
         self._dummy_item: Dict[str, str] = {"name": "", "description": "", "type": "command"}
         self._bound_content_width: int = -1  # 上次同步给池 widget 的内容宽度（宽度变化时全量同步）
         self._visible = False
         self._current_query = ""
         self._current_text_query = ""  # 去除类别过滤器后的纯文本 query，用于 widget 高亮
-        self._last_query = ""  # 上次过滤的 query，用于增量剪枝
+        self._last_query = ""  # 置顶切换时复用完整查询
+        self._search_index = None
         self._current_selected_type: str = ""  # 当前选中项的 display_type（用于 detail 模式）
 
         # Detail mode：匹配到完整命令 + 空格后显示参数提示
@@ -2496,33 +2513,51 @@ class CommandCard(QWidget):
 
         # 插件重载、工作目录切换都可能带来同一查询的新结果。
         self._last_query = ""
-        self._all_items_cache = list(self._all_items)
+        self._all_items_cache = self._all_items
+        self._search_index = None
         self._cache_dirty = False
 
+    def _search_catalog(self):
+        """目录或置顶集合变更时才排序、合并搜索字段。插件重载和切项目会更换目录。"""
+        items = self._all_items
+        cached = self._search_index
+        if cached is not None:
+            source, size, pins, rows = cached
+            if source is items and size == len(items) and pins == self._pinned_keys:
+                return rows
+
+        order = {"command": 0, "skill": 2, "agent": 3}
+
+        def sort_key(item):
+            rank = 1 if item.get("subtype") == "ui_plugin" else order.get(item["type"], 99)
+            return (-1 if _pin_key(item) in self._pinned_keys else rank, item["name"])
+
+        rows = [
+            (item, (item["name"] + " " + item.get("display_name", item["name"]) + " " + item["description"]).lower())
+            for item in sorted(items, key=sort_key)
+        ]
+        self._search_index = (items, len(items), frozenset(self._pinned_keys), rows)
+        return rows
+
     @staticmethod
-    def _matches_multi(item: Dict[str, str], query: str) -> bool:
-        """多关键字匹配：| = OR, & = AND
-
-        例如 query="find|search&replace" 表示匹配包含 "find"
-        或同时包含 "search" 与 "replace" 的项。
-        空 query 返回 True（无过滤）。
-        尾部 &（如 "find&"）自动忽略空 AND 部分，不会导致全不匹配。
-        """
+    def _filter_text(rows, query):
+        """每个查询只拆分一次。空的与条件可忽略，空的或分支不能匹配全部。"""
         if not query:
-            return True
-        text = (item["name"] + " " + item.get("display_name", item["name"]) + " " + item["description"]).lower()
-
-        for or_term in query.split("|"):
-            or_term = or_term.strip()
-            if not or_term:
-                continue
-            # 过滤空 AND 部分：让 "find&" 等价于 "find"（用户还在打字中）
-            and_parts = [p.strip() for p in or_term.split("&") if p.strip()]
-            if not and_parts:
-                continue
-            if all(part in text for part in and_parts):
-                return True
-        return False
+            return [item for item, _ in rows]
+        if "&" not in query and "|" not in query:
+            return [item for item, text in rows if query in text]
+        terms = [tuple(s.strip() for s in group.split("&") if s.strip()) for group in query.split("|")]
+        groups = [parts for parts in terms if parts]
+        matches = []
+        for item, text in rows:
+            for parts in groups:
+                for part in parts:
+                    if part not in text:
+                        break
+                else:
+                    matches.append(item)
+                    break
+        return matches
 
     @staticmethod
     def _matches_type_filter(item: Dict[str, Any], type_filter: Optional[set]) -> bool:
@@ -2602,7 +2637,7 @@ class CommandCard(QWidget):
         return type_set if type_set else None, " ".join(clean_tokens)
 
     def load_items(self, query: str = "", incremental: bool = False):
-        """根据 query 筛选并渲染列表（多关键字 + 类别过滤 + 增量剪枝）
+        """根据 query 筛选并渲染列表（多关键字 + 类别过滤）
 
         支持多关键字语法：
           key1|key2  → OR（含 key1 或 key2）
@@ -2622,49 +2657,16 @@ class CommandCard(QWidget):
             query: 搜索查询
             incremental: 是否增量更新
 
-        增量剪枝：连续追加字符时在上次结果上继续过滤。
-        含 | 时不剪枝（OR 可能扩大结果集）。
+        追加字符可能把普通词补齐成类别，或扩大类别集合，不能只在上次命中里查找。
         """
         query = query.strip().lower()
-
-        # 提取类别过滤器
         type_filter, text_query = self._parse_type_filter(query)
-
-        if not text_query:
-            # 纯类别过滤（无文本搜索）
-            if type_filter:
-                self._filtered_items = [
-                    item for item in self._all_items if self._matches_type_filter(item, type_filter)
-                ]
-            else:
-                self._filtered_items = list(self._all_items)
-            self._last_query = ""
-        else:
-            # 增量剪枝：仅当新 query 是上次的扩展且不含 |
-            can_prune = self._last_query and query.startswith(self._last_query) and "|" not in query
-            source = self._filtered_items if can_prune else self._all_items
-            self._filtered_items = [item for item in source if self._matches_multi(item, text_query)]
-            # 文本匹配后再按类别过滤
-            if type_filter:
-                self._filtered_items = [
-                    item for item in self._filtered_items if self._matches_type_filter(item, type_filter)
-                ]
-
-        # 排序：置顶 → 内置命令→UI 插件命令→技能→智能体，同类型按名称
-        # 置顶集合随每次 load_items 读取（AppState 进程内缓存，开销可忽略），
-        # 多窗口/插件热重载后无需手动失效
-        sort_order = {"command": 0, "skill": 2, "agent": 3}
         self._pinned_keys = get_pinned_keys()
-
-        def _sort_key(item):
-            base = sort_order.get(item["type"], 99)
-            if item.get("subtype") == "ui_plugin":
-                base = 1  # UI 插件命令排在内置命令之后、技能之前
-            if _pin_key(item) in self._pinned_keys:
-                base = -1  # 置顶恒排最前，置顶区内部保持原有类型/名称序
-            return (base, item["name"])
-
-        self._filtered_items.sort(key=_sort_key)
+        self._filtered_items = self._filter_text(self._search_catalog(), text_query)
+        if type_filter:
+            self._filtered_items = [
+                item for item in self._filtered_items if self._matches_type_filter(item, type_filter)
+            ]
 
         self._last_query = query
         # 存储去除类别过滤器后的纯文本 query，供 _render 传给 widget 用于高亮
@@ -2689,15 +2691,15 @@ class CommandCard(QWidget):
         按滚动位置绑定到可见槽（含上下缓冲），滚动时仅移动/显隐 widget，
         不随内容总数增长，彻底消除内容多时全量重建卡顿。
 
-        快速路径：新旧 items 完全相同（name+type+subtype 一致）时跳过
+        快速路径：新旧条目完全相同时跳过
         虚拟布局重建，仅刷新已绑定 widget 的 query 高亮。
         """
         new_items = self._filtered_items
-        cur_keys = [(it["name"], it["type"], it.get("subtype", "")) for it in new_items]
 
         # ---- 快速路径：新旧 items 完全一致，仅更新已绑定 widget 高亮 ----
         # 首项置顶时排序可能没变，分隔线和后续行的偏移仍然会变化。
-        if cur_keys == self._last_render_keys and self._rendered_pins == self._pinned_keys:
+        # 同一目录的筛选结果共享字典对象，列表比较不必逐行创建三元组。
+        if new_items == self._rendered_items and self._rendered_pins == self._pinned_keys:
             for slot, w in list(self._slot_widgets.items()):
                 if not isinstance(w, CommandItemWidget):
                     continue
@@ -2732,7 +2734,7 @@ class CommandCard(QWidget):
 
         self._build_virtual_layout()
         self._sync_visible_slots()
-        self._last_render_keys = cur_keys
+        self._rendered_items = list(new_items)
         self._rendered_pins = frozenset(self._pinned_keys)
 
         # 计算卡片高度（列表部分 + 顶部描述 tooltip）

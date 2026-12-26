@@ -22,6 +22,7 @@ import uuid
 import orjson as json
 from loguru import logger
 
+from app.utils.notification_sounds import NOTIFICATION_SOUNDS
 from app.utils.secret_store import MODE_KEYRING, MODE_NONE, MODE_PASSWORD
 
 from app.ui.config import (
@@ -1063,7 +1064,7 @@ class Settings(QConfig):
         "LLM",
         "NotifySound",
         "beep",
-        OptionsValidator(["beep", "short", "none"]),
+        OptionsValidator(NOTIFICATION_SOUNDS),
     )
     # 繁忙时 Enter 键行为（仅智能体运行时生效；Ctrl+Enter 恒为另一行为）
     # interject=插话发送（hook 式注入当前对话流，不停 worker）；queue=排队发送（排队卡片，结束后自动续发）

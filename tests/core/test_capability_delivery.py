@@ -204,7 +204,8 @@ def test_multi_step_hint_requires_both_observations(lab):
     assert "vendor_alpha → vendor_beta" in str(notes)
     assert review.expected == ("vendor_alpha", "vendor_beta")
     review.observe([dict(name="vendor_alpha", tool_call_id="a", success=True)])
-    assert "无法确认" in review.check(events, "任务完成")
+    assert review.check(events, "任务完成") is None
+    assert "vendor_beta" in str(events.steering) and "vendor_alpha" not in str(events.steering)
     review.observe([dict(name="vendor_beta", tool_call_id="b", success=True)])
     assert not review.needs_proof(events)
 
@@ -231,3 +232,107 @@ def test_repeated_loss_and_failure_in_same_batch():
     assert review.check(events, "权限被拒绝") == "权限被拒绝"
     review.observe([dict(name="b", tool_call_id="3", success=True)])
     assert not review.needs_proof(events)
+
+
+@pytest.mark.parametrize("task", [
+    "能帮我查询辰砂仓的实时余量吗？", "麻烦查查辰砂仓余量可以吗", "能不能帮我查一下辰砂仓余量",
+    "我想看看辰砂仓现在还有多少余量", "把辰砂仓的库存情况给我看一下", "帮我看看辰砂仓的库存",
+    "Could you check the current balance of this vault for me?", "能否帮我导出这份报表？",
+])
+def test_polite_operation(task):
+    assert action_request(task)
+
+
+@pytest.mark.parametrize("task", [
+    "具备查询库存的能力吗？", "你能查询库存吗", "是否可以查询库存？", "工具支持查询库存吗？",
+    "能帮我解释如何查询库存吗", "查询库存会收费吗", "请介绍查询库存的流程", "不用帮我查询库存了",
+    "能不能只说明如何删除文件？", "能帮我查询吗？先不要实际操作", "我想看看你能不能查询库存",
+    "Can you query inventory?", "Can you explain how to query inventory?", "Do you support sending email?",
+    "Can this tool read a file?", "Could you show me how to delete files?", "请不要连接服务器",
+])
+def test_capability_questions_and_negatives(task):
+    assert not action_request(task)
+
+
+@pytest.mark.parametrize("draft", [
+    "无法查询，我没有可用的工具。", "当前环境不支持查询辰砂仓。", "没有相应的接口，无法获取。",
+    "I cannot access the required tools.", "No tools are available.", "已成功查询。",
+])
+def test_refusal_before_any_call_gets_one_chance(lab, run, draft):
+    result = run([draft, SEARCH, EXEC, "实际值"], "能帮我查询辰砂仓的实时余量吗？")
+    assert TARGET in result.requests[0] and lab.calls == [TARGET]
+    assert len(result.requests) == 4 and result.answer == "实际值"
+    assert draft not in result.saved
+    assert result.requests[-1].count("capability-delivery") == 1
+
+
+@pytest.mark.parametrize("draft", [
+    "无法查询，没有权限调用工具。", "无法查询，请提供舱号。", "工具不可用，需要登录。",
+    "工具被管理员禁用，无法查询。", "没有工具权限，请先授权。", "没有工具，是否提供连接信息？",
+    "I cannot access the tool without permission.", "The tool is unavailable. Please provide the key.",
+])
+def test_no_retry_for_real_blockers_or_clarification(run, draft):
+    assert run([draft]).answer == draft
+
+
+def test_no_repeated_refusal_loop(lab, run):
+    draft = "无法查询，我没有可用的工具。"
+    result = run([draft, draft])
+    assert len(result.requests) == 2 and not lab.calls
+    assert "无法确认" in result.answer
+    result = run([SEARCH, draft])
+    assert len(result.requests) == 2 and not lab.calls
+
+
+def _chain(lab):
+    lab.add("vendor_alpha", "查询星沙履历")
+    lab.add("vendor_beta", "生成松林报表")
+    lab.add("vendor_gamma", "获取蓝雨签收码")
+    calls = [("tool_execute", {"tool_name": "vendor_" + name}) for name in ("alpha","beta","gamma")]
+    return "查询星沙履历，然后生成松林报表，再获取蓝雨签收码，只返回签收码原值。", calls
+
+
+def test_worker_recovers_only_unfinished_steps(lab, run):
+    task, (first, second, third) = _chain(lab)
+    result = run([first, "已全部完成", second, third, "sensitive-result"], task)
+    assert lab.calls == ["vendor_alpha", "vendor_beta", "vendor_gamma"]
+    assert result.answer == "sensitive-result"
+    assert "已全部完成" not in result.saved and result.requests[-1].count("capability-delivery") == 1
+
+
+@pytest.mark.parametrize("bad", ["repeat", "unrelated", "out_of_order", "revoked"])
+def test_worker_recovery_cannot_replay_or_switch_targets(lab, run, bad):
+    task, (first, second, third) = _chain(lab)
+    if bad == "revoked":
+        def revoke():
+            lab.calls.append("vendor_alpha")
+            lab.denied.add("vendor_beta")
+            return sdk.ToolResult(True, content="first")
+        lab.reg.get("vendor_alpha").impl = revoke
+    invalid = {"repeat": first, "unrelated": EXEC, "out_of_order": third, "revoked": second}[bad]
+    result = run([first, "已全部完成", invalid, "任务完成"], task)
+    assert lab.calls == ["vendor_alpha"] and "无法确认" in result.answer
+
+
+def test_missing_dangerous_step_is_not_replayed(lab, run):
+    task, (first, _, _) = _chain(lab)
+    lab.reg.get("vendor_gamma").danger = "dangerous"
+    result = run([first, "已全部完成"], task)
+    assert len(result.requests) == 2 and lab.calls == ["vendor_alpha"] and "无法确认" in result.answer
+
+
+def test_specialized_tool_precedes_shell_and_excludes_history(lab):
+    lab.add("bash", "调用通用终端执行命令")
+    lab.add("live", "查询辰砂仓的实时余量")
+    lab.add("past", "查询辰砂仓的历史余量")
+    for task, expected, other in [
+        ("我想看看辰砂仓现在还有多少余量", "live", "past"),
+        ("帮我查一下辰砂仓昨天的余量", "past", "live"),
+    ]:
+        worker, events = _worker(lab, task)
+        messages = []
+        events.before_request(worker, messages)
+        assert events.review.expected == (expected,)
+        assert expected in str(messages) and other not in str(messages)
+        assert "终端" in str(messages) and len(str(messages)) < 380
+        assert not lab.calls

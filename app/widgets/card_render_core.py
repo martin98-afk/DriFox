@@ -994,7 +994,7 @@ def _promote_render_fences_html(html: str) -> str:
 
 # 列表标签扫描：属性里可能带引号包裹的 '>'，逐个字符吃属性避免截断。
 _LIST_TAG_RE = re.compile(r"<(/?)(ol|ul|li)((?:[^>\"']|\"[^\"]*\"|'[^']*')*)>", re.IGNORECASE)
-_LI_TAG_RE = re.compile(r"<li\b", re.IGNORECASE)
+_OL_TAG_RE = re.compile(r"<ol\b", re.IGNORECASE)
 
 def number_ordered_lists(html: str) -> str:
     """给有序列表的直接子项补 ``data-n``，供 CSS 画序号。
@@ -1004,7 +1004,7 @@ def number_ordered_lists(html: str) -> str:
     改为 ``list-style:none`` + ``::before{content:attr(data-n)}``，编号在这里
     生成。``<ul>`` 不受影响；``<li value>`` 按 HTML 语义重置后续编号。
     """
-    if not _LI_TAG_RE.search(html):
+    if not _OL_TAG_RE.search(html):
         return html
     pieces: list[str] = []
     position = 0
@@ -4187,7 +4187,8 @@ _SKELETON_CACHE_MAX = 48
 # v171：流式正文和思考按到包节奏逐帧显示。
 # v172：折叠分组与后续正文的间距在流式排版和最终排版中保持一致。
 # v173：绘制带样式与图表接收状态随页面复用清理。
-_SKELETON_CACHE_VERSION = 175
+# v176：流式长表格保留滚动容器和稳定行。
+_SKELETON_CACHE_VERSION = 176
 
 
 def _js_literal(value) -> str:

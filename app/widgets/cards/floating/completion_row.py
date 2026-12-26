@@ -1,10 +1,10 @@
 """输入补全行的选中反馈。只绘制行内底色，文字、图标和命中区域保持原位。"""
 
-from PyQt5.QtCore import QRectF, Qt, QVariantAnimation
-from PyQt5.QtGui import QPainter
-from PyQt5.QtWidgets import QWidget
+from PyQt5.QtCore import QPointF, QRectF, Qt, QVariantAnimation
+from PyQt5.QtGui import QPainter, QPen, QPolygonF
+from PyQt5.QtWidgets import QLabel, QWidget
 
-from app.utils.design_tokens import Colors, ControlMetrics, qcolor_from_token
+from app.utils.design_tokens import Colors, ControlMetrics, qcolor_from_token, scale_font_size
 from app.utils.motion import Animations, retarget
 
 
@@ -67,4 +67,50 @@ class CompletionRow(QWidget):
             painter.setBrush(accent)
             height = 8 + 8 * level
             painter.drawRoundedRect(QRectF(5, (self.height() - height) / 2, 2.5, height), 1.25, 1.25)
+        painter.end()
+
+
+class CompletionKey(QLabel):
+    """复用选中行的动效进度，键帽在固定的点击区内渐显。"""
+
+    def __init__(self, row: CompletionRow, width: int):
+        super().__init__(row)
+        self._row = row
+        self.setFixedWidth(width)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.setTextFormat(Qt.PlainText)
+
+    def set_action(self, *, directory=False):
+        text = ("Tab  ›" if directory else "↵") if self._row._selected else ""
+        if self.text() == text:
+            return
+        self.setText(text)
+        self.setAccessibleName(("Tab 进入目录" if directory else "回车选择") if text else "")
+
+    def paintEvent(self, event):
+        if not self.text():
+            return
+        directory = self.text().startswith("Tab")
+        width = 48 if directory else 24
+        progress = self._row._selection_level
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setOpacity(0.65 + 0.35 * progress)
+        painter.translate(self.width() - width, (self.height() - 20) / 2 + 2 * (1 - progress))
+        accent = qcolor_from_token(Colors.TEXT_ACCENT)
+        accent.setAlpha(17)
+        painter.setBrush(accent)
+        accent.setAlpha(85)
+        painter.setPen(QPen(accent, 1))
+        painter.drawRoundedRect(QRectF(0.5, 0.5, width - 1, 19), 5, 5)
+        painter.setPen(QPen(qcolor_from_token(Colors.TEXT_PRIMARY), 1.4, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        if directory:
+            font = self.font()
+            font.setPixelSize(min(14, scale_font_size(11)))
+            painter.setFont(font)
+            painter.drawText(QRectF(2, 0, 31, 20), Qt.AlignCenter, "Tab")
+            points = [(36, 7), (39, 10), (36, 13)]
+        else:
+            points = [(17, 6), (17, 11), (7, 11), (10, 8), (7, 11), (10, 14)]
+        painter.drawPolyline(QPolygonF([QPointF(*point) for point in points]))
         painter.end()

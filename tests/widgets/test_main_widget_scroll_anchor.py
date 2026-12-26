@@ -1444,3 +1444,24 @@ def test_scroll_button_hover_keeps_solid_surface_and_reverses(qtbot, monkeypatch
     button.hide()
     assert motion.progress == 0
     assert motion.state() == motion.Stopped
+
+
+def test_wheel_brings_forward_pending_layout_but_preserves_earlier_deadline(qtbot):
+    from PyQt5.QtCore import QTimer
+
+    timer = QTimer()
+    timer.setSingleShot(True)
+    win = _make_window(_scroll_sync_timer=timer, _batch_placeholders={2: object()})
+    win._capture_scroll_reading_anchor = MagicMock()
+    win._on_scroll_changed(400)
+    assert timer.isActive() and timer.interval() == 100
+    win._mark_user_scroll_input()
+    win._on_scroll_changed(350)
+    assert timer.interval() == 16
+    timer.start(0)
+    win._on_scroll_changed(310)
+    assert timer.interval() == 0
+    win._thumb_dragging = True
+    win._on_scroll_changed(280)
+    assert timer.interval() == 90
+    timer.stop()

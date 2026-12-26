@@ -4089,7 +4089,9 @@ class MessageCard(SimpleCardWidget):
             # 历史卡从占位高度恢复时，子控件先缩短，滚动区可能下一帧才更新上界。
             # 复用已有的批量提交器，同一帧更新布局并恢复阅读锚点。普通流式卡仍走原开关。
             restoring_history = self.__dict__.get("_layout_height_pinned") and not self.__dict__.get("_streaming")
-            if restoring_history or _height_commit_batch_enabled():
+            # 自动收起没有点击信号，确认的分组高度也要与父布局、滚动位置一起提交。
+            grouped = self.viewer.__dict__.get("_confirmed_toggle_height") == height
+            if restoring_history or grouped or _height_commit_batch_enabled():
                 batch.begin()
         if batch is not None and batch.active:
             batch.submit(self, height)
@@ -7152,7 +7154,13 @@ class MessageCard(SimpleCardWidget):
             # 🆕 打开结束态高度缓动窗口：坞态归位 + 最终重排后卡片高度会一次收敛
             # 数百 px，交由 _update_height 缓动（只服务一次，消费或超时即失效）。
             # 历史会话加载（history=True）不打开——那是首帧建卡，无需过渡。
-            if not history:
+            interrupted = force_dock_off and isinstance(self.viewer, CodeWebViewer) and self.viewer._render_v2
+            if interrupted:
+                # 停止后页面直接提交最终排版，不能再让 Qt 从旧高度缓动追赶。
+                self._stream_height_timer.stop()
+                self._finish_height_anim_until = self._dock_collapse_until = 0.0
+                self._finish_height_anim_left = 0
+            elif not history:
                 self._finish_height_anim_until = time.monotonic() + FINISH_HEIGHT_ANIM_WINDOW_S
                 self._finish_height_anim_left = FINISH_HEIGHT_ANIM_MAX_USES
                 # [T30 续] 本次会折叠工具区 → 折叠过渡窗口内高度追踪用流式口径
@@ -7165,6 +7173,7 @@ class MessageCard(SimpleCardWidget):
                 # 实时首包可能和完成信号一起先于骨架到达。只给当前可见的
                 # 新回复传递一次揭示意图，历史回放和后台恢复直接显示全文。
                 if isinstance(self.viewer, CodeWebViewer):
+                    self.viewer._interrupt_final_patch = interrupted
                     self.viewer._reveal_first_completion = bool(
                         self._streaming and not history and not force_dock_off
                         and self.viewer._v2_last is None and self._is_effectively_visible()

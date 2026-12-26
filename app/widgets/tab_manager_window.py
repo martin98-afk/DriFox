@@ -1825,7 +1825,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self._schedule_replace_highlight()
 
     def _enqueue_tab_switch_work(self, tab_id: str) -> None:
-        """仅给正在滑动的指示器留一个绘制节拍，不等整段动画结束。"""
+        """退出当前点击栈后按顺序切页，避免插件回调重入。"""
         self._tab_switch_queue.append(tab_id)
         if not self._tab_switch_dispatching:
             self._schedule_tab_switch()
@@ -1837,8 +1837,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             self._tab_switch_timer.setSingleShot(True)
             self._tab_switch_timer.timeout.connect(self._drain_tab_switch_work)
         if not self._tab_switch_timer.isActive():
-            moving = self.titleBar._indicator_ctl.running and Animations.motion_enabled()
-            self._tab_switch_timer.start(16 if moving else 0)
+            # 指示器和页面共用下一次事件循环，连点时不为每个操作额外排一帧。
+            self._tab_switch_timer.start(0)
 
     def _drain_tab_switch_work(self) -> None:
         if self._tab_switch_queue and not self._tab_switch_dispatching:

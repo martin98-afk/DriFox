@@ -89,22 +89,46 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
 
 /* 模型列表：工具条 + 批量操作 + 表头 + 行（名称/价格 + 上下文/能力）+ 候选区 */
 .models { display: flex; flex-direction: column; gap: 10px; }
-.models-toolbar { display: flex; align-items: center; gap: 10px; }
+.models-toolbar { display: flex; align-items: center; gap: 8px; }
+.models-toolbar .plugins-search { min-width: 0; }
+.models-toolbar > .action { flex: 0 0 auto; }
+.models-status { display: flex; align-items: center; min-width: 0; min-height: 28px; }
+.models-status .plugins-summary { display: block; color: var(--text-secondary); }
+.models-status .plugins-summary[hidden] { display: none; }
 .models-toggle[data-active="true"] { border-color: var(--accent); color: var(--accent); }
-.model-head .sortable { cursor: pointer; user-select: none; }
-.model-head .sortable[data-order]::after {
-    content: ""; display: inline-block; width: 13px; height: 13px; margin-left: 3px;
-    vertical-align: middle; background: var(--df-icon-arrow-up) center/contain no-repeat;
+.model-head .sortable {
+    cursor: pointer; user-select: none; white-space: nowrap; border-radius: var(--r-xs);
+    transition: color var(--hover-ms) ease-out;
 }
-.model-head .sortable[data-order=desc]::after { transform: rotate(180deg); }
+.model-head .sortable::after {
+    content: ""; display: inline-block; width: 6px; height: 6px; margin-left: 6px;
+    border: solid currentColor; border-width: 1.5px 1.5px 0 0;
+    opacity: 0; transform: translateY(1px) rotate(-45deg);
+    transition: transform var(--hover-ms) ease-out, opacity var(--press-ms) ease-out;
+}
+.model-head .sortable:hover::after, .model-head .sortable:focus-visible::after { opacity: .55; }
+.model-head .sortable[data-order]::after { opacity: 1; }
+.model-head .sortable[data-order=desc]::after { transform: translateY(-2px) rotate(135deg); }
+.models [tabindex]:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .model-head .sortable:hover { color: var(--text-secondary); }
 .model-head .sortable[data-sort-active="true"] { color: var(--accent); }
 .models-add-row { display: flex; align-items: center; gap: 8px; }
 .models-add-row[hidden] { display: none; }
 .models-add-input { flex: 1; min-width: 180px; height: 32px; }
-.models-batch-bar { display: flex; align-items: center; gap: 8px; }
+.models-batch-bar { display: flex; align-items: center; gap: 6px; min-width: 0; white-space: nowrap; }
 .models-batch-bar[hidden] { display: none; }
-.models-batch-count { font-size: .82em; color: var(--text-muted); }
+.models-batch-count { font-size: .88em; color: var(--accent); font-variant-numeric: tabular-nums; margin-right: auto; }
+.models-batch-bar .action.small { padding: 0 8px; }
+@media (max-width: 720px) {
+    .models-toolbar { flex-wrap: wrap; row-gap: 4px; }
+    .models-status { order: 1; flex: 0 0 100%; overflow-x: auto; }
+    .models-batch-bar { flex: 1; }
+}
+@media (max-width: 430px) {
+    .models-batch-bar { gap: 4px; }
+    .models-toolbar .action.small { padding: 0 6px; font-size: .84em; }
+    .models-batch-count { font-size: .82em; }
+}
 .models-list {
     border: 1px solid var(--border);
     border-radius: 10px;
@@ -117,8 +141,8 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
     padding: 6px 12px;
     border-bottom: 1px solid var(--border);
     background: var(--hover);
-    font-size: .76em;
-    color: var(--text-muted);
+    font-size: .86em;
+    color: var(--text-secondary);
 }
 .model-head .model-head-name { flex: 1; min-width: 0; }
 .model-head-check {
@@ -151,7 +175,7 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
     background: var(--switch-knob);
 }
 /* 与行尾开关同宽，表头「状态」才能真正压在开关上方 */
-.model-head-tail { flex: 0 0 auto; width: 44px; text-align: center; font-size: .78em; }
+.model-head-tail { flex: 0 0 var(--switch-w); text-align: center; }
 .model-row {
     display: flex;
     align-items: center;
@@ -159,7 +183,7 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
     min-height: 48px;
     padding: 5px 12px;
     cursor: pointer;
-    transition: background .15s cubic-bezier(.33, 1, .68, 1);
+    transition: background-color var(--hover-ms) ease-out;
 }
 .model-row + .model-row { border-top: 1px solid var(--border); }
 .model-row:hover { background: var(--hover); }
@@ -174,6 +198,11 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
     border-radius: 4px;
     cursor: pointer;
 }
+.model-check, .model-head-check {
+    border-color: var(--text-muted);
+    transition: background-color var(--hover-ms) ease-out, border-color var(--hover-ms) ease-out;
+}
+.model-check:active, .model-head-check:active { background: var(--selected); }
 .model-row[data-selected="true"] .model-check {
     background: var(--accent);
     border-color: var(--accent);
@@ -234,9 +263,13 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
 .model-row[data-enabled="false"] .model-price { color: var(--text-muted); }
 @media (max-width: 620px) {
     .model-head .model-prices, .model-head-tail { display: none; }
-    .model-row { align-items: flex-start; flex-wrap: wrap; }
-    .model-row > .switch { margin-top: 4px; }
-    .model-row .model-text { flex: 1 1 calc(100% - 30px); }
+    .model-row { align-items: flex-start; padding: 8px; }
+    .model-head { padding-inline: 8px; }
+    .model-check { margin-top: 4px; }
+    .model-row .model-text { flex: 1 1 0; }
+    .model-line + .model-line { flex-wrap: wrap; gap: 4px; }
+    .model-line .model-meta { max-width: 100%; }
+    .model-badges { flex-wrap: wrap; }
     .model-line:first-child { flex-wrap: wrap; }
     .model-line:first-child .model-name { flex: 1 1 100%; }
     .model-row .model-prices {
@@ -257,7 +290,7 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
         color: var(--text-muted);
     }
 }
-.model-head .model-price { color: var(--text-muted); }
+.model-head .model-price { color: var(--text-secondary); font-size: .94em; }
 .model-caps {
     flex: 0 0 auto;
     width: 24px;
@@ -517,7 +550,10 @@ function makeModels(row) {
     toolbar.appendChild(only);
 
     const summary = el('div', 'plugins-summary');
-    toolbar.appendChild(summary);
+    // 同一位置切换统计和批量操作，首选、清空时表头和列表不跳动。
+    const status = el('div', 'models-status');
+    status.appendChild(summary);
+    toolbar.appendChild(status);
     let addRow = null;
     if (row.add_action) {
         const addToggle = el('button', 'action small', '+ 添加');
@@ -573,31 +609,49 @@ function makeModels(row) {
         });
         batchBar.appendChild(btn);
     }
+    // 点击单行不查询整张表。按行节点区分名称相同的模型，批量提交仍按屏幕顺序。
+    const selection = new Set();
+    const setSelected = (line, value) => {
+        if (selection.has(line) === value) return;
+        if (value) selection.add(line);
+        else selection.delete(line);
+        line.dataset.selected = String(value);
+        line.firstElementChild.setAttribute('aria-checked', String(value));
+    };
     const clearSel = el('button', 'action small', '清除');
     clearSel.type = 'button';
     clearSel.addEventListener('click', () => {
-        for (const r of box.querySelectorAll('.model-row')) r.dataset.selected = 'false';
+        for (const line of selection) setSelected(line, false);
         anchorModel = null;
         updateBatchBar();
     });
     batchBar.appendChild(clearSel);
-    box.appendChild(batchBar);
+    status.appendChild(batchBar);
 
     const updateBatchBar = () => {
-        const selected = box.querySelectorAll('.model-row[data-selected="true"]').length;
-        const total = box.querySelectorAll('.model-row').length;
+        const selected = selection.size;
+        const total = visibleCount;
+        summary.hidden = selected !== 0;
         batchBar.hidden = selected === 0;
         batchCount.textContent = selected ? '已选 ' + selected + ' 项' : '';
         const headCheck = list.querySelector('.model-head-check');
         if (headCheck) {
             // 三态：全选 / 半选 / 未选。点一下全选或全清（反选）
-            headCheck.dataset.checked =
-                total > 0 && selected === total ? 'true' : (selected > 0 ? 'mixed' : 'false');
+            const checked = total > 0 && selected === total ? 'true' : (selected > 0 ? 'mixed' : 'false');
+            headCheck.dataset.checked = checked;
+            headCheck.setAttribute('aria-checked', checked);
         }
-        reportHeight();
     };
 
     const list = el('div', 'models-list');
+    list.addEventListener('keydown', e => {
+        if (!e.target.matches('.sortable, .model-check, .model-head-check')) return;
+        if (e.key !== 'Enter' && e.key !== ' ') return;
+        e.preventDefault();
+        if (e.repeat) return;
+        if (e.target.matches('.model-check')) selectModelRow(e.target.parentNode, e);
+        else e.target.click();
+    });
     box.appendChild(list);
     const empty = el('div', 'plugins-empty', row.empty || '暂无模型');
     empty.hidden = true;
@@ -659,21 +713,21 @@ function makeModels(row) {
     // 行选择：普通点击即切换勾选（非互斥）；Shift 从上次点击行起范围勾选
     const selectModelRow = (line, e) => {
         selectStamp = Date.now();
-        const rows = [...list.querySelectorAll('.model-row')];
-        const idx = rows.indexOf(line);
-        if (idx < 0) return;
+        if (line.parentNode !== list) return;
         if (e && e.shiftKey && anchorModel) {
-            const anchorIdx = rows.findIndex(r => r.dataset.model === anchorModel);
-            if (anchorIdx >= 0) {
+            const rows = attached.map(item => rowCache.get(item).line);
+            const idx = rows.indexOf(line);
+            const anchorIdx = rows.indexOf(anchorModel);
+            if (idx >= 0 && anchorIdx >= 0) {
                 const lo = Math.min(anchorIdx, idx);
                 const hi = Math.max(anchorIdx, idx);
-                for (let i = lo; i <= hi; i++) rows[i].dataset.selected = 'true';
+                for (let i = lo; i <= hi; i++) setSelected(rows[i], true);
                 updateBatchBar();
                 return;
             }
         }
-        line.dataset.selected = line.dataset.selected === 'true' ? 'false' : 'true';
-        anchorModel = line.dataset.model;
+        setSelected(line, !selection.has(line));
+        anchorModel = line;
         updateBatchBar();
     };
 
@@ -688,22 +742,27 @@ function makeModels(row) {
             (keyword.trim() || onlyEnabled ? ' · 显示 ' + visibleCount + ' 个' : '');
     };
 
+    const columns = new Map();
+    let head = null, attached = [];
     const render = (keepSelection = false) => {
         const rows = visible();
         visibleCount = rows.length;
-        if (!keepSelection) anchorModel = null;
-        list.textContent = '';
-        if (rows.length) {
-            const head = el('div', 'model-head');
+        if (!keepSelection) {
+            anchorModel = null;
+            for (const line of selection) setSelected(line, false);
+        }
+        if (!head && rows.length) {
+            head = el('div', 'model-head');
             const headCheck = el('span', 'model-head-check');
+            headCheck.tabIndex = 0;
+            headCheck.setAttribute('role', 'checkbox');
+            headCheck.setAttribute('aria-label', '全选可见模型');
             headCheck.dataset.checked = 'false';
             headCheck.addEventListener('click', () => {
                 // 已全选则全部取消；半选或未选则全选（普通点击已自带非互斥勾选，不再切换）
                 const next = headCheck.dataset.checked !== 'true';
                 anchorModel = null;
-                for (const r of list.querySelectorAll('.model-row')) {
-                    r.dataset.selected = next ? 'true' : 'false';
-                }
+                for (const item of attached) setSelected(rowCache.get(item).line, next);
                 updateBatchBar();
             });
             head.appendChild(headCheck);
@@ -711,9 +770,10 @@ function makeModels(row) {
             const headCell = (label, key, cls) => {
                 const node = el('span', cls, label);
                 node.classList.add('sortable');
-                node.dataset.sortActive = sortKey === key ? 'true' : 'false';
+                columns.set(key, node);
+                node.tabIndex = 0;
+                node.setAttribute('role', 'button');
                 node.title = '点击排序';
-                if (sortKey === key) node.dataset.order = sortDesc ? 'desc' : 'asc';
                 node.addEventListener('click', () => {
                     if (sortKey === key) sortDesc = !sortDesc;
                     else {
@@ -733,14 +793,37 @@ function makeModels(row) {
             headPrices.appendChild(headCell('缓存写', 'cache_write', 'model-price'));
             head.appendChild(headPrices);
             head.appendChild(headCell('状态', 'enabled', 'model-head-tail'));
-            list.appendChild(head);
         }
+        // 仅摘下被过滤的行，保留其余行的开关状态、焦点和排版。
+        const wanted = new Set(rows);
+        for (const item of attached) {
+            if (!wanted.has(item)) {
+                const line = rowCache.get(item).line;
+                if (line === anchorModel) anchorModel = null;
+                setSelected(line, false);
+                line.remove();
+            }
+        }
+        attached = rows;
+        if (head) {
+            if (!rows.length) head.remove();
+            else if (!head.parentNode) list.appendChild(head);
+        }
+        for (const [key, cell] of columns) {
+            const active = sortKey === key;
+            if (cell.dataset.sortActive !== String(active)) cell.dataset.sortActive = String(active);
+            const order = active ? (sortDesc ? '，当前降序' : '，当前升序') : '';
+            cell.setAttribute('aria-label', '按' + cell.textContent + '排序' + order);
+            if (active) cell.dataset.order = sortDesc ? 'desc' : 'asc';
+            else if (cell.dataset.order) delete cell.dataset.order;
+        }
+        let cursor = head && head.nextSibling;
         for (const item of rows) {
             const cached = rowCache.get(item);
             if (cached) {
-                if (!keepSelection && cached.line.dataset.selected === 'true') cached.line.dataset.selected = 'false';
                 if (cached.name.getAttribute('data-query') !== keyword) cached.name.setAttribute('data-query', keyword);
-                list.appendChild(cached.line);
+                if (cursor === cached.line) cursor = cursor.nextSibling;
+                else list.insertBefore(cached.line, cursor);
                 continue;
             }
             const line = el('div', 'model-row');
@@ -765,7 +848,12 @@ function makeModels(row) {
                 if (Date.now() - selectStamp < 400) return;
                 selectModelRow(line, e);
             });
-            line.appendChild(el('span', 'model-check'));
+            const check = el('span', 'model-check');
+            check.tabIndex = 0;
+            check.setAttribute('role', 'checkbox');
+            check.setAttribute('aria-label', '选择 ' + item.name);
+            check.setAttribute('aria-checked', 'false');
+            line.appendChild(check);
 
             const text = el('div', 'model-text');
             const line1 = el('div', 'model-line');
@@ -826,7 +914,7 @@ function makeModels(row) {
             });
             line.appendChild(control);
             rowCache.set(item, {line, name});
-            list.appendChild(line);
+            list.insertBefore(line, cursor);
         }
         empty.hidden = rows.length !== 0;
         if (!rows.length) {
@@ -836,8 +924,9 @@ function makeModels(row) {
         }
         updateSummary();
         fitAll(list);
-        // 仅按当前可见的行更新表头三态、批量栏和页面高度。
+        // 仅行数和内容变化需同步读布局。勾选仅在等高工具栏内换内容。
         updateBatchBar();
+        reportHeight();
     };
 
     box.__setItems = (next) => {
@@ -852,7 +941,7 @@ function makeModels(row) {
             timer = null;
             keyword = input.value;
             render();
-        }, 75);
+        }, 16);
     });
     const reset = () => {
         if (timer) clearTimeout(timer);

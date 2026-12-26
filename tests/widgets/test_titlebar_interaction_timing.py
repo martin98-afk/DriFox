@@ -51,7 +51,7 @@ def test_dispatch_does_not_wait_for_indicator_to_finish(window, qtbot, monkeypat
     tm = window
     monkeypatch.setattr(tm, "_on_replace_tab_clicked", calls.append)
     tm.titleBar._tabs["probe"].clicked.emit("probe")
-    assert tm._tab_switch_timer.interval() <= 16
+    assert not calls and tm._tab_switch_timer.interval() == 0
     qtbot.waitUntil(lambda: calls == ["probe"])
     assert tm.titleBar._indicator_ctl.running
     tm.titleBar._indicator_ctl._anim.stop()
@@ -102,3 +102,65 @@ def test_sibling_swap_never_exposes_middle_of_content(qtbot, monkeypatch):
     assert swaps == [24]
     assert page.geometry() == stack.rect()
     assert not stack.slide_in_progress()
+
+
+def test_layout_correction_keeps_current_indicator_frame(qtbot, monkeypatch):
+    from PyQt5.QtCore import QRect
+
+    from app.widgets.custom_title_bar import TabIndicatorController
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    host = QWidget()
+    qtbot.addWidget(host)
+    host.resize(520, 48)
+    ctl = TabIndicatorController(host, host, lambda: None)
+    host.show()
+    ctl.move_to(QRect(8, 8, 70, 28), animate=False)
+    ctl.move_to(QRect(160, 8, 72, 28), animate=True)
+    ctl._anim.setCurrentTime(80)
+    before = ctl.indicator.geometry()
+    target = QRect(230, 8, 120, 28)
+    ctl.move_to(target, animate=False)
+    assert ctl.indicator.geometry() == before
+    assert ctl._anim.duration() - ctl._anim.currentTime() <= ctl.ANIM_MS - 80
+    ctl._anim.setCurrentTime(ctl._anim.duration())
+    assert ctl.indicator.geometry() == target
+    ctl.move_to(before, animate=True)
+    assert ctl._anim.duration() == ctl.ANIM_MS
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
+    ctl.move_to(target, animate=True)
+    assert not ctl.running and ctl.indicator.geometry() == target
+
+
+def test_tab_press_color_and_release_without_moving_content(qtbot, monkeypatch):
+    from PyQt5.QtCore import Qt
+
+    from app.widgets.custom_title_bar import CustomTabButton
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    tab = CustomTabButton("chat", "聊天")
+    qtbot.addWidget(tab)
+    tab.show()
+    qtbot.waitExposed(tab)
+    tab.set_hover(False)
+    tab._anim_hover.setCurrentTime(tab._anim_hover.duration())
+    normal = tab.grab().toImage()
+    rect = tab._label.geometry()
+    with qtbot.waitSignal(tab.clicked):
+        qtbot.mousePress(tab, Qt.LeftButton)
+    pressed = tab.grab().toImage()
+    assert pressed != normal
+    qtbot.mouseRelease(tab, Qt.LeftButton)
+    anim = tab._press_fade
+    anim.setCurrentTime(anim.duration() // 3)
+    middle = tab.grab().toImage()
+    assert middle != pressed and middle != normal
+    anim.setCurrentTime(anim.duration())
+    assert tab._label.geometry() == rect and tab.grab().toImage() == normal
+    qtbot.mousePress(tab, Qt.LeftButton)
+    tab.hide()
+    assert not tab._press_t and not anim.state()
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
+    tab.show()
+    qtbot.mouseClick(tab, Qt.LeftButton)
+    assert not tab._press_t and not anim.state()

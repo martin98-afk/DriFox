@@ -215,7 +215,7 @@ function _setGroupVisibility(node, hidden, animate) {
         node.toggleAttribute('data-group-hidden', hidden);
     });
 }
-window._applyMessageGroups = function(groups, streaming, layoutKey) {
+window._applyMessageGroups = function(groups, streaming, layoutKey, interrupted) {
     // 完成态布局（含历史回放）已定型，让外层采用本批实测高度。
     if (streaming === false && groups.length) _groupHeightSync = true;
     var root = document.getElementById('content-placeholder');
@@ -316,7 +316,8 @@ window._applyMessageGroups = function(groups, streaming, layoutKey) {
         if (last !== String(opened)) b.setAttribute('aria-expanded', String(opened));
         // 流式正文接在已完成的工具组之后，先落实收起高度，避免首行随工具组上移。
         const proseFollows = streaming && !opened && nodes[g[1]]?.dataset.blockKind === 'text';
-        _setGroupVisibility(panel, !opened, !proseFollows && last !== null && last !== String(opened));
+        // 中断只改变本次自动归组，之后用户点击仍沿用正常开合动效。
+        _setGroupVisibility(panel, !opened, !interrupted && !proseFollows && last !== null && last !== String(opened));
     });
     // 从尾向前仅校正变动项。已稳定的正文/图表保持挂载。
     // 流式提示挂在正文末尾；将它作为锚点，避免把含 iframe 的正文移到提示后面。

@@ -12,10 +12,10 @@
 - 「设默认模型」语义退役：「模型名称」由保存链自动维护（见 provider_save_plan）。
 """
 
-from collections import Counter
+from collections import Counter, deque
 from time import perf_counter
 
-from PyQt5.QtCore import QEvent, QSize, Qt, QTimer, pyqtSignal
+from PyQt5.QtCore import QEvent, QPersistentModelIndex, QPropertyAnimation, QRectF, QSize, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor, QPainter
 from PyQt5.QtWidgets import (
     QHBoxLayout,
@@ -26,12 +26,14 @@ from PyQt5.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMenu,
+    QPushButton,
     QSizePolicy,
+    QStyle,
     QStyledItemDelegate,
     QVBoxLayout,
     QWidget,
 )
-from app.ui import CheckBox, PushButton, SwitchButton, TransparentToolButton
+from app.ui import CheckBox, SwitchButton, TransparentToolButton
 from app.utils.app_icon import AppIcon
 
 from app.utils.design_tokens import (
@@ -43,8 +45,10 @@ from app.utils.design_tokens import (
     scale_font_size,
     set_style_sheet_if_changed,
 )
+from app.utils.motion import Animations, retarget
 from app.utils.utils import get_font_family_css
 from app.widgets.capability_badges import ModelCapabilityBadges, cap_badge_colors
+from app.widgets.inline_disclosure import DisclosureButton, DisclosureMotion
 from app.widgets.flow_layout import FlowLayout  # noqa: F401  （候选区/外部沿用导入路径）
 
 _DUP_COLOR = "#e05656"  # 重复项前景色
@@ -53,6 +57,7 @@ _ROW_H = 62  # 行高：名称行 + 元信息行（上下文 + 能力胶囊 + �
 # 同步创建列表数据及首屏行，剩余控件由 QTimer 分批构建，避免阻塞界面。
 _DEFER_ROW_THRESHOLD = 12  # 同步建行上限
 _ROW_BUILD_BATCH = 6
+_ROW_CACHE_LIMIT = 36  # 常规窗口保留数屏，避免反向滚动立即重建
 _ROW_BUILD_SECONDS = 0.005  # 给滚动、输入及下一帧绘制留出时间
 # 表格列宽（行控件与表头共用）：价格/开关列固定；徽章列随字号缩放（_badges_col_width）
 _COL_PRICE_W = 68  # 单个价格列（右对齐；$10.00 实测需 ~46px，余量给名称列）
@@ -191,6 +196,9 @@ class _ModelRowWidget(QWidget):
         self._caps_btn_fx = QGraphicsOpacityEffect(self.caps_btn)
         self._caps_btn_fx.setOpacity(0.4)
         self.caps_btn.setGraphicsEffect(self._caps_btn_fx)
+        self._edit_motion = None
+        self._edit_hover = False
+        self._edit_focus = False
         self.caps_btn.installEventFilter(self)
         self._meta_row.addWidget(self.caps_btn, 0, Qt.AlignVCenter)
         self._meta_row.addStretch(1)
@@ -329,13 +337,37 @@ class _ModelRowWidget(QWidget):
             label.setPalette(palette)
 
     def eventFilter(self, obj, event):
-        """铅笔按钮 hover 提亮（默认 0.4，进入行时满不透明）"""
-        if obj is self.caps_btn and self._caps_btn_fx is not None:
-            if event.type() == QEvent.Enter:
-                self._caps_btn_fx.setOpacity(1.0)
-            elif event.type() == QEvent.Leave:
-                self._caps_btn_fx.setOpacity(0.4)
-        return super().eventFilter(obj, event)
+        if obj is self.caps_btn:
+            kind = event.type()
+            if kind in (QEvent.Enter, QEvent.Leave):
+                self._edit_hover = kind == QEvent.Enter
+            elif kind in (QEvent.FocusIn, QEvent.FocusOut):
+                self._edit_focus = kind == QEvent.FocusIn
+            elif kind == QEvent.Hide:
+                self._edit_hover = self._edit_focus = False
+            else:
+                return False
+            self._update_edit_hint()
+        return False
+
+    def _update_edit_hint(self):
+        target = 1.0 if self._edit_hover or self._edit_focus else 0.4
+        effect = self._caps_btn_fx
+        if self.caps_btn.isVisible() and Animations.motion_enabled():
+            if self._edit_motion is None:
+                self._edit_motion = QPropertyAnimation(effect, b"opacity", self)
+            if retarget(
+                self._edit_motion,
+                effect.opacity(),
+                target,
+                duration=Animations.HOVER_MS,
+                curve=Animations.EASE_HOVER,
+                epsilon=1 / 255,
+            ):
+                return
+        elif self._edit_motion is not None:
+            self._edit_motion.stop()
+        effect.setOpacity(target)
 
     def refresh_style(self):
         self._apply_text_style()
@@ -350,6 +382,14 @@ class _ModelRowDelegate(QStyledItemDelegate):
     def paint(self, painter, option, index):
         view = self.parent()
         super().paint(painter, option, index)
+        # 选中标记由委托绘制。控件尚未挂载或已回收时，选中态仍然可见。
+        if option.state & QStyle.State_Selected:
+            painter.save()
+            painter.setRenderHint(QPainter.Antialiasing)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(qcolor_from_token(Colors.TEXT_ACCENT))
+            painter.drawRoundedRect(QRectF(option.rect.x() + 3, option.rect.center().y() - 9, 3, 18), 1.5, 1.5)
+            painter.restore()
         if view.itemWidget(view.item(index.row())) is not None:
             return
         # 首帧就按控件的双行布局对齐，挂载开关和元信息时名称不再从行中央跳到上方。
@@ -366,6 +406,34 @@ class _ModelRowDelegate(QStyledItemDelegate):
         painter.drawText(bounds, Qt.AlignLeft | Qt.AlignVCenter | Qt.TextSingleLine, text)
         painter.restore()
         self.needsRows.emit()
+
+
+class _CandidateList(QListWidget):
+    """候选随外层设置页滚动。行高由样式决定，开合中只限制列表的可见高度。"""
+
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("candidateModels")
+        self.setAccessibleName("候选模型，按回车加回")
+        self.setUniformItemSizes(True)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.setMinimumHeight(0)
+        self.setCursor(Qt.PointingHandCursor)
+        self.hide()
+
+    def sizeHint(self):
+        height = self.sizeHintForRow(0) * self.count() + 10 if self.count() else 0
+        return QSize(0, height)
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key_Return, Qt.Key_Enter):
+            if not event.isAutoRepeat() and self.currentItem() is not None:
+                self.itemClicked.emit(self.currentItem())
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
 
 class _SortableItem(QListWidgetItem):
@@ -436,6 +504,7 @@ class ModelListEditorWidget(QWidget):
         self._only_enabled = False
         # 分批建行队列：待建行控件的 item（数据已同步建好，见 _make_row_item）
         self._pending_rows: list = []
+        self._mounted_rows: deque[QPersistentModelIndex] = deque()
         self._row_build_timer: QTimer | None = None
         self._init_ui(self._dedupe(models or []))
         self.refresh_style()
@@ -627,12 +696,21 @@ class ModelListEditorWidget(QWidget):
                 {font_size_css(10)} {get_font_family_css()}
                 background: transparent; border: none; padding: 0;
             }}
-            QLabel#candidateLink {{
-                color: {Colors.TEXT_MUTED};
-                {font_size_css(11)} {get_font_family_css()}
-                background: transparent; border: none; padding: 0;
-                text-decoration: underline;
+            QPushButton#candidateLink, QPushButton#candidateRestore, QPushButton#modelAdd {{
+                color: {Colors.TEXT_SECONDARY}; {font_size_css(12)} {get_font_family_css()}
+                background: transparent; border: 1px solid transparent;
+                border-radius: {ControlMetrics.RADIUS}px; padding: 4px 6px;
             }}
+            QPushButton#candidateRestore, QPushButton#modelAdd {{
+                color: {Colors.TEXT_ACCENT}; background: {Colors.SELECTED_BG}; padding: 4px 12px;
+            }}
+            QPushButton#candidateLink:hover, QPushButton#candidateRestore:hover, QPushButton#modelAdd:hover {{
+                color: {Colors.TEXT_ACCENT}; background: {Colors.HOVER_BG};
+            }}
+            QPushButton#candidateRestore:focus, QPushButton#modelAdd:focus, QListWidget#candidateModels:focus {{
+                border-color: {Colors.INPUT_FOCUS_BORDER};
+            }}
+            QListWidget#candidateModels::item {{ height: 30px; padding: 0 12px; }}
             QWidget#modelTableHeader {{
                 background: transparent;
                 border: none;
@@ -798,6 +876,7 @@ class ModelListEditorWidget(QWidget):
         # 行容器横向 Expanding：跟随 viewport 拉满（防窄窗口下挤压叠印）
         row.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         self.listWidget.setItemWidget(item, row)
+        self._mounted_rows.append(QPersistentModelIndex(self.listWidget.indexFromItem(item)))
         return row
 
     def _schedule_row_build(self):
@@ -837,6 +916,38 @@ class ModelListEditorWidget(QWidget):
             self._build_rows_batch(candidates)
         else:
             self._row_build_timer.stop()
+        if not rect.isEmpty():
+            self._trim_rows(rect)
+
+    def _trim_rows(self, rect):
+        """按挂载顺序释放远端控件，保留数据项、选中态、键盘焦点和视口邻行。"""
+        limit = max(_ROW_CACHE_LIMIT, rect.height() // _ROW_H + _DEFER_ROW_THRESHOLD)
+        mounted = self._mounted_rows
+        if len(mounted) <= limit:
+            return
+        view = self.listWidget
+        keep = rect.adjusted(0, -2 * _ROW_H, 0, 2 * _ROW_H)
+        focus = self.focusWidget()
+        # 持久索引随排序和头插移动，已删除的模型自动失效。每拍至多释放一个建行批次。
+        budget = _ROW_BUILD_BATCH
+        for _ in range(len(mounted)):
+            if len(mounted) <= limit or not budget:
+                break
+            index = mounted.popleft()
+            if not index.isValid():
+                continue
+            item = view.item(index.row())
+            row = view.itemWidget(item)
+            if row is None:
+                continue
+            if (not item.isHidden() and keep.intersects(row.geometry())) or (
+                focus is not None and (focus is row or row.isAncestorOf(focus))
+            ):
+                mounted.append(index)
+                continue
+            view.removeItemWidget(item)
+            self._pending_rows.append(item)
+            budget -= 1
 
     def _build_rows_batch(self, candidates=None):
         """按当前视口或指定的队列顺序挂载行控件，数据始终完整。"""
@@ -874,7 +985,10 @@ class ModelListEditorWidget(QWidget):
         self.searchEdit.setClearButtonEnabled(True)
         self.searchEdit.textChanged.connect(lambda _t: self._apply_filter())
         self.searchEdit.returnPressed.connect(self._on_search_return)
-        self.addBtn = PushButton("添加")
+        self.addBtn = QPushButton("添加")
+        self.addBtn.setAutoDefault(False)
+        self.addBtn.setObjectName("modelAdd")
+        self.addBtn.setCursor(Qt.PointingHandCursor)
         self.addBtn.clicked.connect(self._on_search_return)
         # 只看启用：关闭的行直接隐藏（与搜索关键词叠加）
         self.onlyEnabledBox = CheckBox("只看启用")
@@ -889,7 +1003,6 @@ class ModelListEditorWidget(QWidget):
 
         # 表头（opencode 表格风；列宽常量与行控件共享 → 跨行严格对齐）
         self.headerWidget = self._build_header()
-        layout.addWidget(self.headerWidget)
 
         # 候选模型区（默认折叠：只显示标题行，点击展开；右侧「全部加回」一键批量）
         # 布局在主列表**上方**：获取模型列表后自动展开，新模型直接出现在眼前
@@ -900,25 +1013,33 @@ class ModelListEditorWidget(QWidget):
         # 标题行：左侧「其他 N 个（点击展开）」+ 右侧「全部加回」（拉取几十个模型后逐个点太累）
         candidate_header = QHBoxLayout()
         candidate_header.setContentsMargins(0, 0, 0, 0)
-        self.candidate_title = QLabel("")
+        candidate_header.setSpacing(2)
+        self._candidate_arrow = DisclosureButton(self.candidateWidget)
+        self._candidate_arrow.clicked.connect(self._toggle_candidates)
+        candidate_header.addWidget(self._candidate_arrow)
+        self.candidate_title = QPushButton()
+        self.candidate_title.setAutoDefault(False)
+        self.candidate_title.setFocusPolicy(Qt.NoFocus)  # 与左侧展开箭头共用一个键盘入口
         self.candidate_title.setObjectName("candidateLink")
         self.candidate_title.setCursor(Qt.PointingHandCursor)
-        self.candidate_title.mousePressEvent = self._toggle_candidates
+        self.candidate_title.clicked.connect(self._toggle_candidates)
         candidate_header.addWidget(self.candidate_title)
         candidate_header.addStretch(1)
-        self.candidate_add_all = QLabel("全部加回")
-        self.candidate_add_all.setObjectName("candidateLink")
+        self.candidate_add_all = QPushButton("全部加回")
+        self.candidate_add_all.setAutoDefault(False)
+        self.candidate_add_all.setObjectName("candidateRestore")
         self.candidate_add_all.setCursor(Qt.PointingHandCursor)
-        self.candidate_add_all.mousePressEvent = self._add_all_candidates
+        self.candidate_add_all.clicked.connect(self._add_all_candidates)
         candidate_header.addWidget(self.candidate_add_all)
         candidate_layout.addLayout(candidate_header)
-        self.candidateList = QListWidget()
-        # 高度随候选数自适应全部展开，不内滚（点行即加回主列表）
-        self.candidateList.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.candidateList = _CandidateList()
         self.candidateList.itemClicked.connect(self._restore_candidate)
         candidate_layout.addWidget(self.candidateList)
+        self._candidate_motion = DisclosureMotion(self.candidateList, self.candidateWidget.updateGeometry)
+        self._candidate_motion.progressChanged.connect(self._candidate_arrow.set_progress)
         self.candidateWidget.setVisible(False)
         layout.addWidget(self.candidateWidget)
+        layout.addWidget(self.headerWidget)  # 表头紧挨对应的价格和开关列
 
         # 主列表（行内开关启停；无拖拽、无双击编辑；高度全展开不内滚，滚动交给外层卡片）
         self.listWidget = QListWidget()
@@ -1146,10 +1267,8 @@ class ModelListEditorWidget(QWidget):
         # 先按首次出现顺序去重，避免重复粘贴将首屏行也算入延迟队列。
         new_names = [name for name in dict.fromkeys(tokens) if name not in existing]
         added = len(new_names)
-        for index, name in enumerate(new_names):
-            self._make_row_item(name, insert_at=index, defer=index >= _DEFER_ROW_THRESHOLD)
         if added:
-            self._schedule_row_build()
+            self._fill_rows(new_names, prepend=True)
             self._check_duplicates()
             self._apply_filter()
             # 当前处于排序态：新行也要按同列归位（否则新行带着名称键混在价格序里）
@@ -1252,42 +1371,32 @@ class ModelListEditorWidget(QWidget):
         self._candidate_models = models
         self._candidate_folded_hint = folded_hint
         self._candidate_expanded = False
+        self.candidateList.clear()
         self._render_candidates()
         self.candidateWidget.setVisible(bool(models))
 
-    def _render_candidates(self):
-        """按当前展开态渲染候选区（折叠时只留标题行）"""
+    def _render_candidates(self, *, animate=False):
         n = len(self._candidate_models)
-        hint = self._candidate_folded_hint
-        if self._candidate_expanded:
-            self.candidate_title.setText(f"{hint} {n} 个（点击收起）")
-        else:
-            self.candidate_title.setText(f"{hint} {n} 个（点击展开）")
-        self.candidateList.clear()
-        if self._candidate_expanded:
-            for m in self._candidate_models:
-                it = QListWidgetItem(m)
-                it.setSizeHint(QSize(0, 30))
-                self.candidateList.addItem(it)
-            # 高度按与 setSizeHint 一致的项高累计（30/项），否则内容不足
-            # 设定高度 → 底部大片空白（用户实测截图）
-            self.candidateList.setFixedHeight(max(self.candidateList.count(), 1) * 30 + 10)
-        self.candidateList.setVisible(self._candidate_expanded)
+        expanded = self._candidate_expanded and bool(n)
+        action = "收起" if expanded else "展开"
+        label = f"{self._candidate_folded_hint} {n} 个"
+        self.candidate_title.setText(f"{label}（点击{action}）")
+        self._candidate_arrow.setAccessibleName(f"{action}候选模型，{label}")
+        self._candidate_arrow.setToolTip(f"{action}候选模型")
+        # 首次展开才批量装入。折返时保留同一批 item 和键盘位置。
+        if expanded and not self.candidateList.count():
+            self.candidateList.addItems(self._candidate_models)
+        self.candidateList.updateGeometry()
+        self._candidate_motion.set_expanded(expanded, animate=animate)
 
     def _toggle_candidates(self, _event=None):
-        """点击标题行：展开/收起候选区"""
         self._candidate_expanded = not self._candidate_expanded
-        self._render_candidates()
+        self._render_candidates(animate=True)
 
     def _add_all_candidates(self, _event=None):
-        """候选区一键全部加回主列表（获取模型列表后逐个点击太累，批量入口）"""
-        if not self._candidate_models:
-            return
-        models = list(self._candidate_models)
-        self._candidate_models.clear()
-        self._add_tokens(models)
-        self._render_candidates()
-        self.candidateWidget.setVisible(False)
+        if self._candidate_models:
+            self._add_tokens(self._candidate_models)
+            self.set_candidate_models([], self._candidate_folded_hint)
 
     def get_candidate_models(self) -> list:
         """当前仍在候选区的模型（加回后的项会从这里移除）"""
@@ -1295,13 +1404,16 @@ class ModelListEditorWidget(QWidget):
 
     def _restore_candidate(self, item):
         """点击候选项：加回主列表并从候选区移除"""
-        name = item.text()
-        if name in self._candidate_models:
-            self._candidate_models.remove(name)
+        index = self.candidateList.row(item)
+        if index < 0:
+            return
+        name = self._candidate_models.pop(index)
+        self.candidateList.takeItem(index)
         self._add_tokens([name])
-        self._render_candidates()
         if not self._candidate_models:
-            self.candidateWidget.setVisible(False)
+            self._candidate_expanded = False
+            self.candidateWidget.hide()
+        self._render_candidates()
 
     def _restore_filtered(self, item):
         """薄别名：旧名 _restore_filtered → _restore_candidate"""
@@ -1359,6 +1471,7 @@ class ModelListEditorWidget(QWidget):
 
     def set_models(self, models: list):
         """装载模型列表（去重保序；清空后填入；关闭集保留交集，行开关按其回显）"""
+        self._mounted_rows.clear()
         self.listWidget.clear()
         # 丢弃旧分批队列（旧 item 已随 clear 失效）
         self._pending_rows.clear()
@@ -1372,14 +1485,17 @@ class ModelListEditorWidget(QWidget):
         self._apply_filter()
         self._refresh_header_arrows()
 
-    def _fill_rows(self, models: list):
-        """批量装行：前 _DEFER_ROW_THRESHOLD 行同步建（首屏即时可见，兼容
-        测试的同步断言），超出部分 item 同步入列 + 行控件入分批队列异步建"""
-        models = list(models or [])
-        for m in models[:_DEFER_ROW_THRESHOLD]:
-            self._make_row_item(str(m))
-        for m in models[_DEFER_ROW_THRESHOLD:]:
-            self._make_row_item(str(m), defer=True)
+    def _fill_rows(self, models: list, *, prepend: bool = False):
+        """先插入整批数据，再挂首屏控件。否则可见列表每次插入都会重排已有的行控件。"""
+        first = len(self._pending_rows)
+        for index, name in enumerate(models or []):
+            self._make_row_item(str(name), insert_at=index if prepend else -1, defer=True)
+        # 头插时原队列中可能还保留着上次未显示的行，只取本次新增的首屏。
+        immediate = slice(first, first + _DEFER_ROW_THRESHOLD)
+        initial = self._pending_rows[immediate]
+        del self._pending_rows[immediate]
+        for item in initial:
+            self._build_row_for(item)
         self._schedule_row_build()
 
     def get_models(self) -> list:

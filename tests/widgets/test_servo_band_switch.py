@@ -173,7 +173,8 @@ def test_resize_defers_visible_band_sync(qapp):
     view._is_js_ready = True
     calls = []
     view._sync_visible_band = lambda: calls.append(True)
-    ServoView.resizeEvent(view, QResizeEvent(QSize(20, 20), QSize(10, 10)))
+    for width in range(20, 28):
+        ServoView.resizeEvent(view, QResizeEvent(QSize(width, 20), QSize(width - 1, 20)))
     assert calls == []
     QCoreApplication.processEvents()
     assert calls == [True]
@@ -388,3 +389,50 @@ def test_old_final_markdown_does_not_replace_new_reply(qapp):
     view._on_history_text_done(old)
     assert "_history_text_job" not in view.__dict__
     assert view._final_render_pending and not updates
+
+
+def test_repeated_band_checks_skip_unchanged_mapping_but_recover_missing_pixels(qtbot, monkeypatch):
+    from PyQt5.QtCore import QProcess
+    from PyQt5.QtWidgets import QWidget
+
+    from app.widgets.servo_view import ServoView
+
+    host = QWidget()
+    qtbot.addWidget(host)
+    host.resize(480, 440)
+    view = ServoView(host)
+    view.resize(440, 2400)
+    view._is_js_ready = True
+    view._band_pending = None
+    view._paint_y = 0
+    view._surface_height = lambda: host.height() * 2
+    monkeypatch.setattr(view._process, "state", lambda: QProcess.Running)
+    monkeypatch.setattr(view, "_send", lambda *args, **kwargs: None)
+    mapped = []
+    original = view._resize_frame_mapping
+
+    def track(size):
+        mapped.append(size)
+        original(size)
+
+    monkeypatch.setattr(view, "_resize_frame_mapping", track)
+    try:
+        # 真正的 Qt 屏幕、窗口几何和共享映射。仅替换宿主进程的消息接收端。
+        view._resize_page()
+        mapped.clear()
+        for _ in range(24):
+            CodeWebViewer._sync_visible_band(view)
+        assert not mapped
+        host.resize(480, 520)
+        CodeWebViewer._sync_visible_band(view)
+        assert len(mapped) == 1 and view._last_resize[1] == round(1040 * view.devicePixelRatioF())
+        view._release_frame_mapping()
+        CodeWebViewer._sync_visible_band(view)
+        assert len(mapped) == 2 and view._frame_capacity > 0
+        view.setFramesPaused(True)
+        CodeWebViewer._sync_visible_band(view)
+        assert view._frame_capacity == 0
+        view.setFramesPaused(False)
+        assert view._frame_capacity > 0
+    finally:
+        view._release_frame_mapping()

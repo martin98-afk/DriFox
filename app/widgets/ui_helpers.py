@@ -711,7 +711,9 @@ def read_backup_files(backup_path: str) -> tuple:
     return old_content, new_content, backup_file
 
 
-def generate_diff_html(old_content: str, new_content: str, backup_file, *, file_path=None) -> str:
+def generate_diff_html(
+    old_content: str, new_content: str, backup_file, *, file_path=None, light: bool | None = None
+) -> str:
     """
     生成 diff HTML 报告
 
@@ -736,11 +738,11 @@ def generate_diff_html(old_content: str, new_content: str, backup_file, *, file_
     )
 
     diff_output = "".join(diff)
-    return DiffHtmlGenerator.generate_html_report(diff_output, "")
+    return DiffHtmlGenerator.generate_html_report(diff_output, "", light=light)
 
 
 def generate_multi_file_diff_html(
-    operations: list, *, working_tree: bool = False, fallback_to_disk: bool = False
+    operations: list, *, working_tree: bool = False, fallback_to_disk: bool = False, light: bool | None = None
 ) -> str:
     """
     为多个文件生成合并的 diff HTML 报告；working_tree 使用当前磁盘内容作为新版
@@ -801,7 +803,7 @@ def generate_multi_file_diff_html(
         diff_parts.extend(diff)
 
     combined_diff = "".join(diff_parts)
-    html = DiffHtmlGenerator.generate_html_report(combined_diff, "")
+    html = DiffHtmlGenerator.generate_html_report(combined_diff, "", light=light)
     return SnapshotReport(html, pairs) if pairs else html
 
 

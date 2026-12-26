@@ -30253,7 +30253,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 self._current_assistant_card.set_meta_info(elapsed=self._stop_elapsed)
             else:
                 self._stop_elapsed = None
-            self._current_assistant_card.stop_streaming_anim()
+            # 停止后的排版会跨过一屏边界。预备好高度提交器，最终测高时再按当时的阅读位置提交。
+            self._ensure_height_batch()
+            # finish_streaming 同时负责停动画，避免提前切换两次页脚状态。
             # 🐛 打断路径必须强制归位：worker 已取消，活跃工具结果永不到达，
             # keep_dock 的兑底归位永不触发 → 工具区永久停在流式限高态。
             self._current_assistant_card.finish_streaming(force_dock_off=True)

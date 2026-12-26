@@ -36,6 +36,7 @@ from app.core.modelmeta.model_capabilities import (
 from app.core.modelmeta.provider_profile import get_provider_profile, resolve_extra_headers
 from app.core.tools.tool_call_parser import smart_parse_arguments
 from app.plugins.contracts.loop_policy import LoopDecision, LoopState
+from app.plugins.contracts.request_control import MAX_SENDS, RequestControl
 from app.tools.result import ToolResult
 
 # ========== 性能优化：预编译正则表达式 ==========
@@ -47,11 +48,6 @@ _VALID_IDENTIFIER_PATTERN = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")  # 验证标
 # 这些键的 api_param 也是 "max_tokens"（历史字段名），若不排除会在通配分支里
 # 与「最大输出」抢同一个 req_kwargs["max_tokens"]（按 dict 迭代序覆盖）。
 _CONTEXT_WINDOW_ONLY_KEYS = frozenset({"最大Token", "上下文长度"})
-
-# 子智能体单次 API 调用的重试次数。子任务在后台执行，失败要尽快回到主流程：
-# 5 次 × 退避上限 30s，总等待最坏约 65s（此前 15 次指数退避累计远超一小时，
-# 面板无任何反馈，观感等同于卡死）。
-_SUBAGENT_API_MAX_RETRIES = 5
 
 # [用户裁决 #35] 上下文注入预算已拆除（_CONTEXT_INJECTION_RATIO /
 # CHARS_PER_TOKEN / _compute_context_budget 随之删除）：父历史全文注入，
@@ -1627,14 +1623,15 @@ class SubAgentExecutor(QThread):
                     except Exception:
                         pass
 
-        return create_api_call_with_retry(
-            client,
-            create_and_consume,
-            max_retries=_SUBAGENT_API_MAX_RETRIES,
-            retry_delay=5.0,
-            cancel_check=lambda: self._is_cancelled,
-            on_retry=self._notify_api_retry,
-        )
+        with RequestControl(lambda: self._is_cancelled).activate() as control:
+            return create_api_call_with_retry(
+                client,
+                create_and_consume,
+                max_retries=MAX_SENDS,
+                retry_delay=5.0,
+                cancel_check=control.cancelled,
+                on_retry=self._notify_api_retry,
+            )
 
     def _notify_api_retry(self, err: Exception, attempt: int, max_retries: int, wait_time: float) -> None:
         """重试状态上报：进任务日志 + 推面板行，避免重试期面板只有计时器在动。"""

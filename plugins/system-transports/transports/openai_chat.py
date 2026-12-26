@@ -19,6 +19,8 @@ from typing import Any, Dict, Iterator, List, Optional
 
 import httpx
 
+from app.plugins.contracts.request_control import current_request
+from app.plugins.contracts.stream_sink import require_stream_finish
 from app.plugins.contracts.stream_sink import StreamEvent
 from app.plugins.sdk import (
     PARAM_SCHEMA,
@@ -409,14 +411,21 @@ class OpenAIChatTransport:
             req_kwargs["extra_headers"] = dict(auth_headers)
         if tools:
             req_kwargs["tools"] = tools
-        if req_kwargs["stream"]:
-            req_kwargs["timeout"] = httpx.Timeout(
-                _STREAM_HEADERS_READ_TIMEOUT, connect=60.0
-            )
+        control = current_request()
+        if control:
+            control.claim()
+        if req_kwargs["stream"] or control:
+            limit = _STREAM_HEADERS_READ_TIMEOUT if req_kwargs["stream"] else 600.0
+            if control:
+                limit = min(limit, control.remaining())
+            req_kwargs["timeout"] = httpx.Timeout(limit, connect=min(60.0, limit))
         if request_observer is not None:
             request_observer(req_kwargs)
         response = client.chat.completions.create(**req_kwargs)
-        return _EventStream(self.to_events(response), response)
+        events = self.to_events(response)
+        if req_kwargs["stream"]:
+            events = iter(require_stream_finish(events))
+        return _EventStream(events, response)
 
     # ---------- 响应归一（纯形状转换，零 worker 状态） ----------
 

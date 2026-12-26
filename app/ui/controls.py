@@ -1,6 +1,6 @@
 """桌面基础控件。业务自定义的样式优先，控件只刷新自己仍在使用的默认样式。"""
 
-from PyQt5.QtCore import QPointF, QRectF, QSize, Qt, QTimer, QUrl, QVariantAnimation, pyqtSignal
+from PyQt5.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QTimer, QUrl, QVariantAnimation, pyqtSignal
 from PyQt5.QtGui import QColor, QDesktopServices, QPainter, QPen, QPolygonF
 from PyQt5.QtWidgets import (
     QAbstractButton,
@@ -209,7 +209,7 @@ def refresh_field_styles(root):
 
 def _draw_chevron(painter, rect, *, up, color, size=4):
     x, y = rect.x() + rect.width() / 2, rect.y() + rect.height() / 2
-    dy = (-1 if up else 1) * size / 2
+    dy = (1 - 2 * up) * size / 2
     painter.setRenderHint(QPainter.Antialiasing)
     painter.setPen(QPen(color, 1.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
     painter.drawPolyline(QPolygonF([QPointF(x - size, y - dy), QPointF(x, y + dy), QPointF(x + size, y - dy)]))
@@ -358,15 +358,63 @@ class ComboBox(_Field, QComboBox):
         painter.drawControl(QStyle.CE_ComboBoxLabel, option)
         rect = self.style().subControlRect(QStyle.CC_ComboBox, option, QStyle.SC_ComboBoxArrow, self)
         painter.setOpacity(0.85 if self.isEnabled() else 0.5)
-        _draw_chevron(painter, rect, up=bool(option.state & QStyle.State_On), color=option.palette.buttonText().color())
+        _draw_chevron(painter, rect, up=self._open_progress, color=option.palette.buttonText().color())
+
+    def _set_open_progress(self, progress):
+        self._open_progress = progress
+        # 按钮列固定宽 30，箭头只在这一列内翻转。
+        self.update(0 if self.isRightToLeft() else self.width() - 34, 0, 34, self.height())
+
+    def _popup_feedback(self, opened):
+        from app.utils.motion import Animations, retarget
+
+        target = float(opened)
+        if self._arrow_motion is not None:
+            self._arrow_motion.stop()
+        if (
+            not self.isVisible()
+            or self.styleSheet() != self._default_sheet
+            or not Animations.motion_enabled()
+            or self._open_progress == target
+        ):
+            self._set_open_progress(target)
+            return
+        if self._arrow_motion is None:
+            self._arrow_motion = QVariantAnimation(self)
+            self._arrow_motion.valueChanged.connect(self._set_open_progress)
+        if not retarget(
+            self._arrow_motion,
+            self._open_progress,
+            target,
+            duration=round(Animations.HOVER_MS * abs(target - self._open_progress)),
+            curve=Animations.EASE_HOVER,
+            epsilon=1 / 255,
+        ):
+            self._set_open_progress(target)
+
+    def eventFilter(self, obj, event):
+        if event.type() in (QEvent.Show, QEvent.Hide) and obj is self.view():
+            self._popup_feedback(event.type() == QEvent.Show)
+        return super().eventFilter(obj, event)
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        if self._arrow_motion is not None:
+            self._arrow_motion.stop()
+        self._open_progress = 0.0
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._open_progress = 0.0
+        self._arrow_motion = None
         self.setSizeAdjustPolicy(self.AdjustToMinimumContentsLengthWithIcon)
         self.setMinimumContentsLength(4)
         # 原生菜单代理会绕过列表的行距、圆角和选中色。
         self.setItemDelegate(QStyledItemDelegate(self))
+        # 原生等高单行列表只量一行。自定义 setView 的控件仍由自己的代理决定高度。
+        self.view().setUniformItemSizes(True)
         self.view().setTextElideMode(Qt.ElideRight)
+        self.view().installEventFilter(self)
         popup = self.view().window()
         if popup.windowType() == Qt.Popup:
             popup.setAttribute(Qt.WA_TranslucentBackground)
@@ -383,6 +431,14 @@ class ComboBox(_Field, QComboBox):
             super().insertItem(index, text, userData)
         else:
             super().insertItem(index, as_icon(icon), text, userData)
+
+    def setItemData(self, index, value, role=Qt.UserRole):
+        # 明确给行设置字体或尺寸时，不能再用末行的高度测量整张菜单。
+        if role in (Qt.SizeHintRole, Qt.FontRole) and 0 <= index < self.count():
+            view = self.view()
+            if hasattr(view, "setUniformItemSizes"):
+                view.setUniformItemSizes(False)
+        super().setItemData(index, value, role)
 
     def setItemEnabled(self, index, enabled):
         self.model().item(index).setEnabled(enabled)
@@ -430,6 +486,7 @@ class SwitchButton(QAbstractButton):
         self._on = text
         self._off = text
         self.setCheckable(True)
+        self.setFocusPolicy(Qt.StrongFocus)
         self.setCursor(Qt.PointingHandCursor)
         self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         self.label = QLabel(self)
@@ -527,14 +584,21 @@ class SwitchButton(QAbstractButton):
             accent.setAlphaF(progress)
             painter.setBrush(accent)
             painter.drawRoundedRect(track, height / 2, height / 2)
-        thumb = QRectF(5 + (width - height) * progress, y + 3, height - 6, height - 6)
+        # 按下时向轨道中间延伸，滑块外侧保持原位，松开才随业务状态滑动。
+        stretch = 3 if self.isDown() else 0
+        thumb = QRectF(5 + (width - height - stretch) * progress, y + 3, height - 6 + stretch, height - 6)
+        radius = thumb.height() / 2
         painter.setBrush(Qt.white)
-        painter.drawEllipse(thumb)
+        painter.drawRoundedRect(thumb, radius, radius)
         if progress:
             ink = QColor('#1b1c20') if accent.lightness() > 175 else QColor(Qt.white)
             ink.setAlphaF(progress)
             painter.setBrush(ink)
-            painter.drawEllipse(thumb)
+            painter.drawRoundedRect(thumb, radius, radius)
+        if self.hasFocus() and self.isEnabled():
+            painter.setBrush(Qt.NoBrush)
+            painter.setPen(QPen(qcolor_from_token(Colors.TEXT_ACCENT), 1))
+            painter.drawRoundedRect(track.adjusted(-0.5, -0.5, 0.5, 0.5), height / 2, height / 2)
 
 
 class ScrollArea(QScrollArea):

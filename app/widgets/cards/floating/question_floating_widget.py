@@ -11,8 +11,8 @@ from functools import partial
 from typing import Optional
 
 from loguru import logger
-from PyQt5.QtCore import QEvent, QRectF, QVariantAnimation, QSize, Qt, QTimer, pyqtSignal
-from PyQt5.QtGui import QColor, QKeySequence, QPalette, QPainter, QPen
+from PyQt5.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QTimer, QVariantAnimation, pyqtSignal
+from PyQt5.QtGui import QKeySequence, QPainter, QPalette, QPen, QPolygonF
 from PyQt5.QtWidgets import (
     QApplication,
     QHBoxLayout,
@@ -26,13 +26,13 @@ from PyQt5.QtWidgets import (
 )
 
 from app.ui import ScrollArea
-from app.utils.design_tokens import CardStyles, Colors, font_size_css, readable_text_on
+from app.utils.design_tokens import CardStyles, Colors, ControlMetrics, font_size_css, qcolor_from_token, readable_text_on
+from app.utils.motion import Animations, retarget
 from app.utils.scroll_tuning import install_fast_wheel
 from app.utils.utils import get_font_family_css, get_icon, get_unified_font
 from app.widgets.cards.card_container import CardContainer
 from app.widgets.cards.floating.countdown_chip import CountdownChip
 from app.widgets.hover_style_guard import style_if_changed
-from app.widgets.status_dot import StatusDot
 
 # ═══════════════════════════════════════════════════════════
 # 自适应高度滚动区
@@ -130,274 +130,213 @@ class _AutoHeightScrollArea(ScrollArea):
 # ═══════════════════════════════════════════════════════════
 
 
-class _OptionRadioCard(QWidget):
-    """单选选项卡片 — 标题 + 描述"""
+class _ChoiceIndicator(QLabel):
+    """单选和多选共用固定图标列。保留标签的状态文本，绘制不依赖字体符号。"""
 
+    def __init__(self, multiple, parent):
+        super().__init__(parent)
+        self._multiple = multiple
+        self.setFixedSize(18, 18)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.set_checked(False)
+
+    def set_checked(self, checked):
+        self._checked = checked
+        self.setText(("☑" if checked else "□") if self._multiple else ("●" if checked else "○"))
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        color = Colors.REALTIME_ACCENT if self._checked else Colors.REALTIME_TEXT_SECONDARY
+        ink = qcolor_from_token(color)
+        painter.setPen(QPen(ink, 1.5))
+        rect = QRectF(2.25, 2.25, 13.5, 13.5)
+        if self._multiple:
+            if self._checked:
+                painter.setBrush(ink)
+            painter.drawRoundedRect(rect, 3.5, 3.5)
+            if self._checked:
+                tick = qcolor_from_token(readable_text_on(color))
+                painter.setPen(QPen(tick, 1.7, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+                painter.drawPolyline(QPolygonF([QPointF(5.5, 9), QPointF(8, 11.5), QPointF(12.5, 6.5)]))
+        else:
+            painter.drawEllipse(rect)
+            if self._checked:
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(ink)
+                painter.drawEllipse(QPointF(9, 9), 4, 4)
+
+
+class _AnswerSurface(QWidget):
+    """选择立即生效，只过渡底色和描边，不改变换行宽度、布局或焦点。"""
+
+    def __init__(self, multiple, parent):
+        super().__init__(parent)
+        self._icon = _ChoiceIndicator(multiple, self)
+        self._hovered = False
+        self._strength = 0.0
+        self._motion = None
+        self.setCursor(Qt.PointingHandCursor)
+        self.setMinimumHeight(44)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
+
+    def sizeHint(self):
+        # QLabel 对折行高度的默认估计偏大。以当前宽度计算，避免底部留白。
+        base = super().sizeHint()
+        lay = self.layout()
+        if lay is not None and lay.hasHeightForWidth() and self.width() > 0:
+            return QSize(base.width(), lay.heightForWidth(self.width()))
+        return base
+
+    def _set_strength(self, value):
+        self._strength = value
+        self.update()
+
+    def _sync_surface(self, *, animate=True):
+        target = 1.0 if self._icon._checked else (0.4 if self._hovered else 0.0)
+        if not animate or not self.isVisible() or not self.updatesEnabled() or not Animations.motion_enabled():
+            if self._motion is not None:
+                self._motion.stop()
+            self._set_strength(target)
+            return
+        if self._motion is None:
+            self._motion = QVariantAnimation(self)
+            self._motion.valueChanged.connect(self._set_strength)
+        elif self._motion.state() and self._motion.endValue() == target:
+            return
+        if not retarget(
+            self._motion, self._strength, target,
+            duration=Animations.HOVER_MS, curve=Animations.EASE_HOVER, epsilon=1 / 255,
+        ):
+            self._set_strength(target)
+
+    def enterEvent(self, event):
+        self._hovered = True
+        self._sync_surface()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        self._sync_surface()
+        super().leaveEvent(event)
+
+    def hideEvent(self, event):
+        self._hovered = False
+        self._sync_surface(animate=False)
+        super().hideEvent(event)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        rect = QRectF(self.rect()).adjusted(0.75, 0.75, -0.75, -0.75)
+        radius = ControlMetrics.RADIUS
+        painter.setBrush(qcolor_from_token(Colors.HOVER_BG))
+        painter.setPen(QPen(qcolor_from_token(Colors.REALTIME_TAG_BORDER), 1))
+        painter.drawRoundedRect(rect, radius, radius)
+        if self._strength or self.hasFocus():
+            painter.setOpacity(self._strength)
+            painter.setBrush(qcolor_from_token(Colors.REALTIME_TAG_BG))
+            painter.setPen(Qt.NoPen)
+            painter.drawRoundedRect(rect, radius, radius)
+            painter.setOpacity(1 if self.hasFocus() else self._strength)
+            painter.setBrush(Qt.NoBrush)
+            painter.setPen(QPen(qcolor_from_token(Colors.REALTIME_ACCENT), 1.5 if self.hasFocus() else 1))
+            painter.drawRoundedRect(rect, radius, radius)
+
+
+class _AnswerOption(_AnswerSurface):
+    _multiple = False
+
+    def __init__(self, label: str, description: str = "", parent=None):
+        super().__init__(self._multiple, parent)
+        self.setFocusPolicy(Qt.TabFocus)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(12, 10, 12, 10)
+        layout.setSpacing(10)
+        layout.addWidget(self._icon, 0, Qt.AlignTop)
+        text = QVBoxLayout()
+        text.setSpacing(2)
+        self._title_label = QLabel(self)
+        self._desc_label = QLabel(self)
+        for field in (self._title_label, self._desc_label):
+            field.setWordWrap(True)
+            field.setAttribute(Qt.WA_TransparentForMouseEvents)
+            # 长描述不能通过 minimumSizeHint 撑宽主窗口。
+            field.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+            text.addWidget(field)
+        layout.addLayout(text, 1)
+        self._apply_style()
+        self.reuse(label, description)
+
+    def _apply_style(self):
+        self._title_label.setFont(get_unified_font(11, True))
+        self._desc_label.setFont(get_unified_font(9))
+        style_if_changed(self._title_label, f"color:{Colors.REALTIME_TEXT};background:transparent;")
+        style_if_changed(self._desc_label, f"color:{Colors.REALTIME_TEXT_SECONDARY};background:transparent;")
+        self.update()
+
+    def _choose(self, checked):
+        checked = bool(checked)
+        if self._icon._checked == checked:
+            return
+        self._icon.set_checked(checked)
+        self._sync_surface()
+
+    def reuse(self, label: str, description: str = ""):
+        self._label_text, self._desc_text = label, description
+        self.setAccessibleName(label)
+        self.setAccessibleDescription(description)
+        self._hovered = False
+        self._icon.set_checked(False)
+        self._sync_surface(animate=False)
+        self._title_label.setText(label)
+        self._desc_label.setText(description)
+        self._desc_label.setVisible(bool(description))
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.toggle()
+        super().mousePressEvent(event)
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_Space and not event.modifiers():
+            if not event.isAutoRepeat():
+                self.toggle()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+
+class _OptionRadioCard(_AnswerOption):
     clicked = pyqtSignal()
 
-    def __init__(self, label: str, description: str = "", parent=None):
-        super().__init__(parent)
-        self._label_text = label
-        self._desc_text = description
-        self._selected = False
-        self._hovered = False
-        self.setCursor(Qt.PointingHandCursor)
-        self.setMinimumHeight(44)
-        self._setup_ui()
+    @property
+    def _selected(self):
+        return self._icon._checked
 
-    def sizeHint(self):
-        """高度跟随当前宽度下的真实换行高度
-
-        wordWrap QLabel 的 C++ sizeHint() 用固定宽度估算换行（窄宽度），
-        在卡片实际较宽时严重高估（如 desc 单行却按 2-3 行算），逐级传递到
-        提问卡片 sizeHint → CardContainer 锁高 → 「下一步」按钮下方大段空白。
-        布局的 heightForWidth(当前宽度) 才是真实换行高度。
-        """
-        base = super().sizeHint()
-        lay = self.layout()
-        if lay is not None and lay.hasHeightForWidth():
-            w = self.width()
-            if w > 0:
-                return QSize(base.width(), lay.heightForWidth(w))
-        return base
-
-    def _setup_ui(self):
-        self.setAttribute(Qt.WA_StyledBackground, True)
-        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
-
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(12, 10, 12, 10)
-        layout.setSpacing(10)
-
-        self._icon = StatusDot(12, color=Colors.REALTIME_TEXT_SECONDARY, hollow=True)
-        # 顶对齐 + 上边距 3px：圆点与标题行垂直居中，desc 撑高时不飘移
-        self._icon.setContentsMargins(0, 3, 0, 0)
-        self._icon.setAttribute(Qt.WA_TransparentForMouseEvents, True)
-
-        text_layout = QVBoxLayout()
-        text_layout.setSpacing(2)
-
-        self._title_label = QLabel(self._label_text)
-        self._title_label.setFont(get_unified_font(11, True))
-        self._title_label.setWordWrap(True)  # 长标题折行而不是撑宽/裁切
-        self._title_label.setAttribute(Qt.WA_TransparentForMouseEvents, True)
-
-        self._desc_label = QLabel(self._desc_text)
-        self._desc_label.setFont(get_unified_font(9))
-        self._desc_label.setWordWrap(True)
-        self._desc_label.setAttribute(Qt.WA_TransparentForMouseEvents, True)
-        self._desc_label.setVisible(bool(self._desc_text))
-
-        # 文本 label 水平一律 Ignored：不参与卡片的宽度诉求。
-        # wordWrap 的 QLabel sizeHint 宽度 = 全文单行宽度（可达数千 px），
-        # 且会经 qSmartMinSize 变成卡片 minimumSize 宽度 → 顶层布局
-        # SetDefaultConstraint 把主窗口强行撑宽 → 容器宽度突变 →
-        # heightForWidth 重算 → CardContainer 锁高跳变（卡片内文字抖动）。
-        # Ignored 后文本按实际分得宽度折行，卡片永远不要求额外宽度。
-        self._title_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        self._desc_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-
-        text_layout.addWidget(self._title_label)
-        text_layout.addWidget(self._desc_label)
-
-        layout.addWidget(self._icon, 0, Qt.AlignTop)
-        layout.addLayout(text_layout, 1)
-        self._apply_style()
-
-    def _apply_style(self):
-        Colors.refresh()
-        if self._selected:
-            bg, border = Colors.REALTIME_TAG_BG, Colors.REALTIME_ACCENT
-            rf, tf = Colors.REALTIME_ACCENT, Colors.TEXT_PRIMARY
-        elif self._hovered:
-            bg, border = Colors.HOVER_BG, Colors.REALTIME_TAG_BORDER
-            rf, tf = Colors.REALTIME_ACCENT, Colors.REALTIME_TEXT
-        else:
-            bg, border = Colors.HOVER_BG, Colors.REALTIME_TAG_BORDER
-            rf, tf = Colors.REALTIME_TEXT_SECONDARY, Colors.REALTIME_TEXT
-
-        self.setStyleSheet(f"_OptionRadioCard{{background-color:{bg};border:1px solid {border};border-radius:8px;}}")
-        self._icon.set_color(rf)
-        self._title_label.setStyleSheet(f"color:{tf};background:transparent;")
-        if self._desc_text:
-            self._desc_label.setStyleSheet(f"color:{Colors.REALTIME_TEXT_SECONDARY};background:transparent;")
-
-    def set_selected(self, s: bool):
-        self._selected = s
-        self._icon.set_hollow(not s)
-        self._apply_style()
-
-    def reuse(self, label: str, description: str = ""):
-        """复用卡片更新内容（代替销毁重建，避免幽灵窗口）"""
-        self._label_text = label
-        self._desc_text = description
-        self._selected = False
-        self._hovered = False
-        self._icon.set_hollow(True)
-        self._title_label.setText(label)
-        self._desc_label.setText(description)
-        self._desc_label.setVisible(bool(description))
-        self._apply_style()
-
-    def enterEvent(self, e):
-        self._hovered = True
-        if not self._selected:
-            self._apply_style()
-        super().enterEvent(e)
-
-    def leaveEvent(self, e):
-        self._hovered = False
-        if not self._selected:
-            self._apply_style()
-        super().leaveEvent(e)
-
-    def mousePressEvent(self, e):
-        if e.button() == Qt.LeftButton:
-            self.clicked.emit()
-        super().mousePressEvent(e)
-
-
-# ═══════════════════════════════════════════════════════════
-# 多选选项卡片
-# ═══════════════════════════════════════════════════════════
-
-
-class _OptionCheckCard(QWidget):
-    """多选选项卡片 — 标题 + 描述"""
-
-    toggled = pyqtSignal(bool)
-
-    def __init__(self, label: str, description: str = "", parent=None):
-        super().__init__(parent)
-        self._label_text = label
-        self._desc_text = description
-        self._checked = False
-        self._hovered = False
-        self.setCursor(Qt.PointingHandCursor)
-        self.setMinimumHeight(44)
-        self._setup_ui()
-
-    def sizeHint(self):
-        """高度跟随当前宽度下的真实换行高度（同 _OptionRadioCard）"""
-        base = super().sizeHint()
-        lay = self.layout()
-        if lay is not None and lay.hasHeightForWidth():
-            w = self.width()
-            if w > 0:
-                return QSize(base.width(), lay.heightForWidth(w))
-        return base
-
-    def _setup_ui(self):
-        self.setAttribute(Qt.WA_StyledBackground, True)
-        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
-
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(12, 10, 12, 10)
-        layout.setSpacing(10)
-
-        self._icon = QLabel("□")
-        self._icon.setFont(get_unified_font(13))
-        self._icon.setFixedWidth(18)
-        self._icon.setAlignment(Qt.AlignCenter)
-        self._icon.setAttribute(Qt.WA_TransparentForMouseEvents, True)
-
-        text_layout = QVBoxLayout()
-        text_layout.setSpacing(2)
-
-        self._title_label = QLabel(self._label_text)
-        self._title_label.setFont(get_unified_font(11, True))
-        self._title_label.setWordWrap(True)  # 长标题折行而不是撑宽/裁切
-        self._title_label.setAttribute(Qt.WA_TransparentForMouseEvents, True)
-
-        self._desc_label = QLabel(self._desc_text)
-        self._desc_label.setFont(get_unified_font(9))
-        self._desc_label.setWordWrap(True)
-        self._desc_label.setAttribute(Qt.WA_TransparentForMouseEvents, True)
-        self._desc_label.setVisible(bool(self._desc_text))
-
-        # 文本 label 水平一律 Ignored：不参与卡片的宽度诉求。
-        # wordWrap 的 QLabel sizeHint 宽度 = 全文单行宽度（可达数千 px），
-        # 且会经 qSmartMinSize 变成卡片 minimumSize 宽度 → 顶层布局
-        # SetDefaultConstraint 把主窗口强行撑宽 → 容器宽度突变 →
-        # heightForWidth 重算 → CardContainer 锁高跳变（卡片内文字抖动）。
-        # Ignored 后文本按实际分得宽度折行，卡片永远不要求额外宽度。
-        self._title_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        self._desc_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-
-        text_layout.addWidget(self._title_label)
-        text_layout.addWidget(self._desc_label)
-
-        layout.addWidget(self._icon, 0, Qt.AlignTop)
-        layout.addLayout(text_layout, 1)
-        self._apply_style()
-
-    def _apply_style(self):
-        Colors.refresh()
-        if self._checked:
-            bg, border = Colors.REALTIME_TAG_BG, Colors.REALTIME_ACCENT
-            cf, tf = Colors.REALTIME_ACCENT, Colors.TEXT_PRIMARY
-        elif self._hovered:
-            bg, border = Colors.HOVER_BG, Colors.REALTIME_TAG_BORDER
-            cf, tf = Colors.REALTIME_ACCENT, Colors.REALTIME_TEXT
-        else:
-            bg, border = Colors.HOVER_BG, Colors.REALTIME_TAG_BORDER
-            cf, tf = Colors.REALTIME_TEXT_SECONDARY, Colors.REALTIME_TEXT
-
-        self.setStyleSheet(f"_OptionCheckCard{{background-color:{bg};border:1px solid {border};border-radius:8px;}}")
-        self._icon.setStyleSheet(f"color:{cf};background:transparent;")
-        self._title_label.setStyleSheet(f"color:{tf};background:transparent;")
-        self._desc_label.setStyleSheet(f"color:{Colors.REALTIME_TEXT_SECONDARY};background:transparent;")
-
-    def set_checked(self, c: bool):
-        self._checked = c
-        self._icon.setText("☑" if c else "□")
-        self._apply_style()
+    def set_selected(self, selected: bool):
+        self._choose(selected)
 
     def toggle(self):
-        self._checked = not self._checked
-        self._icon.setText("☑" if self._checked else "□")
-        self._apply_style()
-        self.toggled.emit(self._checked)
+        self.clicked.emit()
+
+
+class _OptionCheckCard(_AnswerOption):
+    toggled = pyqtSignal(bool)
+    _multiple = True
+
+    def set_checked(self, checked: bool):
+        self._choose(checked)
+
+    def toggle(self):
+        self._choose(not self.isChecked())
+        self.toggled.emit(self.isChecked())
 
     def isChecked(self):
-        return self._checked
-
-    def reuse(self, label: str, description: str = ""):
-        """复用卡片更新内容（代替销毁重建，避免幽灵窗口）"""
-        self._label_text = label
-        self._desc_text = description
-        self._checked = False
-        self._hovered = False
-        self._icon.setText("□")
-        self._title_label.setText(label)
-        self._desc_label.setText(description)
-        self._desc_label.setVisible(bool(description))
-        self._apply_style()
-
-    def enterEvent(self, e):
-        self._hovered = True
-        if not self._checked:
-            self._apply_style()
-        super().enterEvent(e)
-
-    def leaveEvent(self, e):
-        self._hovered = False
-        if not self._checked:
-            self._apply_style()
-        super().leaveEvent(e)
-
-    def mousePressEvent(self, e):
-        if e.button() == Qt.LeftButton:
-            self.toggle()
-        super().mousePressEvent(e)
+        return self._icon._checked
 
 
-# ═══════════════════════════════════════════════════════════
-# 自定义输入选项卡片
-# ═══════════════════════════════════════════════════════════
-
-
-class _CustomInputCard(QWidget):
+class _CustomInputCard(_AnswerSurface):
     """输入自己的答案选项 — 输入框常驻显示，点击/聚焦即视为选中"""
 
     PLACEHOLDER = "输入你的答案..."
@@ -408,57 +347,36 @@ class _CustomInputCard(QWidget):
     MIN_INPUT_HEIGHT = 32  # 输入框初始单行高度（一行文字 + 内边距）
 
     def __init__(self, multiple: bool = False, parent=None):
-        super().__init__(parent)
+        super().__init__(multiple, parent)
         self._active = False
-        self._text_value = ""
         self._multiple = multiple
+        self._measure_timer = QTimer(self)
+        self._measure_timer.setSingleShot(True)
+        self._measure_timer.timeout.connect(self._adjust_height_to_content)
         self._label_text = "输入自己的答案"
         self._desc_text = self.PLACEHOLDER
         self._adjusting_height = False
         # 程序化写入文本（恢复草稿）期间禁止 textChanged 触发自动激活
         self._setting_content = False
-        self.setCursor(Qt.PointingHandCursor)
-        self.setMinimumHeight(44)
         self._setup_ui()
-
-    def sizeHint(self):
-        """高度跟随当前宽度下的真实换行高度（同 _OptionRadioCard）"""
-        base = super().sizeHint()
-        lay = self.layout()
-        if lay is not None and lay.hasHeightForWidth():
-            w = self.width()
-            if w > 0:
-                return QSize(base.width(), lay.heightForWidth(w))
-        return base
 
     def showEvent(self, event):
         """控件变为可见时自动聚焦到文本输入框（如果处于激活态）"""
         super().showEvent(event)
         if self._active and event.isAccepted():
-            from PyQt5.QtCore import QTimer
+            QTimer.singleShot(0, self._focus_if_active)
 
-            QTimer.singleShot(0, lambda: self._text_edit.setFocus() if self.isVisible() else None)
+    def _focus_if_active(self):
+        if self.isVisible() and self._active:
+            self._text_edit.setFocus()
 
     def _setup_ui(self):
-        self.setAttribute(Qt.WA_StyledBackground, True)
-        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
-
         # 关键：与选项卡片 _OptionRadioCard / _OptionCheckCard 完全相同的横向布局结构
         # 让输入框的文字起始 x 坐标跟选项标题文字（12+18+10=40px）对齐
         self._layout = QHBoxLayout(self)
         self._layout.setContentsMargins(12, 10, 12, 10)
         self._layout.setSpacing(10)
 
-        # 单选：CSS 圆点（不发虚不裁切）；多选：保留字符方框体系（与 ☑ 一致）。
-        # 顶对齐 + 上边距 3px 与标题行垂直居中（下方输入框撑高时圆点不飘移）。
-        if self._multiple:
-            self._icon = QLabel("□")
-            self._icon.setFont(get_unified_font(13))
-            self._icon.setAlignment(Qt.AlignTop | Qt.AlignHCenter)
-        else:
-            self._icon = StatusDot(12, color=Colors.REALTIME_TEXT_SECONDARY, hollow=True)
-            self._icon.setContentsMargins(0, 3, 0, 0)
-        self._icon.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         self._layout.addWidget(self._icon, 0, Qt.AlignTop)
 
         # 右侧：标题 + 描述/输入框（垂直布局）
@@ -490,10 +408,6 @@ class _CustomInputCard(QWidget):
         # QAbstractScrollArea 的鼠标事件走 viewport，不会作为 _text_edit 自身事件
         # 到达 eventFilter；点击输入框内部需靠 viewport 才能感知（选中语义见 eventFilter）
         self._text_edit.viewport().installEventFilter(self)
-        # QSS color 对 QTextEdit 常不生效，用 QPalette 兜底；色值走主题 token（浅色主题下不能硬编码白字）
-        pal = self._text_edit.palette()
-        pal.setColor(QPalette.Text, QColor(Colors.TEXT_PRIMARY))
-        self._text_edit.setPalette(pal)
         self._right_layout.addWidget(self._text_edit)
 
         self._layout.addLayout(self._right_layout, 1)
@@ -513,7 +427,7 @@ class _CustomInputCard(QWidget):
         """
         if obj is self._text_edit:
             if event.type() in (QEvent.Resize, QEvent.Show):
-                QTimer.singleShot(0, self._adjust_height_to_content)
+                self._measure_timer.start(0)
         elif obj is self._text_edit.viewport():
             if event.type() == QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
                 if not self._active:
@@ -522,7 +436,6 @@ class _CustomInputCard(QWidget):
         return super().eventFilter(obj, event)
 
     def _on_text_changed(self):
-        self._text_value = self._text_edit.toPlainText()
         if not self._active and not self._setting_content:
             # 打字即视为选用自定义答案（键盘路径，无需点击）。
             # 多选取消勾选后焦点可能仍留在输入框内（取消时刻意不夺焦，避免
@@ -531,7 +444,7 @@ class _CustomInputCard(QWidget):
             self.set_active(True)
             self.activated.emit()
         if self._active:
-            QTimer.singleShot(0, self._adjust_height_to_content)
+            self._measure_timer.start(0)
 
     def _adjust_height_to_content(self):
         """根据内容自动调整输入框高度
@@ -549,12 +462,13 @@ class _CustomInputCard(QWidget):
         viewport_width = self._text_edit.viewport().width()
         if viewport_width <= 0:
             # 布局未完成，延迟重试
-            QTimer.singleShot(20, self._adjust_height_to_content)
+            self._measure_timer.start(20)
             return
 
         # ── 策略 1：QTextDocument.size() ──
         doc = self._text_edit.document()
-        doc.setTextWidth(viewport_width)
+        if doc.textWidth() != viewport_width:
+            doc.setTextWidth(viewport_width)
         doc_height = int(doc.size().height())
 
         # ── 策略 2：fontMetrics 兜底估算 ──
@@ -592,13 +506,10 @@ class _CustomInputCard(QWidget):
                 self._adjusting_height = False
 
     def set_active(self, active: bool):
-        """切换选中态：输入框常驻，此处仅更新图标与样式"""
-        self._active = active
-        if self._multiple:
-            self._icon.setText("☑" if active else "□")
-        else:
-            self._icon.set_hollow(not active)
-        self._apply_style()
+        if self._active != active:
+            self._active = active
+            self._icon.set_checked(active)
+            self._sync_surface()
 
     def _emit_height_update(self):
         """触发高度更新，让父级重新布局"""
@@ -610,7 +521,6 @@ class _CustomInputCard(QWidget):
 
     def set_content(self, text: str):
         """恢复已保存的文本内容"""
-        self._text_value = text
         self._setting_content = True
         try:
             self._text_edit.setPlainText(text)
@@ -618,54 +528,24 @@ class _CustomInputCard(QWidget):
             self._setting_content = False
 
     def _apply_style(self):
-        Colors.refresh()
-        if self._active:
-            bg, border = Colors.REALTIME_TAG_BG, Colors.REALTIME_ACCENT
-            rf, tf = Colors.REALTIME_ACCENT, Colors.TEXT_PRIMARY
-        else:
-            bg, border = Colors.HOVER_BG, Colors.REALTIME_TAG_BORDER
-            rf, tf = Colors.REALTIME_TEXT_SECONDARY, Colors.REALTIME_TEXT
-
-        self.setStyleSheet(f"_CustomInputCard{{background-color:{bg};border:1px solid {border};border-radius:8px;}}")
-        if self._multiple:
-            self._icon.setStyleSheet(f"color:{rf};background:transparent;")
-        else:
-            self._icon.set_color(rf)
-        self._title_label.setStyleSheet(f"color:{tf};background:transparent;")
-
-        te_border = Colors.REALTIME_ACCENT if self._active else Colors.REALTIME_TAG_BORDER
-        self._text_edit.setStyleSheet(f"""
+        self._title_label.setFont(get_unified_font(11, True))
+        style_if_changed(self._title_label, f"color:{Colors.REALTIME_TEXT};background:transparent;")
+        style_if_changed(self._text_edit, f"""
             QTextEdit {{
                 background-color: {Colors.HOVER_BG};
                 color: {Colors.REALTIME_TEXT};
-                border: 1px solid {te_border};
+                border: 1px solid {Colors.REALTIME_TAG_BORDER};
                 border-radius: 6px;
-                /* 左右 padding 设为 0：让文字从 x=40px 开始，跟选项标题对齐 */
-                padding-top: 6px;
-                padding-bottom: 6px;
-                padding-left: 0px;
-                padding-right: 0px;
-                {get_font_family_css()} font-size: {font_size_css(10)};
+                padding: 6px 0;
+                {get_font_family_css()} {font_size_css(10)}
             }}
             QTextEdit:focus {{ border-color: {Colors.REALTIME_ACCENT}; }}
         """)
-        # 样式表 color 对 QTextEdit 不稳定，用 QPalette 兜底
         pal = self._text_edit.palette()
-        pal.setColor(QPalette.Text, QColor(Colors.REALTIME_TEXT))
-        pal.setColor(QPalette.Base, QColor(Colors.HOVER_BG))
+        pal.setColor(QPalette.Text, qcolor_from_token(Colors.REALTIME_TEXT))
+        pal.setColor(QPalette.Base, qcolor_from_token(Colors.HOVER_BG))
         self._text_edit.setPalette(pal)
-
-    def enterEvent(self, e):
-        if not self._active:
-            style_if_changed(self,
-                f"_CustomInputCard{{background-color:{Colors.REALTIME_TAG_BG};border:1px solid {Colors.REALTIME_TAG_BORDER};border-radius:8px;}}"
-            )
-        super().enterEvent(e)
-
-    def leaveEvent(self, e):
-        if not self._active:
-            self._apply_style()
-        super().leaveEvent(e)
+        self.update()
 
     def mousePressEvent(self, e):
         if e.button() == Qt.LeftButton:
@@ -893,16 +773,6 @@ class QuestionFloatingWidget(QWidget):
         self._collapse_btn.setFixedSize(24, 24)
         self._collapse_btn.setCursor(Qt.PointingHandCursor)
         self._collapse_btn.setToolTip("折叠问题")
-        self._collapse_btn.setStyleSheet("""
-            QPushButton {
-                background: transparent;
-                border: none;
-                border-radius: 4px;
-            }
-            QPushButton:hover {
-                background: rgba(255,255,255,0.1);
-            }
-        """)
         self._collapse_btn.clicked.connect(self._toggle_collapse)
         header.addWidget(self._collapse_btn)
 
@@ -990,10 +860,6 @@ class QuestionFloatingWidget(QWidget):
         self._ignore_btn.setCursor(Qt.PointingHandCursor)
         self._ignore_btn.setFont(get_unified_font(10))
         self._ignore_btn.clicked.connect(self._on_ignore)
-        self._ignore_btn.setStyleSheet(f"""
-            QPushButton {{ color: {Colors.TEXT_SECONDARY}; background: transparent; border: none; padding: 6px 0; }}
-            QPushButton:hover {{ color: {Colors.TEXT_SECONDARY_HOVER}; }}
-        """)
 
         self._preview_btn = QPushButton("预览参数")
         self._preview_btn.setFixedHeight(26)
@@ -1001,33 +867,18 @@ class QuestionFloatingWidget(QWidget):
         self._preview_btn.setFont(get_unified_font(10))
         self._preview_btn.clicked.connect(self._on_preview)
         self._preview_btn.setVisible(False)
-        # 🛠️ 跟随主题：原本硬编码 rgba(255,255,255,...) 在浅色主题（crema 等
-        # realtime_bg 偏浅 + REALTIME_TAG_BG 浅黄）下变成"白字淡黄底"不可读。
-        # 改用 REALTIME_TEXT，深色主题=浅色字，浅色主题=深色字，与卡片整体配色一致。
-        self._preview_btn.setStyleSheet(f"""
-            QPushButton {{ color: {Colors.REALTIME_TEXT}; background: {Colors.REALTIME_TAG_BG}; border: none; border-radius: 6px; padding: 0 14px; }}
-            QPushButton:hover {{ color: {Colors.REALTIME_TEXT}; background: {Colors.CARD_BG_SOLID}; }}
-        """)
 
         self._back_btn = QPushButton("返回")
         self._back_btn.setFixedHeight(26)
         self._back_btn.setCursor(Qt.PointingHandCursor)
         self._back_btn.setFont(get_unified_font(10))
         self._back_btn.clicked.connect(self._on_back)
-        self._back_btn.setStyleSheet(f"""
-            QPushButton {{ color: {Colors.TEXT_SECONDARY}; background: {Colors.HOVER_BG}; border: none; border-radius: 6px; padding: 0 14px; }}
-            QPushButton:hover {{ color: {Colors.TEXT_PRIMARY}; background: {Colors.SELECTED_BG}; }}
-        """)
 
         self._next_btn = QPushButton("下一步")
         self._next_btn.setFixedHeight(26)
         self._next_btn.setCursor(Qt.PointingHandCursor)
         self._next_btn.setFont(get_unified_font(10, True))
         self._next_btn.clicked.connect(self._on_next)
-        self._next_btn.setStyleSheet(f"""
-            QPushButton {{ background-color: {Colors.CARD_BG.format(alpha=180)}; color: {Colors.TEXT_PRIMARY}; border: none; border-radius: 6px; padding: 0 18px; font-weight: bold; }}
-            QPushButton:hover {{ background-color: {Colors.CARD_BG_SOLID}; }}
-        """)
 
         footer.addWidget(self._ignore_btn)
         footer.addStretch()
@@ -1049,30 +900,45 @@ class QuestionFloatingWidget(QWidget):
         self._setup_shortcuts()
 
     def _apply_card_style(self):
-        Colors.refresh()        # 旧写的 border-radius: 8px 8px 0 0 是 CSS 四值简写，Qt QSS 不认（只支持
-        # 单值或四个 border-*-radius 单角属性），圆角实际也未生效。
-        self.setStyleSheet(CardStyles.floating("QuestionFloatingWidget"))
-        self._question_label.setStyleSheet(f"color:{Colors.REALTIME_TEXT};background:transparent;")
-        self._hint_label.setStyleSheet(f"color:{Colors.REALTIME_TEXT_SECONDARY};background:transparent;")
-        if hasattr(self, "_ignore_btn") and self._ignore_btn:
-            self._ignore_btn.setStyleSheet(f"""
-                QPushButton {{ color: {Colors.TEXT_SECONDARY}; background: transparent; border: none; padding: 6px 0; }}
-                QPushButton:hover {{ color: {Colors.TEXT_SECONDARY_HOVER}; }}
-            """)
-        if hasattr(self, "_back_btn") and self._back_btn:
-            self._back_btn.setStyleSheet(f"""
-                QPushButton {{ color: {Colors.TEXT_SECONDARY}; background: {Colors.HOVER_BG}; border: none; border-radius: 6px; padding: 0 14px; }}
-                QPushButton:hover {{ color: {Colors.TEXT_PRIMARY}; background: {Colors.SELECTED_BG}; }}
-            """)
-        if hasattr(self, "_next_btn") and self._next_btn:
-            self._next_btn.setStyleSheet(f"""
-                QPushButton {{ background-color: {Colors.CARD_BG.format(alpha=180)}; color: {Colors.TEXT_PRIMARY}; border: none; border-radius: 6px; padding: 0 18px; font-weight: bold; }}
-                QPushButton:hover {{ background-color: {Colors.CARD_BG_SOLID}; }}
-            """)
+        # 翻页时保留同一批控件，避免反复解析 QSS 和重新布局整张卡片。
+        Colors.refresh()
+        style_if_changed(self, CardStyles.floating("QuestionFloatingWidget"))
+        style_if_changed(self._question_label, f"color:{Colors.REALTIME_TEXT};background:transparent;")
+        style_if_changed(self._hint_label, f"color:{Colors.REALTIME_TEXT_SECONDARY};background:transparent;")
+        style_if_changed(self._page_label, f"""
+            color:{Colors.REALTIME_TEXT}; background:{Colors.REALTIME_TAG_BG};
+            border:1px solid {Colors.REALTIME_TAG_BORDER}; border-radius:10px; padding:1px 8px;
+        """)
+        style_if_changed(self._collapse_btn, f"""
+            QPushButton {{ background: transparent; border: none; border-radius: 4px; }}
+            QPushButton:hover {{ background: {Colors.HOVER_BG}; }}
+        """)
+        style_if_changed(self._ignore_btn, f"""
+            QPushButton {{ color: {Colors.REALTIME_TEXT_SECONDARY}; background: transparent;
+                           border: none; padding: 6px 0; }}
+            QPushButton:hover {{ color: {Colors.REALTIME_TEXT}; }}
+        """)
+        secondary = f"""
+            QPushButton {{ color: {Colors.REALTIME_TEXT}; background: transparent;
+                          border: 1px solid {Colors.REALTIME_TAG_BORDER}; border-radius: 6px; padding: 0 14px; }}
+            QPushButton:hover, QPushButton:focus {{ border: 1px solid {Colors.REALTIME_ACCENT}; }}
+        """
+        style_if_changed(self._back_btn, secondary)
+        style_if_changed(self._preview_btn, secondary)
+        accent = Colors.REALTIME_ACCENT
+        style_if_changed(self._next_btn, f"""
+            QPushButton {{ background: {accent}; color: {readable_text_on(accent)};
+                          border: 1px solid transparent; border-radius: 6px; padding: 0 18px; font-weight: bold; }}
+            QPushButton:hover, QPushButton:pressed {{ border-color: {readable_text_on(accent)}; }}
+        """)
 
     def refresh_style(self):
-        """刷新样式（主题/深浅切换时调用）"""
+        """主题变更时同步刷新池中控件，保留输入、选择和焦点。"""
         self._apply_card_style()
+        for option in self._option_widgets:
+            option._apply_style()
+        if self._custom_input_widget:
+            self._custom_input_widget._apply_style()
 
     def eventFilter(self, obj, event):
         etype = event.type()
@@ -1303,26 +1169,17 @@ class QuestionFloatingWidget(QWidget):
                         label = str(opt)
         else:
             label, desc = str(opt), ""
-        return label, desc
+        return str(label), str(desc or "")
 
     # ────────────── 渲染（widget 复用，避免幽灵窗口）──────────────
 
     def _render_current(self):
-        self._recycle_options()
         self._apply_card_style()
 
         total = len(self._questions)
         if total == 0:
             self._on_ignore()
             return
-
-        # 刷新按钮主题色
-        # 前景按底亮度自适应：真黑主题 REALTIME_ACCENT = 纯白，硬编码白字会白底白字
-        Colors.refresh()
-        self._next_btn.setStyleSheet(f"""
-            QPushButton {{ background-color: {Colors.REALTIME_ACCENT}; color: {readable_text_on(Colors.REALTIME_ACCENT)}; border: none; border-radius: 6px; padding: 0 18px; font-weight: bold; }}
-            QPushButton:hover {{ background-color: {Colors.REALTIME_BORDER}; color: {readable_text_on(Colors.REALTIME_BORDER)}; }}
-        """)
 
         q_data = self._questions[self._current_index]
         if not isinstance(q_data, dict):
@@ -1336,19 +1193,12 @@ class QuestionFloatingWidget(QWidget):
             options = []
 
         self._page_label.setText(f" {self._current_index + 1} / {total} ")
-        self._page_label.setStyleSheet(f"""
-            color:{Colors.REALTIME_ACCENT};
-            background:{Colors.REALTIME_TAG_BG};
-            border:1px solid {Colors.REALTIME_ACCENT};
-            border-radius:10px;
-            padding:1px 8px;
-        """)
-
         self._question_label.setText(question_text)
 
-        self._hint_label.setText(
-            "☑ 选择所有适用的选项（可多选）" if multiple and options else "👆 选择一个答案" if options else ""
-        )
+        hint = "可多选" if multiple else "单选"
+        if len(options) >= 2:
+            hint += f"  ·  按 1–{min(len(options), 9)} 选择"
+        self._hint_label.setText(hint if options else "")
 
         # ── 复用 option widgets（不销毁重建） ──
         count = len(options)
@@ -1365,7 +1215,7 @@ class QuestionFloatingWidget(QWidget):
             else:
                 card = _OptionRadioCard("", "", self._options_container)
                 card.clicked.connect(partial(self._on_radio_selected, card))
-            self._options_layout.addWidget(card)
+            self._options_layout.insertWidget(len(self._option_widgets), card)
             self._option_widgets.append(card)
 
         # 更新已有 widget 的内容
@@ -1379,7 +1229,14 @@ class QuestionFloatingWidget(QWidget):
             self._option_widgets[i].setVisible(False)
 
         # ── 自定义输入 ──
-        if self._show_custom_input:
+        custom = self._custom_input_widget
+        if custom and (not self._show_custom_input or custom._multiple != multiple):
+            self._remove_custom_input()
+        if self._custom_input_widget:
+            self._custom_input_widget.set_active(False)
+            self._custom_input_widget.set_content("")
+            self._custom_input_widget._measure_timer.start(0)
+        elif self._show_custom_input:
             self._custom_input_widget = _CustomInputCard(multiple, self._options_container)
             if not multiple:
                 self._custom_input_widget.activated.connect(self._on_custom_input_activated)
@@ -1426,10 +1283,7 @@ class QuestionFloatingWidget(QWidget):
         """选项区域高度变化时，更新卡片高度"""
         self._emit_height_changed()
 
-    def _recycle_options(self):
-        """仅隐藏 old option widgets（不销毁），供下次 _render_current 复用"""
-        for w in self._option_widgets:
-            w.setVisible(False)
+    def _remove_custom_input(self):
         if self._custom_input_widget:
             self._custom_input_widget.heightNeedsUpdate.disconnect()
             self._custom_input_widget.setVisible(False)  # 先隐藏，防止 ghost
@@ -1444,23 +1298,17 @@ class QuestionFloatingWidget(QWidget):
             self._options_layout.removeWidget(w)
             w.deleteLater()
         self._option_widgets = []
-        if self._custom_input_widget:
-            self._custom_input_widget.heightNeedsUpdate.disconnect()
-            self._custom_input_widget.setVisible(False)
-            self._options_layout.removeWidget(self._custom_input_widget)
-            self._custom_input_widget.deleteLater()
-            self._custom_input_widget = None
+        self._remove_custom_input()
+
+    def _selected_indices(self) -> list[int]:
+        # 折叠卡片或切换会话时祖先隐藏，当前页仍然有选中项。
+        return [i for i, w in enumerate(self._option_widgets) if not w.isHidden() and w._icon._checked]
 
     def _get_selected_options(self) -> list:
-        results = []
-        for w in self._option_widgets:
-            if not w.isVisible():
-                continue
-            if hasattr(w, "_selected") and w._selected:
-                results.append({"label": w._label_text, "description": w._desc_text})
-            elif hasattr(w, "isChecked") and w.isChecked():
-                results.append({"label": w._label_text, "description": w._desc_text})
-        return results
+        return [
+            {"label": self._option_widgets[i]._label_text, "description": self._option_widgets[i]._desc_text}
+            for i in self._selected_indices()
+        ]
 
     def _get_custom_input_text(self) -> str:
         """计入答案的自定义文本：仅激活态（草稿不丢但也不盲提交）"""
@@ -1469,55 +1317,31 @@ class QuestionFloatingWidget(QWidget):
         return ""
 
     def _save_current_answer(self):
-        selected = self._get_selected_options()
+        selected = self._selected_indices()
         custom = self._get_custom_input_text()
         # 草稿：无论激活与否都保留（切选项/翻页不丢字），但只有激活态才计入提交
         draft = self._custom_input_widget.get_text() if self._custom_input_widget else ""
-        parts = []
-        if selected:
-            parts.extend(f"【{s['label']}】" for s in selected)
+        parts = [f"【{self._option_widgets[i]._label_text}】" for i in selected]
         if custom:
             parts.append(custom)
         if parts or draft:
             self._answers[self._current_index] = {
                 "text": "；".join(parts),
                 "custom": bool(custom),
+                "selected": selected,
                 "custom_text": draft,  # 全量草稿，用于翻页恢复
             }
         else:
             self._answers.pop(self._current_index, None)
 
     def _restore_answer(self, answer):
-        if answer is None:
-            for w in self._option_widgets:
-                if w.isVisible():
-                    if hasattr(w, "set_selected"):
-                        w.set_selected(False)
-                    elif hasattr(w, "set_checked"):
-                        w.set_checked(False)
-            if self._custom_input_widget:
-                self._custom_input_widget.set_active(False)
-            return
-
-        text = answer["text"] if isinstance(answer, dict) else answer
-        custom_used = answer.get("custom", False) if isinstance(answer, dict) else ("输入自己的答案" in text)
-
-        for w in self._option_widgets:
-            if w.isVisible():
-                if hasattr(w, "set_selected"):
-                    w.set_selected(text and w._label_text in text)
-                elif hasattr(w, "set_checked"):
-                    w.set_checked(text and w._label_text in text)
+        # 展示文本可能包含同名选项、相互包含的名称，或草稿用户自己写的【括号】。
+        # 仅用内部保存的索引恢复选择，公开快照仍然只包含原有的回答文本。
+        for i in answer["selected"]:
+            self._option_widgets[i]._choose(True)
         if self._custom_input_widget:
-            self._custom_input_widget.set_active(custom_used)
-            if isinstance(answer, dict):
-                custom_text = answer.get("custom_text", "") or answer.get("text", "")
-                # 如果是混合答案（选项+自定义），提取纯自定义部分
-                import re
-
-                pure = re.sub(r"【[^】]+】[；]?", "", custom_text).strip("；").strip()
-                if pure:
-                    self._custom_input_widget.set_content(pure)
+            self._custom_input_widget.set_active(answer["custom"])
+            self._custom_input_widget.set_content(answer["custom_text"])
 
     def _on_back(self):
         self._save_current_answer()
@@ -1564,7 +1388,7 @@ class QuestionFloatingWidget(QWidget):
         """淡出通道：底色按 opacity 降 alpha，其余表面参数与 _apply_card_style 同源"""
         Colors.refresh()
         alpha = max(1, int(opacity * 255))
-        self.setStyleSheet(CardStyles.floating("QuestionFloatingWidget", alpha=alpha))
+        style_if_changed(self, CardStyles.floating("QuestionFloatingWidget", alpha=alpha))
 
     # ══════════════════ 超时倒计时（question.control 能力驱动） ══════════════════
 

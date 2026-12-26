@@ -61,7 +61,7 @@ button { cursor:pointer; border-radius:var(--r-control) }
 .action, .gedit, .textbtn, #close, #clear, #pclose, footer > label {
   transition:background-color .12s ease-out, border-color .12s ease-out, color .12s ease-out }
 .action:active, .gedit:active, .textbtn:active { background:var(--picked); color:var(--blue) }
-button:focus-visible,.pointed { outline:2px solid var(--blue); outline-offset:-2px }
+button:focus-visible { outline:2px solid var(--blue); outline-offset:-2px }
 button:hover { background:var(--over) }
 svg { flex:none; width:1.25em; height:1.25em; pointer-events:none }
 header, footer, label, .group, .model, .name, .caps, .badge, #title, #pinned, .action,
@@ -102,8 +102,19 @@ header { display:grid; align-items:center; height:2.6em; border-bottom:1px solid
 .model { width:100%; min-height:2.1em; padding:0 var(--pad); text-align:left;
   display:grid; align-items:center; transition:background-color .12s ease-out;
   grid-template-columns:minmax(0,1fr) repeat(3,var(--cost)) var(--features) var(--tail) }
+/* 搜索框保留输入焦点。短线表示键盘目标，勾选始终表示已生效的模型。 */
+.model { position:relative }
+.model::before { content:""; position:absolute; left:4px; top:50%; width:3px; height:1.15em;
+  border-radius:2px; background:var(--blue); opacity:0; transform:translateY(-50%) scaleY(.4);
+  transition:transform .12s ease-out, opacity .12s ease-out; pointer-events:none }
 .model.pointed { background:var(--over) }
+.model.pointed::before { opacity:1; transform:translateY(-50%) scaleY(1) }
+.model:active { background:var(--picked) }
 .model[aria-selected=true] { background:var(--picked); color:var(--blue) }
+.model .tick { opacity:0; transform:translateX(-3px);
+  transition:opacity .12s ease-out, transform .12s ease-out }
+.model[aria-selected=true] .tick { opacity:1; transform:none }
+@media (prefers-reduced-motion:reduce) { .model,.model::before,.model .tick { transition:none } }
 .model[aria-selected=true] .name { font-weight:650 }
 .model .price.missing { opacity:.58; }
 .model[aria-selected=true] .price,.model[aria-selected=true] .badge { color:var(--blue) }
@@ -336,7 +347,9 @@ let reportedH = 0, showEpoch = 0;
 function syncColumns() {
   const pad = parseFloat(getComputedStyle(document.body).getPropertyValue('--pad')) || 12;
   const scrollbar = list.offsetWidth - list.clientWidth;
-  document.querySelector('header').style.paddingRight = (pad + scrollbar) + 'px';
+  const style = document.querySelector('header').style;
+  const right = (pad + scrollbar) + 'px';
+  if (style.paddingRight !== right) style.paddingRight = right;
 }
 function reportHeight() {
   // 暂停帧时 Servo 将视口缩到 1×1，此时紧凑样式量出的高度不能留给下次展开。
@@ -373,9 +386,20 @@ function layout(measure = true) {
 function syncHeader() {
   if (!tip.hidden) tip.hidden = true;
 }
-// 大清单只挂载可视行及上下各一屏。分组头仍在正常文档流内，
+// 大清单只挂载可视行和两端的缓冲。分组头仍在正常文档流内，
 // 折叠、高度回报与吸顶继续由浏览器处理。键盘始终遍历完整匹配集。
 let windowed = false;
+// 搜索退格、反向滚动常回到刚离开的几屏。只复用同一目录、同一模型的节点，
+// 避免图标和价格重复解析。池内节点不参与布局，也不持有键盘焦点。
+const recentRows = new Map();
+function unmountRow(item) {
+  const row = item.node;
+  row.remove();
+  item.group.mounted.delete(item);
+  item.node = null;
+  recentRows.set(item, row);
+  if (recentRows.size > 96) recentRows.delete(recentRows.keys().next().value);
+}
 function mountRows() {
   if (!windowed || window.innerWidth <= 1) return;
   const area = list.getBoundingClientRect();
@@ -385,17 +409,24 @@ function mountRows() {
     const box = g.body.getBoundingClientRect();
     const step = box.height / g.matches.length;
     if (!step) continue;
-    const start = Math.max(0, Math.floor((area.top - area.height - box.top) / step));
-    const end = Math.min(g.matches.length, Math.ceil((area.bottom + area.height - box.top) / step));
+    // 上下各多留约半屏。缓冲还够两行时沿用原窗口，避免每滚一行就拆装节点。
+    const first = Math.floor((area.top - box.top) / step);
+    const last = Math.ceil((area.bottom - box.top) / step);
+    const count = g.matches.length;
+    const pad = Math.max(5, Math.ceil(area.height / (2 * step)));
+    let start = Math.min(count, Math.max(0, first - pad));
+    let end = Math.max(0, Math.min(count, last + pad));
+    if (g.range && g.range.start <= Math.max(0, first - 2) && g.range.end >= Math.min(count, last + 2)
+        && end > start && g.range.end - g.range.start <= last - first + 2 * pad + 1) {
+      ({start, end} = g.range);
+    } else g.range = {start, end};
     ranges.push({g, start, end});
   }
   for (const {g, start, end} of ranges) {
     for (const item of g.mounted) {
       // 保留键盘焦点行，手动滚动后 aria-activedescendant 仍有目标。
       if (item === active || (item.index >= start && item.index < end)) continue;
-      item.node.remove();
-      item.node = null;
-      g.mounted.delete(item);
+      unmountRow(item);
     }
     for (let i = start; i < end; i++) {
       const item = g.matches[i];
@@ -419,12 +450,14 @@ function reveal(item, center) {
   else if (top < inset) list.scrollTop -= Math.ceil(inset - top);
   else if (top + height > area.bottom) list.scrollTop += Math.ceil(top + height - area.bottom);
 }
-function point(item) {
-  if (active && active.node) active.node.classList.remove('pointed');
+function point(item, ensureVisible = true) {
+  // 先读位置再改样式，避免每次方向键为清除旧焦点额外排版。
+  if (item && ensureVisible) reveal(item, false);
+  const previous = active;
   active = item;
+  mountRows();
+  if (previous && previous.node && previous !== item) previous.node.classList.remove('pointed');
   if (item) {
-    reveal(item, false);
-    mountRows();
     if (item.node) item.node.classList.add('pointed');
     input.setAttribute('aria-activedescendant', 'row-' + item.model.id);
   } else input.removeAttribute('aria-activedescendant');
@@ -450,14 +483,13 @@ function filter(reset, center = false) {
     if (windowed) {
       for (const item of g.mounted) {
         if (item.index < 0 || g.body.hidden) {
-          item.node.remove();
-          item.node = null;
-          g.mounted.delete(item);
+          unmountRow(item);
         }
       }
       if (!g.matches || g.matches.length !== matches.length) g.body.style.height = (matches.length * 2.1) + 'em';
     }
     g.matches = matches;
+    g.range = null;
     if (!g.body.hidden) for (const item of matches) visible.push(item);
     g.section.hidden = !matches.length;
     if (g.count.textContent !== String(matches.length)) g.count.textContent = matches.length;
@@ -467,8 +499,8 @@ function filter(reset, center = false) {
   byId('empty').hidden = total > 0;
   if (reset) list.scrollTop = 0;
   if (center && selected) reveal(selected, true);
-  point(query && reset ? visible[0] : null);
-  if (!active) mountRows();
+  // 搜索已回到列表起点，首条命中无需再测一轮位置。
+  point(query && reset ? visible[0] : null, false);
   syncHeader();
   reportHeight();
 }
@@ -515,6 +547,13 @@ function build(provider) {
   return g;
 }
 function buildRow(item) {
+  const cached = recentRows.get(item);
+  if (cached) {
+    recentRows.delete(item);
+    item.node = cached;
+    item.group.body.appendChild(cached);
+    return cached;
+  }
   const m = item.model;
   const row = item.node = add(item.group.body, 'button', 'model');
   row.id = 'row-' + m.id;
@@ -559,9 +598,10 @@ function updateSelection(revision, ids) {
       if (on) selected = item;
       if (on === item.model.selected) continue;
       item.model.selected = on;
-      if (!item.node) continue;
-      item.node.setAttribute('aria-selected', String(on));
-      const tick = item.node.querySelector('.tick');
+      const row = item.node || recentRows.get(item);
+      if (!row) continue;
+      row.setAttribute('aria-selected', String(on));
+      const tick = row.querySelector('.tick');
       tick.replaceChildren();
       if (on) icon(tick, 'check');
     }
@@ -579,6 +619,8 @@ window.renderPicker = function(revision, providers, reset, emptyProvider, epoch,
     version = revision;
     windowed = providers.reduce((n, p) => n + p.models.length, 0) > 96;
     list.classList.toggle('windowed', windowed);
+    recentRows.clear();
+    active = null;
     list.replaceChildren();
     groups = providers.map(build);
     const empty = add(list, 'div', '');
@@ -635,12 +677,20 @@ document.onkeydown = e => {
   if (e.key === 'Escape') {
     e.preventDefault();
     if (input.value) byId('clear').click(); else api.dismiss();
-  } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+  } else if (['ArrowDown', 'ArrowUp', 'PageDown', 'PageUp'].includes(e.key)) {
     e.preventDefault();
     if (!visible.length) return;
-    input.focus();
-    const i = visible.indexOf(active || selected), step = e.key === 'ArrowDown' ? 1 : -1;
-    point(visible[i < 0 ? (step > 0 ? 0 : visible.length - 1) : (i + step + visible.length) % visible.length]);
+    if (document.activeElement !== input) input.focus();
+    const current = active || selected, i = visible.indexOf(current);
+    const step = e.key.endsWith('Down') ? 1 : -1;
+    if (i < 0) point(visible[step > 0 ? 0 : visible.length - 1]);
+    else if (e.key.startsWith('Page')) {
+      // 翻页留出吸顶标题和一行上下文，首尾停止。方向键仍可循环，Home/End 留给输入框。
+      const group = current.group;
+      const height = group.body.getBoundingClientRect().height / group.matches.length;
+      const size = Math.max(1, Math.floor((list.clientHeight - group.head.offsetHeight) / (height || 1)) - 1);
+      point(visible[Math.max(0, Math.min(visible.length - 1, i + step * size))]);
+    } else point(visible[(i + step + visible.length) % visible.length]);
   } else if (e.key === 'Enter' && e.target === input && active) {
     e.preventDefault(); api.choose(active.revision, active.model.id);
   } else if (e.key === '/' && e.target !== input) {

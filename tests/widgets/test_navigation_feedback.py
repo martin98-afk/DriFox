@@ -168,3 +168,71 @@ def test_choice_mark_interrupt_and_live_rows(qtbot, monkeypatch):
     rows.takeItem(0)
     assert rows.filter_rows("A") == 2
     assert rows.currentItem().text() == "项目 AA"
+
+
+def test_large_project_menu_does_not_read_back_each_native_row(qtbot, monkeypatch):
+    from app.widgets.choice_list import ChoiceList
+
+    reads = []
+    item = ChoiceList.item
+
+    def counted(self, index):
+        reads.append(index)
+        return item(self, index)
+
+    monkeypatch.setattr(ChoiceList, "item", counted)
+    tray = ProjectTray("当前", lambda: [f"项目 {i:04}" for i in range(2000)], None)
+    qtbot.addWidget(tray)
+    tray.show()
+    menu = _ProjectMenu(tray)
+    menu.show()
+    assert menu.projects.count() == 2001
+    assert menu.projects.currentItem().data(Qt.UserRole)
+    menu.search.setText("1999")
+    assert menu.projects.currentItem().text() == "项目 1999"
+    assert len(reads) < 10
+    menu.search.clear()
+    menu.projects.item(2000).setText("已改名")
+    menu.search.setText("已改名")
+    assert menu.projects.currentRow() == 2000
+    menu.close()
+
+
+def test_menu_search_count_focus_reverse_and_clear(qtbot, qapp, monkeypatch):
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    tray = ProjectTray("当前", lambda: [f"项目 {i:03}" for i in range(120)], None)
+    qtbot.addWidget(tray)
+    tray.show()
+    menu = _ProjectMenu(tray)
+    menu.show()
+    field = menu.search
+    qapp.processEvents()
+    field.setFocus()
+    assert field.hasFocus()
+    field.setText("项目 11")
+    assert "10" in field.accessibleDescription()
+    qtbot.keyClick(field, Qt.Key_PageDown)
+    assert menu.projects.currentItem().text() != "项目 110"
+    assert field.hasFocus()
+    field.setText("不存在")
+    assert menu.empty.isVisible() and field.clear_button.isVisible()
+    qtbot.mouseClick(field.clear_button, Qt.LeftButton)
+    assert field.hasFocus() and not field.text() and not field.clear_button.isVisible()
+    assert menu.projects.currentRow() == 0
+    field._focus_anim.setCurrentTime(field._focus_anim.duration())
+    menu.projects.setFocus()
+    field._focus_anim.setCurrentTime(45)
+    halfway = field._focus_level
+    assert 0 < halfway < 1
+    field.setFocus()
+    assert field._focus_level == halfway
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
+    menu.projects.setFocus()
+    field.setFocus()
+    assert field._focus_level == 1 and not field._focus_anim.state()
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    menu.projects.setFocus()
+    assert field._focus_anim.state()
+    menu.hide()
+    assert not field._focus_anim.state() and field._focus_level == 0
+    menu.close()

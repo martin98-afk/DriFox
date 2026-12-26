@@ -1,6 +1,7 @@
 """侧栏个人信息和快捷菜单。"""
 
 import hashlib
+import sys
 import weakref
 import sip
 import time
@@ -24,7 +25,7 @@ from app.utils.app_icon import AppIcon
 from app.core.infra import window_registry
 from app.utils import theme_mode
 from app.utils.config import Settings
-from app.utils.design_tokens import Colors, font_size_css, scale_font_size
+from app.utils.design_tokens import Colors, font_size_css, scale_font_size, system_font_family
 from app.utils.utils import get_font_family_css, get_icon, get_unified_font
 from app.widgets.cards.settings.theme_mode_card import ThemeModeSelector
 from app.widgets.elided_label import _ElidedLabel
@@ -61,14 +62,17 @@ def _avatar_font(size: int) -> QFont:
 
     不用 get_unified_font（楷体）：楷体字形斜倾且 em 框偏移，单字母在圆内
     视觉上偏斜偏心（用户实测 D 不在圆心）。缩写头像（GitHub/Teams 风）惯例
-    用无衬线粗体。显式字体族链：QFont() 默认族在某些机器解析到缺拉丁字形的
-    字体（实测 M/m 渲染成方块），Segoe UI/YaHei 链保证字形齐全。
+    用无衬线粗体。Windows 保留拉丁与中文回退链，其他平台优先使用系统界面
+    字体，避免启动时为不存在的 Windows 字体同步遍历全部字体别名。
 
     按 size 缓存（返回值只读）：族链与像素大小均不依赖主题；DPI/字号变化会
     随控件逻辑尺寸改变 size，自然命中新键。
     """
-    f = QFont()
-    f.setFamilies(["Segoe UI", "Microsoft YaHei UI", "Helvetica", "Arial"])
+    if sys.platform == "win32":
+        f = QFont()
+        f.setFamilies(["Segoe UI", "Microsoft YaHei UI", "Helvetica", "Arial"])
+    else:
+        f = QFont(system_font_family())
     f.setPixelSize(max(9, int(size * 0.65)))
     f.setBold(True)
     return f

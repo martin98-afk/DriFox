@@ -70,11 +70,13 @@ def _css_surface() -> str:
 
 def _theme_css() -> str:
     """当前主题 -> :root 变量（键名与主题 colors 段一致）"""
-    from app.utils.design_tokens import BorderRadius, Colors, current_theme
+    from app.utils.design_tokens import Animations, BorderRadius, Colors, current_theme
 
     theme = current_theme()
     knob = _knob_color()
     pairs = (
+        ("--hover-ms", f"{Animations.HOVER_MS}ms"),
+        ("--press-ms", f"{Animations.PRESS_MS}ms"),
         ("--surface", _css_surface()),
         ("--panel", theme.get("card_bg_solid", "rgba(33,33,38,250)")),
         ("--border", theme.get("border", "#3d3d3d")),
@@ -94,7 +96,14 @@ def _theme_css() -> str:
         ("--danger", Colors.ERROR),
     )
     body = "; ".join(f"{k}: {v}" for k, v in pairs)
-    return f":root {{ {body}; {BorderRadius.CSS_VARS} }}"
+    css = f":root {{ {body}; {BorderRadius.CSS_VARS} }}"
+    # 内嵌页面的媒体查询未必能读到宿主的辅助功能偏好。
+    if not Animations.motion_enabled():
+        css += (
+            "\n#root *, #root *::before, #root *::after {"
+            " transition-duration: 0s !important; animation: none !important; }"
+        )
+    return css
 
 
 def _knob_color() -> str:

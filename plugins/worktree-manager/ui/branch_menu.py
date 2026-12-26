@@ -19,9 +19,7 @@ from PyQt5.QtCore import QEvent, QSize, Qt
 from PyQt5.QtWidgets import (
     QApplication,
     QFrame,
-    QHBoxLayout,
     QLabel,
-    QLineEdit,
     QListWidgetItem,
     QPushButton,
     QSizePolicy,
@@ -31,6 +29,7 @@ from PyQt5.QtWidgets import (
 
 from app.plugins.sdk import (
     ChoiceList,
+    ChoiceSearch,
     Colors,
     GitWorktreeDetector,
     WorkspaceSelector,
@@ -281,18 +280,9 @@ class WorktreeMenu(QWidget):
         self._workspace.set_paths(project, paths, str(getattr(anchor, "_branch_menu_workspace", "") or ""))
         layout.addWidget(self._workspace)
         self._workspace.currentIndexChanged.connect(self._load_workspace)
-        search_row = QHBoxLayout()
-        search_row.setContentsMargins(8, 0, 0, 0)
-        search_icon = QLabel(panel)
-        search_icon.setPixmap(get_icon("Search").pixmap(14, 14))
-        search_row.addWidget(search_icon)
-        self.search = QLineEdit(panel)
         placeholder = f"搜索 {project} 分支" if project else "搜索分支"
-        self.search.setPlaceholderText(placeholder)
-        self.search.setAccessibleName(placeholder)
-        search_row.addWidget(self.search)
-        layout.addLayout(search_row)
-        layout.addWidget(self._divider(panel))
+        self.search = ChoiceSearch(placeholder, panel)
+        layout.addWidget(self.search)
 
         self._group = QLabel("仅主仓库可切换分支", panel)
         self._group.setObjectName("branchMenuGroup")
@@ -430,6 +420,7 @@ class WorktreeMenu(QWidget):
 
     def _filter(self, query: str) -> None:
         matches = self.list.filter_rows(query or "", keep_current=True)
+        self.search.set_match_count(matches, self.list.count())
         if self._branch_loader is not None:
             self._empty.setText("正在加载本地分支…")
         elif self.list.count() == 0:
@@ -523,9 +514,9 @@ class WorktreeMenu(QWidget):
         super().hideEvent(event)
 
     def eventFilter(self, watched, event):
-        if watched is self.search and event.type() == QEvent.KeyPress:
+        if watched is self.search and event.type() == QEvent.Type.KeyPress:
             key = event.key()
-            if key in (Qt.Key_Down, Qt.Key_Up):
+            if key in (Qt.Key.Key_Down, Qt.Key.Key_Up, Qt.Key.Key_PageDown, Qt.Key.Key_PageUp):
                 QApplication.sendEvent(self.list, event)
                 return True
             if key == Qt.Key_Escape:

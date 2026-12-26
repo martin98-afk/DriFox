@@ -1,0 +1,94 @@
+"""对照普通排版与预塑形，核对每次追加的几何和真实消息卡的揭示过程。"""
+
+import json
+import os
+
+import pytest
+
+from tests.perf.test_servo_stream_cadence import stream_card  # noqa: F401
+
+pytestmark = [pytest.mark.perf, pytest.mark.skipif(os.getenv("DRIFOX_STREAM_PLAN") != "1", reason="需预塑形原型")]
+
+
+def _hits(view):
+    output = getattr(view._process, "stderr", "") + view._stderr
+    return output.count("流式塑形复用")
+
+
+def test_plan_geometry(stream_card, qtbot):
+    card, js = stream_card
+    view = card.viewer
+    assert js("!!window._dfxStreamPlan")
+    qtbot.waitUntil(lambda: not view._image.isNull(), timeout=10000)
+    js("""
+        window.planMeasure = function(prepared, suffix) {
+            const box = document.createElement('div');
+            box.style.cssText = 'position:fixed;left:0;top:0;width:421px;font-size:17px;line-height:24px;'
+                + 'word-break:normal;visibility:visible';
+            const node = document.createTextNode('');
+            box.appendChild(node);
+            document.body.appendChild(box);
+            const range = document.createRange();
+            const records = [];
+            const body = '山川日月天地玄黄'.repeat(200) + suffix;
+            const from = performance.now();
+            try {
+                if (prepared) box.style.setProperty('--dfx-stream-plan', body);
+                for (let n = 0; n < 400; n++) {
+                    node.appendData(body.slice(n * 4, n * 4 + 4));
+                    range.setStart(node, node.length - 1);
+                    range.setEnd(node, node.length);
+                    const last = range.getBoundingClientRect();
+                    records.push([box.offsetHeight, last.left, last.top, last.width]);
+                }
+                const elapsed = performance.now() - from;
+                node.replaceData(14, 1, '变');
+                box.style.width = '319px';
+                records.push([box.offsetHeight, box.innerText]);
+                return JSON.stringify([elapsed, records]);
+            } finally { box.remove(); }
+        }
+    """)
+    times = [[], []]
+    for i, suffix in enumerate("甲乙丙"):
+        for prepared in (i % 2, 1 - i % 2):
+            elapsed, records = json.loads(js(f"planMeasure({prepared}, '{suffix}')", timeout_ms=30000))
+            if not any(times):
+                reference = records
+                assert records[-2][0] > records[0][0] and all(row[-1] > 0 for row in records[:-1])
+            assert records == reference
+            times[prepared].append(elapsed)
+    qtbot.wait(60)
+    print("PLAN_RESULT", json.dumps(dict(normal=times[0], prepared=times[1], trace_hits=_hits(view))), flush=True)
+    if os.getenv("DRIFOX_STREAM_TRACE") == "1":
+        assert _hits(view)
+
+
+def test_plan_reveal(stream_card, qtbot):
+    card, js = stream_card
+    if js("matchMedia('(prefers-reduced-motion: reduce)').matches"):
+        pytest.skip("系统关闭动效")
+    assert js("!!window._dfxStreamPlan")
+    js("""
+        window.cadenceSamples = [];
+        window.cadenceObserver = new MutationObserver(() => {
+            const live = document.querySelector('.v2-live-text');
+            if (live && live.textContent !== cadenceSamples.at(-1)?.[0]) {
+                const r = document.createRange();
+                r.selectNodeContents(live);
+                cadenceSamples.push([live.textContent, r.toString(), live._dfxPlanEnd || 0]);
+            }
+        });
+        cadenceObserver.observe(document.body, {childList:true, characterData:true, subtree:true});
+    """)
+    body = "山川日月天地玄黄" * 24
+    card.append_text(body)
+    qtbot.waitUntil(lambda: js("cadenceSamples.at(-1)?.[0]") == body, timeout=6000)
+    samples = js("cadenceSamples")
+    print("REVEAL_RESULT", [len(t) for t, _, _ in samples], "复用记录", _hits(card.viewer), flush=True)
+    assert len(samples) >= 3 and any(end == len(body) for _, _, end in samples[:-1]) and not samples[-1][2]
+    assert all(body.startswith(t) and t == selected for t, selected, _ in samples)
+    assert all(len(a[0]) < len(b[0]) for a, b in zip(samples, samples[1:]))
+    if os.getenv("DRIFOX_STREAM_TRACE") == "1":
+        assert _hits(card.viewer)
+    card.finish_streaming()

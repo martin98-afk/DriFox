@@ -17,7 +17,7 @@
 
 from __future__ import annotations
 
-from PyQt5.QtCore import Qt, QSize, pyqtSignal
+from PyQt5.QtCore import QEvent, QSize, Qt, pyqtSignal
 from PyQt5.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -29,11 +29,11 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
+from app.ui import LineEdit, TransparentToolButton
 from app.utils.design_tokens import Colors, font_size_css, get_unified_scrollbar_style
 from app.utils.utils import get_font_family_css, get_icon
 from app.widgets.cards.card_container import CardContainer
 from app.widgets.elided_label import _ElidedLabel
-from app.ui import TransparentToolButton
 
 
 def summarize_entry_text(text: str, limit: int = 80) -> str:
@@ -64,7 +64,7 @@ class QueueMessageCard(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._editor: QLineEdit | None = None  # 当前行内编辑器
+        self._editor: LineEdit | None = None  # 当前行内编辑器
         self._editing_id: str | None = None
         # 高度严格跟随内容：出入栈行数变化时容器高度同步收缩/展开
         # （否则 dock 模式下容器锁在首次展开高度，出栈后底部留白）
@@ -79,6 +79,7 @@ class QueueMessageCard(QWidget):
         # 聊天窗口需要先注册信号和托盘位置，首条消息入队时再建滚动区。
         self._list_layout = None
         self._drawer_expanded = None
+        self._entries: list[tuple[str, str]] = []
 
     # ───────────────────────────────────────────────────────────
     # 样式
@@ -153,20 +154,16 @@ class QueueMessageCard(QWidget):
                         background: transparent;
                     }}
                 """)
-        for edit in row.findChildren(QLineEdit):
-            edit.setStyleSheet(f"""
-                QLineEdit {{
-                    background: {Colors.HOVER_BG};
-                    border: 1px solid {Colors.TAG_ACCENT};
-                    border-radius: 6px;
-                    padding: 3px 8px;
-                    {get_font_family_css()} {font_size_css(13)};
-                    color: {Colors.TEXT_PRIMARY};
-                }}
-                QLineEdit:focus {{
-                    border: 1px solid {Colors.TAG_ACCENT};
-                }}
-            """)
+        if self._editor is not None and self._editor.parentWidget() is row:
+            self._style_editor(self._editor)
+
+    @staticmethod
+    def _style_editor(editor: LineEdit):
+        # 只更新当前输入框，保留原生焦点边线与选区色。
+        editor.setStyleSheet(
+            editor._style(Colors)
+            + f"QLineEdit {{ padding: 2px 8px; {get_font_family_css()} {font_size_css(13)} }}"
+        )
 
     def _rows(self) -> list:
         """按布局顺序返回条目行（顺序 = 发送顺序，勿用 findChildren 的任意序）"""
@@ -292,53 +289,52 @@ class QueueMessageCard(QWidget):
             self._setup_ui()
             if self._drawer_expanded is not None:
                 self.set_drawer_expanded(self._drawer_expanded)
-        desired_ids = [str(e.get("id", "")) for e in entries]
-        # 编辑中的行：仍在列表则保留编辑态；被移除才拆编辑器
+        updated = [(str(entry.get("id", "")), str(entry.get("text", ""))) for entry in entries]
+        if updated == self._entries:
+            return
+
+        desired_ids = {mid for mid, _ in updated}
         if self._editor is not None and self._editing_id not in desired_ids:
             self._teardown_editor()
 
-        by_id: dict = {}
-        for row in self._rows():
-            by_id[row.property("msg_id") or ""] = row
-        # 全部行先摘出布局（不销毁），随后按 entries 顺序放回
-        for row in by_id.values():
-            self._list_layout.removeWidget(row)
-
-        for i, entry in enumerate(entries, 1):
-            mid = str(entry.get("id", ""))
-            row = by_id.pop(mid, None)
-            if row is None:
-                row = self._build_row(entry, i)
-                self._style_row(row)
+        # 先摘掉出队行，前面的条目删除后，其余行已自然前移。仅真的换序才移动控件。
+        retained = {}
+        for pos, (row, (mid, text)) in enumerate(zip(self._rows(), self._entries), 1):
+            if mid in desired_ids:
+                retained[mid] = row, pos, text
             else:
-                self._update_row(row, entry, i)
-            self._list_layout.addWidget(row)
+                self._list_layout.removeWidget(row)
+                row.hide()
+                row.deleteLater()
 
-        # 剩余 = 不在新列表的行，销毁
-        for row in by_id.values():
-            row.deleteLater()
+        for i, (mid, text) in enumerate(updated):
+            old = retained.get(mid)
+            if old is None:
+                row = self._build_row(entries[i], i + 1)
+                self._style_row(row)
+                self._list_layout.insertWidget(i, row)
+                continue
+            row, pos, previous = old
+            if self._list_layout.itemAt(i).widget() is not row:
+                self._list_layout.removeWidget(row)
+                self._list_layout.insertWidget(i, row)
+            if pos != i + 1:
+                row.findChild(QLabel, "queueRowIndex").setText(str(i + 1))
+            if previous != text:
+                label = row.findChild(QLabel, "queueRowText")
+                label.setText(summarize_entry_text(text))
+                label.setToolTip(text)
 
-        # 队列数量：仅多条目时显示（单条时 "1 条" 属冗余信息）
-        self._count_label.setText(f"{len(entries)} 条" if len(entries) > 1 else "")
-        self._count_label.setVisible(len(entries) > 1)
-        # 布局缓存失效，再主动通知容器重算：容器读 heightForWidth（按行数直算），
-        # 不读 sizeHint 缓存，故本 tick 内 emit 也拿到正确新高度。
-        self._scroll.setFixedHeight(self._list_height())
-        self.updateGeometry()
-        self.adjustSize()
-        self.heightChanged.emit()
-
-    def _update_row(self, row: QWidget, entry: dict, index: int):
-        """复用行更新序号与文本（控件不重建，视觉零变化）"""
-        row.setProperty("msg_id", str(entry.get("id", "")))
-        idx_label = row.findChild(QLabel, "queueRowIndex")
-        if idx_label is not None:
-            idx_label.setText(str(index))
-        text_label = row.findChild(QLabel, "queueRowText")
-        if text_label is not None:
-            raw_text = str(entry.get("text", ""))
-            text_label.setText(summarize_entry_text(raw_text))  # _ElidedLabel 自动同步 tooltip
-            text_label.setToolTip(raw_text)  # 覆盖摘要 tooltip，悬浮看完整原文（与 _build_row 同口径）
+        old_count = len(self._entries)
+        self._entries = updated
+        if old_count != len(updated):
+            self._count_label.setText(f"{len(updated)} 条" if len(updated) > 1 else "")
+            self._count_label.setVisible(len(updated) > 1)
+            # 超过四条后列表高度封顶，托盘上的队列数仍需同步。
+            if min(old_count, len(updated)) < self.MAX_VISIBLE_ROWS:
+                self._scroll.setFixedHeight(self._list_height())
+                self.updateGeometry()
+            self.heightChanged.emit()
 
     def _teardown_editor(self):
         """拆除行内编辑器并还原文本 label（保留行控件，供增量复用）"""
@@ -355,6 +351,7 @@ class QueueMessageCard(QWidget):
             label = parent.findChild(QLabel, "queueRowText")
             if label is not None:
                 label.show()
+        editor.hide()
         editor.deleteLater()
 
     def _build_row(self, entry: dict, index: int) -> QWidget:
@@ -425,7 +422,11 @@ class QueueMessageCard(QWidget):
             return
         msg_id = str(row.property("msg_id") or "")
         current_text = label.toolTip() or label.text()
-        editor = QLineEdit(current_text, row)
+        editor = LineEdit(row)
+        # 允许粘贴的大段原文完整回填，避免打开编辑器后被默认 32767 字符上限截断。
+        editor.setMaxLength(2**31 - 1)
+        editor.setText(current_text)
+        self._style_editor(editor)
         editor.returnPressed.connect(lambda: self._commit_edit(editor))
         editor.installEventFilter(self)
         index = layout.indexOf(label)
@@ -433,7 +434,7 @@ class QueueMessageCard(QWidget):
         label.hide()
         self._editor = editor
         self._editing_id = msg_id
-        self._refresh_rows_style()
+        editor.show()
         editor.setFocus()
         editor.selectAll()
 
@@ -447,33 +448,13 @@ class QueueMessageCard(QWidget):
         self._teardown_editor()
         if new_text:
             self.editRequested.emit(msg_id, new_text)
-        else:
-            # 空文本视为取消：全量重建还原显示
-            self.set_entries(self._entries_snapshot())
 
     def _cancel_edit(self):
-        """取消编辑（Esc）：丢弃修改，还原显示"""
-        if self._editor is None:
-            return
+        """编辑期间原文标签始终保留，取消只需重新显示。"""
         self._teardown_editor()
-        self.set_entries(self._entries_snapshot())
-
-    def _entries_snapshot(self) -> list:
-        """从当前行还原条目快照（取消编辑时用；编辑中的行保留原文）"""
-        entries = []
-        for row in self._rows():
-            label = row.findChild(QLabel, "queueRowText")
-            if label is None:
-                continue
-            entries.append({"id": row.property("msg_id") or "", "text": label.toolTip()})
-        return entries
 
     def eventFilter(self, watched, event):
-        from PyQt5.QtCore import QEvent
-
         if event.type() == QEvent.KeyPress and watched is self._editor:
-            from PyQt5.QtGui import QKeyEvent
-
             if event.key() == Qt.Key_Escape:
                 self._cancel_edit()
                 return True

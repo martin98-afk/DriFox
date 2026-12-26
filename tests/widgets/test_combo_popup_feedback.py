@@ -1,0 +1,43 @@
+"""大清单的键盘定位、补全和自定义行高。"""
+
+from PyQt5.QtCore import QSize, Qt
+from PyQt5.QtTest import QTest
+
+from app.ui import ComboBox
+from app.widgets.searchable_editable_combobox import SearchableEditableComboBox
+
+
+def test_long_popup_reaches_last_and_keeps_completion(qtbot):
+    combo = SearchableEditableComboBox()
+    qtbot.addWidget(combo)
+    combo.addItems([f"model-{i}" for i in range(3000)])
+    combo.resize(230, 36)
+    combo.show()
+    combo.showPopup()
+    view = combo.view()
+    try:
+        assert view.uniformItemSizes() and combo.completer().popup().uniformItemSizes()
+        QTest.keyClick(view, Qt.Key_End)
+        assert view.currentIndex().row() == 2999
+        assert view.viewport().rect().contains(view.visualRect(view.currentIndex()).center())
+        QTest.keyClick(view, Qt.Key_Return)
+        assert combo.currentText() == "model-2999"
+    finally:
+        combo.hidePopup()
+    combo.completer().setCompletionPrefix("EL-299")
+    assert combo.completer().completionCount() == 11
+
+
+def test_popup_variable_rows_preserve_size_hints(qtbot):
+    combo = ComboBox()
+    qtbot.addWidget(combo)
+    combo.addItems(["短行", "自定义行", "末行"])
+    combo.setItemData(1, QSize(120, 68), Qt.SizeHintRole)
+    combo.show()
+    combo.showPopup()
+    try:
+        view = combo.view()
+        assert view.visualRect(combo.model().index(1, 0)).height() >= 68
+        assert view.visualRect(combo.model().index(0, 0)).height() < 68
+    finally:
+        combo.hidePopup()

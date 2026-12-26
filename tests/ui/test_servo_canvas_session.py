@@ -64,7 +64,18 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
         return [b - a for a, b in zip(start, usage())]
 
     def run_wheel():
+        from app.widgets.message_card import MessageCard
+
         memory, gaps, offsets = [], [], []
+        created = {"outbound": {}, "return": {}}
+        create = MessageCard.__init__
+
+        def count_card(widget, role, *args, **kwargs):
+            counts = created["outbound" if len(gaps) < 120 else "return"]
+            counts[role] = counts.get(role, 0) + 1
+            create(widget, role, *args, **kwargs)
+
+        monkeypatch.setattr(MessageCard, "__init__", count_card)
         placeholder_ticks = 0
         cover_ticks = 0
         from app.widgets.history_span import HistoryCardCover, HistorySpan
@@ -78,6 +89,7 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
         samples = empty = blank_ticks = 0
         comparisons = []
         checked_scenes = set()
+        session_checks = {}
         waiting_steps = []
         visible_samples = visible_blank = 0
         waiting_pixels = 0
@@ -263,6 +275,24 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
             if probe == "all":
                 from app.widgets.history_scene import RasterScene
 
+                if scene := body.__dict__.get("_session_scene"):
+                    for index, handle in list(scene.active.items()):
+                        slot = handle()
+                        item = scene.store.items.get(id(slot))
+                        if item is None or index in session_checks or slot.visibleRegion().isEmpty():
+                            continue
+                        top = body.mapTo(viewport, QPoint(item.x, slot.y())) + item.rect.topLeft()
+                        clip = QRect(top, item.rect.size()).intersected(viewport.rect())
+                        if clip.height() < 48:
+                            continue
+                        actual = viewport.grab(clip).toImage().convertToFormat(QImage.Format_ARGB32_Premultiplied)
+                        original = item.body.decode(item.rect.size() * item.ratio, ratio=item.ratio)
+                        part = QRect((clip.topLeft() - top) * item.ratio, clip.size() * item.ratio)
+                        expected = original.copy(part).convertToFormat(actual.format())
+                        session_checks[index] = actual == expected
+                        if not session_checks[index] and len(session_checks) < 3:
+                            print("会话像素不同", index, actual.size(), expected.size(), hex(actual.pixel(0, 0)),
+                                  hex(expected.pixel(0, 0)), flush=True)
                 for cover in covers:
                     frame = cover._frame
                     if (
@@ -303,6 +333,7 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
             waiting_steps=waiting_steps if probe else None,
             blank_ticks=blank_ticks if probe else None,
             scene_checks=len(checked_scenes) if probe == "all" else None,
+            session_compared=len(session_checks), session_different=list(session_checks.values()).count(False),
             script_batches=[len(script_batches), sum(script_batches)] if probe == "all" else None,
             anchor_samples=len(shifts) if probe == "all" else None,
             anchor_shifts=sum(delta > 1 for delta in shifts) if probe == "all" else None,
@@ -316,6 +347,8 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
             },
             cpu_ms=elapsed(initial),
             mib=[statistics.median(v) for v in zip(*memory)],
+            peak_mib=round(max(map(sum, memory)), 2),
+            created={part: counts.copy() for part, counts in created.items()},
         )
 
     def canvas_stats():
@@ -363,7 +396,15 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
         assert "画布逐字节一致" in view._process.stderr
     scroll = run_wheel()
     if scene := body.__dict__.get("_session_scene"):
+        assert not scene.active
         scroll["session_scene"] = [scene.saved, scene.hits, scene.paints, scene.store.used]
+        users = scene.store.users
+        scroll["resources"] = dict(
+            references=sum(users.values()), unique=len(users),
+            logical=sum(len(strip.data) * count for strip, count in users.items()),
+            unique_bytes=sum(len(strip.data) for strip in users),
+            shared_body=sum(len(item.body) - 128 * len(item.body.commands) for item in scene.store.items.values()),
+        )
     print("画布分组", initial_canvas, "滚动后", canvas_stats(), flush=True)
     card = chat._append_assistant_message()
     card.start_streaming_anim()
@@ -407,5 +448,8 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
         assert os.getenv("DRIFOX_CANVAS_INK") == "all"
         assert scroll["sampled"] and scroll["body_samples"] and scroll["anchor_samples"]
         assert scroll["scene_checks"] and scroll["compared"]
+        if os.getenv("DRIFOX_SESSION_SCENE") == "1":
+            assert scroll["session_compared"] > 0 and scroll["session_different"] == 0
+            assert scroll["session_scene"][1] and scroll["session_scene"][2]
         assert scroll["blank_regions"] == scroll["body_uniform"] == 0
         assert scroll["max_shift"] == scroll["different"] == 0

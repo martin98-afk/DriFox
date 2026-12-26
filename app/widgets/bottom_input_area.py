@@ -79,7 +79,6 @@ from app.utils.utils import get_app_data_dir, get_font_family_css
 from app.widgets.simple_hover_tooltip import (
     get_hover_filter,
     install_hover_tooltip,
-    load_preview_pixmap,
 )
 
 logger = logging.getLogger(__name__)
@@ -796,12 +795,12 @@ class SendableTextEdit(TextEdit):
         return True
 
     def _track_plain_tail(self, pos: int, removed: int, added: int):
-        """纯文本长草稿连续尾写时，只从 Qt 取新增段。其它编辑由下一次读取重建。"""
+        """长草稿连续尾写时，只从 Qt 取新增段。其它编辑由下一次读取重建。"""
         snapshot = self._plain_snapshot
         self._plain_snapshot = None
         if snapshot is None or removed or not 0 < added <= 256:
             return
-        doc, revision, end, text = snapshot
+        doc, revision, end, text, has_objects = snapshot
         # Qt 的偏移量是 UTF-16 单元，不能用 Python len(text) 代替。
         if pos != end or doc is not self.document() or doc.revision() != revision + 1:
             return
@@ -813,8 +812,11 @@ class SendableTextEdit(TextEdit):
         tail = cursor.selectedText()
         if _OBJECT_REPLACEMENT in tail or "\ufdd0" in tail or "\ufdd1" in tail:
             return
-        tail = tail.replace("\u2029", "\n").replace("\u2028", "\n").replace("\xa0", " ")
-        self._plain_snapshot = (doc, doc.revision(), pos + added, text + tail)
+        tail = tail.replace("\u2029", "\n")
+        # 含胶囊时，展开路径会保留软换行和不换行空格。
+        if not has_objects:
+            tail = tail.replace("\u2028", "\n").replace("\xa0", " ")
+        self._plain_snapshot = (doc, doc.revision(), pos + added, text + tail, has_objects)
 
     def _expand_mention_objects(self) -> str:
         """把文档中的 inline 胶囊展开为纯文本
@@ -835,7 +837,7 @@ class SendableTextEdit(TextEdit):
         if _OBJECT_REPLACEMENT not in raw:
             text = raw.replace("\u2029", "\n").replace("\u2028", "\n").replace("\xa0", " ")
             if len(text) >= 8192:
-                self._plain_snapshot = (doc, doc.revision(), doc.characterCount() - 1, text)
+                self._plain_snapshot = (doc, doc.revision(), doc.characterCount() - 1, text, False)
             return text
         # 只处理含对象的段落，普通正文按整片复制，长草稿无需为每行分配字符串。
         output: list[str] = []
@@ -877,7 +879,11 @@ class SendableTextEdit(TextEdit):
             start = end + 1
         else:
             output.append(raw[start:])
-        return "".join(output).replace("\u2029", "\n")
+        text = "".join(output).replace("\u2029", "\n")
+        # 胶囊在末尾时，后续输入可能与它合并成同格式片段，需要重查对象边界。
+        if len(text) >= 8192 and not raw.endswith(_OBJECT_REPLACEMENT):
+            self._plain_snapshot = (doc, doc.revision(), doc.characterCount() - 1, text, True)
+        return text
 
     @staticmethod
     def _make_mention_format(file_path: str) -> QTextCharFormat:
@@ -3362,31 +3368,6 @@ class PlaceholderHighlighter(QSyntaxHighlighter):
             self.setFormat(match.start(), match.end() - match.start(), self._fmt)
 
 
-def _chip_image_thumbnail(path: str, size: int, radius: int) -> QPixmap | None:
-    """附件胶囊左侧的小预览图：等比填充 + 圆角裁剪；读失败返回 None 回退类型图标。"""
-    source = load_preview_pixmap(path, max_side=max(64, size * 4))
-    if source is None or source.isNull():
-        return None
-    screen = QApplication.primaryScreen()
-    dpr = screen.devicePixelRatio() if screen is not None else 1.0
-    side = max(1, round(size * dpr))
-    canvas = QPixmap(side, side)
-    canvas.fill(Qt.transparent)
-    painter = QPainter(canvas)
-    try:
-        painter.setRenderHint(QPainter.Antialiasing)
-        painter.setRenderHint(QPainter.SmoothPixmapTransform)
-        clip = QPainterPath()
-        clip.addRoundedRect(QRectF(0, 0, side, side), radius * dpr, radius * dpr)
-        painter.setClipPath(clip)
-        scaled = source.scaled(side, side, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
-        painter.drawPixmap((side - scaled.width()) // 2, (side - scaled.height()) // 2, scaled)
-    finally:
-        painter.end()
-    canvas.setDevicePixelRatio(dpr)
-    return canvas
-
-
 class AttachmentChip(QFrame):
     """附件标签块：文件类型图标 + 文件名 + 删除按钮
 
@@ -3527,15 +3508,12 @@ class AttachmentChip(QFrame):
         layout.setContentsMargins(5, 0, 3, 0)
         layout.setSpacing(5)
 
-        # 图片附件用内容缩略图，其余（含读取失败）回退文件类型图标
-        thumb = None
-        if not self._missing and self._readonly_name is None and self.supports_image_preview(self.filepath):
-            thumb = _chip_image_thumbnail(self.filepath, self._THUMB_SIZE, self._THUMB_RADIUS)
-        if thumb is not None:
-            self._icon_widget = QLabel(self)
-            self._icon_widget.setPixmap(thumb)
-            self._icon_widget.setFixedSize(self._THUMB_SIZE, self._THUMB_SIZE)
-            self._icon_widget.setStyleSheet("background: transparent; border: none;")
+        self._preview = None
+        if self._readonly_name is None and not context and self.supports_image_preview(self.filepath):
+            from app.widgets.attachment_preview import AttachmentPreview
+
+            self._preview = AttachmentPreview(self.filepath, self._THUMB_SIZE, self._THUMB_RADIUS, self)
+            self._icon_widget = self._preview
             self.setCursor(Qt.PointingHandCursor)
         else:
             self._icon_widget = IconWidget(self)
@@ -3589,11 +3567,15 @@ class AttachmentChip(QFrame):
             self.setAccessibleName(self.filepath)
             self.setFocusPolicy(Qt.TabFocus)
             return
+        self.setAccessibleName(name)
+        self._close_btn.setAccessibleName("移除 " + name)
         self._update_tooltip()
-        if self.supports_image_preview(self.filepath):
+        if self._preview is not None:
             self._label.setAttribute(Qt.WA_TransparentForMouseEvents)
-            self._icon_widget.setAttribute(Qt.WA_TransparentForMouseEvents)
-            self._install_hover_preview()
+            hover = get_hover_filter(self)
+            if hover is not None:
+                hover.set_image_loader(self._preview.pixmap)
+                self._preview.loaded.connect(hover.refresh_visible_image)
 
     def set_width_limit(self, width: int):
         limit = min(self._MAX_CHIP_WIDTH, width)
@@ -3616,41 +3598,22 @@ class AttachmentChip(QFrame):
             tip += "\n单击预览与标注"
         self.setToolTip(tip)
 
-    def _install_hover_preview(self):
-        if self._missing:
-            return
-        _f = get_hover_filter(self)
-        if _f is not None:
-            _f.set_image_loader(lambda: load_preview_pixmap(self.filepath))
+    def enterEvent(self, event):
+        if self._preview is not None:
+            self._preview.refresh()
+        super().enterEvent(event)
 
     def refresh_thumbnail(self):
-        """粘贴图片异步落盘后补刷：解除「文件不存在」并把占位图标换成缩略图。
-
-        芯片创建早于 PNG 编码线程写完文件，此时读不到内容；附件栏的增量重建
-        只追加新芯片、不重建已有芯片，所以必须就地补一次。
-        """
+        """粘贴图片异步落盘后，重试可能已读取过半成品的预览。"""
         was_missing = self._missing
         self._missing = not os.path.exists(self.filepath)
         if was_missing != self._missing:
             Colors.refresh()
             self._apply_name_color()
             self._apply_style()
-            self._update_tooltip()
-        self._install_hover_preview()
-        if self._missing or isinstance(self._icon_widget, QLabel):
-            return
-        thumb = _chip_image_thumbnail(self.filepath, self._THUMB_SIZE, self._THUMB_RADIUS)
-        if thumb is None:
-            return
-        label = QLabel(self)
-        label.setPixmap(thumb)
-        label.setFixedSize(self._THUMB_SIZE, self._THUMB_SIZE)
-        label.setStyleSheet("background: transparent; border: none;")
-        label.setAttribute(Qt.WA_TransparentForMouseEvents)
-        self.layout().replaceWidget(self._icon_widget, label)
-        self._icon_widget.deleteLater()
-        self._icon_widget = label
-        self.setCursor(Qt.PointingHandCursor)
+        self._update_tooltip()
+        if self._preview is not None:
+            self._preview.refresh(force=True)
 
     def _apply_style(self):
         """按当前主题与文件状态生成样式表
@@ -3686,8 +3649,7 @@ class AttachmentChip(QFrame):
 
     def refresh_theme(self):
         """主题切换后刷新配色（由 main_widget 统一调用）"""
-        if self._readonly_name is not None:
-            self._apply_name_color()
+        self._apply_name_color()
         self._apply_style()
 
 

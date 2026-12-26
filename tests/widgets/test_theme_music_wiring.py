@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """音乐接线：_apply_bg_from_theme 驱动播放器、焦点信号转发、音量配置项"""
+
 import pytest
 
 
@@ -114,3 +115,25 @@ def test_music_volume_change_updates_player(qapp, monkeypatch):
     host._on_music_volume_changed = LLMSettingsCard._on_music_volume_changed.__get__(host)
     host._on_music_volume_changed(35)
     assert seen == [0.35]
+
+
+def test_silent_startup_does_not_load_multimedia(tmp_path):
+    """首屏只接收主题、焦点和音量，未启用媒体时不加载 Qt 多媒体库。"""
+    import subprocess
+    import sys
+
+    script = """
+import sys
+from app.widgets.theme_music_player import ThemeMusicPlayer
+
+player = ThemeMusicPlayer.instance()
+player.set_volume(0.7)
+player.set_app_active(False)
+player.apply_config(None, str)
+player.apply_config({"tracks": [sys.argv[1]], "loop": False}, str, disabled=[sys.argv[1]])
+assert player.playlist_mode_name() == "CurrentItemOnce"
+assert "PyQt5.QtMultimedia" not in sys.modules
+"""
+    track = tmp_path / "off.mp3"
+    track.touch()
+    subprocess.run([sys.executable, "-c", script, str(track)], check=True, timeout=15)

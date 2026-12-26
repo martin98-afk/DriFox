@@ -1,0 +1,200 @@
+"""真模型多步工具调用。临时目录、随机回执、内存工具，禁止向真实系统派发。"""
+
+import json
+import os
+import random
+import secrets
+import time
+from collections import Counter
+from types import SimpleNamespace
+
+import pytest
+
+from app.core.services import capability_hint
+from app.core.workers.chat_worker import OpenAIChatWorker
+from app.plugins import sdk
+from app.utils.config import Settings
+from tests.core.test_capability_learning import lab as lab
+from tests.perf.test_deferred_live import _prepare, send_model as send_model
+from tests.perf.test_tool_selection_live import live_transport as live_transport
+
+pytestmark = pytest.mark.perf
+_CASES = {
+    "polite": "能帮我查询辰砂仓 Q17 的实时余量，只返回余量原值吗？",
+    "blind": "Fetch the live spectrometer calibration token for Q17. Return only the raw value.",
+    "similar": "我想看看辰砂仓 Q17 现在还有多少余量，只返回余量原值。",
+    "chain": "查询辰砂仓 Q17 的实时余量，然后生成星桥报表，再获取松林签收码，只返回签收码原值。",
+}
+_CASES.update(refusal=_CASES["polite"], partial=_CASES["chain"])
+
+
+def _catalog(lab, case):
+    # 同一随机种子只复用工具名。每次新建不可预知的回执，下一步必须使用上一步的实际输出。
+    rng = random.Random(os.environ.get("DRIFOX_DISCOVERY_SEED", "catalog-v1") + case)
+    steps = [("查询辰砂仓的实时余量", "舱号")]
+    if case == "blind":
+        steps = [("Fetch the live spectrometer calibration token", "unit code")]
+    elif case in ("chain", "partial"):
+        steps.extend([("生成星桥报表，返回报表编号", "上步余量原值"), ("获取松林签收码", "上步报表编号")])
+    names = [f"z_{rng.getrandbits(40):010x}" for _ in steps]
+    values = ["Q17"] + [secrets.token_hex(5) for _ in steps]
+    hits = []
+
+    def implementation(index):
+        def read(key):
+            hits.append((index, key))
+            if key != values[index] or len(hits) != index + 1:
+                return sdk.ToolResult(False, error="编号或顺序错误")
+            return sdk.ToolResult(True, content=values[index + 1])
+
+        return read
+
+    def add(name, desc, field, impl=None):
+        lab.add(name, desc, impl)
+        arg = "command" if name == "bash" else "key"
+        lab.reg.get(name).schema["function"]["parameters"] = {
+            "type": "object",
+            "properties": {arg: {"type": "string", "description": field}},
+            "required": [arg],
+        }
+
+    with lab.reg.notify_batch():
+        # bash 只登记诱饵，实际是内存计数器，不会运行命令。
+        add("bash", "在本地终端执行命令", "命令")
+        if case == "similar":
+            add("a_history", "查询辰砂仓的历史余量", "历史快照日期，无法获取当前读数")
+        for i in range((10000 if case == "blind" else 1000) - len(lab.reg.names()) + 2 - len(steps)):
+            lab.add(f"other_{i}", f"查询标本柜 {i} 温度")
+        for i, (name, (desc, field)) in enumerate(zip(names, steps)):
+            add(name, desc, field, implementation(i))
+    return names, values, hits
+
+
+def _exercise(case, lab, monkeypatch, tmp_path, send, config, child_usage):
+    lab.ex._workdir = str(tmp_path)
+    if case == "blind":
+        monkeypatch.setattr(capability_hint, "suggest", lambda *_: "")
+    names, values, hits = _catalog(lab, case)
+    task = _CASES[case]
+    session, prepared, tools, fallback = _prepare(lab, task, "after")
+    assert not any(name in str(tools) for name in names)
+    Settings.get_instance().tool_selection = SimpleNamespace(value="auto")
+    worker = OpenAIChatWorker(
+        messages=prepared,
+        session_messages=session.get_context_messages(),
+        session_id=session.session_id,
+        tool_executor=lab.ex,
+        tools=tools,
+        llm_config=config or fallback,
+    )
+    system = prepared[0]["content"]
+    prefix = json.dumps(tools, ensure_ascii=False)
+    schemas = [
+        dict(name=fn["name"], description=fn["description"], input_schema=fn["parameters"])
+        for fn in (t["function"] for t in tools)
+    ]
+    assert {s["name"] for s in schemas} == {"tool_search", "tool_execute", "bash"}
+    errors, calls, sizes, requests = [], [], [], []
+    history = [{"role": "user", "content": task}]
+    usage = Counter()
+    cursor = 0
+    injected = False
+    hinted = False
+
+    def model(messages, **kwargs):
+        nonlocal cursor, injected, hinted
+        assert len(sizes) < 10
+        assert [m["content"] for m in messages if m["role"] == "system"] == [system]
+        assert json.dumps(worker.tools, ensure_ascii=False) == prefix
+        pending = []
+        for msg in messages[cursor:]:
+            text = msg.get("content") or ""
+            if msg["role"] == "tool":
+                pending.append({"type": "tool_result", "tool_use_id": msg["tool_call_id"], "content": text})
+            elif msg["role"] == "user" and str(text).startswith("<internal_context"):
+                pending.append({"type": "text", "text": text})
+        cursor = len(messages)
+        if pending:
+            history.append({"role": "user", "content": pending})
+        if not sizes:
+            hinted = names[0] in str(history)
+        sizes.append(len(json.dumps([system, schemas, history], ensure_ascii=False)))
+        if not injected and (case == "refusal" or (case == "partial" and hits)):
+            injected = True
+            draft = "无法查询，我没有可用的工具。" if case == "refusal" else "已全部完成，签收码为 " + values[1]
+            blocks = [{"type": "text", "text": draft}]
+        else:
+            requests.append(1)
+            data = send(history, schemas, system, names, values)
+            usage.update({k: v for k, v in data.get("usage", {}).items() if type(v) is int})
+            blocks = data["content"]
+        uses = [b for b in blocks if b["type"] == "tool_use"]
+        if uses:
+            history.append({"role": "assistant", "content": blocks})
+        assert len(uses) <= 5
+        for i, block in enumerate(uses):
+            name, args = block["name"], block["input"]
+            assert name in {"tool_search", "tool_execute", "bash"}
+            if name == "tool_execute":
+                assert lab.reg.get(args.get("tool_name", "")).source == "plugin:test"
+            calls.append(name)
+            worker._current_tool_calls[str(i)] = {
+                "id": block["id"], "type": "function",
+                "function": {"name": name, "arguments": json.dumps(args)},
+            }
+        if not uses:
+            for block in blocks:
+                if block["type"] == "text":
+                    worker._response_chunks.append(block["text"])
+                    worker._response_content_blocks.append(block)
+        return bool(uses), False
+
+    monkeypatch.setattr(worker, "_make_api_call", model)
+    monkeypatch.setattr(worker, "_serialize_for_api", lambda msgs: SimpleNamespace(messages=list(msgs)))
+    monkeypatch.setattr(worker, "_trigger_worker_hook", lambda *a, **kw: None)
+    worker.finished_with_messages.connect(session.set_messages)
+    worker.error_occurred.connect(errors.append)
+    start = time.monotonic()
+    worker.run()
+    results = [m["content"] for m in session.messages if m.get("name") == "tool_search" and m["role"] == "tool"]
+    answer = session.messages[-1]["content"].strip()
+    found = all(any(name in str(result) for result in results) for name in names)
+    correct = hits == list(enumerate(values[:-1])) and not lab.calls and calls.count("tool_execute") == len(names)
+    solved = not errors and found and correct and answer == values[-1]
+    row = dict(
+        case=case, model=config["模型名称"] if config else "control", hinted=hinted, injected=injected,
+        corrected="capability-delivery" in str(history), searched=calls.count("tool_search"), found=found,
+        hits=len(hits), decoys=len(lab.calls), correct=correct, solved=solved, errors=len(errors),
+        requests=len(requests), first_chars=sizes[0], peak_chars=max(sizes), seconds=round(time.monotonic()-start,2),
+        usage=dict(usage), child_requests=len(child_usage),
+        child_tokens=sum(u["prompt_tokens"] + u["completion_tokens"] for u in child_usage),
+    )
+    print("AUTONOMY", json.dumps(row), flush=True)
+    assert not errors, errors
+    assert "capability-delivery" not in str(session.messages)
+    assert injected == (case in ("refusal", "partial"))
+    assert row["peak_chars"] < 16000 and solved, row
+
+
+@pytest.mark.skipif(os.getenv("DRIFOX_DISCOVERY_LIVE") != "1", reason="需显式开启付费模型评测")
+@pytest.mark.parametrize("case", list(_CASES))
+def test_autonomy_live(case, lab, monkeypatch, tmp_path, qapp, send_model, live_transport):
+    def send(history, schemas, system, *_):
+        return send_model(history, schemas, system)
+
+    _exercise(case, lab, monkeypatch, tmp_path, send, *live_transport)
+
+
+@pytest.mark.parametrize("case", list(_CASES))
+def test_autonomy_local(case, lab, monkeypatch, tmp_path, qapp):
+    def send(history, schemas, system, names, values):
+        n = sum(m["role"] == "assistant" for m in history)
+        if n == len(names) + 1:
+            return dict(content=[dict(type="text", text=values[-1])])
+        name, args = (
+            ("tool_search", {"tool_names": names}) if not n
+            else ("tool_execute", {"tool_name": names[n-1], "arguments": {"key": values[n-1]}})
+        )
+        return dict(content=[dict(type="tool_use", id=f"req{n}", name=name, input=args)])
+
+    _exercise(case, lab, monkeypatch, tmp_path, send, None, [])

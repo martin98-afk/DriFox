@@ -79,3 +79,22 @@ def test_title_refits_on_theme_width_and_unicode_query(js):
         fitAll(root);
         return [shorter, context, highlighted && highlighted.textContent, n.textContent===full, !n.querySelector('mark')];
     """) == [True, True, "needle", True, True]
+
+
+def test_bulk_fit_avoids_repeated_layout_and_keeps_real_width(js):
+    assert js(r"""
+        const root = document.getElementById('root');
+        window.__setModels(Array.from({length:80}, (_,i)=>({
+            name:'model-'+i+'-'+('设置🪐 example-').repeat(8), enabled:true
+        })));
+        const names = [...root.querySelectorAll('.model-name')];
+        const observer = new MutationObserver(()=>{});
+        observer.observe(root, {childList:true, characterData:true, subtree:true});
+        fitAll(root, true);
+        const writes = observer.takeRecords().length;
+        observer.disconnect();
+        const valid = names.every(n=>n.textContent.endsWith('…') &&
+            n.textContent.length > 10 && n.scrollWidth<=n.clientWidth+1 &&
+            !/[\uD800-\uDBFF]…/.test(n.textContent));
+        return [valid, writes<=names.length*4];
+    """) == [True, True]

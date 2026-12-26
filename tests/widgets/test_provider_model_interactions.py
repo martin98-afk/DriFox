@@ -91,3 +91,49 @@ def test_match_highlight_preserves_fit_and_refreshes_when_hidden_theme_changes(m
     assert js("label.textContent.length") < js("shortName.length")
     assert js("label.scrollWidth <= label.clientWidth + 1")
     assert js("document.querySelector('.models .field-hint').style.display") == ""
+
+
+def test_only_enabled_keeps_unaffected_rows_attached(model_list):
+    js = model_list
+    js("""
+        rows()[1].querySelector('.switch').click();
+        window.headCell = document.querySelector('.model-head-name');
+        window.observer = new MutationObserver(() => {});
+        observer.observe(beta.parentNode, {childList:true});
+    """)
+    assert js("""(() => {
+        toggle.click();
+        return observer.takeRecords().every(m => !Array.from(m.removedNodes).includes(beta));
+    })()""")
+    assert js("headCell.isConnected && names() === 'beta,gamma'")
+    js("toggle.click();headCell.click()")
+    assert js("headCell.isConnected && names() === 'alpha,beta,gamma'")
+    js("headCell.click()")
+    assert js("names() === 'gamma,beta,alpha' && headCell.dataset.order === 'desc'")
+    js("window.__setModels([])")
+    assert js("!headCell.isConnected && rows().length === 0")
+
+
+def test_filter_keeps_matching_model_and_header_attached(model_list, qtbot):
+    js = model_list
+    js("""
+        window.head = document.querySelector('.model-head');
+        window.unmounted = [];
+        window.watch = new MutationObserver(records => {
+            for (const record of records) unmounted.push(...record.removedNodes);
+        });
+        watch.observe(head.parentElement, {childList:true});
+        search.value = 'be';
+        search.dispatchEvent(new Event('input'));
+    """)
+    qtbot.waitUntil(lambda: js("names()") == "beta")
+    assert js("!unmounted.includes(beta) && !unmounted.includes(head)")
+    js("document.querySelector('.plugins-clear').click()")
+    assert js("names()") == "beta,alpha,gamma"
+    assert js("!unmounted.includes(beta) && !unmounted.includes(head)")
+    js("watch.disconnect(); head.querySelector('.model-head-name').click()")
+    assert js("names()") == "alpha,beta,gamma"
+    assert js("head.querySelector('.model-head-name').dataset.order") == "asc"
+    js("head.querySelector('.model-head-name').click()")
+    assert js("names()") == "gamma,beta,alpha"
+    assert js("head.querySelector('.model-head-name').dataset.order") == "desc"

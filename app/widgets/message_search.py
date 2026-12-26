@@ -35,15 +35,26 @@ def searchable_message_text(message: dict[str, Any]) -> str:
     return "\n".join(parts)
 
 
+# 这些字符没有大小写，也不会由其他字符的 casefold 展开得到。
+# 不能用 query == query.lower() 判断，英文小写和德文 ß 等仍需折叠正文。
+_LITERAL_QUERY = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff0-9\x20-\x2f\x3a-\x40\x5b-\x60\x7b-\x7e，。！？、：；（）【】]+")
+
+
 def count_query_matches(text: str, query: str) -> int:
     """统计不重叠的大小写不敏感命中数。"""
-    return str(text or "").casefold().count(query.casefold()) if query else 0
+    if not query:
+        return 0
+    source = str(text or "")
+    if _LITERAL_QUERY.fullmatch(query):
+        return source.count(query)
+    return source.casefold().count(query.casefold())
 
 
 class MessageSearchIndex:
     """每条命中消息只存一个区间。按累计命中数二分定位，工具输出单独计数。"""
 
     def __init__(self, query: str):
+        self._literal = bool(_LITERAL_QUERY.fullmatch(query))
         self._query = query.casefold()
         self._ends: list[int] = []
         self._ranges: list[tuple[int, int, int]] = []
@@ -51,7 +62,8 @@ class MessageSearchIndex:
     def add_batch(self, batch_index: int, batch: list) -> None:
         offset = 0
         for message_index, message in enumerate(batch or ()):
-            count = searchable_message_text(message).casefold().count(self._query)
+            text = searchable_message_text(message)
+            count = (text if self._literal else text.casefold()).count(self._query)
             if not count:
                 continue
             is_tool = message.get("role") == "tool"
@@ -136,7 +148,7 @@ class _UserMatchWindow:
             self.document is document
             and self.revision == document.revision()
             and self.query == query
-            and self.first <= index < self.first + len(self.selections)
+            and (index < 0 or self.first <= index < self.first + len(self.selections))
         )
 
     def show(self, edit, index):
@@ -157,7 +169,7 @@ class _UserMatchWindow:
 
 
 def highlight_user_text(edit, query: str, index: int) -> int:
-    """只为正在定位的气泡保留一段匹配，切到其他卡片或清空时释放。"""
+    """只保留当前查询的一段选区。切出气泡只取消强调，清空、编辑或更换查询时失效。"""
     window = getattr(edit, "_dfx_find_matches", None)
     if not query:
         edit._dfx_find_matches = None
@@ -167,7 +179,7 @@ def highlight_user_text(edit, query: str, index: int) -> int:
     if window is None or not window.contains(document, query, index):
         window = _UserMatchWindow.build(document, query, index)
     window.show(edit, index)
-    edit._dfx_find_matches = window if index >= 0 and window.total > 1 else None
+    edit._dfx_find_matches = window if window.total else None
     return window.total
 
 
@@ -275,11 +287,10 @@ class MessageSearchBar(QFrame):
         self._lens = self.input.addAction(get_icon("Search"), QLineEdit.LeadingPosition)
         self.input.setClearButtonEnabled(True)
         self.input.setObjectName("messageSearchInput")
-        # 搜索命中要遍历全部消息并对每张卡片执行 runJavaScript，按 200ms 防抖
-        # 合并快速输入；清空、关闭与窗口隐藏时立即取消/执行，避免残留查询。
+        # 逐页检索可随时打断，只合并快速连键。回车仍立即提交。
         self._search_debounce = QTimer(self)
         self._search_debounce.setSingleShot(True)
-        self._search_debounce.setInterval(200)
+        self._search_debounce.setInterval(120)
         self._search_debounce.timeout.connect(self._emit_debounced_query)
         self.input.textChanged.connect(self._on_input_text_changed)
         self._work_timer = QTimer(self)
@@ -353,8 +364,9 @@ class MessageSearchBar(QFrame):
         if self._work is not work:
             return
         if more:
-            self.result_label.setText("查找中…")
-            self._describe_results()
+            if not self.result_label.text():
+                self.result_label.setText("查找中…")
+                self._describe_results()
             self._work_timer.start(1)
         else:
             self._work = None
@@ -379,7 +391,7 @@ class MessageSearchBar(QFrame):
         self._describe_results()
         self._set_navigation(bool(text.strip()))
         if not text.strip():
-            # 清空立即同步，避免高亮残留 200ms
+            # 清空立即同步，避免高亮残留。
             self._search_debounce.stop()
             self.queryChanged.emit("")
         else:
@@ -476,14 +488,15 @@ _SEARCH_JS = r"""((q, index, toolId) => {
     // 同一条回复内反复查找时只移动当前高亮。新文本、工具正文或整卡替换后作废。
     const cache = root._dfxFindWindow;
     if (cache) {
-        const next = cache.hits.get(index);
-        if (cache.query === q && cache.tool === toolId && next && !cache.observer.takeRecords().length) {
+        // 切出回复只撤掉当前强调。首轮批量标记和切回时的首次定位也可共用这一组节点。
+        const next = index < 0 ? null : cache.hits.get(index);
+        if (cache.query === q && cache.tool === toolId && next !== undefined && !cache.observer.takeRecords().length) {
             if (next !== cache.current) {
-                for (const mark of cache.current) highlight(mark, false);
-                for (const mark of next) highlight(mark, true);
+                if (cache.current) for (const mark of cache.current) highlight(mark, false);
+                if (next) for (const mark of next) highlight(mark, true);
                 cache.current = next;
             }
-            return position(next[0]);
+            return next ? position(next[0]) : null;
         }
         cache.observer.disconnect();
         delete root._dfxFindWindow;
@@ -599,7 +612,7 @@ _SEARCH_JS = r"""((q, index, toolId) => {
             mark.style.color = '#1f2937';
             highlight(mark, selected);
             if (selected && !active) active = mark;
-            if (eligible && index >= 0) {
+            if (eligible) {
                 pieces.push(mark);
                 if (re.lastIndex <= end) {
                     hits.set(count, pieces);
@@ -616,8 +629,7 @@ _SEARCH_JS = r"""((q, index, toolId) => {
         if (pos < source.length) fragment.append(source.slice(pos));
         node.replaceWith(fragment);
     }
-    if (!active) return null;
-    if (hits.has(index) && hits.size > 1 && typeof MutationObserver === 'function') {
+    if (hits.size && (index < 0 || hits.has(index)) && typeof MutationObserver === 'function') {
         // 一旦内容发生变化就释放节点引用，不能把流式更新前的旧 DOM 留到下一次查找。
         const observer = new MutationObserver(() => {
             observer.disconnect();
@@ -627,7 +639,7 @@ _SEARCH_JS = r"""((q, index, toolId) => {
             subtree:true, childList:true, characterData:true, attributes:true,
             attributeFilter:['class', 'aria-hidden', 'data-tool-call-id', 'data-lazy-body']
         });
-        root._dfxFindWindow = {query:q, tool:toolId, hits, current:hits.get(index), observer};
+        root._dfxFindWindow = {query:q, tool:toolId, hits, current:hits.get(index) || null, observer};
     }
-    return position(active);
+    return active ? position(active) : null;
 })"""

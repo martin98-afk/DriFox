@@ -294,6 +294,13 @@ class ChatAreaModule(UIModule):
         host._decoration_layer.refresh_theme = host._apply_decorations
         theme_manager.register_refresh_target(host._decoration_layer)
 
+        # 轻量插件宿主可以单独使用对话布局，主窗才提供自动贴底行为。
+        wire_range = getattr(host, "_wire_scroll_range_changed", None)
+        if callable(wire_range):
+            wire_range()
+
+        # rangeChanged 的槽按连接顺序执行。先完成贴底/阅读锚点补偿，
+        # 再判断浮钮是否需要出现，避免同一拍用新上界和旧位置先显示再隐藏。
         # ── 「回到底部」浮动胶囊 ──
         # 必须在 _decoration_layer.raise_() 之后创建，否则会被装饰层盖住。
         # 滚动守卫变强后用户上滚不会被拽回，靠它补上「新内容到了」的感知与一键归位。
@@ -308,11 +315,6 @@ class ChatAreaModule(UIModule):
             bar = host.chat_scroll_area.verticalScrollBar()
             bar.valueChanged.connect(lambda *_: update_button())
             bar.rangeChanged.connect(lambda *_: update_button())
-
-        # 轻量插件宿主可以单独使用对话布局，主窗才提供自动贴底行为。
-        wire_range = getattr(host, "_wire_scroll_range_changed", None)
-        if callable(wire_range):
-            wire_range()
 
         # 视口尺寸/滚动变化 → 重算装饰件
         # 装饰件现在按滚动区 viewport 定位（不随内容高度跳动），但视口本身的

@@ -107,10 +107,10 @@ def _session_export_notice(record, message_count, title, fmt):
 # ── Markdown 导出 ─────────────────────────────────────────────────
 
 
-def _export_markdown(messages: List[Dict], record: Dict = None) -> str:
+def _markdown_sections(messages: List[Dict], record: Dict | None):
     record = record or {}
     title = record.get("title") or _get_session_title(messages)
-    lines = [f"# 对话分享 — {title}", ""]
+    lines = [f"# 对话分享 — {title}"]
     if record.get("project") or record.get("last_time"):
         meta_bits = []
         if record.get("project"):
@@ -120,28 +120,39 @@ def _export_markdown(messages: List[Dict], record: Dict = None) -> str:
         if record.get("message_count") is not None:
             meta_bits.append(f"共 {record['message_count']} 轮")
         lines.append("> " + "　".join(meta_bits))
-        lines.append("")
+    yield "\n\n".join(lines)
     for msg in messages:
         role = msg.get("role", "unknown")
         ts = _format_timestamp(msg)
         content = _content_to_plain(msg.get("content", ""))
         if role == "user":
-            lines.append(f"## 👤 User  {(' — ' + ts) if ts else ''}")
+            heading = f"## 👤 User  {(' — ' + ts) if ts else ''}"
         elif role == "assistant":
-            lines.append(f"## 🤖 Assistant  {(' — ' + ts) if ts else ''}")
+            heading = f"## 🤖 Assistant  {(' — ' + ts) if ts else ''}"
         elif role == "tool":
             name = msg.get("name", "tool")
-            lines.append(f"## 🔧 Tool: {name}")
+            heading = f"## 🔧 Tool: {name}"
         elif role == "system":
-            lines.append(f"## ⚙️ System  {(' — ' + ts) if ts else ''}")
+            heading = f"## ⚙️ System  {(' — ' + ts) if ts else ''}"
         else:
-            lines.append(f"## {role}")
-        lines.append("")
-        lines.append(content)
-        lines.append("")
-        lines.append("---")
-        lines.append("")
-    return "\n".join(lines).strip()
+            heading = f"## {role}"
+        yield f"\n\n{heading}\n\n"
+        yield content
+        yield "\n\n---"
+
+
+def _export_markdown(messages: List[Dict], record: Dict = None) -> str:
+    return "".join(_markdown_sections(messages, record)).strip()
+
+
+def _preview_prefix(parts, limit=400):
+    """只读取足够显示的片段，完整导出仍按操作时的最新快照生成。"""
+    prefix = ""
+    for part in parts:
+        if len(prefix) + len(part) > limit:
+            return prefix + part[: limit - len(prefix)] + "…"
+        prefix += part
+    return prefix
 
 
 # ── JSON 导出 ──────────────────────────────────────────────────────
@@ -775,9 +786,16 @@ class ShareCardContent(QWidget):
         main_layout.addLayout(heading)
 
         # ── 格式选择 ──
+        from app.widgets.custom_title_bar import TabIndicatorController
+
         self._format_btns = {}
         formats = QWidget(self)
         formats.setObjectName("shareFormats")
+        self._format_indicator = TabIndicatorController(
+            formats, self, lambda: self._format_btns[self._selected_format].geometry()
+        )
+        self._format_indicator.indicator.set_accent_tint(True)
+        self._format_indicator.indicator.set_radius(5)
         fmt_layout = QHBoxLayout(formats)
         fmt_layout.setContentsMargins(3, 3, 3, 3)
         fmt_layout.setSpacing(2)
@@ -874,8 +892,9 @@ class ShareCardContent(QWidget):
                            background: transparent; }}
             QPushButton:hover {{ background: {Colors.HOVER_BG}; }}
             QPushButton#shareFormat {{ border-color: transparent; color: {Colors.TEXT_SECONDARY}; }}
-            QPushButton#shareFormat:checked {{ background: {Colors.CONTENT_BG}; color: {Colors.TEXT_PRIMARY};
-                                               border-color: {Colors.BORDER}; font-weight: 600; }}
+            QPushButton#shareFormat:checked {{ background: transparent; color: {Colors.TEXT_PRIMARY};
+                                               font-weight: 600; }}
+            QPushButton#shareFormat:focus {{ border-color: {Colors.BORDER_ACCENT}; }}
             QPushButton#sharePrimary {{ background: {accent}; color: {foreground}; border-color: transparent;
                                        font-weight: 600; }}
             QPushButton:focus {{ border-color: {Colors.BORDER_ACCENT}; }}
@@ -924,9 +943,20 @@ class ShareCardContent(QWidget):
                 return
             w = w.parentWidget()
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._format_indicator.snap_to_active()
+
+    def hideEvent(self, event):
+        self._format_indicator.reset()
+        super().hideEvent(event)
+
     def _select_format(self, fmt_id: str):
+        changed = self._selected_format != fmt_id
         self._selected_format = fmt_id
-        self._format_btns[fmt_id].setChecked(True)
+        button = self._format_btns[fmt_id]
+        button.setChecked(True)
+        self._format_indicator.move_to(button.geometry(), animate=changed and self.isVisible())
 
         # HTML 走 EdgeOne 在线渲染，按钮语义与其它格式不同
         self._upload_btn.setVisible(fmt_id == "html")
@@ -947,9 +977,11 @@ class ShareCardContent(QWidget):
             if fmt_id == "html":
                 message = next((m for m in self._messages if m.get("role") == "user"), self._messages[0])
                 self._preview_content.setText(_message_snippet(message, limit=200))
+            elif fmt_id == "markdown":
+                self._preview_content.setText(_preview_prefix(_markdown_sections(self._messages, self._record)))
             else:
-                text = self._get_export_text(fmt_id)
-                self._preview_content.setText(text[:400] + ("…" if len(text) > 400 else ""))
+                encoder = json.JSONEncoder(ensure_ascii=False, indent=2)
+                self._preview_content.setText(_preview_prefix(encoder.iterencode(self._record)))
         except Exception as e:
             self._preview_content.setText(f"生成预览失败: {e}")
 

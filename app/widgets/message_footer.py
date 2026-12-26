@@ -14,7 +14,7 @@ from app.utils.design_tokens import (
     scale_icon_size,
 )
 from app.utils.motion import retarget
-from app.widgets.simple_hover_tooltip import install_hover_tooltip
+from app.widgets.simple_hover_tooltip import install_hover_tooltip, set_initial_hover_text
 
 
 def footer_font_size() -> int:
@@ -35,7 +35,7 @@ class _FooterButton(QToolButton):
         policy.setRetainSizeWhenHidden(True)
         self.setSizePolicy(policy)
         self.setAccessibleName(tooltip)
-        install_hover_tooltip(self, tooltip, delay_ms=200)
+        set_initial_hover_text(self, tooltip)
         self._hover = 0.0
         self._fade = None
 
@@ -65,6 +65,9 @@ class _FooterButton(QToolButton):
             self._set_hover(target)
 
     def enterEvent(self, event):
+        # 历史卡片批量创建，只有实际悬停的按钮需要过滤器。补给它首次进入事件。
+        if handler := install_hover_tooltip(self, delay_ms=200):
+            handler.eventFilter(self, event)
         super().enterEvent(event)
         self._hover_to(1.0)
 

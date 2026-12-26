@@ -25,10 +25,12 @@ class SearchableEditableComboBox(EditableComboBox):
         self.setCompleter(self._search_completer)
 
         # 补全列表是独立窗口，单独复用下拉菜单样式。
+        self._search_completer.popup().setUniformItemSizes(True)
         self._search_completer.popup().setStyleSheet(self._popup_style(Colors))
 
-        # 内部维护一个纯文本列表用于同步
+        # 顺序以 Qt 模型为准，另存集合供增量去重
         self._item_texts = []
+        self._seen_texts = set()
         # 补全器直接读下拉列表，避免每插入一项都复制并重置整份候选。
         self._search_completer.setModel(self.model())
 
@@ -48,23 +50,25 @@ class SearchableEditableComboBox(EditableComboBox):
 
     def addItem(self, text: str, icon=None, userData=None):
         """重写单条添加：去重（基类 addItem 不查重，重复调用会产生重复菜单项）"""
-        if text in self._item_texts:
+        if text in self._seen_texts:
             return
         super().addItem(text, icon, userData)
         self._item_texts.append(text)
+        self._seen_texts.add(text)
 
     def addItems(self, texts):
         """保留首次出现顺序，批量插入只触发一次模型通知。"""
-        seen = set(self._item_texts)
-        new = [text for text in dict.fromkeys(texts) if text not in seen]
+        new = [text for text in dict.fromkeys(texts) if text not in self._seen_texts]
         if new:
             super().addItems(new)
             self._item_texts.extend(new)
+            self._seen_texts.update(new)
 
     def clear(self):
         """重写清空方法"""
         super().clear()
-        self._item_texts = []
+        self._item_texts.clear()
+        self._seen_texts.clear()
         self.setText("")
 
     def get_all_models(self):

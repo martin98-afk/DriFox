@@ -24,6 +24,8 @@ from typing import Any, Dict, Iterator, List, Optional
 
 import httpx
 
+from app.plugins.contracts.request_control import current_request
+from app.plugins.contracts.stream_sink import require_stream_finish
 from app.plugins.contracts.stream_sink import StreamEvent, StreamInterruptedError
 from app.plugins.sdk import (
     build_openai_client,
@@ -159,24 +161,31 @@ class OpenAIResponsesTransport:
         # 等响应头阶段的读超时：worker 注入的 client 默认 read=600s，服务端
         # 不回响应头时 create() 会静默卡到 600s（重试计数停在上一 attempt）。
         # 与 worker 首字空闲阈值（180s）同源，流开始后由看门狗兜底。
-        kwargs["timeout"] = httpx.Timeout(180.0, connect=60.0)
-        try:
+        control = current_request()
+
+        def send():
+            if control:
+                control.claim()
+            limit = min(180.0, control.remaining()) if control else 180.0
+            kwargs["timeout"] = httpx.Timeout(limit, connect=min(60.0, limit))
             if request_observer is not None:
                 request_observer(kwargs)
-            response = client.responses.create(**kwargs)
+            return client.responses.create(**kwargs)
+
+        try:
+            response = send()
         except Exception as exc:
-            # 第三方网关可能不认 reasoning.summary：去掉该可选参数重发一次
-            # （思考仍由 effort 生效，只是没有摘要文本）
+            # 仅参数明确被拒时降级，超时/鉴权失败不能因错误详情包含 reasoning 而补发。
             lowered = str(exc).lower()
             reasoning = kwargs.get("reasoning") or {}
-            if reasoning.get("summary") and ("summary" in lowered or "reasoning" in lowered):
-                reasoning.pop("summary", None)
-                if request_observer is not None:
-                    request_observer(kwargs)
-                response = client.responses.create(**kwargs)
-            else:
+            rejected = getattr(exc, "status_code", None) in (400, 422) or lowered.startswith("400 ")
+            if not (rejected and reasoning.get("summary") and ("summary" in lowered or "reasoning" in lowered)):
                 raise
-        return _EventStream(self.to_events(response), response)
+            if control and control.sent >= control.limit:
+                raise
+            reasoning.pop("summary", None)
+            response = send()
+        return _EventStream(iter(require_stream_finish(self.to_events(response))), response)
 
     @staticmethod
     def _protocol_flags(llm_config: Dict[str, Any]) -> Any:

@@ -13,6 +13,7 @@ from loguru import logger
 from app.core.context.budget import ContextBudgetError, resolve_context_budget
 from app.core.context.pipeline import ContextPipeline
 from app.core.infra.token_estimator import count_messages_tokens, count_tools_tokens
+from app.plugins.contracts.request_control import RequestControl
 from app.plugins.contracts.context_policy import SummaryCandidates, SummaryRequest, checkpoint_matches, prefix_digest
 
 
@@ -68,6 +69,7 @@ def collect_summary(
     cancelled: Callable[[], bool],
     stream_guard: Callable | None = None,
     attempts: int = 3,
+    timeout: float = 120.0,
     **options: Any,
 ) -> str:
     """使用传入的协议、模型与连接，不启工具，不把摘要流混入聊天正文。"""
@@ -103,13 +105,14 @@ def collect_summary(
     try:
         from app.core.workers.error_handler.retry_helper import create_api_call_with_retry
 
-        return create_api_call_with_retry(
-            options.get("client"),
-            create_and_consume,
-            max_retries=attempts,
-            retry_delay=1.0,
-            cancel_check=cancelled,
-        )
+        with RequestControl(cancelled, timeout, attempts).activate() as control:
+            return create_api_call_with_retry(
+                options.get("client"),
+                create_and_consume,
+                max_retries=control.limit,
+                retry_delay=1.0,
+                cancel_check=cancelled,
+            )
     except Exception as exc:
         if cancelled():
             return ""
@@ -161,6 +164,7 @@ def isolated_completion(
             cancelled=cancelled,
             stream_guard=stream_guard,
             attempts=attempts,
+            timeout=timeout,
             auth_headers=headers or None,
             client=client,
         )

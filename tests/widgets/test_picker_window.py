@@ -132,3 +132,52 @@ def test_slider_updates_track_and_saved_value(page, qtbot):
                              Number(pbody.querySelector('.prange b').textContent)]""")
     assert 74 < fraction < 86
     assert value == pytest.approx(signal.args[0]["温度"], abs=0.005)
+
+
+def test_filter_roundtrip_reuses_rows_and_resets_selection(page, qtbot):
+    card, js = page
+    js("""
+        window.beforeRow = selected.node;
+        window.setQuery = text => { input.value = text; input.oninput(); };
+        setQuery('model-166');
+    """)
+    assert js("visible.length === 3 && active.node.classList.contains('pointed')")
+    js("setQuery('nothing');")
+    assert js("!beforeRow.isConnected && !input.hasAttribute('aria-activedescendant')")
+    card.set_providers_data(
+        [(p, [f"model-{i:03}" for i in range(200)], p == "B") for p in "ABC"], "B", "model-165"
+    )
+    js("setQuery('model-16'); point(visible[16])")
+    assert js("byId('row-366') === beforeRow && !beforeRow.querySelector('.tick svg')")
+    assert js("byId('row-365').getAttribute('aria-selected') === 'true'")
+    with qtbot.waitSignal(card.modelSelected) as signal:
+        js("beforeRow.click()")
+    assert signal.args == ["B", "model-166"]
+    js("setQuery(''); list.scrollTop=list.scrollHeight")
+    qtbot.waitUntil(lambda: js("!!byId('row-599')"))
+    assert js("list.querySelectorAll('.model').length < 80")
+
+
+def test_small_scroll_uses_buffer_and_far_jumps_keep_limits(page):
+    _, js = page
+    assert js("""(() => {
+        const observer = new MutationObserver(() => {});
+        observer.observe(list,{childList:true,subtree:true});
+        const step = selected.node.getBoundingClientRect().height;
+        list.scrollTop += step * 2;
+        list.onscroll();
+        const unchanged = !observer.takeRecords().some(record => record.target.className === 'rows');
+        observer.disconnect();
+        return unchanged;
+    })()""")
+    assert js("""(() => {
+        for (const n of [0, 149, 311, 502, 32, 599]) {
+            point(visible[n]);
+            const box = active.node.getBoundingClientRect();
+            const area = list.getBoundingClientRect();
+            if (box.top < area.top - 1 || box.bottom > area.bottom + 1 ||
+                list.querySelectorAll('.model').length > 44 || recentRows.size > 96 ||
+                list.querySelectorAll('.pointed').length !== 1) return false;
+        }
+        return true;
+    })()""")

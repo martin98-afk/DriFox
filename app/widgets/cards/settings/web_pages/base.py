@@ -246,7 +246,7 @@ body {
     border: 1px solid var(--border);
     border-radius: var(--r-md);
     background: var(--panel);
-    box-shadow: 0 10px 28px rgba(0, 0, 0, .3);
+    box-shadow: 0 6px 18px rgba(0, 0, 0, .16);
 }
 .menu.up { bottom: calc(100% + 6px); }
 .menu.down { top: calc(100% + 6px); }
@@ -265,6 +265,31 @@ body {
 .menu li[aria-selected="true"] { color: var(--accent); font-weight: 600; }
 /* 字体项用字体自己渲染，选之前就能看出字形 */
 .menu li.font-item { font-size: 1.05em; padding: 7px 10px; }
+/* 与 Qt 的 ChoiceList 同步，左缘短线指向键盘目标，右侧对勾标记已选项。 */
+.menu.choices li {
+    position: relative; border-radius: var(--r-control);
+    padding: 7px 30px 7px 13px;
+    transition: background-color var(--hover-ms, 120ms) ease-out;
+}
+.menu.choices li:focus { background: var(--selected); outline: none; }
+.menu.choices li::before {
+    content: ""; position: absolute; left: 3px; top: 24%; bottom: 24%;
+    width: 3px; border-radius: 2px; background: var(--accent);
+    opacity: 0; transform: scaleY(.5);
+    transition: opacity var(--hover-ms, 120ms) ease-out, transform var(--hover-ms, 120ms) ease-out;
+}
+.menu.choices li:focus::before { opacity: 1; transform: scaleY(1); }
+.menu.choices li[aria-selected="true"]::after {
+    content: ""; position: absolute; right: 12px; top: 50%; width: 5px; height: 10px;
+    border: solid var(--accent); border-width: 0 2px 2px 0;
+    transform: translateY(-62%) rotate(45deg);
+}
+.menu.long-options { width: min(320px, calc(100vw - 24px)); }
+.menu.long-options::before { content: ""; display: block; height: var(--options-height); }
+.menu.long-options li {
+    position: absolute; left: 5px; right: 5px; height: var(--option-h);
+    line-height: var(--option-h); padding-block: 0; overflow: hidden; text-overflow: ellipsis;
+}
 
 /* 插件组件列表：工具 / 智能体 / 上下文。分组卡片 + 行内开关，层级靠留白与细线 */
 .plugins { display: flex; flex-direction: column; gap: 12px; }
@@ -989,6 +1014,32 @@ function highlightTextNodes(root, query) {
 
 // Servo 缺少 text-overflow。每轮先统一写入候选文字，再集中量宽，
 // 避免每一行的每一次二分都触发一次整页排版。
+// 大批量长标题在同一个测量画布上先估出截断点。每个候选都写回真实
+// 控件复核，字体替换、字号取整或画布不可用时仍由实际布局决定。
+let fitContext;
+function estimateFit(entries) {
+    if (entries.length < 8) return;
+    if (fitContext === undefined) {
+        try { fitContext = document.createElement('canvas').getContext('2d'); }
+        catch (_) { fitContext = null; }
+    }
+    if (!fitContext) return;
+    let font;
+    for (const e of entries) {
+        const style = getComputedStyle(e.node);
+        if (!style.font || style.whiteSpace !== 'nowrap' || !['normal','0px'].includes(style.letterSpacing)) continue;
+        if (font !== style.font) fitContext.font = font = style.font;
+        const width = e.node.clientWidth;
+        let lo = 0, hi = e.chars.length;
+        while (lo < hi) {
+            const mid = Math.ceil((lo + hi) / 2);
+            const text = e.chars.slice(0, mid).join('').trimEnd() + '…';
+            if (fitContext.measureText(text).width <= width) lo = mid;
+            else hi = mid - 1;
+        }
+        e.estimate = lo;
+    }
+}
 let fitRevision = 0;
 function fitAll(root, force = false) {
     if (!root) return;
@@ -1030,15 +1081,21 @@ function fitAll(root, force = false) {
         e.low = 0;
         e.high = e.chars.length;
     }
+    estimateFit(overflowing);
     let pending = overflowing;
     while (pending.length) {
         for (const e of pending) {
-            e.mid = Math.ceil((e.low + e.high) / 2);
+            e.mid = e.estimate ?? Math.ceil((e.low + e.high) / 2);
             e.node.textContent = e.chars.slice(0, e.mid).join('').trimEnd() + '…';
         }
         pending = pending.filter(e => {
-            if (e.node.scrollWidth <= e.node.clientWidth + 1) e.low = e.mid;
-            else e.high = e.mid - 1;
+            if (e.node.scrollWidth <= e.node.clientWidth + 1) {
+                e.low = e.mid;
+                if (e.estimate != null) return false;
+            } else {
+                e.high = Math.max(0, e.mid - 1);
+            }
+            e.estimate = null;
             return e.low < e.high;
         });
     }
@@ -1169,53 +1226,104 @@ function makeSelect(row, value, labelId) {
     btn.setAttribute('aria-haspopup', 'listbox');
     btn.setAttribute('aria-expanded', 'false');
     btn.setAttribute('aria-labelledby', labelId);
-    const current = options.find(o => o.value === value) || options[0];
-    btn.textContent = current ? current.label : '';
-    btn.title = btn.textContent;
-    if (row.font && current && current.value) btn.style.fontFamily = "'" + current.value + "'";
-
-    const menu = el('ul', 'menu');
+    const menu = el('ul', 'menu choices');
     menu.setAttribute('role', 'listbox');
+    menu.setAttribute('aria-labelledby', labelId);
     menu.hidden = true;
 
-    const items = options.map((opt, idx) => {
+    // 字体菜单的每一项会加载不同的字体。只为当前视口及相邻行创建 DOM，
+    // 保留完整的滚动范围和键盘序号。短菜单仍按内容自然撑宽。
+    const windowed = options.length > 48;
+    if (windowed) menu.classList.add('long-options');
+    const items = new Map();
+    let selected = -1, step = 0;
+    function setValue(next) {
+        const previous = items.get(selected);
+        selected = options.findIndex(opt => opt.value === next);
+        const opt = options[selected] || options[0];
+        if (opt) {
+            btn.title = btn.textContent = opt.label;
+            if (row.font) btn.style.fontFamily = opt.value ? JSON.stringify(opt.value) : '';
+        }
+        if (previous) previous.setAttribute('aria-selected', 'false');
+        if (items.has(selected)) items.get(selected).setAttribute('aria-selected', 'true');
+    }
+    wrap.__setSelection = setValue;
+    setValue(value);
+
+    function mount(idx) {
+        if (items.has(idx)) return items.get(idx);
+        const opt = options[idx];
         const li = el('li', row.font ? 'font-item' : null, opt.label);
-        if (row.font && opt.value) li.style.fontFamily = "'" + opt.value + "'";
+        if (row.font && opt.value) li.style.fontFamily = JSON.stringify(opt.value);
+        li.title = opt.label;
         li.setAttribute('role', 'option');
+        li.setAttribute('aria-setsize', options.length);
+        li.setAttribute('aria-posinset', idx + 1);
         li.dataset.value = opt.value;
-        li.setAttribute('aria-selected', opt.value === value ? 'true' : 'false');
+        li.setAttribute('aria-selected', String(idx === selected));
         li.tabIndex = -1;
+        if (windowed) li.style.top = (5 + idx * step) + 'px';
         li.addEventListener('click', () => pick(opt));
         li.addEventListener('keydown', (e) => {
-            if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-                e.preventDefault();
-                const next = items[(idx + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length];
-                next.focus();
-            } else if (e.key === 'Enter' || e.key === ' ') {
-                e.preventDefault();
-                pick(opt);
-            } else if (e.key === 'Home' || e.key === 'End') {
-                e.preventDefault();
-                items[e.key === 'Home' ? 0 : items.length - 1].focus();
-            } else if (e.key === 'Tab') {
-                close(true);
-            } else if (e.key === 'Escape') {
-                e.preventDefault();
-                close(true);
+            if (e.isComposing) return;
+            let target;
+            switch (e.key) {
+                case 'ArrowDown': target = (idx + 1) % options.length; break;
+                case 'ArrowUp': target = (idx + options.length - 1) % options.length; break;
+                case 'Home': target = 0; break;
+                case 'End': target = options.length - 1; break;
+                case 'PageDown':
+                case 'PageUp': {
+                    const page = Math.max(1, Math.floor((menu.clientHeight - 10) / li.offsetHeight));
+                    target = Math.max(0, Math.min(options.length - 1, idx + (e.key === 'PageDown' ? page : -page)));
+                    break;
+                }
+                case 'Enter':
+                case ' ': e.preventDefault(); pick(opt); return;
+                case 'Escape': e.preventDefault(); close(true); return;
+                case 'Tab': close(true); return;
+                default: return;
             }
+            e.preventDefault();
+            focusItem(target);
         });
         menu.appendChild(li);
+        items.set(idx, li);
         return li;
-    });
+    }
+
+    function mountVisible() {
+        if (menu.hidden || !windowed) return;
+        const top = menu.scrollTop;
+        const first = Math.max(0, Math.floor(top / step) - 3);
+        const end = Math.min(options.length, Math.ceil((top + menu.clientHeight) / step) + 3);
+        for (const [i, li] of items) {
+            if ((i < first || i >= end) && li !== document.activeElement) {
+                li.remove();
+                items.delete(i);
+            }
+        }
+        for (let i = first; i < end; i++) mount(i);
+    }
+    if (windowed) menu.addEventListener('scroll', mountVisible);
+
+    function focusItem(idx, opening = false) {
+        if (!options.length) return;
+        const li = mount(idx);
+        const y = windowed ? idx * step : li.offsetTop - 5;
+        const height = menu.clientHeight - 10;
+        const bottom = y + (step || li.offsetHeight);
+        if (opening) menu.scrollTop = bottom <= height ? 0 : Math.round((y + bottom - height) / 2);
+        else if (y < menu.scrollTop) menu.scrollTop = y;
+        else if (bottom > menu.scrollTop + height) menu.scrollTop = bottom - height;
+        li.focus({preventScroll:true});
+        mountVisible();
+    }
 
     function pick(opt) {
         state.values[row.key] = opt.value;
-        btn.textContent = opt.label;
-        btn.title = opt.label;
-        btn.style.fontFamily = row.font && opt.value ? "'" + opt.value + "'" : '';
-        for (const li of items) {
-            li.setAttribute('aria-selected', li.dataset.value === opt.value ? 'true' : 'false');
-        }
+        setValue(opt.value);
         close(true);
         if (row.local) {
             // 本地状态（排序这类不落配置的选项）：派发事件由调用方消费
@@ -1227,6 +1335,7 @@ function makeSelect(row, value, labelId) {
 
     let placement = null;
     function open() {
+        if (!menu.hidden || !options.length) return;
         // 菜单是绝对定位，超出外层 QScrollArea 可视区会被裁；按外层可见空间定向与限高。
         // Servo 刚去掉 hidden 时 offsetHeight 可能尚未更新，用兜底高度估算。
         if (__activeDropdownCloser && __activeDropdownCloser !== close) {
@@ -1235,11 +1344,21 @@ function makeSelect(row, value, labelId) {
             prev(false);
         }
         __activeDropdownCloser = close;
+        if (windowed) {
+            const height = Math.max(32, Math.ceil(parseFloat(getComputedStyle(menu).fontSize) * 1.6) + 10);
+            if (step !== height) {
+                step = height;
+                menu.style.setProperty('--option-h', step + 'px');
+                menu.style.setProperty('--options-height', options.length * step + 'px');
+                for (const [i, li] of items) li.style.top = (5 + i * step) + 'px';
+            }
+        } else if (!items.size) {
+            for (let i = 0; i < options.length; i++) mount(i);
+        }
         menu.hidden = false;
         placement = placeMenuInVisibleSpace(btn, menu, { maxHeight: 280, alignToAnchor: true });
         btn.setAttribute('aria-expanded', 'true');
-        const sel = items.find(li => li.getAttribute('aria-selected') === 'true') || items[0];
-        if (sel) sel.focus();
+        focusItem(Math.max(0, selected), true);
         document.addEventListener('mousedown', onDocDown, true);
         bridge && bridge.setMenuOpen(true);
     }
@@ -1271,7 +1390,7 @@ function makeSelect(row, value, labelId) {
         else close(true);
     });
     btn.addEventListener('keydown', (e) => {
-        if (e.key === 'ArrowDown' || e.key === 'Enter' || e.key === ' ') {
+        if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Enter' || e.key === ' ') {
             e.preventDefault();
             open();
         }
@@ -1771,6 +1890,7 @@ function makeRow(row) {
 }
 
 function render() {
+    if (__activeDropdownCloser) __activeDropdownCloser(false);
     const root = document.getElementById('root');
     root.textContent = '';
     rowSeq = 0;
@@ -1950,12 +2070,7 @@ window.__setValue = function (key, value, batch = false) {
         while (parent && !parent.classList.contains('plugins')) parent = parent.parentElement;
         if (parent && parent.__refreshSummary) parent.__refreshSummary();
     } else if (node.classList.contains('dropdown')) {
-        const btn = node.querySelector('.select');
-        const target = Array.from(node.querySelectorAll('.menu li')).find(li => li.dataset.value === value);
-        if (btn && target) btn.title = btn.textContent = target.textContent;
-        for (const li of node.querySelectorAll('.menu li')) {
-            li.setAttribute('aria-selected', li.dataset.value === value ? 'true' : 'false');
-        }
+        if (node.__setSelection) node.__setSelection(value);
     } else if (node.classList.contains('radio-group')) {
         for (const it of node.querySelectorAll('.radio')) {
             it.setAttribute('aria-checked', it.dataset.value === value ? 'true' : 'false');

@@ -76,15 +76,6 @@ def _prepare(lab, task, arm):
     assert session.system_prompt == base
     assert system == (base if arm == "before" else base + "\n\n" + DISCOVERY_RULE)
     assert (OVERVIEW_PREFIX in str(prep._available_tools)) == (arm == "after")
-    search_desc = next(
-        t["function"]["description"] for t in prep._available_tools if t["function"]["name"] == "tool_search"
-    )
-    if arm == "after":
-        assert (
-            "光谱仪校准回执" in search_desc
-            or "Fetch the live spectrometer" in search_desc
-            or "查询星砂舱的实时校准回执" in search_desc
-        ), search_desc
     return session, prep._messages, prep._available_tools, config
 
 
@@ -140,6 +131,15 @@ def _run(lab, monkeypatch, tmp_path, size, request, *, case="normal", arm="after
     if case == "group":
         task = "Q17 光谱仪本次调零后发的那串凭据是什么？只给原值。"
     session, prepared, tools, config = _prepare(lab, task, arm)
+    search_desc = next(
+        t["function"]["description"] for t in tools if t["function"]["name"] == "tool_search"
+    )
+    if arm == "after":
+        assert (
+            "光谱仪校准回执" in search_desc
+            or "Fetch the live spectrometer" in search_desc
+            or "查询星砂舱的实时校准回执" in search_desc
+        ), search_desc
     if case == "group":
         assert ("光谱仪校准回执" in str(tools)) == (arm == "after")
     system = prepared[0]["content"]

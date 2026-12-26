@@ -2074,7 +2074,7 @@ class ServoView(QWidget):
     def _surface_height(self):
         return self.height()
 
-    def _resize_page(self):
+    def _resize_page(self, *, band_height=None):
         if self._resize_coalesce_timer is not None and self._resize_coalesce_timer.isActive():
             self._resize_coalesce_timer.stop()
         # 暂停期（离屏/隐藏）不下发尺寸：宿主的 hide() 会跳过绘制，而 resize 会
@@ -2087,28 +2087,34 @@ class ServoView(QWidget):
         screen = self.screen()
         if screen:
             rect = self.window().frameGeometry()
-            dimensions = (screen.size().width(), screen.size().height(),
-                          screen.availableSize().width(), screen.availableSize().height(),
-                          rect.x(), rect.y(), rect.width(), rect.height())
-            pixels = tuple(round(v * scale) for v in dimensions)
+            full, available = screen.size(), screen.availableSize()
             follow_screen = self._remote or self.__dict__.get("_composite_band", False)
             hz = screen.refreshRate() if follow_screen else 0.0
             hz = hz if math.isfinite(hz) else 0.0
-            if (pixels, hz) != self._last_screen:
-                self._last_screen = (pixels, hz)
-                timing = {"refresh_hz": hz} if follow_screen else {}
-                self._send("geometry", size=pixels[:2], available=pixels[2:4], rect=pixels[4:], **timing)
+            # 文字揭示和指针移动都会触发绘制带检查。窗口未动时复用物理像素坐标。
+            metrics = (rect, full, available, scale, hz)
+            if self._last_screen is None or metrics != self.__dict__.get("_screen_metrics"):
+                self._screen_metrics = metrics
+                dimensions = (full.width(), full.height(), available.width(), available.height(), *rect.getRect())
+                pixels = tuple(round(v * scale) for v in dimensions)
+                if (pixels, hz) != self._last_screen:
+                    self._last_screen = (pixels, hz)
+                    timing = {"refresh_hz": hz} if follow_screen else {}
+                    self._send("geometry", size=pixels[:2], available=pixels[2:4], rect=pixels[4:], **timing)
         width = max(1, round(self.width() * scale))
-        height = max(1, round(self._surface_height() * scale))
+        height = max(1, round((self._surface_height() if band_height is None else band_height) * scale))
         if (
             self.__dict__.get("_retained_frontier") and self.__dict__.get("_compact_canvas")
             and (visibility := self.__dict__.get("_canvas_visibility")) is not None
             and visibility.defer_growth(self, width, height)
         ):
             return
-        if self._surface_receiver is None:
-            self._resize_frame_mapping(width * height * 4)
         size = (width, height, scale)
+        if self._surface_receiver is None:
+            # 相同尺寸也可能刚释放了映射，或停滚后需要归还预留空间。
+            needed = width * height * 4
+            if size != self._last_resize or not needed <= self._frame_capacity < 2 * needed:
+                self._resize_frame_mapping(needed)
         if size == self._last_resize:
             return
         if (
@@ -2144,9 +2150,18 @@ class ServoView(QWidget):
         # 折叠框展开/收起会在同一帧改变卡片高度，旧绘制带继续显示就会把内容画到
         # 可视区域上方，并在下方留下空白。CodeWebViewer 提供的带同步需要等本次
         # resize 完成后再读 visibleRegion，延后一帧可避开旧尺寸布局。
-        sync_band = getattr(self, "_sync_visible_band", None)
-        if callable(sync_band) and self.__dict__.get("_is_js_ready", False):
-            QTimer.singleShot(0, sync_band)
+        if (
+            self.__dict__.get("_is_js_ready") and not self.__dict__.get("_band_sync_queued")
+            and callable(getattr(self, "_sync_visible_band", None))
+        ):
+            self._band_sync_queued = True
+            QTimer.singleShot(0, self._flush_band_sync)
+
+    def _flush_band_sync(self):
+        # 同一轮布局可能多次改变尺寸，只用最终可见区域校正一次。
+        self._band_sync_queued = False
+        if self.__dict__.get("_is_js_ready") and not self.__dict__.get("_closed"):
+            self._sync_visible_band()
 
     def _frame_draw_y(self):
         return self._image_y

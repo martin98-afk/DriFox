@@ -30,7 +30,6 @@ from PyQt5.QtSvg import QSvgRenderer
 from PyQt5.QtWidgets import (
     QApplication,
     QFrame,
-    QGridLayout,
     QHBoxLayout,
     QLabel,
     QMenu,
@@ -79,6 +78,7 @@ from app.utils.scroll_tuning import install_fast_wheel
 from app.utils.utils import get_font_family_css, get_icon, get_unified_font
 from app.widgets.cards.settings.personal_account_row import PersonalAccountRow
 from app.widgets.elided_label import _ElidedLabel
+from app.widgets.grid_menu import GridEntry, GridMenu
 from app.widgets.rounded_menu import RoundedMenu
 from app.widgets.simple_hover_tooltip import install_hover_tooltip
 from app.widgets.workspace_tree import (
@@ -728,7 +728,7 @@ class _InsetHLine(QWidget):
         painter.fillRect(QRect(self._inset, self._top, w, 1), c)
         painter.end()
 
-class _PluginGridMenu(RoundedMenu):
+class _PluginGridMenu(GridMenu):
     """自定义插件弹窗：网格（图标 + 名称）+ 底部「创建自己的插件」。
 
     列数按条目数收敛（2~3 列），每格 104×76；弹窗左缘对齐窗口左缘、从
@@ -761,79 +761,16 @@ class _PluginGridMenu(RoundedMenu):
         outer.setContentsMargins(self.PAD, self.PAD, self.PAD, 8)
         outer.setSpacing(0)
 
-        # 网格放进滚动区：条目多时只滚网格，底部创建按钮固定
-        scroll = QScrollArea(panel)
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        scroll.setFrameShape(QFrame.NoFrame)
-        install_fast_wheel(scroll)
-        scroll.setStyleSheet(
-            f"""
-            QScrollArea {{ background: transparent; border: none; }}
-            QScrollArea > QWidget > QWidget {{ background: transparent; }}
-            {get_unified_scrollbar_style(6)}
-            """
-        )
-        scroll.viewport().setStyleSheet(
-            f"background: {Colors.CARD_BG.format(alpha=255)};"
-        )
-
-        content = QWidget()
-        content.setStyleSheet(f"background: {Colors.CARD_BG.format(alpha=255)};")
-        # 格子背景显式用不透明卡色：transparent 在深色 palette 下会把
-        # QToolButton 默认底透成黑色（浅色主题下出现黑块、文字不可见）。
-        cell_bg = Colors.CARD_BG.format(alpha=255)
-        grid = QGridLayout(content)
-        grid.setContentsMargins(0, 0, 0, 0)
-        grid.setHorizontalSpacing(self.GAP)
-        grid.setVerticalSpacing(self.GAP)
         cols = max(2, min(self.MAX_COLS, len(items)))
-        # 格子样式必须设在 cell 自身：样式表挂在祖先 panel 上时，Qt 只把字体
-        # 继承下去，背景/hover 的绘制规则不进入 cell 的绘制路径（QToolButton
-        # 仍按默认 palette 画按钮底：深色下黑块、hover 是默认描边）。实测
-        # cell 自身 setStyleSheet 后背景/hover/字体三者都生效。
-        cell_qss = (
-            f"QToolButton {{ background: {cell_bg}; border: none; border-radius: 6px;"
-            f" color: {Colors.TEXT_PRIMARY}; {get_font_family_css()} {font_size_css(12)}; padding: 4px 2px; }}"
-            f"QToolButton:hover {{ background: {Colors.TAB_ACTIVE_BG}; color: {Colors.TEXT_PRIMARY}; }}"
-        )
-        for i, (icon, title, payload) in enumerate(items):
-            cell = QToolButton(content)
-            cell.setObjectName("pluginGridCell")
-            cell.setStyleSheet(cell_qss)
-            cell.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
-            cell.setText(title)
-            cell.setIcon(icon if icon is not None and not icon.isNull() else get_icon("工具"))
-            cell.setIconSize(QSize(22, 22))
-            cell.setFixedSize(self.CELL_W, self.CELL_H)
-            # 关掉 QToolButton 默认按钮描边（右下 1px 阴影线），浅色底上会显脏
-            cell.setAutoRaise(True)
-            cell.setCursor(Qt.PointingHandCursor)
-            cell.clicked.connect(lambda _checked=False, p=payload: self._pick(p))
-            # 右键：自己弹菜单，不让事件继续传到父级 QMenu——QMenu 收到右键
-            # 会关闭自身（用户反馈「右键完弹窗就消失了」）。eventFilter 拦
-            # press/release 两拍，release 时按格子内坐标弹菜单。
-            cell.setProperty("pluginPayload", payload)
-            # WA_Hover：QSS 的 :hover 只有在控件带 WA_Hover 时才进入
-            # styleOption.State_MouseOver。样式来自祖先 panel，Qt 不会为后代
-            # 自动开这个属性，不设则 hover 永远不生效。
-            cell.setAttribute(Qt.WA_Hover, True)
-            cell.setContextMenuPolicy(Qt.NoContextMenu)
-            cell.installEventFilter(self)
-            grid.addWidget(cell, i // cols, i % cols)
-        scroll.setWidget(content)
-
-        rows = (len(items) + cols - 1) // cols
-        content_h = rows * self.CELL_H + max(0, rows - 1) * self.GAP
         screen_h = QApplication.primaryScreen().availableGeometry().height()
         limit = min(int(screen_h * self.MAX_HEIGHT_RATIO), self.MAX_HEIGHT_PX)
         if max_height is not None:
             # max_height 是「整个弹窗允许的最大高度」：扣掉顶部按钮与内边距，
             # 剩下的给网格——窗口矮于屏幕时弹窗不出窗口
             limit = min(limit, int(max_height) - self.CHROME_H)
-        max_h = max(self.CELL_H, limit)
-        scroll.setFixedHeight(min(content_h, max_h))
+        entries = [GridEntry(icon, title, payload) for icon, title, payload in items]
+        scroll = self._setup_grid(panel, entries, stacked=True, limit=limit)
+        overflow = self._size_grid(cols, self.CELL_W)
 
         create = QPushButton(get_icon("新建"), "创建自己的插件", panel)
         create.setIconSize(QSize(16, 16))
@@ -853,7 +790,7 @@ class _PluginGridMenu(RoundedMenu):
         outer.addWidget(scroll)
 
         # 需要滚动时预留滚动条宽度（QSS 6px + 2px 容差），避免固定宽格子被挤压
-        scrollbar_w = 8 if content_h > max_h else 0
+        scrollbar_w = 8 if overflow else 0
         panel.setFixedWidth(
             cols * self.CELL_W + (cols - 1) * self.GAP + self.PAD * 2 + scrollbar_w
         )
@@ -995,7 +932,8 @@ class TabItem(_SidebarRow):
         self._body = QWidget(self)
         self._body.setStyleSheet("background: transparent;")
         body_layout = QVBoxLayout(self._body)
-        body_layout.setContentsMargins(0, 0, 0, 0)
+        # 关闭按钮按需创建，首次悬停前先预留同等宽度，避免标题突然改变省略位置。
+        body_layout.setContentsMargins(0, 0, self._ACTION_SIZE + layout.spacing(), 0)
         body_layout.setSpacing(2)
         self._body_layout = body_layout
 
@@ -1109,6 +1047,8 @@ class TabItem(_SidebarRow):
             self._apply_compact_icon_box(self._compact)
             self._apply_project_to_icon()
         self._refresh_tree_indent()
+        self._pin_icon = None
+        self._sync_pin()
         self._apply_title_style()
         if _IS_MAC:
             self._refresh_row_height()
@@ -1159,11 +1099,29 @@ class TabItem(_SidebarRow):
         self.layout().addWidget(self._member_time)
         self._apply_title_style()
 
+    _ACTION_SIZE = 20
+
+    def _sync_action_space(self):
+        """行尾按钮显示与隐藏不挪动标题、摘要和时间。折叠及团队成员行不占空位。"""
+        reserve = 0
+        for key, needed in (("_close_btn", not self._team_mode), ("_pin_btn", self._tree_row)):
+            occupied = needed and not self._compact
+            button = self.__dict__.get(key)
+            if button is None:
+                if occupied:
+                    reserve += self._ACTION_SIZE + self.layout().spacing()
+                continue
+            policy = button.sizePolicy()
+            if policy.retainSizeWhenHidden() != occupied:
+                policy.setRetainSizeWhenHidden(occupied)
+                button.setSizePolicy(policy)
+        self._body_layout.setContentsMargins(0, 0, reserve, 0)
+
     def _ensure_pin_button(self):
         if self.__dict__.get("_pin_btn") is not None:
             return
         self._pin_btn = TransparentToolButton(self)
-        self._pin_btn.setFixedSize(20, 20)
+        self._pin_btn.setFixedSize(self._ACTION_SIZE, self._ACTION_SIZE)
         self._pin_btn.setIconSize(QSize(scale_icon_size(14), scale_icon_size(14)))
         self._pin_btn.setCursor(Qt.PointingHandCursor)
         self._pin_btn.setVisible(False)
@@ -1174,22 +1132,22 @@ class TabItem(_SidebarRow):
             self.layout().insertWidget(self.layout().indexOf(close), self._pin_btn)
         else:
             self.layout().addWidget(self._pin_btn)
+        self._sync_action_space()
 
     def _ensure_close_button(self):
         if self.__dict__.get("_close_btn") is not None:
             return
         self._close_btn = TransparentToolButton(self)
         self._close_btn.setIcon(FIF.CLOSE)
-        self._close_btn.setFixedSize(20, 20)
+        self._close_btn.setAccessibleName("关闭会话")
+        self._close_btn.setFixedSize(self._ACTION_SIZE, self._ACTION_SIZE)
         self._close_btn.setVisible(False)
         self._close_btn.setToolButtonStyle(Qt.ToolButtonIconOnly)
         self._close_btn_orig_ss = self._close_btn.styleSheet()
         self._close_btn.clicked.connect(self._on_close_btn_clicked)
-        pin_btn = self.__dict__.get("_pin_btn")
-        if pin_btn is None:
-            self.layout().addWidget(self._close_btn)
-        else:
-            self.layout().insertWidget(self.layout().indexOf(pin_btn), self._close_btn)
+        # 无论先置顶还是先悬停，关闭按钮始终位于最右侧。
+        self.layout().addWidget(self._close_btn)
+        self._sync_action_space()
 
     def _ensure_close_timer(self):
         timer = self.__dict__.get("_close_timer")
@@ -1501,6 +1459,7 @@ class TabItem(_SidebarRow):
         if self._tree_row == on:
             return
         self._tree_row = on
+        self._sync_action_space()
         if on:
             self.layout().setContentsMargins(tree_content_left(), 5, _SCROLLBAR_RESERVE, 5)
             self._icon_widget.setVisible(False)
@@ -1562,8 +1521,12 @@ class TabItem(_SidebarRow):
             if not self._pinned and not self._hovered:
                 return
             self._ensure_pin_button()
-        self._pin_btn.setIcon(get_icon("取消置顶" if self._pinned else "置顶"))
-        self._pin_btn.setToolTip("取消置顶" if self._pinned else "置顶")
+        icon = ("取消置顶" if self._pinned else "置顶", isDarkTheme())
+        if self.__dict__.get("_pin_icon") != icon:
+            self._pin_icon = icon
+            self._pin_btn.setIcon(get_icon(icon[0]))
+            self._pin_btn.setToolTip(icon[0])
+            self._pin_btn.setAccessibleName(icon[0])
         self._pin_btn.setVisible(self._pinned or self._hovered)
 
     def set_capsule(self, text: str, color: str = ""):
@@ -1697,7 +1660,9 @@ class TabItem(_SidebarRow):
         if self._team_mode == team_mode:
             return
         self._team_mode = team_mode
+        self._sync_action_space()
         if team_mode:
+            self._cancel_close_confirm()
             # 团队成员行不显示单个关闭按钮（右键菜单「关闭标签页」仍可关）
             close_btn = self.__dict__.get("_close_btn")
             if close_btn is not None:
@@ -1870,6 +1835,7 @@ class TabItem(_SidebarRow):
         if self._compact == compact:
             return
         self._compact = compact
+        self._sync_action_space()
         if compact:
             # 进入紧凑态：关闭确认态无意义（按钮被隐藏），直接取消恢复
             self._cancel_close_confirm()
@@ -2023,7 +1989,7 @@ class TabItem(_SidebarRow):
         close_btn = self.__dict__.get("_close_btn")
         if close_btn is None:
             return
-        if not self._confirming_close and not close_btn.isEnabled():
+        if not self._confirming_close:
             return
         self._confirming_close = False
         timer = self.__dict__.get("_close_timer")
@@ -2032,7 +1998,7 @@ class TabItem(_SidebarRow):
         close_btn.setEnabled(True)
         close_btn.setIcon(FIF.CLOSE)
         close_btn.setText("")
-        close_btn.setFixedSize(20, 20)
+        close_btn.setFixedSize(self._ACTION_SIZE, self._ACTION_SIZE)
         # 还原 控件原有样式（不能 setStyleSheet("")，否则连全局样式一起清掉）
         close_btn.setStyleSheet(self.__dict__.get("_close_btn_orig_ss", ""))
         close_btn.setToolButtonStyle(Qt.ToolButtonIconOnly)
@@ -2082,6 +2048,11 @@ class TabItem(_SidebarRow):
         self._hover_timer.stop()
         self._hide_timer.stop()
         self._hide_hover_card()
+        self._cancel_close_confirm()
+        close = self.__dict__.get("_close_btn")
+        if close is not None:
+            close.hide()
+        self._sync_pin()
         # 行隐藏期间的点击抑制作废：重新可见后鼠标若仍在此行，应能正常 hover 弹卡
         self._hover_suppressed = False
 
@@ -2653,7 +2624,7 @@ class TabPanel(QWidget):
         self._titlebar_list_infos: Dict[str, Any] = {}
         self._active_titlebar_list_id: Optional[str] = None
         self._tree_snapshot = None  # 树节点签名，用于跳过无变化的重建
-        self._plugin_divider: Optional[QFrame] = None  # 常驻区 pin ↔ 非 pin 的分隔线（重建时重建）
+        self._plugin_divider: Optional[_InsetHLine] = None  # 常驻区 pin ↔ 非 pin 的分隔线（重建时重建）
         self._tab_divider: Optional[_InsetHLine] = None  # 顶部 tab 栏 ↔ 插件栏的分隔线（随 tab 挂载）
         self._setup_ui()
 
@@ -3036,95 +3007,64 @@ class TabPanel(QWidget):
         }
         self._plugin_infos = system_infos + custom_infos
 
-        # 签名短路前先把胶囊同步到现有行：徽标是纯文本状态，变化不该触发
-        # 全量重建（插件市场每 30 分钟检查一次更新，重建一次侧栏 500ms+）。
-        self._apply_plugin_badges(badges)
+        # 热重载可只替换回调。即使外观和排序都没变，点击也要读取最新注册项。
+        self._sidebar_items_snapshot = list(sidebar_items)
         # 内置「插件扩展」入口的接管同步（同上：纯局部状态，不进重建签名）
         self._apply_custom_entry_takeover(
             pm, (snapshot.get("replacements") or {}).get(_BUILTIN_ENTRY_CUSTOM_PLUGINS), sidebar_items
         )
 
-        # [PERF] 数据签名短路：本方法被窗口 showEvent / 插件注册表变更 / pin
-        # 切换反复调用，而多数调用时插件数据并无变化。全量销毁重建 N 行实测
-        # 500ms+（每行一次 UIPluginRow 构造 + 多路信号连接 + deleteLater 排队）。
-        # 签名含分组与排序结果、pin 集合、图标路径，任一插件增删/改名/换图标/
-        # 改分组或 pin 变更都会改变签名 → 照旧走真重建。
-        signature = (
-            tuple(system_infos),
-            tuple(custom_infos),
-            tuple(sorted(pinned)),
-            tuple(self._plugin_icon_path(pm, entry[3]) for entry in system_infos + custom_infos),
-        )
+        icon_paths = tuple(self._plugin_icon_path(pm, e[3]) for e in self._plugin_infos)
+        signature = (tuple(system_infos), tuple(custom_infos), tuple(sorted(pinned)), icon_paths)
         if signature == getattr(self, "_ui_plugins_signature", None) and self._plugin_rows_alive():
+            self._apply_plugin_badges(badges)
             return
         self._ui_plugins_signature = signature
 
-        # ── 系统插件区 ──
-        while self._system_plugin_layout.count() > 0:
-            item = self._system_plugin_layout.takeAt(0)
-            widget = item.widget()
-            if widget is not None:
+        # 固定、更改顺序和热加载只调整受影响的入口。相同的行保留信号、提示和悬停进度。
+        reusable = {}
+        while self._system_plugin_layout.count():
+            widget = self._system_plugin_layout.takeAt(0).widget()
+            if widget is None:
+                continue
+            identity = getattr(widget, "_entry_key", None)
+            if identity is not None and identity not in reusable:
+                reusable[identity] = widget
+            else:
+                widget.hide()
                 widget.deleteLater()
         self._system_plugin_buttons = []
-        self._plugin_divider = None  # 重建后旧分隔线已 deleteLater，引用同步作废
-        seen_pinned_row = False  # 已成功渲染的固定行（分隔线只插在固定行之后）
-        divider_added = False
-        for kind, key, title, plugin_name, _priority in system_infos:
-            # 常驻区（固定项）↔ 未固定插件之间的分隔线；无固定项不显示。
-            # 样式对齐 _plugin_separator_2（1px DIVIDER_COLOR）。
-            if not divider_added and seen_pinned_row and plugin_name not in pinned:
-                divider = _InsetHLine(self._system_plugin_section, top=4, bottom=2, inset=11)
-                self._system_plugin_layout.addWidget(divider)
-                self._plugin_divider = divider
-                divider_added = True
-            # ★ T3 修复：单行构造异常不中断整体刷新（任一插件构造抛异常时
-            # 跳过该插件，其余插件继续重建——否则一个"毒条目"导致整批
-            # UI 插件按钮全部不显示）。
-            try:
-                row = UIPluginRow(
-                    title,
-                    self._get_plugin_icon(pm, plugin_name),
-                    self._system_plugin_section,
-                    plugin_name=plugin_name,
-                    card_id=key,
-                    enable_position_menu=(kind == "card"),
-                    kind=kind,
-                )
-            except Exception as e:
-                logger.warning("[refresh_ui_plugins] 跳过异常插件 %s: %s", plugin_name, e)
-                continue
-            if kind == "sidebar":
-                info = next((s for s in sidebar_items if s.item_id == key), None)
-                row.clicked.connect(lambda cid=key, sid=info: self._on_sidebar_item_clicked(sid))
-            elif kind == "window":
-                row.clicked.connect(lambda cid=key: self._on_ui_plugin_window_clicked(cid))
-                row.popoutRequested.connect(lambda cid=key: self._on_ui_plugin_popout_requested(cid))
-            else:
-                row.clicked.connect(lambda cid=key: self._on_ui_plugin_clicked(cid))
-                row.positionRequested.connect(self._on_ui_plugin_position_requested)
-                row.popoutRequested.connect(lambda cid=key: self._on_ui_plugin_popout_requested(cid))
-            row.pinToggled.connect(self._on_ui_plugin_pin_toggled)
-            # tooltip 只挂行级一份（图标已不单独挂，避免双 tooltip）；
-            # 行几何覆盖图标，收起态悬浮仍能出插件名。
-            install_hover_tooltip(row, title)
+        self._plugin_divider = None
+        seen_pinned_row = False
+        for (kind, key, title, plugin_name, _priority), icon_path in zip(system_infos, icon_paths):
+            identity = (kind, key, title, plugin_name, icon_path)
+            row = reusable.pop(identity, None)
+            if row is None:
+                try:
+                    row = self._create_plugin_entry(pm, kind, key, title, plugin_name)
+                except Exception as exc:
+                    logger.warning(f"[refresh_ui_plugins] 跳过异常插件 {plugin_name}: {exc}")
+                    continue
+                row._entry_key = identity
+            # 只在确实有两种可见入口时插分隔线。
+            if self._plugin_divider is None and seen_pinned_row and plugin_name not in pinned:
+                self._plugin_divider = _InsetHLine(self._system_plugin_section, top=4, bottom=2, inset=11)
+                self._system_plugin_layout.addWidget(self._plugin_divider)
             self._system_plugin_layout.addWidget(row)
             self._system_plugin_buttons.append(row)
             if plugin_name in pinned:
                 seen_pinned_row = True
-        # ── 自定义插件区：只存条目数据，弹窗打开时再建控件 ──
-        self._sidebar_items_snapshot = list(sidebar_items)
+        for row in reusable.values():
+            row.hide()
+            row.deleteLater()
+
+        # 自定义区只保存数据。插件变动不需要切换整个侧栏模式或重建会话树。
         self._custom_plugin_entries = [
             (kind, key, title, plugin_name, kind == "card") for kind, key, title, plugin_name, _priority in custom_infos
         ]
         self._custom_plugin_badge.setText(str(len(custom_infos)))
-        self._apply_plugin_bar_visibility()
-
-        self._refresh_plugin_style()
-
-        # 重建后重新应用胶囊（上面那次同步只作用于旧行）与紧凑 UI
         self._apply_plugin_badges(badges)
-        # 重建后重新应用紧凑 UI（单行形态：折叠态只藏 label/badge）
-        self._update_toggle_button()
+        self._apply_plugin_bar_visibility()
         # 条目快照已变：通知自行渲染插件入口的消费方（能力池 plugin.entries）
         try:
             from app.core.infra.ui_event_bus import EV_PLUGIN_ENTRIES_CHANGED, UIEventBus
@@ -3135,6 +3075,27 @@ class TabPanel(QWidget):
             )
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[TabPanel] 插件条目变更事件发布失败：{e}")
+
+    def _create_plugin_entry(self, pm, kind, key, title, plugin_name):
+        row = UIPluginRow(
+            title,
+            self._get_plugin_icon(pm, plugin_name),
+            self._system_plugin_section,
+            plugin_name=plugin_name,
+            card_id=key,
+            enable_position_menu=kind == "card",
+            kind=kind,
+        )
+        entry = (kind, key, title, plugin_name)
+        row.clicked.connect(lambda: self._activate_custom_plugin(entry))
+        if kind in ("card", "window"):
+            row.popoutRequested.connect(lambda: self._on_ui_plugin_popout_requested(key))
+        if kind == "card":
+            row.positionRequested.connect(self._on_ui_plugin_position_requested)
+        row.pinToggled.connect(self._on_ui_plugin_pin_toggled)
+        install_hover_tooltip(row, title)
+        row.set_compact(self._collapsed)
+        return row
 
     def _on_sidebar_item_clicked(self, info):
         """独立侧边栏项点击：组上下文（当前窗口 + item_id）派发 info.on_click"""
@@ -3434,7 +3395,7 @@ class TabPanel(QWidget):
         menu.deleteLater()
 
     def _activate_custom_plugin(self, entry):
-        """弹窗条目点击：按 kind 分发到与插件行一致的处理器"""
+        """常驻行与弹窗共用入口分发，独立侧栏项按当前快照取回调。"""
         kind, key, _title, plugin_name = entry
         if kind == "sidebar":
             info = next((s for s in getattr(self, "_sidebar_items_snapshot", []) if s.item_id == key), None)
@@ -5895,7 +5856,7 @@ class TabPanel(QWidget):
         # 上方间距由系统区 bottom margin 2 给，行高与系统行一致；旧值按
         # (左,上,右,下) 顺序写进 QSS，错位成上下 3+5，整行看着高出一截。
         margin = "0px" if compact else "0px 5px 2px 3px"
-        self._custom_plugin_card.setStyleSheet(f"""
+        set_style_sheet_if_changed(self._custom_plugin_card, f"""
             #customPluginCard {{
                 background: transparent;
                 border: none;

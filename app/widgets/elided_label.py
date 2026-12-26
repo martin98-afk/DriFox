@@ -99,17 +99,16 @@ class _ElidedLabel(QLabel):
 
     def setText(self, text: str):
         """设置完整文本，同时清除高亮"""
-        self._full_text = text
-        self._single_line = _to_single_line(text)
-        self._full_text_w = None  # 文本变了，全文宽度缓存作废
-        self._last_elided_w = -1  # 内容换了，同宽度也要重算
-        self._hl_query = ""
-        self._hl_queries = []
-        self._hl_color = ""
-        if not self._hover_scroll:
-            self.setToolTip(self._full_text)
-        self._reset_scroll()  # 换文本后旧的滚动偏移没有意义
-        self._update_elided()
+        self.set_highlighted_text(text, [], "")
+
+    def set_highlighted_text(self, text: str, queries: List[str], color: str):
+        """复用补全行时一次提交原文和命中，避免先退回纯文本再重建富文本布局。"""
+        if text != self._full_text:
+            self._full_text = text
+            self._single_line = _to_single_line(text)
+            if not self._hover_scroll:
+                self.setToolTip(text)
+        self.setHighlights(queries, color)
 
     def sizeHint(self):
         """sizeHint 返回**完整文本**宽度（受 maximumWidth 封顶），而非当前显示文本宽度。

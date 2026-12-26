@@ -102,3 +102,57 @@ def test_dropdown_keyboard_and_anchor(settings_dom, qtbot):
         js(f"document.activeElement.dispatchEvent(new KeyboardEvent('keydown', {{key: '{key}'}}))")
     assert js("state.values.mode") == "5"
     assert js("document.activeElement === document.querySelector('.select')")
+
+
+def test_long_dropdown_visible_rows_follow_keyboard_and_value(settings_dom):
+    _, js = settings_dom
+    js("""
+        window.choices = Array.from({length:1000}, (_,i)=>({label:'候选 '+i, value:i}));
+        window.wrap = makeSelect({key:'long-menu',local:true,options:choices}, 0, '');
+        document.getElementById('root').prepend(wrap);
+        window.btn = wrap.querySelector('button');
+        window.menu = wrap.querySelector('ul');
+        window.keys = key => document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true}));
+        window.inMenu = () => {
+            const a = document.activeElement.getBoundingClientRect(), b = menu.getBoundingClientRect();
+            return a.top>=b.top && a.bottom<=b.bottom+1;
+        };
+        window.__setValue('long-menu', 876);
+    """)
+    assert js("btn.title==='候选 876' && !menu.childElementCount")
+    js("btn.click()")
+    assert js("inMenu() && document.activeElement.dataset.value==='876'")
+    assert js("document.activeElement.getAttribute('aria-selected')==='true' && menu.children.length < 48")
+    js("keys('PageDown')")
+    assert js("inMenu() && Number(document.activeElement.dataset.value)>876")
+    js("keys('End')")
+    assert js("inMenu() && document.activeElement.dataset.value==='999'")
+    js("keys('ArrowDown')")
+    assert js("inMenu() && document.activeElement.dataset.value==='0'")
+    js("keys('ArrowUp');keys('Enter')")
+    assert js("menu.hidden && document.activeElement===btn && state.values['long-menu']===999")
+    js("btn.click();keys('Home');keys('PageDown');keys('Escape')")
+    assert js("menu.hidden && btn.title==='候选 999' && !__menuOpenRepositioners.size")
+
+
+def test_font_menu_scroll_and_external_update(settings_dom, qtbot):
+    _, js = settings_dom
+    js("""
+        window.wrap = makeSelect({key:'font-list',font:true,local:true,options:
+            Array.from({length:300},(_,i)=>({label:'字体 '+i, value:'Font '+i}))}, 'Font 0', '');
+        document.getElementById('root').prepend(wrap);
+        window.menu = wrap.querySelector('ul');
+        window.btn = wrap.querySelector('button');
+        window.__setValue('font-list','Font 8');
+        btn.click();
+    """)
+    assert js("btn.style.fontFamily.includes('Font 8') && document.activeElement.textContent==='字体 8'")
+    js("menu.scrollTop=menu.scrollHeight")
+    qtbot.waitUntil(lambda: js("!!menu.querySelector('[data-value=\"Font 299\"]')"))
+    assert js("menu.querySelectorAll('li').length < 48 && menu.contains(document.activeElement)")
+    js("menu.querySelector('[data-value=\"Font 299\"]').click()")
+    assert js("menu.hidden && btn.title==='字体 299' && btn.style.fontFamily.includes('Font 299')")
+    js("window.__setValue('font-list','Font 4');btn.click()")
+    assert js("document.activeElement.dataset.value==='Font 4' && !menu.scrollTop")
+    js("render()")
+    assert js("!__activeDropdownCloser && !__menuOpenRepositioners.size")
