@@ -356,8 +356,8 @@ class CardManager:
                 still_suppressed |= ids
             win_data["suppressed_by_others"] &= still_suppressed
 
-    def show_card(self, card_id: str, window_id: str):
-        """显示指定窗口的指定卡片"""
+    def show_card(self, card_id: str, window_id: str, *, resume: bool = False):
+        """显示指定卡片。切回已打开的补全卡时只恢复可见性，不重新初始化编辑器。"""
         if window_id not in self._window_data:
             return
 
@@ -487,7 +487,9 @@ class CardManager:
         # 显示卡片
         try:
             # 调用卡片的 show_card 方法（由卡片自己管理计时器）
-            if hasattr(card_widget, "show_card"):
+            if resume and container_type == ContainerType.COMPLETION:
+                card_widget.setVisible(True)
+            elif hasattr(card_widget, "show_card"):
                 card_widget.show_card()
                 # ★ 契约兜底：容器 add_card 统一 setVisible(False) 藏卡，实现
                 # show_card() 的卡由卡片自管可见性——沿用旧弹窗语义只做业务
@@ -499,7 +501,8 @@ class CardManager:
                 card_widget.setVisible(True)
             # [A2] 弹出过渡：仅覆盖层/补全弹出路径（本分支），dock 停靠分支
             # （上方早退）是侧栏嵌入形态、不做弹出动画。已可见卡早退不重放。
-            _animate_card_popup(card_widget)
+            if not resume:
+                _animate_card_popup(card_widget)
         except RuntimeError:
             # 竞态条件：检测后 widget 被删除了
             self._check_and_remove_deleted_card(window_id, card_id, container_type, card_widget)
@@ -525,8 +528,8 @@ class CardManager:
         except Exception:
             pass
 
-    def hide_card(self, card_id: str, window_id: str):
-        """隐藏指定窗口的指定卡片"""
+    def hide_card(self, card_id: str, window_id: str, *, from_widget: bool = False):
+        """隐藏指定卡片。响应控件自己的 closed 信号时不再回调其 hide_card。"""
         if window_id not in self._window_data:
             return
 
@@ -561,7 +564,9 @@ class CardManager:
         # 表现为「点提交/忽略均无反应」，而答案其实已送达、正文照常输出）。
         # 记账只在确实属于本卡时交接出去，不动别的卡的占位。
         try:
-            if hasattr(card_widget, "hide_card"):
+            if from_widget:
+                card_widget.setVisible(False)
+            elif hasattr(card_widget, "hide_card"):
                 card_widget.hide_card()
             else:
                 card_widget.setVisible(False)

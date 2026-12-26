@@ -97,6 +97,9 @@
             }
         ]
     },
+    "reload_paths": {
+        "manager.py": ["ui"]
+    },
     "module_prefixes": [
         "system_subagent_manager"
     ]

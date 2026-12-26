@@ -1,0 +1,152 @@
+"""服务商的定向试载、崩溃回退与来源边界。"""
+
+import sys
+
+import pytest
+
+from app.plugins.loaders import provider_loader as loader
+from app.plugins.registries.provider_registry import ProviderDef, ProviderRegistry
+from tools.eol_guard import write_text_keep_eol
+
+
+def _source(name, version):
+    return (
+        "from app.plugins.registries.provider_registry import ProviderDef\n"
+        f"def register(registry):\n    registry.register(ProviderDef(name={name!r}, default_model={version!r}))\n"
+    )
+
+
+@pytest.fixture
+def providers(plugin_reload_host, monkeypatch):
+    pm, svc = plugin_reload_host
+    root = pm._SYSTEM_PLUGIN_DIR / "probe"
+    (root / "providers").mkdir(parents=True)
+    (root / ".drifox-plugin").mkdir()
+    write_text_keep_eol(root / ".drifox-plugin/plugin.json", '{"name":"probe","capabilities":[]}')
+    reg = ProviderRegistry()
+    reg._warmup_done = True
+    watcher = loader.ProviderWatcher(reg, roots=[root.parent])
+    monkeypatch.setattr(loader, "ensure_provider_watcher", lambda: watcher)
+    for name in ("alpha", "beta"):
+        write_text_keep_eol(root / f"providers/{name}.py", _source(name, "v1"))
+    assert svc._do_single_reload("probe", "providers")["providers"]
+    try:
+        yield svc, root, reg, watcher
+    finally:
+        watcher.unload_plugin("probe")
+
+
+@pytest.mark.parametrize("broken", ["def register(", "raise ValueError()", "    raise ValueError()",
+                                    "import sys\nsys.modules['sys'] = None", "    registry.register(object())"])
+def test_failed_registration_never_replaces_any_live_definition(providers, broken):
+    svc, root, reg, _ = providers
+    original = reg.all()
+    modules = {name: sys.modules[f"_plugin_provider_probe_{name}"] for name in ("alpha", "beta")}
+    write_text_keep_eol(root / "providers/alpha.py", _source("alpha", "v2"))
+    write_text_keep_eol(root / "providers/beta.py", _source("beta", "v2") + broken)
+    assert not svc._do_single_reload("probe", "providers")["providers"]
+    assert all(reg.get(item.name) is item for item in original)
+    assert all(sys.modules[f"_plugin_provider_probe_{name}"] is mod for name, mod in modules.items())
+    (root / "providers/beta.py").unlink()
+    assert svc._do_single_reload("probe", "providers")["providers"]
+    assert reg.names() == ["alpha"] and reg.get("alpha").default_model == "v2"
+    assert "_plugin_provider_probe_beta" not in sys.modules
+
+
+def test_reload_never_scans_siblings_and_enforces_owner(providers, monkeypatch):
+    svc, root, reg, _ = providers
+    monkeypatch.setattr(loader, "_ordered_plugin_dirs", lambda *args: pytest.fail("不应扫描同级目录"))
+    code = _source("alpha", "v2").replace("))", "), source='builtin')")
+    write_text_keep_eol(root / "providers/alpha.py", code)
+    assert svc._do_single_reload("probe", "providers")["providers"]
+    assert reg.get("alpha").source == "plugin:probe" and reg.get("alpha").default_model == "v2"
+
+
+def test_readers_see_previous_generation_and_concurrent_write_wins(providers, monkeypatch):
+    _, _, reg, watcher = providers
+    original = reg.get("alpha")
+    load = loader._load_module
+    other = ProviderDef("alpha")
+
+    def intercept(*args, **kwargs):
+        assert reg.get("alpha") is original
+        reg.clear_source("plugin:probe")
+        assert reg.register(other, source="other")
+        monkeypatch.setattr(loader, "_load_module", load)
+        return load(*args, **kwargs)
+
+    monkeypatch.setattr(loader, "_load_module", intercept)
+    assert watcher.reload_plugin("probe") is False
+    assert reg.get("alpha") is other and reg.names() == ["alpha"]
+
+
+def test_independent_provider_edit_reuses_only_verified_entries(providers, monkeypatch):
+    svc, root, reg, _ = providers
+    manifest = root / ".drifox-plugin/plugin.json"
+    write_text_keep_eol(manifest, '{"name":"probe","capabilities":[],"independent_providers":true}')
+    helper = root / "providers/_common.py"
+    write_text_keep_eol(helper, "value = 1")
+    assert svc._do_single_reload("probe", "__manifest__")["providers"]
+    beta = reg.get("beta")
+    original_module = sys.modules["_plugin_provider_probe_beta"]
+    seen = []
+    load = loader._load_module
+
+    def track(*args, **kwargs):
+        seen.append(args[1].name)
+        return load(*args, **kwargs)
+
+    monkeypatch.setattr(loader, "_load_module", track)
+    alpha = root / "providers/alpha.py"
+    write_text_keep_eol(alpha, _source("alpha", "v2"))
+    assert svc._do_single_reload("probe", "providers")["providers"]
+    assert seen == ["alpha.py"]
+    assert reg.get("alpha").default_model == "v2" and reg.get("beta") is beta
+    assert sys.modules["_plugin_provider_probe_beta"] is original_module
+    write_text_keep_eol(alpha, _source("alpha", "v3") + "    raise ValueError()")
+    assert not svc._do_single_reload("probe", "providers")["providers"]
+    assert reg.get("alpha").default_model == "v2" and reg.get("beta") is beta
+    write_text_keep_eol(alpha, _source("alpha", "v4"))
+    write_text_keep_eol(helper, "value = 2")
+    seen.clear()
+    assert svc._do_single_reload("probe", "providers")["providers"]
+    assert seen == ["alpha.py", "beta.py"] and reg.get("beta") is not beta
+    assert reg.get("alpha").default_model == "v4"
+
+
+def test_reloading_unrelated_plugin_does_not_remove_similar_module_names(providers, monkeypatch):
+    from types import ModuleType
+
+    _, _, _, watcher = providers
+    other = ModuleType("_plugin_provider_probe_more_alpha")
+    other.__drifox_provider_owner__ = "probe_more"
+    monkeypatch.setitem(sys.modules, other.__name__, other)
+    watcher.unload_plugin("probe")
+    assert sys.modules[other.__name__] is other
+
+
+def test_cross_root_override_changes_only_one_name(plugin_reload_host, monkeypatch):
+    pm, svc = plugin_reload_host
+    roots = [pm._SYSTEM_PLUGIN_DIR, pm._app_data_dir / "plugins"]
+    reg = ProviderRegistry()
+    reg._warmup_done = True
+    watcher = loader.ProviderWatcher(reg, roots=roots)
+    monkeypatch.setattr(loader, "ensure_provider_watcher", lambda: watcher)
+    monkeypatch.setattr(loader, "_root_kind", lambda root: "user" if root == roots[1] else "system")
+    for root, name in zip(roots, ["lower", "upper"]):
+        manifest = root / name / ".drifox-plugin/plugin.json"
+        manifest.parent.mkdir(parents=True)
+        write_text_keep_eol(manifest, '{"name":"' + name + '"}')
+        (root / name / "providers").mkdir()
+        write_text_keep_eol(root / name / "providers/main.py", _source("shared", name))
+    write_text_keep_eol(roots[0] / "lower/providers/other.py", _source("other", "lower"))
+    try:
+        assert svc._do_single_reload("lower", "providers")["providers"]
+        other = reg.get("other")
+        assert svc._do_single_reload("upper", "providers")["providers"]
+        assert reg.get("shared").default_model == "upper" and reg.get("other") is other
+        watcher.unload_plugin("upper")
+        assert reg.get("shared").default_model == "lower" and reg.get("other") is other
+    finally:
+        watcher.unload_plugin("upper")
+        watcher.unload_plugin("lower")

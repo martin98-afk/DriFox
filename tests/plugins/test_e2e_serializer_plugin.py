@@ -92,36 +92,23 @@ def test_builtin_reloaders_cover_serializers():
     assert "serializers" in RELOADED_COMPONENTS
 
 
-def test_reloader_dispatch_serializers(monkeypatch):
-    """reloader 分派链：serializers → runtime loader scan"""
-    from app.plugins import kernel
+def test_reloader_dispatch_serializers(plugin_reload_host):
+    """通过正式宿主、临时插件目录和真实清单探测检查 serializers 分派。"""
+    from app.plugins.kernel import get_reloader_registry
+    from tools.eol_guard import write_text_keep_eol
 
-    reg = kernel.ComponentReloaderRegistry()
+    pm, host = plugin_reload_host
+    root = pm._SYSTEM_PLUGIN_DIR / "demo-plugin"
+    (root / ".drifox-plugin").mkdir(parents=True)
+    (root / "serializers").mkdir()
+    write_text_keep_eol(root / ".drifox-plugin" / "plugin.json", '{"name":"demo-plugin"}')
+    write_text_keep_eol(root / "serializers" / "demo.py", "def register(registry): pass")
     calls = []
-
-    def _fake_reloader(ctx):
-        calls.append((ctx.component, ctx.plugin_name))
-        return True
-
-    reg.register("serializers", _fake_reloader)
-    monkeypatch.setattr(kernel, "get_reloader_registry", lambda: reg)
-
-    backend_cls = pytest.importorskip("app.core.conversation.backend").ChatBackend
-    backend = backend_cls.__new__(backend_cls)
-    from unittest.mock import MagicMock
-
-    fake_pm = MagicMock()
-    fake_pm.is_initialized.return_value = True
-    fake_pm.get_plugin.return_value.components = {"serializers": True}
-    fake_pm.get_plugin.return_value.has_component = lambda c: c == "serializers"
-    fake_pm.rescan_plugin = MagicMock()
-    monkeypatch.setattr(
-        "app.plugins.managers.plugin_manager.PluginManager.get_instance",
-        staticmethod(lambda: fake_pm),
-    )
-    result = backend._reload_single_plugin("demo-plugin", "serializers")
-    assert result["serializers"] is True
-    assert ("serializers", "demo-plugin") in calls
+    get_reloader_registry().register("serializers", lambda ctx: calls.append(ctx) or True)
+    assert host._reload_single_plugin("demo-plugin", "serializers")["serializers"] is True
+    assert [(ctx.component, ctx.plugin_name, ctx.plugin.path) for ctx in calls] == [
+        ("serializers", "demo-plugin", root)
+    ]
 
 
 def test_kernel_known_components_contains_serializers():

@@ -195,6 +195,7 @@ from app.widgets.cards.floating.undo_delete_store import (
     UndoDeleteStore,
     UndoEntry,
 )
+from app.widgets.servo_features import history_frames_enabled
 from app.widgets.servo_view import ServoView, chat_servo_owner
 from app.widgets.message_card import (
     MessageCard,
@@ -13463,7 +13464,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if history_first_paint:
             self._begin_history_first_paint(session.session_id, previous_frame)
         first_run = 0
-        if history_first_paint and position is None and os.getenv("DRIFOX_STAGE17") == "1":
+        if history_first_paint and position is None and history_frames_enabled():
             from app.widgets.history_prefetch import initial_run
 
             first_run = initial_run(self)

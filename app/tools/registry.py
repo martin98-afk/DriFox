@@ -710,14 +710,16 @@ class ToolRegistry:
         with self._lock:
             self._schema_filters[owner] = fn
 
-    def unregister_schema_filter(self, owner: str) -> None:
-        """注销指定 owner 的过滤器（幂等；插件禁用/卸载时调用）。"""
+    def unregister_schema_filter(self, owner: str, *, expected: Callable | None = None) -> None:
+        """按实例撤销时只移除原回调，旧代清理不得删掉同名新过滤器。"""
         stage = getattr(self._stage, "filters", None)
         if stage is not None and owner == stage[0]:
-            stage[1].pop(owner, None)
-            return
+            if expected is None or stage[1].get(owner) is expected:
+                stage[1].pop(owner, None)
+                return
         with self._lock:
-            self._schema_filters.pop(owner, None)
+            if expected is None or self._schema_filters.get(owner) is expected:
+                self._schema_filters.pop(owner, None)
 
     def apply_schema_filters(self, schemas: List[Dict[str, Any]], ctx: Optional[Dict[str, Any]] = None) -> List[Dict]:
         """依次应用全部过滤器；单个过滤器异常时跳过（不拖垮工具下发）。"""

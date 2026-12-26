@@ -426,32 +426,29 @@ def guard_plugin_module(
     Returns:
         True → 允许加载；False → 拒绝并已 logger.warning
     """
-    tag = f"[{component}] " if component else ""
-    if plugin_dir is None:
+    # UI 入口只复用本进程解析出的内容。每次仍按当前清单、模块归属和运行时环境判定。
+    names = tuple(entry_names)
+    key = ("live", *_guard_cache_key(source, ",".join(sorted(set(names)))))
+    analysis = _guard_cache.get(key)
+    if analysis is None:
         try:
-            plugin_dir = Path(path).parent.parent
-        except Exception:
-            plugin_dir = None
-    # 1) sys.modules 写入：声明内且非遮蔽 → 放行（留 info 便于事后审计）；否则拒载
-    for write in find_sys_modules_writes(source):
-        reason = _write_rejection_reason(write.keys, allowed_sys_modules, plugin_dir)
-        if reason is None:
-            logger.info(
-                f"{tag}[ASTGuard] 按 plugin.json module_prefixes 放行模块注册 "
-                f"{list(write.keys or ())}（line {write.lineno}）: {path}"
-            )
-            continue
-        logger.warning(
-            f"{tag}[ASTGuard] 拒绝加载疑似污染 sys.modules 的文件: {path}"
-            f"（line {write.lineno}，{reason}）"
-        )
-        return False
-    # 2) 入口函数检查（按需）
-    if require_register and not has_register_function(source, names=entry_names):
-        # 与原 tool loader 行为一致：缺 register 直接 return False（不警告，
-        # 调试日志，让 plugin_tool_loader 自己的 logger.debug 提示）
-        return False
-    return True
+            tree = ast.parse(source, filename=str(path))
+        except SyntaxError:
+            return False
+        writes, has_register = _scan_module_tree(tree, set(names))
+        analysis = _SourceAnalysis(writes, has_register, [], False)
+        if len(_guard_cache) >= _GUARD_CACHE_MAX:
+            _guard_cache.clear()
+        _guard_cache[key] = analysis
+    return _evaluate_analysis(
+        analysis,
+        path,
+        f"[{component}] " if component else "",
+        require_register=require_register,
+        entry_names=names,
+        allowed_sys_modules=allowed_sys_modules,
+        plugin_dir=plugin_dir if plugin_dir is not None else Path(path).parent.parent,
+    ).ok
 
 
 class GuardResult(NamedTuple):
@@ -653,6 +650,27 @@ def flush_disk_cache() -> None:
             pass
 
 
+def analyze_tree(tree: ast.Module, wanted: Set[str]) -> _SourceAnalysis:
+    """纯语法树分析，供监听预编译和同步加载共用。"""
+    writes, has_register = _scan_module_tree(tree, wanted)
+    return _SourceAnalysis(
+        writes=writes,
+        has_register=has_register,
+        dangerous_imports=_audit_dangerous_imports_in_tree(tree),
+        syntax_error=False,
+    )
+
+
+def remember_analysis(
+    source: str, entry_names: tuple[str, ...], analysis: _SourceAnalysis, *, live: bool = False
+) -> None:
+    """仅缓存源码分析，仍按当前清单和 sys.modules 做最终判断。"""
+    if len(_guard_cache) >= _GUARD_CACHE_MAX:
+        _guard_cache.clear()
+    key = _guard_cache_key(source, ",".join(sorted(set(entry_names))))
+    _guard_cache[("live", *key) if live else key] = analysis
+
+
 def _analyze_source(source: str, entry_names: Iterable[str]) -> Tuple[str | ast.Module, "_SourceAnalysis"]:
     """冷解析同时返回本次语法树供编译；命中磁盘缓存时直接编译原文。"""
     digest = hashlib.sha256(source.encode("utf-8", "surrogatepass")).hexdigest()[:32]
@@ -670,13 +688,7 @@ def _analyze_source(source: str, entry_names: Iterable[str]) -> Tuple[str | ast.
         analysis = _SourceAnalysis([], False, [], True)
         _disk_cache_store(disk_key, analysis)
         return source, analysis
-    writes, has_register = _scan_module_tree(tree, wanted)
-    analysis = _SourceAnalysis(
-        writes=writes,
-        has_register=has_register,
-        dangerous_imports=_audit_dangerous_imports_in_tree(tree),
-        syntax_error=False,
-    )
+    analysis = analyze_tree(tree, wanted)
     _disk_cache_store(disk_key, analysis)
     return tree, analysis
 

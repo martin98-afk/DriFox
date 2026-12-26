@@ -144,6 +144,7 @@ class _RegistryProxy:
         # 本次 register 成功占据（含覆盖）的 item id 集——loader 用于精准卸载时
         # 释放 _occupied 条目（否则低等级根恢复扫描会被残留占用挡住）
         object.__setattr__(self, "_occupied_items", set())
+        object.__setattr__(self, "_offered_items", set())
 
     def __getattr__(self, name: str) -> Any:
         if (self._component, name) in {
@@ -153,7 +154,7 @@ class _RegistryProxy:
         return getattr(self._registry, name)
 
     def register(self, item, source: str = "") -> None:
-        item_id = getattr(item, "id", None)
+        item_id = getattr(item, "platform_id" if self._component == "gateways" else "id", None)
         # D10 细项级停用：单个实现被关掉时直接跳过注册（不占用 id 槽位，
         # 低优先级根的同类实现因此有机会补位）
         if item_id is not None and self._component:
@@ -161,6 +162,7 @@ class _RegistryProxy:
                 logger.debug(f"[RuntimeLoader] {item_id} 细项已停用，跳过注册")
                 return
         if item_id is not None:
+            self._offered_items.add(item_id)
             with self._lock:
                 held = self._occupied.get(item_id)
                 if held is not None:
@@ -217,6 +219,9 @@ class RuntimeComponentLoader:
         # （对齐 ProviderWatcher.scan_now 的 _scan_lock 模式）
         self._scan_lock = threading.Lock()
         self._module_journal: Optional[dict] = None
+        # 记录曾尝试注册的实现（含被高优先级根遮蔽者）。恢复时只执行确有空缺的文件。
+        self._offers: dict[Path, tuple[str, str, frozenset[str]]] = {}
+        self._modules: dict[str, dict[str, Any]] = {}
 
     def scan_roots(self, roots: Optional[List[Path]] = None) -> Set[str]:
         """全量重扫（幂等，整体持锁）：先注销 loader 记录过的 plugin:* 来源，再按 root 顺序注册。
@@ -233,120 +238,118 @@ class RuntimeComponentLoader:
             self._occupied.clear()
             self._occupied_by_source.clear()
             self._source_kind.clear()
+            self._offers.clear()
+            for owner in tuple(self._modules):
+                self._purge_plugin_modules(owner)
             for s in sources:
                 unregister(s)
             # 2) 全量重扫注册
+            from app.plugins.managers.plugin_manager import PluginManager
+
+            pm = PluginManager.get_instance()
+            aliases = {}
+            if pm.is_initialized():
+                for group in getattr(pm, "_discovery_candidates", {}).values():
+                    aliases.update({info.path: info.name for info in group.values() if info.path.name != info.name})
+                aliases.update({info.path: info.name for info in pm.list_plugins() if info.path.name != info.name})
             loaded: Set[str] = set()
             for root in roots:
                 kind = _root_kind(root)
                 if not root.is_dir():
                     continue
                 for plugin_dir in _ordered_plugin_dirs(root):
-                    if not plugin_dir.is_dir() or not _is_selected_plugin_dir(plugin_dir):
-                        continue
                     comp = plugin_dir / self._comp_dir
                     if not comp.is_dir():
                         continue
-                    if not _is_plugin_enabled(plugin_dir.name):
-                        continue
-                    # D9：组件整类停用时跳过该插件的这一类组件
-                    if not _is_component_enabled(plugin_dir.name, self._comp_dir):
-                        continue
-                    # P1/P2：版本/平台门禁——load_blocked 插件不加载其运行时组件
-                    if _is_plugin_load_blocked(plugin_dir.name):
-                        logger.warning(
-                            f"[RuntimeLoader] 跳过被门禁拦截插件的组件: {plugin_dir.name}:{self._comp_dir}"
-                        )
+                    name = aliases.get(plugin_dir, plugin_dir.name)
+                    if not self._selected(plugin_dir, name) or not self._enabled(name):
                         continue
                     for py in sorted(comp.glob("*.py")):
-                        if py.name.startswith("_"):
-                            continue
-                        if self._load_module(py, plugin_dir.name, kind):
-                            loaded.add(plugin_dir.name)
+                        if not py.name.startswith("_") and self._load_module(py, name, kind):
+                            loaded.add(name)
             return loaded
 
-    def _rescan_roots_below(self, rank: int, skip_plugin: str = "") -> None:
-        """覆盖恢复：重扫比目标根更低等级的所有根（被覆盖方），补注册被覆盖组件
+    def _enabled(self, name: str) -> bool:
+        return (
+            _is_plugin_enabled(name)
+            and _is_component_enabled(name, self._comp_dir)
+            and not _is_plugin_load_blocked(name)
+        )
 
-        仅重扫低等级根（如 user 插件卸载后重扫 system 根），其模块的 register
-        经 _RegistryProxy 的「高/同优先级根占用跳过」保护：已存在的他插件组件
-        不被覆盖，仅补注册因目标插件注销而缺失的同名组件（跨根覆盖恢复）。
-        """
-        roots = self._scan_roots_cache or _plugin_roots()
-        for root in roots:
-            if _ROOT_KIND_PRIORITY.get(_root_kind(root), 0) >= rank:
-                continue
-            if not root.is_dir():
-                continue
-            for plugin_dir in sorted(root.iterdir()):
-                if plugin_dir.name == skip_plugin or not _is_selected_plugin_dir(plugin_dir):
-                    continue
-                comp = plugin_dir / self._comp_dir
-                if not comp.is_dir():
-                    continue
-                if not _is_plugin_enabled(plugin_dir.name):
-                    continue
-                # D9：组件整类停用时跳过（与 scan_roots 保持一致）
-                if not _is_component_enabled(plugin_dir.name, self._comp_dir):
-                    continue
-                # P1/P2：版本/平台门禁——load_blocked 插件不重注册其运行时组件
-                if _is_plugin_load_blocked(plugin_dir.name):
-                    logger.warning(
-                        f"[RuntimeLoader] 跳过被门禁拦截插件的组件: {plugin_dir.name}:{self._comp_dir}"
-                    )
-                    continue
-                for py in sorted(comp.glob("*.py")):
-                    if py.name.startswith("_"):
-                        continue
-                    self._load_module(py, plugin_dir.name, _root_kind(root))
+    @staticmethod
+    def _selected(directory: Path, name: str) -> bool:
+        if directory.name == name:
+            return _is_selected_plugin_dir(directory)
+        from app.plugins.managers.plugin_manager import PluginManager
 
-    def _unload_source(self, plugin_name: str) -> int:
-        """注销单插件来源并释放其占据的 item（_occupied 反向索引），返回移除的 item 数"""
+        selected = PluginManager.get_instance().get_plugin(name)
+        return selected is not None and selected.path == directory
+
+    def _restore_displaced(self, rank: int, removed: set[str]) -> None:
+        """新实现仍提供的 ID 无需恢复。跳过未被覆盖的插件及不再生效的来源。"""
+        missing = removed.difference(self._occupied)
+        if not rank or not missing:
+            return
+        for path, (name, kind, ids) in tuple(self._offers.items()):
+            if _ROOT_KIND_PRIORITY.get(kind, 0) >= rank or missing.isdisjoint(ids):
+                continue
+            if path.is_file() and self._selected(path.parent.parent, name) and self._enabled(name):
+                self._load_module(path, name, kind)
+                missing.difference_update(self._occupied)
+                if not missing:
+                    return
+
+    def _unload_source(self, plugin_name: str) -> set[str]:
+        """低优先级来源也可能仍记着旧 ID，不能因此删除当前高优先级实现的占位。"""
         source = f"plugin:{plugin_name}"
+        kind = self._source_kind.pop(source, None)
         items = self._occupied_by_source.pop(source, set())
-        for it in items:
-            self._occupied.pop(it, None)
+        released = {item for item in items if self._occupied.get(item) == kind}
+        for item in released:
+            self._occupied.pop(item, None)
+        for path, (name, origin, _) in tuple(self._offers.items()):
+            if name == plugin_name and origin == kind:
+                del self._offers[path]
         unregister = getattr(self._registry, self._unregister_attr)
         unregister(source)
         self._sources.discard(source)
-        self._source_kind.pop(source, None)
-        return len(items)
+        return released
 
     def unload_plugin(self, plugin_name: str) -> None:
         """精准卸载单个插件的运行时组件（删除/禁用路径），不波及他插件
 
         与 scan_roots 的区别：scan_roots 先注销全部 plugin:* 来源再全量重注册，
         会波及 system 等无关插件。本方法只注销目标插件来源，并对更低等级根
-        重扫一次恢复被其覆盖的同名组件（_rescan_roots_below）。
+        按上次记录的入口恢复被其覆盖的同名组件。
         """
         with self._scan_lock:
             # 先捕获来源等级（_unload_source 会清除 _source_kind 记录）
             removed_rank = _ROOT_KIND_PRIORITY.get(self._source_kind.get(f"plugin:{plugin_name}", "system"), 0)
             removed_items = self._unload_source(plugin_name)
             if removed_items:
-                logger.info(f"[RuntimeLoader] 注销插件组件: {plugin_name}（{removed_items} 项）")
+                logger.info(f"[RuntimeLoader] 注销插件组件: {plugin_name}（{len(removed_items)} 项）")
             # 摘除该组件的插件模块引用（与 tools/providers 对齐）：reload_plugin 靠
             # _load_module 内部 pop+exec 自然换新，但删除/禁用路径不再加载——不 pop
             # 则旧模块（含模块级单例/QThread/定时器）永久驻留在 sys.modules。
             self._purge_plugin_modules(plugin_name)
-            # 跨根覆盖恢复：仅重扫比目标根更低等级的根（被覆盖方）
-            self._rescan_roots_below(removed_rank)
+            self._restore_displaced(removed_rank, removed_items)
 
     def _purge_plugin_modules(self, plugin_name: str) -> int:
-        """从 sys.modules 摘除本组件类型的插件模块（前缀精确到 _ 分隔，防误伤同前缀插件）"""
-        head = f"drifox_rt_{self._comp_dir}_{plugin_name}"
-        removed = [m for m in list(sys.modules.keys()) if m == head or m.startswith(head + "_") or m.startswith(head + ".")]
-        for m in removed:
-            sys.modules.pop(m, None)
-        if removed:
-            import importlib
-
-            importlib.invalidate_caches()
-            logger.debug(f"[RuntimeLoader] 已清理模块 {len(removed)} 个: {self._comp_dir}/{plugin_name}")
-        return len(removed)
+        """仅摘除本加载器登记且仍指向原对象的模块，卸载时不遍历整个解释器。"""
+        count = 0
+        for name, module in self._modules.pop(plugin_name, {}).items():
+            if sys.modules.get(name) is not module:
+                continue
+            if self._module_journal is not None:
+                self._module_journal.setdefault(name, module)
+            sys.modules.pop(name, None)
+            count += 1
+        return count
 
     def reload_plugin(self, plugin_name: str) -> bool:
         """在私有注册表中执行整组 register，成功后在读者共用的锁内发布。"""
+        if not plugin_name or Path(plugin_name).name != plugin_name or plugin_name in (".", "..") or "\\" in plugin_name:
+            return False
         with self._scan_lock:
             registry = self._registry
             fields = registry.reload_fields
@@ -364,9 +367,20 @@ class RuntimeComponentLoader:
             staged._occupied = self._occupied.copy()
             staged._occupied_by_source = {s: ids.copy() for s, ids in self._occupied_by_source.items()}
             staged._module_journal = {}
+            staged._offers = self._offers.copy()
+            staged._modules = {owner: entries.copy() for owner, entries in self._modules.items()}
             try:
                 if not staged._reload_into_registry(plugin_name):
                     return False
+                # 临时卸载会触发注册表兜底。原实现仍在且作用域未变时，保留用户的显式选择。
+                active = before.get("_active")
+                if isinstance(active, dict):
+                    for scope, key in active.items():
+                        policy = staged_registry._policies.get(key)
+                        if policy and key in before["_policies"] and policy[2] == before["_policies"][key][2]:
+                            staged_registry.set_active(key, scope)
+                elif isinstance(active, str):
+                    staged_registry.set_active(active)
                 # 共享表的另一组件可能同时重载。只发布本次变更的字段。
                 changed = [key for key in fields if not _same_registry_state(getattr(staged_registry, key), before[key])]
                 with registry._lock:
@@ -379,6 +393,8 @@ class RuntimeComponentLoader:
                 self._source_kind = staged._source_kind
                 self._occupied = staged._occupied
                 self._occupied_by_source = staged._occupied_by_source
+                self._offers = staged._offers
+                self._modules = staged._modules
                 staged._module_journal.clear()
                 return True
             finally:
@@ -392,27 +408,31 @@ class RuntimeComponentLoader:
         assert self._module_journal is not None
         source = f"plugin:{plugin_name}"
         removed_rank = _ROOT_KIND_PRIORITY.get(self._source_kind.get(source, "system"), 0)
-        self._unload_source(plugin_name)
-        self._rescan_roots_below(removed_rank, skip_plugin=plugin_name)
-        prefix = f"drifox_rt_{self._comp_dir}_{plugin_name}_"
-        for name, module in sys.modules.copy().items():
-            if name.startswith(prefix) and Path(getattr(module, "__file__", "") or "").parent.parent.name == plugin_name:
-                self._module_journal[name] = module
-                sys.modules.pop(name, None)
-        if (not _is_plugin_enabled(plugin_name) or not _is_component_enabled(plugin_name, self._comp_dir)
-                or _is_plugin_load_blocked(plugin_name)):
-            return True
-        for root in self._scan_roots_cache or _plugin_roots():
-            directory = root / plugin_name
-            if not _is_selected_plugin_dir(directory):
-                continue
-            for py in sorted((directory / self._comp_dir).glob("*.py")):
-                if not py.name.startswith("_") and not self._load_module(py, plugin_name, _root_kind(root)):
-                    return False
+        removed = self._unload_source(plugin_name)
+        self._purge_plugin_modules(plugin_name)
+        if self._enabled(plugin_name):
+            from app.plugins.managers.plugin_manager import PluginManager
+
+            pm = PluginManager.get_instance()
+            selected = pm.get_plugin(plugin_name) if pm.is_initialized() else None
+            for root in self._scan_roots_cache or _plugin_roots():
+                directory = selected.path if selected else root / plugin_name
+                if directory.parent != root and directory.parent.resolve() != root.resolve():
+                    continue
+                if not self._selected(directory, plugin_name):
+                    continue
+                for py in sorted((directory / self._comp_dir).glob("*.py")):
+                    if not py.name.startswith("_") and not self._load_module(py, plugin_name, _root_kind(root)):
+                        return False
+        self._restore_displaced(removed_rank, removed)
         return True
 
     def _load_module(self, py: Path, plugin_name: str, kind: str) -> bool:
         mod_name = f"drifox_rt_{self._comp_dir}_{plugin_name}_{py.stem}"
+        # a/b_c.py 与 a_b/c.py 的历史模块名相同，不能让后加载者覆盖前者。
+        previous = sys.modules.get(mod_name)
+        if previous is not None and getattr(previous, "__drifox_runtime_owner__", None) != plugin_name:
+            mod_name += f"@{len(plugin_name)}"
         if self._module_journal is not None:
             self._module_journal.setdefault(mod_name, sys.modules.get(mod_name))
         # 防模块 GC 回收导致插件类定义丢失（对齐 provider_loader._load_module）
@@ -456,6 +476,7 @@ class RuntimeComponentLoader:
             if spec is None or spec.loader is None:
                 return False
             mod = importlib.util.module_from_spec(spec)
+            mod.__dict__["__drifox_runtime_owner__"] = plugin_name
             sys.modules[mod_name] = mod
             code = compile(compile_input, str(py), "exec")
             del compile_input
@@ -470,6 +491,8 @@ class RuntimeComponentLoader:
             register(proxy)
             # 注册成功（即使代理内部跳过）即记录 source，便于下次重扫清理
             with self._lock:
+                self._modules.setdefault(plugin_name, {})[mod_name] = mod
+                self._offers[py] = (plugin_name, kind, frozenset(proxy._offered_items))
                 self._sources.add(f"plugin:{plugin_name}")
                 self._occupied_by_source.setdefault(f"plugin:{plugin_name}", set()).update(proxy._occupied_items)
                 self._source_kind[f"plugin:{plugin_name}"] = kind

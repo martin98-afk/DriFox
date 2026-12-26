@@ -39,6 +39,7 @@
 
 import ast
 import json
+import os
 import re
 import sys
 from dataclasses import dataclass, field
@@ -129,6 +130,11 @@ def _assert_writable_plugin_target(path: Path) -> None:
 @lru_cache(maxsize=1024)
 def _tool_entry(path: Path, version: tuple[int, ...]) -> bool | None:
     """只缓存入口存在性，加载时的 AST 安全校验仍检查实际执行的源码。"""
+    from app.plugins.loaders.tool_preflight import peek
+
+    prepared = peek(path, version)
+    if prepared is not None:
+        return prepared.entry
     try:
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     except (SyntaxError, UnicodeDecodeError):
@@ -140,14 +146,15 @@ def _tool_entry(path: Path, version: tuple[int, ...]) -> bool | None:
 
 def _tool_status(path: Path) -> bool | None:
     """True 有入口，False 已无入口，None 当前读取或解析失败。"""
+    from app.plugins.loaders.tool_preflight import version_of
+
     candidates = [path] if path.is_file() else sorted(path.glob("*.py")) if path.is_dir() else []
     status = False
     for source in candidates:
         if source.name.startswith(("_", "test_")) or source.name.endswith("_test.py") or source.name == "conftest.py":
             continue
         try:
-            stamp = source.stat()
-            found = _tool_entry(source, (stamp.st_dev, stamp.st_ino, stamp.st_size, stamp.st_mtime_ns, stamp.st_ctime_ns))
+            found = _tool_entry(source, version_of(source.stat()))
         except OSError:
             found = None
         if found:
@@ -268,7 +275,16 @@ def _detect_components(plugin_dir: Path) -> Dict[str, bool]:
     返回 {component_name: True} 子集。新增组件类型只需在 kernel.KNOWN_COMPONENTS 登记
     并在 _COMPONENT_PROBES 加一条谓词即可，无需改动扫描逻辑。
     """
-    return {name: True for name in KNOWN_COMPONENTS if _COMPONENT_PROBES[name](plugin_dir)}
+    # 一次列目录排除缺席组件。保留各自的入口/文件格式检查及大小写不敏感卷行为。
+    try:
+        children = {name.lower() for name in os.listdir(plugin_dir)}
+    except OSError:
+        return {name: True for name in KNOWN_COMPONENTS if _COMPONENT_PROBES[name](plugin_dir)}
+    if ".mcp.json" in children:
+        children.add("mcp")
+    if ".lsp.json" in children:
+        children.add("lsp")
+    return {name: True for name in KNOWN_COMPONENTS & children if _COMPONENT_PROBES[name](plugin_dir)}
 
 
 # ============================================================

@@ -185,9 +185,13 @@ def test_settings_card_refresh_reflects_service_status(monkeypatch):
         assert QApplication.instance() is not None
         card = card_mod.ImGatewaySettingsCard()
         card._timer.stop()
-        assert card._height_mode == "content", "详情页内嵌需要内容自然高度"
-        # 设置页里的配置卡不可关闭（没有 CardManager 能再唤回）
-        assert card.close_btn.isHidden(), "设置详情页里的 IM 配置卡不应出现关闭按钮"
+        # 设置页已改为原生 QWidget，实际布局应随平台数量收缩，不能提供可见的关闭按钮。
+        from PyQt5.QtWidgets import QAbstractButton
+
+        assert not any(
+            not btn.isHidden() and (btn.text() == "关闭" or btn.toolTip() == "关闭")
+            for btn in card.findChildren(QAbstractButton)
+        )
         card._rebuild_platform_rows()
         card._refresh()
         assert card._service_switch.isChecked() is True
@@ -195,6 +199,16 @@ def test_settings_card_refresh_reflects_service_status(monkeypatch):
         assert set(card._rows) >= {"wecom", "feishu"}
         assert card._rows["wecom"].state_label.text() == "在线"
         assert card._rows["feishu"].state_label.text() == "连接中"
+        current = card._rows["wecom"]
+        before = card.sizeHint().height()
+        reg.unregister_source("test:im")
+        reg.register(GatewayPlatformDef(
+            platform_id="wecom", display_name="企微", adapter_factory=lambda cfg: None, source="test:im"
+        ))
+        card._refresh()
+        assert "feishu" not in card._rows
+        assert card._rows["wecom"] is current and current.name_label.text() == "企微"
+        assert card.sizeHint().height() < before
         card.close()
     finally:
         reg.unregister_source("test:im")

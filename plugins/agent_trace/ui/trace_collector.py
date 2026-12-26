@@ -100,6 +100,7 @@ class TraceCollector(QObject):
         self._bound_main_widget: Optional[Any] = None
         # 能力池（经 attach 传入；有它时信号订阅走 stream.subscribe）
         self._caps: Optional[Any] = None
+        self._stop_streams = None
         # (消息序号, 文本长度) → token 数
         self._token_cache: Dict[tuple, int] = {}
         # ── 增量投影状态（见 _try_incremental）──
@@ -133,13 +134,11 @@ class TraceCollector(QObject):
     def attach(self, backend: Any, main_widget: Any, capabilities: Any = None) -> None:
         """挂到指定 backend / 主窗口（幂等，backend 变化时重挂）。
 
-        capabilities: ctx["capabilities"]（能力池）。给出时经 stream.subscribe
-        订阅全部对话流信号，不再直接 connect backend（能力池是唯一动作入口）；
-        未给出时保持旧直连行为，兼容旧调用点。
+        能力尚未就绪时等待注册。后端或能力实现更换时只重绑本采集器。
         """
         if backend is None:
             return
-        if self._bound_backend is backend:
+        if self._bound_backend is backend and self._stop_streams is not None:
             self._bound_main_widget = main_widget
             return
         self.detach()
@@ -148,43 +147,39 @@ class TraceCollector(QObject):
         if capabilities is None:
             capabilities = self._self_pool(main_widget)
         self._caps = capabilities
-        try:
-            subscribe = capabilities["stream.subscribe"] if capabilities is not None else None
-        except Exception:
-            subscribe = None
-        if subscribe is not None:
-            subscribe(
-                {
-                    "tool_call_started": self._on_tool_call_started,
-                    "tool_result_received": self._on_tool_result_received,
-                    "stream_started": self._on_stream_started,
-                    "stream_chunk": self._on_stream_chunk,
-                    "stream_finished": self._on_stream_finished,
-                    "error_occurred": self._on_error_occurred,
-                    # 主程序在 hook 注入后触发的节拍信号
-                    "_hook_messages_updated": self._on_messages_updated,
-                    # 消息已落盘的唯一可订阅事件：worker 的 finished_with_messages
-                    # （每次工具迭代落盘 / 整轮结束）经 executor 回调链转发到此信号。
-                    # 不订阅它的话，工具迭代写入 session.messages 后 collector 完全
-                    # 感知不到，表现为「记录刷新延迟非常高」。
-                    "messages_updated": self._on_messages_updated,
-                    "model_input_captured": self._on_model_input,
-                }
-            )
-        else:
-            # 能力池是唯一动作入口：拿不到 stream.subscribe 就不订阅（主程序侧已记
-            # warning）。不做直连兜底——那会让插件绕过能力池，声明形同虚设。
-            logger.warning("[agent_trace] 无 stream.subscribe 能力，轨迹实时数据将缺失")
+        if capabilities is not None:
+            try:
+                inject = getattr(capabilities, "inject", None)
+                if inject is not None:
+                    self._stop_streams = inject(["stream.subscribe"], self._subscribe)
+                else:
+                    self._stop_streams = self._subscribe(capabilities)
+            except Exception as exc:
+                logger.warning(f"[agent_trace] 订阅对话流失败: {exc}")
         self._sync(emit_reset=True)
 
-    def detach(self) -> None:
-        """解除绑定。
+    def _subscribe(self, ready):
+        bound = ready["stream.subscribe"](
+            {
+                "tool_call_started": self._on_tool_call_started,
+                "tool_result_received": self._on_tool_result_received,
+                "stream_started": self._on_stream_started,
+                "stream_chunk": self._on_stream_chunk,
+                "stream_finished": self._on_stream_finished,
+                "error_occurred": self._on_error_occurred,
+                "_hook_messages_updated": self._on_messages_updated,
+                # 每次工具迭代与整轮完成都会落盘，及时移除已有持久记录的临时条目。
+                "messages_updated": self._on_messages_updated,
+                "model_input_captured": self._on_model_input,
+            }
+        )
+        return getattr(bound, "close", None)
 
-        信号连接由 CapabilityRegistry.release_plugin 在插件卸载时统一断开
-        （登记在 track_subscription），这里只需清引用。
-        """
-        if self._bound_backend is None:
-            return
+    def detach(self) -> None:
+        """切换后端或关窗就退订，无需等整个插件卸载。"""
+        stop, self._stop_streams = self._stop_streams, None
+        if stop is not None:
+            stop()
         self._bound_backend = None
         self._bound_main_widget = None
         self._caps = None

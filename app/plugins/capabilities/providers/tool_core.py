@@ -17,7 +17,7 @@ from typing import Any
 
 from loguru import logger
 
-from app.plugins.capabilities.providers import model_meta, net_sync, process_core
+from app.plugins.capabilities.providers import model_meta, net_sync, plugin_host, process_core
 from app.plugins.capabilities.providers._shared_policy import tool_policy_api as _tool_policy_api
 
 
@@ -120,7 +120,7 @@ def register(registry) -> None:
         """通用数据库执行权限（与 ui_core 同一受限代理实现）。"""
         from app.plugins.capabilities.providers.db_guard import PluginDBProxy
 
-        return PluginDBProxy(getattr(ctx, "plugin", "") or "")
+        return PluginDBProxy(getattr(ctx, "plugin", "") or "", check_access=getattr(ctx, "check_access", None))
 
     def _artifacts_show(host: Any):
         """tool surface 的成果推送：host 是 ToolExecutor，无窗口引用。
@@ -785,21 +785,6 @@ def register(registry) -> None:
 
         return api
 
-    def _tool_inject(host: Any):
-        """schema 过滤器注册面。"""
-
-        def api() -> dict:
-            from app.tools.registry import ToolRegistry
-
-            reg = ToolRegistry.get_instance()
-            return {
-                "register_schema_filter": reg.register_schema_filter,
-                "unregister_schema_filter": reg.unregister_schema_filter,
-                "apply_schema_filters": reg.apply_schema_filters,
-            }
-
-        return api
-
     registry.register("state.kv", _kv, surface="tool", owner="core:tool")
     registry.register("plugin.log", _plugin_log, surface="tool", owner="core:tool")
     registry.register("model.metadata", _model_metadata, surface="tool", owner="core:tool")
@@ -833,7 +818,7 @@ def register(registry) -> None:
     registry.register("tool.unregister", _tool_unregister, surface="tool", owner="core:tool")
     registry.register("plugin.deps", _plugin_deps, surface="tool", owner="core:tool")
     registry.register("plugin.config.read", _plugin_config_read, surface="tool", owner="core:tool")
-    registry.register("tool.inject", _tool_inject, surface="tool", owner="core:tool")
+    registry.register("tool.inject", plugin_host.tool_inject, surface="tool", owner="core:tool")
     registry.register("team.read", _team_read, surface="tool", owner="core:tool")
     registry.register("team.send", _team_send, surface="tool", owner="core:tool")
     registry.register("team.manage", _team_manage, surface="tool", owner="core:tool")

@@ -74,16 +74,54 @@ def _resolve_window_by_id(window_id: str) -> Any:
     return None
 
 
+class _StreamSubscription(list[str]):
+    """兼容已绑定名称列表，并允许单独断开这一批连接。"""
+
+    def __init__(self):
+        super().__init__()
+        self._connections = []
+        self._dispose = None
+
+    def close(self):
+        dispose, self._dispose = self._dispose, None
+        if dispose is not None:
+            dispose()
+        else:
+            self._disconnect()
+
+    def _disconnect(self):
+        connections, self._connections = self._connections, []
+        for signal, slot in reversed(connections):
+            try:
+                signal.disconnect(slot)
+            except Exception as exc:
+                logger.debug(f"[Capability] 退订对话流事件时连接已失效: {exc}")
+
+    def bind(self, backend, pairs, ctx, cap_id):
+        from PyQt5.QtCore import QMetaObject
+
+        from app.plugins.capabilities.injection import BoundResource
+
+        try:
+            for name, cb in pairs:
+                signal = getattr(backend, name, None)
+                if not hasattr(signal, "connect") or cb is None:
+                    logger.warning(f"[Capability] backend 无可用信号 {name}，跳过订阅")
+                    continue
+                connection = signal.connect(cb)
+                # 精确移除本次连接。多个视图可以把同一个函数订阅到同一信号。
+                slot = connection if isinstance(connection, QMetaObject.Connection) else cb
+                self._connections.append((signal, slot))
+                self.append(name)
+            if self._connections:
+                self._dispose = BoundResource(ctx, cap_id, self._disconnect).close
+        except Exception:
+            self._disconnect()
+            raise
+
+
 def _stream_subscribe(host: Any, ctx: Any):
-    """返回 subscribe(events, callback) -> 已绑定信号名列表。
-
-    events 支持两种形态：
-    - 列表/字符串 + 单一 callback：所有信号共用一个回调（按参数形状自行分派）
-    - 映射 {事件名: 回调}：每个信号各自的回调（同签名信号无法按参数区分时用这个）
-
-    连接登记到 CapabilityRegistry.track_subscription，插件卸载时由
-    UIPluginRegistry.unload_plugin → release_plugin 统一断开。
-    """
+    """支持事件名、列表或回调映射，返回可 close 的已绑定名称列表。"""
 
     def subscribe(events, callback=None):
         backend = getattr(host, "backend", None)
@@ -94,15 +132,8 @@ def _stream_subscribe(host: Any, ctx: Any):
         else:
             names = [events] if isinstance(events, str) else list(events)
             pairs = [(name, callback) for name in names]
-        bound = []
-        for name, cb in pairs:
-            signal = getattr(backend, name, None)
-            if not hasattr(signal, "connect") or cb is None:
-                logger.warning(f"[Capability] backend 无可用信号 {name}，跳过订阅")
-                continue
-            signal.connect(cb)
-            ctx.registry.track_subscription(ctx.plugin, signal, cb)
-            bound.append(name)
+        bound = _StreamSubscription()
+        bound.bind(backend, pairs, ctx, "stream.subscribe")
         return bound
 
     return subscribe
@@ -112,21 +143,16 @@ def _stream_errors(host: Any, ctx: Any):
     """stream.errors：订阅 backend.conversation_error(dict) 结构化报错事件。
 
     负载字段：window_id/session_id/provider/model/message/error_type/timestamp。
-    连接登记到 CapabilityRegistry.track_subscription，插件卸载时由
-    release_plugin 统一断开（与 _stream_subscribe 同模式）。
+    授权撤销、提供者替换或插件卸载时断开。
     """
 
     def subscribe(callback) -> bool:
         backend = getattr(host, "backend", None)
         if backend is None:
             raise RuntimeError("backend 未就绪，无法订阅对话报错事件")
-        signal = getattr(backend, "conversation_error", None)
-        if not hasattr(signal, "connect"):
-            logger.warning("[Capability] backend 无 conversation_error 信号，跳过订阅")
-            return False
-        signal.connect(callback)
-        ctx.registry.track_subscription(ctx.plugin, signal, callback)
-        return True
+        bound = _StreamSubscription()
+        bound.bind(backend, [("conversation_error", callback)], ctx, "stream.errors")
+        return bool(bound)
 
     return subscribe
 
@@ -2013,8 +2039,9 @@ def _command_reload(host: Any):
     return api
 
 
-def _plugin_control(host: Any):
+def _plugin_control(host: Any, ctx: Any = None):
     """插件启停 / 重载控制（含 watcher 抑制）。"""
+    scope = getattr(ctx, "scope", None)
 
     def api() -> dict:
         from app.core.services.plugin_host_service import resume_plugin_watcher, suppress_plugin_watcher
@@ -2045,8 +2072,10 @@ def _plugin_control(host: Any):
                 GatewayPlatformRegistry.get_instance().unregister_source(f"plugin:{name}")
 
         return {
-            "suppress_watcher": suppress_plugin_watcher,
-            "resume_watcher": resume_plugin_watcher,
+            "suppress_watcher": lambda duration=180.0: suppress_plugin_watcher(
+                duration, scope=scope, check_access=getattr(ctx, "check_access", None)
+            ),
+            "resume_watcher": lambda: resume_plugin_watcher(scope=scope),
             "reload": reload,
             "unload_ui": unload_ui,
             "stop_gateways": stop_gateways,
@@ -2310,22 +2339,6 @@ def _plugin_deps(host: Any, ctx: Any):
             return {"ok": False, "missing": [], "issues": [str(e)]}
 
     return status
-
-def _tool_inject(host: Any):
-    """向工具注册表注入 schema 过滤器（改变 LLM 可见工具集）。"""
-
-    def api() -> dict:
-        from app.tools.registry import ToolRegistry
-
-        reg = ToolRegistry.get_instance()
-        return {
-            "register_schema_filter": reg.register_schema_filter,
-            "unregister_schema_filter": reg.unregister_schema_filter,
-            "apply_schema_filters": reg.apply_schema_filters,
-        }
-
-    return api
-
 
 # ──────────────────── 基础（恒放行） ────────────────────
 
@@ -2697,7 +2710,7 @@ def _storage_db(host: Any, ctx: Any):
     """通用数据库执行权限：受限代理（表名须 ``plugin_<name>_`` 前缀）。"""
     from app.plugins.capabilities.providers.db_guard import PluginDBProxy
 
-    return PluginDBProxy(getattr(ctx, "plugin", "") or "")
+    return PluginDBProxy(getattr(ctx, "plugin", "") or "", check_access=getattr(ctx, "check_access", None))
 
 def _host_raw(host: Any):
     return host
@@ -2968,7 +2981,9 @@ def _task_background(host: Any, ctx: Any):
     """
     plugin_name = _plugin_name_of(ctx)
     registry = getattr(ctx, "registry", None)
-    scope = registry.scope_for(plugin_name, ctx.surface) if registry is not None and plugin_name else None
+    scope = getattr(ctx, "scope", None)
+    if scope is None and registry is not None and plugin_name:
+        scope = registry.scope_for(plugin_name, ctx.surface)
 
     def run(fn: Any, name: str = "", on_done: Any = None, on_error: Any = None) -> Any:
         if not callable(fn):
@@ -3181,7 +3196,7 @@ def register(registry) -> None:
     reg.register("tool.register", _tool_register, surface="ui", owner="core:ui")
     reg.register("tool.unregister", _tool_unregister, surface="ui", owner="core:ui")
     reg.register("plugin.deps", _plugin_deps, surface="ui", owner="core:ui")
-    reg.register("tool.inject", _tool_inject, surface="ui", owner="core:ui")
+    reg.register("tool.inject", plugin_host.tool_inject, surface="ui", owner="core:ui")
     # 基础
     reg.register("state.kv", _state_kv, surface="ui", owner="core:ui")
     reg.register("plugin.log", _plugin_log, surface="ui", owner="core:ui")

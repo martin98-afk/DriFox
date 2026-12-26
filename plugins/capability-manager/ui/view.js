@@ -27,7 +27,7 @@ registerPage('capabilities', function (row) {
     const close=button('',()=>bridge.invoke('capability:close'),'ca-close');
     close.title='关闭能力管理';close.setAttribute('aria-label',close.title);
     top.setAttribute('data-drifox-titlebar', '');
-    const back=button('返回总览',()=>load('overview'));
+    const back=button('返回总览',()=>load('overview'),'ca-btn ca-history-back');
     back.hidden=true;
     top.append(title,search,back,close);
     let narrow=innerWidth<=610, opened=false, share=45;
@@ -209,12 +209,75 @@ registerPage('capabilities', function (row) {
         main.scrollTop=0;
         readHistory(host,{view:'results',page:1});
     }
+    // 成果只展示结论和关键操作。详细证据及复用控制按条目展开，不再次请求数据。
+    function lessonRow(item,expanded,shared,change,showProcess){
+        const row=el('article','ca-result');
+        row.dataset.lesson=item.id;
+        const line=el('div','ca-line ca-result-head');
+        const route=el('div','ca-route');
+        for(const [index,name] of item.tools.entries()){
+            if(index)route.append(el('span','ca-route-arrow',' → '));
+            route.append(el('span','',name));
+        }
+        const label=item.tools.join(' → ');
+        const specific=item.title&&item.title!=='组合工具完成任务'&&item.title!==label;
+        const heading=specific||!label?el('strong','ca-grow',item.title):route;
+        const badge=el('span','ca-outcome',item.operation?'目标待验证':item.stage);
+        badge.dataset.tone=item.stage==='已验证'?'ok':item.stage==='待修正'?'warn':'';
+        if(item.operation)badge.title='步骤已核验 · 目标待验证';
+        line.append(heading,badge);
+        row.append(line);
+        if(specific&&label)row.append(route);
+        if(!shared)row.append(el('div','ca-lesson-rule',item.advice));
+
+        const modes=[['auto','自动','根据执行和验收结果调整'],['prefer','优先参考','只在相关、可用且没有未解决失败时优先'],['pause','暂停复用','不再用于排序、组合和提醒，仍记录后续执行']];
+        const current=modes.find(m=>m[0]===item.mode)||modes[0];
+        const foot=el('div','ca-line ca-result-foot');
+        const summary=el('span','ca-note',item.date+' · '+current[1]);
+        summary.title='更新时间 · 复用方式 · 范围 '+item.scope;
+        const detail=el('div','ca-proof');
+        const toggle=button('详情',()=>show(detail.hidden),'ca-text-action ca-disclose');
+        function show(open){
+            detail.hidden=!open;
+            toggle.textContent=open?'收起':'详情';
+            toggle.setAttribute('aria-expanded',String(open));
+        }
+        show(expanded);
+        foot.append(summary,button('查看过程',showProcess,'ca-text-action ca-trace'),toggle);
+        const controls=el('div','ca-line ca-lesson-controls');
+        controls.append(el('strong','','复用方式'),segments((label||item.title)+'的复用方式',modes,item.mode,change));
+        detail.append(controls,el('div','ca-proof-rule',item.effect));
+        if(item.operation)detail.append(el('div','','步骤已核验，目标待验证。'));
+        if(item.reason)detail.append(el('div','','曾遇到的问题 · '+item.reason));
+        if(item.evolution?.length)detail.append(el('div','','最近任务 · '+item.evolution.join(' → ')));
+        const metrics=el('div','ca-proof-metrics');
+        metrics.append(el('span','',item.method?'修正成功 '+item.recovered+' 次':'调用成功 '+item.success+'/'+item.calls),
+            el('span','',(item.method?'方法验证 ':'验收通过 ')+item.verified+'/'+item.attempts+' 组'),
+            el('span','','推荐后使用 '+item.reused+' 组'),el('span','','异常 '+item.failures+' 次'));
+        metrics.title='范围 '+item.scope+' · 同一项目、工作目录和角色';
+        detail.append(metrics);
+        row.append(foot,detail);
+        return row;
+    }
+    function lessonFilter(counts,stage,change){
+        const stages=['已验证','待验证','待修正'];
+        const total=stages.reduce((n,key)=>n+(counts[key]||0),0);
+        const options=[{value:'',label:'全部状态 '+total},...stages.map(value=>({value,label:value+' '+(counts[value]||0)}))];
+        const picker=makeSelect({key:'__lesson_stage',local:true,options},stage,'');
+        const trigger=picker.querySelector('.select');
+        trigger.setAttribute('aria-label','近 30 天，筛选验收状态，'+trigger.textContent);
+        trigger.title='近 30 天 · '+trigger.textContent;
+        picker.querySelector('.menu').setAttribute('aria-label','近 30 天的验收状态');
+        picker.addEventListener('pick',event=>{if(stage!==event.detail)change(event.detail)});
+        return picker;
+    }
     function readHistory(host,request){
         const view=request.view||'results';
         const stage=request.stage??'';
         const methods=request.methods??(view==='results');
         const label={results:'学习成果',process:'学习过程',records:'执行记录'};
         const lesson=view==='results'?undefined:request.lesson;
+        host.querySelector('.ca-history-period .select[aria-expanded=true]')?.click();
         const id=String(Number(host.dataset.request||0)+1);
         host.dataset.request=id;
         host.setAttribute('aria-busy','true');
@@ -223,59 +286,58 @@ registerPage('capabilities', function (row) {
             if(!root.contains(host)||id!==host.dataset.request)return;
             host.setAttribute('aria-busy','false');
             const result=read(raw),page=result.page||1;
-            if(!request.mode&&!request.trace)main.scrollTop=0;
+            const scroll=(request.mode||request.trace)?main.scrollTop:0;
+            if(!scroll)main.scrollTop=0;
             const go=(next=page)=>readHistory(host,{view,stage,methods,lesson,group:request.group,page:next});
+            const expanded=new Set();
+            if(view==='results'){
+                for(const row of host.querySelectorAll('.ca-result')){
+                    if(!row.querySelector('.ca-proof').hidden)expanded.add(row.dataset.lesson);
+                }
+            }
             host.textContent='';
-            const heading=el('div','ca-line');
-            heading.append(segments('经验视图',Object.entries(label).map(([v,t])=>[v,t,t]),view,
-                v=>readHistory(host,{view:v,page:1})),button('刷新',()=>go(),'ca-btn ca-refresh'));
+            const heading=el('div','ca-history-tabs');
+            for(const [key,text] of Object.entries(label)){
+                const link=button(text,()=>{
+                    if(key!==view)readHistory(host,{view:key,page:1});
+                },'ca-tab');
+                link.setAttribute('aria-pressed',String(key===view));
+                heading.append(link);
+            }
+            heading.append(button('刷新',()=>go(),'ca-text-action ca-refresh'));
             host.append(heading);
             if(result.error){host.append(el('div','ca-warning',result.error));return}
-            const meta=el('div','ca-line');
+            const meta=el('div','ca-line ca-history-filters');
             const units={results:'条经验',process:'组过程',records:'次调用'};
             if(view==='results'){
-                host.append(segments('成果类型',[['tasks','任务方法','从操作和验证中归纳的解决步骤'],['tools','工具经验','单项工具和检索组合']],
-                    methods?'tasks':'tools',type=>readHistory(host,{view,methods:type==='tasks',page:1})));
-                const counts=result.counts||{};
-                const options=['已验证','待验证','待修正'].map(s=>[s,s+' '+(counts[s]||0),s]);
-                options.unshift(['','全部','查看所有状态']);
-                meta.append(segments('近 30 天的验收状态',options,stage,
-                    s=>readHistory(host,{view,stage:s,methods,page:1})),el('span','ca-note','近 30 天'));
+                const types=segments('成果类型',[['tasks','任务方法','从操作和验证中归纳的解决步骤'],['tools','工具经验','单项工具和检索组合']],
+                    methods?'tasks':'tools',type=>readHistory(host,{view,methods:type==='tasks',page:1}));
+                const filter=el('div','ca-history-period');
+                filter.title='近 30 天';
+                filter.append(el('span','ca-note','近 30 天'),lessonFilter(result.counts||{},stage,
+                    s=>readHistory(host,{view,stage:s,methods,page:1})));
+                meta.append(types,filter);
             }else{
                 meta.append(el('span','ca-note ca-grow','本机近 30 天 · '+result.total+' '+units[view]));
             }
-            if(lesson||request.group)meta.append(button('返回学习成果',()=>readHistory(host,{view:'results',stage,methods,page:1})));
+            if(lesson||request.group)meta.append(button('返回学习成果',()=>readHistory(host,{view:'results',stage,methods,page:1}),'ca-text-action ca-trace'));
             host.append(meta);
             if(!result.rows.length){
                 const empty={records:'暂无执行记录。',process:'暂无参与学习的操作。辅助调用可在执行记录中查看。'};
                 const message=stage==='已验证'?'暂无通过整体验收的经验。工具调用成功后，还需要核对任务结果和最终交付。':'暂无'+stage+'的经验。';
                 const taskEmpty=methods&&!stage?'还没有可归纳的步骤。搜索后读取命中文件、修改后回读或修复后复测都能积累方法。':message;
-                host.append(el('div','ca-note',empty[view]||taskEmpty));
+                host.append(el('div','ca-note ca-history-empty',empty[view]||taskEmpty));
                 return;
             }
             if(view==='results'){
+                // 仅本页全部待修正且建议逐字相同时合并，保留各条独立的过程和复用设置。
+                const advice=result.rows[0].advice;
+                const shared=advice&&result.rows.length>1&&result.rows.every(it=>it.stage==='待修正'&&it.advice===advice);
+                if(shared)host.append(el('div','ca-common-advice',advice));
                 for(const item of result.rows){
-                    const card=el('div','ca-lesson'),line=el('div','ca-line');
-                    const badge=el('span','ca-status-inline',item.operation?'步骤已核验 · 目标待验证':item.stage);
-                    badge.dataset.tone=item.stage==='已验证'?'ok':item.stage==='待修正'?'warn':'';
-                    line.append(el('strong','ca-grow',item.title),badge);
-                    const route=el('div','ca-route',item.tools.join(' → '));
-                    const metrics=el('div','ca-line ca-note');
-                    metrics.append(el('span','',item.method?'修正成功 '+item.recovered+' 次':'调用成功 '+item.success+'/'+item.calls),
-                        el('span','',(item.method?'方法验证 ':'验收通过 ')+item.verified+'/'+item.attempts+' 组'),
-                        el('span','','推荐后使用 '+item.reused+' 组'));
-                    const actions=el('div','ca-line ca-lesson-controls');
-                    const modes=[['auto','自动','根据执行和验收结果调整'],['prefer','优先参考','只在相关、可用且没有未解决失败时优先'],['pause','暂停复用','不再用于排序、组合和提醒，仍记录后续执行']];
-                    actions.append(segments(item.title+'的复用方式',modes,item.mode,
-                        mode=>readHistory(host,{view,stage,methods,page,lesson:item.id,mode})),
-                        button('查看过程',()=>readHistory(host,{view:'process',stage,methods,lesson:item.id,page:1})));
-                    const details=el('div','ca-note',item.date+' 更新'+(item.failures?' · '+item.failures+' 次异常':''));
-                    details.title='范围 '+item.scope+' · 同一项目、工作目录和角色';
-                    card.append(line,route,el('div','ca-lesson-rule',item.advice),
-                        el('div','ca-note',item.effect),metrics,actions,details);
-                    if(item.evolution)card.insertBefore(el('div','ca-note','最近任务 · '+item.evolution.join(' → ')),metrics);
-                    if(item.reason)card.insertBefore(el('div','ca-note','曾遇到的问题 · '+item.reason),metrics);
-                    host.append(card);
+                    host.append(lessonRow(item,expanded.has(item.id),shared,
+                        mode=>readHistory(host,{view,stage,methods,page,lesson:item.id,mode}),
+                        ()=>readHistory(host,{view:'process',stage,methods,lesson:item.id,page:1})));
                 }
             }else if(view==='process'){
                 for(const item of result.rows){
@@ -314,12 +376,14 @@ registerPage('capabilities', function (row) {
                     host.append(row);
                 }
             }
-            if(page===1&&!result.more)return;
-            const pager=el('div','ca-line');
-            const prev=button('上一页',()=>go(page-1));
-            const next=button('下一页',()=>go(page+1));
-            prev.disabled=page<=1;next.disabled=!result.more;
-            pager.append(prev,el('span','ca-note','第 '+page+' 页'),next);host.append(pager);
+            if(page>1||result.more){
+                const pager=el('div','ca-line');
+                const prev=button('上一页',()=>go(page-1));
+                const next=button('下一页',()=>go(page+1));
+                prev.disabled=page<=1;next.disabled=!result.more;
+                pager.append(prev,el('span','ca-note','第 '+page+' 页'),next);host.append(pager);
+            }
+            if(scroll)main.scrollTop=scroll;
         });
     }
     function tokenText(info){
@@ -1809,7 +1873,7 @@ registerPage('capabilities', function (row) {
     q.oninput=()=>{hint.hidden=!!q.value;opened=false;listPosBag[tab]=0;selected='';lastSelByTab[tab]='';root.classList.remove('reading');draw(true)};
     document.addEventListener('keydown',e=>{
         if(tab==='learning'){
-            if(e.key==='Escape'){e.preventDefault();back.click()}
+            if(e.key==='Escape'&&!e.defaultPrevented){e.preventDefault();back.click()}
             if(e.key==='F5'){e.preventDefault();load(tab,true)}
             return;
         }

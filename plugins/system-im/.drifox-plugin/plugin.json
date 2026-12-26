@@ -27,6 +27,11 @@
         "model.config",
         "ui.notify"
     ],
+    "reload_paths": {
+        "core": ["ui"],
+        "engine.py": ["ui"],
+        "service.py": ["ui"]
+    },
     "module_prefixes": [
         "system_im_core",
         "system_im_engine",

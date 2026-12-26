@@ -20,6 +20,8 @@ class _ScrollWatch(QObject):
         self.members = WeakSet()
         # 已归还映射且未解码的页面不参与滚动回收。停滚后仍对全体校验一次。
         self.resident = WeakSet()
+        self.reused_images = 0
+        self.reused_bytes = 0
         self.sparse = False
         self._position = body.y()
         self._viewport = area.viewport()
@@ -101,6 +103,31 @@ class _ScrollWatch(QObject):
         # 全程命中快照时，保留起点的一屏预取，反向滚回不必重建。
         if self._idle.isActive() and not self._sweep.isActive():
             self._sweep.start(240)
+
+    def recycle_image(self, frame):
+        """在下一张原图曝光时移交已经滚远的像素，绝不占用额外常驻缓存。"""
+        from app.widgets.history_scene import RasterScene
+
+        if not isinstance(frame.data, RasterScene):
+            return None
+        for member in self.resident:
+            if sip.isdeleted(member) or not member._parked or not member._decoded:
+                continue
+            old = member._decoded[1]
+            if (
+                old.size != frame.size or old.ratio != frame.ratio or old.style != frame.style
+                or old.image_format != frame.image_format or not isinstance(old.data, RasterScene)
+            ):
+                continue
+            image = member._release_decoded(transfer=True)
+            if image is not None:
+                self.reused_images += 1
+                self.reused_bytes += sum(
+                    (b - a) * image.bytesPerLine() for (a, b, strip), entry in zip(frame.data.commands, old.data.commands)
+                    if entry == (a, b, strip)
+                )
+                return image, old.data
+        return None
 
     def _trim(self):
         # 持续滚动时也回收已远离视口的画布，避免长会话一路唤醒到末尾。
@@ -328,9 +355,15 @@ class CanvasVisibility(QObject):
     def thaw(self, view):
         frozen, self._frozen = self._frozen, None
         if frozen is not None and view._image.isNull():
+            recycled = None
+            if (
+                view.__dict__.get("_adaptive_rows") and view.__dict__.get("_compact_canvas")
+                and self._scroll is not None and not sip.isdeleted(self._scroll) and frozen.matches(view)
+            ):
+                recycled = self._scroll.recycle_image(frozen)
             image = frozen.decode(view, share_rows=bool(
                 view.__dict__.get("_quad_canvas") or view.__dict__.get("_incremental_canvas")
-            ))
+            ), recycled=recycled)
             if image is not None:
                 view._image = image
                 if (
@@ -357,7 +390,7 @@ class CanvasVisibility(QObject):
                     self._scroll.uncovered.add(self)
                     self.schedule()
 
-    def _release_decoded(self):
+    def _release_decoded(self, *, transfer=False):
         view = self._view()
         if view is None or sip.isdeleted(view) or self._decoded is None:
             return
@@ -370,7 +403,10 @@ class CanvasVisibility(QObject):
             return
         y = view.mapTo(viewport, QPoint()).y()
         height = viewport.height()
-        if y >= 2 * height or y + view.height() <= -height:
+        margin = 0 if transfer else height
+        if y >= height + margin or y + view.height() <= -margin:
+            # 仅复制 Qt 的引用。外部有其它持有者时，写入 bits() 会先分离。
+            image = QImage(view._image) if transfer else None
             self._decoded = None
             self._frozen = frozen
             view._image = QImage()
@@ -378,6 +414,7 @@ class CanvasVisibility(QObject):
                 _SNAPSHOTS[self] = len(frozen.data)
             if self._scroll is not None:
                 self._scroll.resident.discard(self)
+            return image
 
     def _freeze(self, view):
         image = view._image

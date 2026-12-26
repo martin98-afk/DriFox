@@ -1,0 +1,93 @@
+"""运行时组件从 SDK 取池时按真实入口分代，保留失败前的能力和用户选择。"""
+
+import json
+
+import pytest
+
+from app.plugins.capabilities.pool import CapabilityDenied
+from app.plugins.capabilities.registry import CapabilityRegistry
+from app.plugins.loaders.runtime_component_loader import RuntimeComponentLoader
+from app.plugins.registries.loop_policy_registry import LoopPolicyRegistry
+from tools.eol_guard import write_text_keep_eol as write
+
+ENTRY = """
+from app.plugins.sdk import pool_for, caps_for
+class Policy:
+    id = 'custom'
+    def read(self):
+        return caps_for('session.read', surface='tool')
+    def reopen(self):
+        return pool_for(surface='tool')
+
+def register(registry):
+    item = Policy()
+    item.pool = item.reopen()
+    item.saved = item.pool['process.start']
+    def bind(values):
+        emit = values['session.read']
+        emit('start', VERSION)
+        return lambda: emit('stop', VERSION)
+    item.pool.inject(['session.read'], bind)
+    registry.register(item)
+"""
+
+
+def test_runtime_entry_scope_retires_only_on_success_and_observes_revoke(plugin_reload_host, monkeypatch):
+    pm, _ = plugin_reload_host
+    plugin = "cap-life"
+    root = pm._SYSTEM_PLUGIN_DIR / "different-folder"
+    manifest = root / ".drifox-plugin/plugin.json"
+    manifest.parent.mkdir(parents=True)
+    source = root / "loop_policies" / "entry.py"
+    source.parent.mkdir()
+    permissions = ["session.read", "process.start"]
+    write(manifest, json.dumps({"name": plugin, "capabilities": permissions}))
+    write(source, "VERSION = 1\n" + ENTRY)
+    pm.note_discovery_path("system", plugin, root)
+    assert pm.rescan_plugin(plugin)
+    reg = CapabilityRegistry()
+    monkeypatch.setattr(CapabilityRegistry, "_instance", reg)
+    monkeypatch.setattr("app.plugins.capabilities.bootstrap.ensure_registered", lambda _: None)
+    monkeypatch.setattr("app.plugins.capabilities.resolve._resolve_host", lambda *args: None)
+    policies = LoopPolicyRegistry()
+    loader = RuntimeComponentLoader("loop_policies", policies)
+    events = []
+
+    def emit(event, version):
+        events.append((event, version, loader._scan_lock.locked()))
+
+    reg.register("session.read", lambda _: emit, surface="tool")
+    reg.register("process.start", lambda _: lambda: "ok", surface="tool")
+    reg.register("session.write", lambda _: "secret", surface="tool")
+    sibling = reg.build_pool(surface="tool", host=None, plugin=plugin)
+    try:
+        assert loader.scan_roots([root.parent]) == {plugin}
+        old = policies.policies()["custom"]
+        assert old.pool.names() == ["process.start", "session.read"] and old.saved() == "ok"
+        assert old.read() is emit
+        write(source, "VERSION = 2\n" + ENTRY + "    raise ValueError('failed')\n")
+        assert not loader.reload_plugin(plugin)
+        assert events == [("start", 1, False)]
+        assert old.read() is emit and old.saved() == "ok"
+        write(source, "VERSION = 3\n" + ENTRY)
+        assert loader.reload_plugin(plugin)
+        assert old.read() is None and old.reopen() is None
+        assert old.pool.status("session.read") == "disposed"
+        with pytest.raises(CapabilityDenied):
+            old.saved()
+        assert sibling["session.read"] is emit
+        current = policies.policies()["custom"]
+        assert current.read() is emit
+        assert events == [("start", 1, False), ("stop", 1, False), ("start", 3, False)]
+        write(manifest, json.dumps({"name": plugin, "capabilities": ["session.read"]}))
+        assert pm.rescan_plugin(plugin)
+        with pytest.raises(CapabilityDenied):
+            current.saved()
+        assert current.reopen().names() == ["session.read"]
+        loader.unload_plugin(plugin)
+        assert current.reopen() is None and sibling["session.read"] is emit
+        assert events[-1] == ("stop", 3, False) and len(events) == 4
+        assert not reg._effects
+    finally:
+        loader.unload_plugin(plugin)
+        reg.clear()

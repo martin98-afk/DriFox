@@ -509,6 +509,9 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
     assert stream["bottom_gap"] <= 2
     final_canvas = canvas_stats()
     stream["direct_acks_total"] = final_canvas["direct_acks"]
+    if stream["separate"]:
+        assert body.__dict__.get("_servo_paired_surface") and not view._paired_surface
+        assert final_canvas["surfaces"] >= 2
     print("流式后画布", final_canvas, flush=True)
     card.finish_streaming()
     assert not view._error

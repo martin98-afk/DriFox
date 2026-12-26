@@ -22,6 +22,7 @@ def partition(changes, prefixes):
     """每条路径只归一一次。逐级查父目录，未知路径单列，避免混合批次丢新插件。"""
     index = {normalize_path(path): name for path, name in prefixes.items()}
     groups = {}
+    shared = {}
     unknown = []
     for kind, path in changes:
         absolute = normalize_path(path)
@@ -38,9 +39,26 @@ def partition(changes, prefixes):
             component = None
         if not relative:
             component = ""
-        group = groups.setdefault(index[root], {})
+        name = index[root]
+        group = groups.setdefault(name, {})
         if component is not None:
             group.setdefault(component, []).append((kind, path))
+        elif relative.endswith(".py"):
+            # 仅已发现插件自己的共享源码能补充路由。普通组件、清单和控制事件优先。
+            if name not in shared:
+                from app.plugins.managers.plugin_manager import PluginManager
+
+                plugin = PluginManager.get_instance().get_plugin(name)
+                manifest = getattr(plugin, "manifest", None) or {}
+                shared[name] = (manifest.get("reload_paths") or {}, getattr(plugin, "components", {}))
+            paths, active = shared[name]
+            while relative and paths:
+                if relative in paths:
+                    for target in paths[relative]:
+                        if target in KNOWN_COMPONENTS and active.get(target):
+                            group.setdefault(target, []).append((kind, path))
+                    break
+                relative = relative.rpartition("/")[0]
     return groups, unknown
 
 

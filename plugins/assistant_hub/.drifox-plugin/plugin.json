@@ -15,6 +15,10 @@
     "homepage": "https://github.com/martin98-afk/DriFox",
     "license": "GPL-3.0-or-later",
     "type": "user",
+    "reload_paths": {
+        "core": ["hooks", "ui", "tools"],
+        "assistant_manager.py": ["hooks", "ui", "tools"]
+    },
     "module_prefixes": [
         "assistant_hub_core.",
         "assistant_hub_manager"

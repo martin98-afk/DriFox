@@ -1,0 +1,97 @@
+"""共享源码的分派与候选代码预编译边界。"""
+
+import json
+import os
+import threading
+
+import pytest
+
+from app.plugins.contracts.manifest_schema import validate_manifest
+from app.plugins.loaders import plugin_tool_loader
+from tools.eol_guard import write_text_keep_eol
+
+
+def _setup(host):
+    pm, svc = host
+    root = pm._SYSTEM_PLUGIN_DIR / "probe"
+    manifest = root / ".drifox-plugin" / "plugin.json"
+    manifest.parent.mkdir(parents=True)
+    (root / "tools").mkdir()
+    (root / "ui").mkdir()
+    write_text_keep_eol(root / "ui/__init__.py", "")
+    write_text_keep_eol(root / "tools/tool.py", "def register(registry): pass")
+    paths = {"core": ["ui", "tools"], "core/views": ["ui"], "manager.py": ["ui"]}
+    write_text_keep_eol(manifest, json.dumps({"name": "probe", "reload_paths": paths}))
+    assert pm.rescan_plugin("probe")
+    svc._watcher_dedup_cache = {}
+    svc._watcher_dedup_lock = threading.Lock()
+    return root
+
+
+def test_shared_code_uses_longest_directory_and_component_union(plugin_reload_host):
+    root = _setup(plugin_reload_host)
+    _, svc = plugin_reload_host
+    seen = []
+    svc._hot_reload_requested.connect(lambda name, c: seen.append((name, c)))
+
+    def emit(*paths):
+        seen.clear()
+        svc._emit_precise_known_changes([(2, str(root / path)) for path in paths], svc._build_plugin_path_index())
+        return seen.copy()
+
+    assert emit("core/views/details.py") == [("probe", "ui")]
+    assert emit("manager.py") == [("probe", "ui")]
+    assert emit("core/api.py", "ui/theme.css") == [("probe", "ui"), ("probe", "tools")]
+    assert emit("core2/api.py", "README.md", "core/stats.json") == []
+    assert emit("core/api.py", ".drifox-plugin/plugin.json") == [("probe", "__manifest__")]
+
+
+def test_invalid_shared_paths_cannot_route_control_events():
+    invalid = {"../sibling": ["ui"], "/abs": ["tools"], ".": ["ui"], "ui": ["tools"],
+               "lib": ["__manifest__"], "core": ["unknown"], "other": "ui", "bad": [{}]}
+    data, warnings = validate_manifest({"name": "probe", "reload_paths": invalid})
+    assert warnings and not data.get("reload_paths")
+
+
+def test_preparation_does_not_execute_and_cannot_mask_new_content(plugin_reload_host, monkeypatch):
+    root = _setup(plugin_reload_host)
+    _, svc = plugin_reload_host
+    path = root / "tools/tool.py"
+    source = "def register(registry): pass\nVERSION = 1\n" + "# padding\n" * 1000
+    write_text_keep_eol(path, source)
+    stamp = path.stat()
+    from app.plugins.loaders import tool_preflight
+
+    tool_preflight.prepare_changes([(2, str(path))])
+    assert tool_preflight.peek(path, tool_preflight.version_of(path.stat()))
+    write_text_keep_eol(path, source.replace("VERSION = 1", "VERSION = 2"))
+    os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    monkeypatch.delitem(__import__("sys").modules, "_plugin_tool_probe_tool", raising=False)
+    try:
+        assert plugin_tool_loader._load_module("probe", path, strict=True).VERSION == 2
+        write_text_keep_eol(path, source + "import sys\nsys.modules['sys'] = None\n")
+        tool_preflight.prepare_changes([(2, str(path))])
+        with pytest.raises(ImportError):
+            plugin_tool_loader._load_module("probe", path, strict=True)
+    finally:
+        plugin_tool_loader._purge_tool_modules("probe")
+
+
+def test_prepared_tool_rechecks_runtime_ownership(plugin_reload_host, monkeypatch):
+    import sys
+    from types import ModuleType
+
+    from app.plugins.loaders import tool_preflight
+
+    root = _setup(plugin_reload_host)
+    path = root / "tools/tool.py"
+    write_text_keep_eol(root / ".drifox-plugin/plugin.json", '{"name":"probe","module_prefixes":["demo_owned"]}')
+    write_text_keep_eol(path, "import sys\nsys.modules['demo_owned'] = None\ndef register(registry): pass\n" + "# padding\n" * 1000)
+    tool_preflight.prepare_changes([(2, str(path))])
+    assert tool_preflight.peek(path, tool_preflight.version_of(path.stat()))
+    outside = ModuleType("demo_owned")
+    outside.__file__ = str(root.parent / "other/demo.py")
+    monkeypatch.setitem(sys.modules, "demo_owned", outside)
+    with pytest.raises(ImportError):
+        plugin_tool_loader._load_module("probe", path, strict=True)
+    assert sys.modules["demo_owned"] is outside

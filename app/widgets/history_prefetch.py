@@ -6,6 +6,8 @@ from weakref import ref
 from PyQt5 import sip
 from PyQt5.QtCore import QTimer
 
+from app.widgets.servo_features import history_frames_enabled
+
 
 def initial_run(window):
     """首次打开长历史时，按页面配额组装连续的普通问答，最靠近底部的回复先派发。"""
@@ -126,7 +128,7 @@ def seed_history(chat):
         # 短正文混排时再多准备一个网页，不跨越两个四页脚本组。
         reserve = window.chat_container.__dict__.get("_seed_reserve", 0)
         body = window.chat_container
-        bank = bool(body.__dict__.get("_session_replay") and os.getenv("DRIFOX_STAGE17") == "1"
+        bank = bool(body.__dict__.get("_session_replay") and history_frames_enabled()
                     and not window.__dict__.get("_message_search_query") and body.devicePixelRatioF().is_integer())
         full = window._rendered_card_count >= min(6 + reserve, window._effective_max_rendered_cards())
         if full and not bank:
@@ -199,7 +201,7 @@ def seed_history(chat):
         if container.__dict__.get("_scene_replay"):
             reserve = 1 + int(mixed_rows(window._message_batch[-24:]))
         container._seed_reserve = reserve
-        extra = 8 if container.__dict__.get("_session_replay") and os.getenv("DRIFOX_STAGE17") == "1" else 0
+        extra = 8 if container.__dict__.get("_session_replay") and history_frames_enabled() else 0
         QTimer.singleShot(32, lambda: advance(5 + reserve + extra))
 
     body = chat.chat_container

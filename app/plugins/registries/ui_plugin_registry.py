@@ -1064,6 +1064,9 @@ class UIPluginRegistry:
         self._loaded_plugins: set = set()
         self._main_widget: Optional[Any] = None  # 注入的主窗口引用（兼容旧代码，优先使用显式传参）
         self._card_widget_instances: Dict[str, Dict[str, Any]] = {}  # {window_id: {card_id: widget}} — per-window 隔离
+        # 同一窗口复用输入框。只有当前会话的补全卡挂在窗口里，切走的控件保留编辑状态。
+        self._completion_scope: dict[str, str] = {}
+        self._parked_completions: dict[tuple[str, str], dict[str, tuple[Any, bool]]] = {}
         self._ui_command_names: set = set()  # 由 UI 插件注册的命令名集合
         # ★ UI 命令账本 {cmd_name: (description, handler, owner_plugin)}
         # 单一数据源：register_all_commands() 会清空 CommandManager 全部命令，
@@ -1118,6 +1121,9 @@ class UIPluginRegistry:
         self._subscribe_project_changed()
         # 主题变更订阅（UI 插件可选协议 refresh_style）
         self._subscribe_theme_changed()
+        from app.core.infra.ui_event_bus import EV_SESSION_BOUND, UIEventBus
+
+        UIEventBus.get_instance().subscribe(EV_SESSION_BOUND, self._on_completion_session_bound)
 
     @classmethod
     def get_instance(cls) -> "UIPluginRegistry":
@@ -2117,11 +2123,78 @@ class UIPluginRegistry:
         # 联动命令：注册即获得「等价于点击该 tab」的命令（有回调时）
         self._register_command_for_titlebar_tab(info)
 
+    def _on_completion_session_bound(self, payload: dict) -> None:
+        wid = payload.get("window_id")
+        if wid in self._completion_scope:
+            mw = self._window_main_widgets.get(wid)
+            if self._widget_alive(mw):
+                self._sync_completion_session(mw)
+
+    def _sync_completion_session(self, mw) -> None:
+        """只把当前会话的插件补全卡接到输入框。/ 和 @ 仍由输入框管理。"""
+        wid = getattr(mw, "_window_id", None)
+        if not wid:
+            return
+        sid = str(getattr(mw, "_current_session_id", "") or "")
+        previous = self._completion_scope.get(wid)
+        if previous == sid:
+            return
+        self._completion_scope[wid] = sid
+        if previous is None:
+            return
+
+        from app.widgets.cards.card_manager import ContainerType
+
+        manager, container = mw._card_manager, mw._completion_container
+        mounted = self._card_widget_instances[wid]
+        for cid, widget in list(mounted.items()):
+            if getattr(self._floating_cards.get(cid), "container", None) != "completion":
+                continue
+            opened = manager.is_card_visible(cid, wid)
+            mounted.pop(cid)
+            manager.unregister_card(cid, wid)
+            # 切走只隐藏，不调用插件的 hide_card（可能清空内容或发出 closed）。
+            if self._widget_alive(widget):
+                widget.hide()
+                container.remove_card(cid)
+                self._parked_completions.setdefault((wid, previous), {})[cid] = (widget, opened)
+
+        for cid, (widget, opened) in self._parked_completions.pop((wid, sid), {}).items():
+            if not self._widget_alive(widget):
+                continue
+            mounted[cid] = widget
+            container.add_card(cid, widget)
+            manager.register_card(wid, ContainerType.COMPLETION, cid, widget, layer="completion")
+            if opened:
+                # 恢复时绕过首次打开的初始化逻辑，避免插件拿输入框原稿覆盖编辑中的内容。
+                manager.show_card(cid, wid, resume=True)
+                from app.utils.theme_style import ensure_theme_fresh
+
+                ensure_theme_fresh(widget)
+
+    def _discard_completions(self, *, session_id=None, window_id=None, card_id=None) -> None:
+        """按会话关闭、窗口关闭或插件卸载清理已摘下的卡，不触碰前台同名卡。"""
+        for (wid, sid), cards in list(self._parked_completions.items()):
+            if window_id is not None and wid != window_id or session_id is not None and sid != session_id:
+                continue
+            for cid in list(cards):
+                if card_id is not None and cid != card_id:
+                    continue
+                widget, _ = cards.pop(cid)
+                if self._widget_alive(widget):
+                    widget.close()
+                    widget.deleteLater()
+            if not cards:
+                del self._parked_completions[wid, sid]
+
     def _floating_card_hosts(self, card_id, main_widget):
         """输入补全属于具体草稿，不能投影到全局卡片层或跟随活动标签迁移。"""
         info = self._floating_cards.get(card_id)
         if info and info.container == "completion":
-            return None, main_widget or self._active_host_window() or self._main_widget
+            mw = main_widget or self._active_host_window() or self._main_widget
+            # 绑定通知之前同步调用的插件也只能访问目标会话。
+            self._sync_completion_session(mw)
+            return None, mw
         host = self._resolve_global_host()
         return host, host or main_widget or self._main_widget
 
@@ -3929,7 +4002,17 @@ class UIPluginRegistry:
             # 连接 closed 信号：手动关闭时同步 CardManager 状态
             # 避免再次 toggle 时 visible_cards 状态过时导致无法显示
             if hasattr(widget, "closed"):
-                widget.closed.connect(lambda c=card_id, w=window_id: card_manager.hide_card(c, w))
+                if container_type == ContainerType.COMPLETION:
+                    # 后台完成、插件卸载均可能延迟发出 closed，只允许当前实例收起自己。
+                    source = weakref.ref(widget)
+
+                    def _close_completion(*_):
+                        if win_instances.get(card_id) is source() and card_manager.is_card_visible(card_id, window_id):
+                            card_manager.hide_card(card_id, window_id, from_widget=True)
+
+                    widget.closed.connect(_close_completion)
+                else:
+                    widget.closed.connect(lambda c=card_id, w=window_id: card_manager.hide_card(c, w))
 
             # Tab 模式 per-tab 隔离：卡片被关闭（用户点关闭 / 全局系统卡互斥）时，
             # 从当前标签页的可见集合移除（切回该标签不再自动恢复）；切换标签
@@ -4748,6 +4831,9 @@ class UIPluginRegistry:
                 return False
             from app.plugins.contracts.manifest_schema import read_manifest_module_prefixes
             from app.plugins.loaders._ast_guard import guard_plugin_module
+            from app.plugins.loaders.tool_preflight import take_code
+
+            prepared = take_code(ui_init, ui_source)
 
             # 声明式放行：插件在 plugin.json 的 module_prefixes 里声明自有模块命名空间后，
             # 允许其按文件路径 importlib 注册共享模块（assistant_hub 的 assistant_hub_manager
@@ -4765,7 +4851,9 @@ class UIPluginRegistry:
                     f"[UIPluginRegistry] 插件 {plugin_name} ui/__init__.py 未通过 AST 安全网，拒载: {ui_init}"
                 )
                 return False
-            entry_code = compile(ui_source, str(ui_init), "exec", dont_inherit=True)
+            from app.plugins.loaders.webview_imports import compile_ui_entry
+
+            entry_code = compile_ui_entry(spec, ui_source, ui_init, prepared)
         except Exception as e:
             logger.error(f"[UIPluginRegistry] 插件 {plugin_name} 入口预检失败，保留原注册: {e}")
             return False
@@ -4999,6 +5087,8 @@ class UIPluginRegistry:
         cards_to_remove = [cid for cid, info in self._floating_cards.items() if info.plugin_name == plugin_name]
         for cid in cards_to_remove:
             self._unregister_command_for_card(cid)
+            if self._floating_cards[cid].container == "completion":
+                self._discard_completions(card_id=cid)
             self._floating_cards.pop(cid, None)
             self._card_tab_titles.pop(cid, None)
             # per-tab 可见集合同步清理（插件卸载后卡片不再存在，残留条目
@@ -5621,6 +5711,25 @@ class UIPluginRegistry:
         在 showEvent / show_card 等时机自行调用 provider 获取最新上下文。
         """
 
+        if card_info.container == "completion":
+            sid = self._completion_scope.get(window_id, "")
+
+            def _completion_provider() -> Dict[str, Any]:
+                mw = self._window_main_widgets.get(window_id)
+                if mw is None or str(getattr(mw, "_current_session_id", "") or "") != sid:
+                    # 后台任务仍可识别所属会话，但不能从另一会话拉到输入框和项目。
+                    return {
+                        "plugin_name": card_info.plugin_name,
+                        "card_id": card_info.card_id,
+                        "window_id": window_id,
+                        "session_id": sid,
+                    }
+                ctx = self._build_card_context(card_info, window_id)
+                ctx["session_id"] = sid
+                return ctx
+
+            return _completion_provider
+
         def _provider() -> Dict[str, Any]:
             return self._build_card_context(card_info, window_id, scope=scope)
 
@@ -5654,6 +5763,14 @@ class UIPluginRegistry:
         scope = str(scope or "")
         if not scope:
             return
+        self._discard_completions(session_id=scope)
+        for wid, sid in list(self._completion_scope.items()):
+            if sid != scope:
+                continue
+            mounted = self._card_widget_instances.get(wid, {})
+            for cid in list(mounted):
+                if getattr(self._floating_cards.get(cid), "container", None) == "completion":
+                    self._remove_widget_from_container(wid, cid, mounted.pop(cid))
         self._tab_card_visibility.pop(scope, None)
         removed_cards = self._workbench_card_scopes.pop(scope, None) or set()
         for card_id in removed_cards:
@@ -5712,6 +5829,8 @@ class UIPluginRegistry:
         if not keys:
             return
         for key in keys:
+            self._completion_scope.pop(key, None)
+            self._discard_completions(window_id=key)
             self._context_providers.pop(key, None)
             self._window_main_widgets.pop(key, None)
             self._card_widget_instances.pop(key, None)
@@ -5742,13 +5861,14 @@ class UIPluginRegistry:
 
     def reset(self) -> None:
         """清空所有状态（仅供测试使用）"""
-        # reset 也要执行宿主级事件退订。这里的两个订阅没有 plugin_name，
+        # reset 也要执行宿主级事件退订。这里的订阅没有 plugin_name，
         # 不能依赖 unload_plugin 的 unsubscribe_plugin 清理，否则旧 registry
         # 会继续被 UIEventBus 持有，重建单例后仍会收到事件。
         try:
-            from app.core.infra.ui_event_bus import EV_PROJECT_CHANGED, EV_THEME_CHANGED, UIEventBus
+            from app.core.infra.ui_event_bus import EV_PROJECT_CHANGED, EV_SESSION_BOUND, EV_THEME_CHANGED, UIEventBus
 
             bus = UIEventBus.get_instance()
+            bus.unsubscribe(EV_SESSION_BOUND, self._on_completion_session_bound)
             bus.unsubscribe(EV_PROJECT_CHANGED, self._on_project_changed_event)
             bus.unsubscribe(EV_THEME_CHANGED, self._on_theme_changed_event)
         except Exception:
@@ -5804,6 +5924,8 @@ class UIPluginRegistry:
         self._card_command_names.clear()
         self._workbench_tab_command_names.clear()
         self._card_widget_instances.clear()
+        self._completion_scope.clear()
+        self._discard_completions()
         self._context_provider = None
         self._window_main_widgets.clear()
         self._context_providers.clear()

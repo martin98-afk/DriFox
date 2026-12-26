@@ -96,13 +96,26 @@ class RasterScene:
     def __len__(self):
         return self.length
 
-    def decode(self, size, *, share_rows=False, ratio=1):
-        image = QImage(size, self.image_format)
+    def decode(self, size, *, share_rows=False, ratio=1, recycled=None):
+        # 仅同一滚动区、同像素格式和行距的已解码副本可移交。共享行只需保留原字节。
+        previous = ()
+        if recycled is not None:
+            image, source = recycled
+            if (
+                image.size() == size and image.format() == self.image_format
+                and image.devicePixelRatioF() == ratio and image.bytesPerLine() == size.width() * 4
+                and source.image_format == self.image_format
+            ):
+                previous = source.commands
+        if not previous:
+            image = QImage(size, self.image_format)
         image.setDevicePixelRatio(ratio)
         stride = image.bytesPerLine()
         bits = image.bits()
         bits.setsize(image.sizeInBytes())
-        for y, end, resource in self.commands:
+        for index, (y, end, resource) in enumerate(self.commands):
+            if index < len(previous) and previous[index] == (y, end, resource):
+                continue
             if share_rows:
                 resource.copy_rows(bits, y * stride, (end - y) * stride)
             else:

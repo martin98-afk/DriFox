@@ -63,16 +63,19 @@ class WebViewImports:
 
 class _PluginSourceLoader(SourceFileLoader):
     # 缓存只弱引用不可变代码，不保留插件模块、窗口、源码或实例。每次导入仍执行新模块的顶层代码。
-    _compiled: WeakValueDictionary[tuple[str, str, bytes], CodeType] = WeakValueDictionary()
+    _compiled: WeakValueDictionary[tuple[str, str, bytes, type], CodeType] = WeakValueDictionary()
 
     def get_code(self, fullname):
-        # 相同时间戳、相同长度的文件也可能已改变。以实际读取的内容判断，同时避免递归删除 pyc。
         path = self.get_filename(fullname)
-        source = self.get_data(path)
-        key = (fullname, path, sha256(source).digest())
+        return self.compile_source(fullname, path, self.get_data(path))
+
+    def compile_source(self, fullname, path, source, prepared: CodeType | None = None):
+        # UI 入口传入已审计的 str，子模块读取原始 bytes。编码声明对两者的处理方式不同。
+        raw = source.encode("utf-8") if isinstance(source, str) else source
+        key = (fullname, path, sha256(raw).digest(), type(source))
         code = self._compiled.get(key)
         if code is None:
-            code = self.source_to_code(source, path)
+            code = prepared if prepared is not None else self.source_to_code(source, path)
             self._compiled[key] = code
         # 存活的 loader 持有本次代码，下一次重载备份旧模块时即可命中。
         self._code = code
@@ -82,6 +85,14 @@ class _PluginSourceLoader(SourceFileLoader):
         root = sys.modules[module.__name__.split(".", 1)[0]]
         getattr(root, _POLICY).bind(module)
         super().exec_module(module)
+
+
+def compile_ui_entry(spec, source: str, path: Path, prepared: CodeType | None = None) -> CodeType:
+    """只编译同一份已检查源码。包还没创建，不能走子模块的 exec_module。"""
+    loader = _PluginSourceLoader(spec.name, str(path))
+    code = loader.compile_source(spec.name, str(path), source, prepared)
+    spec.loader_state = code
+    return code
 
 
 class _PluginUiFinder:

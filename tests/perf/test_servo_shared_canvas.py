@@ -334,6 +334,8 @@ def test_history_scroll_and_stream(qtbot):
             "tick_p95_ms": p95(gaps),
             "tick_max_ms": round(max(gaps), 2),
             "missing_ticks": missing,
+            "reused_frames": getattr(body._servo_scroll_watch, "reused_images", 0) if enabled else 0,
+            "reused_bytes": getattr(body._servo_scroll_watch, "reused_bytes", 0) if enabled else 0,
             "cpu_ms": [cpu_ms(p) - t for p, t in zip((host, parent), cpu)],
             "host_mib": round(statistics.median(x[0] for x in memory), 2),
             "host_peak_mib": round(max(x[0] for x in memory), 2),

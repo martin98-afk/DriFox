@@ -1,0 +1,229 @@
+"""真实 SDK 入口和失效模块之间的隔离，覆盖同名更新与回滚。"""
+
+from concurrent.futures import ThreadPoolExecutor
+from threading import current_thread, main_thread
+
+import pytest
+
+from app.plugins.capabilities.pool import CapabilityDenied
+from app.plugins.capabilities.registry import CapabilityRegistry
+from app.plugins.loaders import plugin_tool_loader as tools
+from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+from app.tools.registry import ToolRegistry
+from tools.eol_guard import write_text_keep_eol as write
+
+_NAME = "generation-probe"
+_PROBE = """
+from app.plugins.sdk import caps_for, pool_for
+
+def probe():
+    pool = pool_for()
+    return caps_for("session.read"), caps_for("process.start"), None if pool is None else pool.names()
+"""
+
+
+@pytest.fixture
+def bound(plugin_reload_host, monkeypatch):
+    pm, svc = plugin_reload_host
+    root = pm._SYSTEM_PLUGIN_DIR / _NAME
+    manifest = root / ".drifox-plugin/plugin.json"
+    manifest.parent.mkdir(parents=True)
+    write(manifest, '{"name":"generation-probe","api_version":2,"capabilities":["session.read"]}')
+    caps = CapabilityRegistry()
+    for side in ("ui", "tool"):
+        caps.register("session.read", lambda _, ctx: ctx.surface, surface=side)
+        caps.register("process.start", lambda _: "sensitive", surface=side)
+    monkeypatch.setattr(CapabilityRegistry, "_instance", caps)
+    monkeypatch.setattr("app.plugins.capabilities.bootstrap.ensure_registered", lambda _: None)
+    monkeypatch.setattr("app.plugins.capabilities.resolve._resolve_host", lambda *args: None)
+    watcher = tools.PluginToolWatcher(ToolRegistry(), roots=[root.parent])
+    monkeypatch.setattr(tools, "ensure_plugin_tool_watcher", lambda: watcher)
+    ui = UIPluginRegistry()
+    monkeypatch.setattr(UIPluginRegistry, "_instance", ui)
+    try:
+        yield root, svc, ui, watcher, caps
+    finally:
+        watcher.unload_plugin(_NAME)
+        ui.unload_plugin(_NAME)
+        caps.clear()
+
+
+def test_loaded_ui_child_cannot_reopen_after_replacement_or_removal(bound):
+    root, svc, ui, _, _ = bound
+    (root / "ui").mkdir()
+    entry = root / "ui/__init__.py"
+    source = "from .child import probe\ndef register_ui(registry):\n    registry.probe = probe\n"
+    write(root / "ui/child.py", _PROBE)
+    write(entry, source)
+    assert svc._do_single_reload(_NAME, "ui")["ui"]
+    old = ui.probe
+    assert old() == ("ui", None, ["session.read"])
+    write(entry, source + "    raise RuntimeError('broken')\n")
+    assert not svc._do_single_reload(_NAME, "ui")["ui"]
+    assert ui.probe is old and old() == ("ui", None, ["session.read"])
+    write(entry, source)
+    assert svc._do_single_reload(_NAME, "ui")["ui"]
+    assert old() == (None, None, None)
+    assert ui.probe() == ("ui", None, ["session.read"])
+    ui.unload_plugin(_NAME)
+    assert ui.probe() == (None, None, None)
+
+
+def test_tool_caller_is_bound_through_trial_commit_failure_and_unload(bound, monkeypatch):
+    root, svc, _, watcher, _ = bound
+    (root / "tools").mkdir()
+    entry = root / "tools/tester.py"
+    source = _PROBE + """
+def register(registry):
+    registry.register('generation_tool', {'description':'probe','parameters':{'type':'object','properties':{}}},
+                      impl=probe, danger='safe')
+"""
+    write(entry, source)
+    assert svc._do_single_reload(_NAME, "tools")["tools"]
+    old = watcher._registry.get("generation_tool").impl
+    assert old() == ("tool", None, ["session.read"])
+    original = tools._load_module
+    candidates = []
+
+    def observe(*args, **kwargs):
+        module = original(*args, **kwargs)
+        candidates.append(module.probe)
+        with ThreadPoolExecutor(1) as worker:
+            assert worker.submit(old).result(timeout=2) == ("tool", None, ["session.read"])
+        return module
+
+    with monkeypatch.context() as patch:
+        patch.setattr(tools, "_load_module", observe)
+        write(entry, source + "    raise RuntimeError('broken')\n")
+        assert not svc._do_single_reload(_NAME, "tools")["tools"]
+        assert candidates[0]() == (None, None, None)
+        assert old() == ("tool", None, ["session.read"])
+        write(entry, source)
+        assert svc._do_single_reload(_NAME, "tools")["tools"]
+    assert old() == (None, None, None)
+    assert candidates[-1]() == ("tool", None, ["session.read"])
+    watcher.unload_plugin(_NAME)
+    assert candidates[-1]() == (None, None, None)
+
+
+def test_require_does_not_return_mixed_generations():
+    reg = CapabilityRegistry()
+    reg.register("session.read", lambda _: "old")
+
+    def change(_):
+        reg.register("session.read", lambda _: "new")
+        return "write"
+
+    reg.register("session.write", change)
+    pool = reg.build_pool(surface="ui", plugin="demo", host=None, declared=None)
+    with pytest.raises(CapabilityDenied) as err:
+        pool.require("session.read", "session.write")
+    assert err.value.reason == "replaced"
+    assert pool.require("session.read", "session.write") == {"session.read": "new", "session.write": "write"}
+
+
+def test_background_provider_update_is_delivered_on_ui_thread(qtbot):
+    reg = CapabilityRegistry()
+    pool = reg.build_pool(surface="ui", plugin="demo", host=None, declared={"session.read"})
+    seen = []
+
+    def setup(values):
+        seen.append((values["session.read"], current_thread()))
+        return lambda: seen.append(("stop", current_thread()))
+
+    pool.inject(["session.read"], setup)
+    with ThreadPoolExecutor(1) as worker:
+        for i in range(5):
+            worker.submit(reg.register, "session.read", lambda _, *, value=i: value).result(timeout=2)
+        assert not seen
+        qtbot.waitUntil(lambda: len(seen) == 1, timeout=3000)
+        worker.submit(reg.release_plugin, "demo").result(timeout=2)
+        qtbot.waitUntil(lambda: len(seen) == 2, timeout=3000)
+    assert seen == [(4, main_thread()), ("stop", main_thread())]
+    assert not reg._effects
+
+
+def test_alignment_preserves_existing_tool_generation_and_skips_ui_tools(bound, monkeypatch):
+    root, _, _, watcher, reg = bound
+    load = tools._load_module
+    calls = []
+
+    def track(*args, **kwargs):
+        calls.append(args[0])
+        return load(*args, **kwargs)
+
+    def plugin(path, tool):
+        source = path / "tools/entry.py"
+        source.parent.mkdir(parents=True)
+        write(
+            source,
+            "def register(registry):\n"
+            f"    registry.register('{tool}', {{'description':'probe','parameters':"
+            "{'type':'object','properties':{}}}, impl=lambda:True, danger='safe')\n",
+        )
+
+    plugin(root, "first")
+    # 模拟 import 阶段直接加载，watcher 尚无记账。
+    table = watcher._registry
+    tools.load_plugin_tools(table, [root.parent])
+    old = table.get("first")
+    assert old is not None
+    pool = reg.build_pool(surface="tool", host=None, plugin=_NAME, declared={"session.read"})
+    table.register("dynamic", {}, danger="safe", source="plugin:ui-only")
+    plugin(root.parent / "late", "later")
+    monkeypatch.setattr(tools, "_load_module", track)
+    watcher.scan_now(force=False)
+    assert calls == ["late"]
+    assert table.get("first") is old and pool["session.read"] == "tool"
+    assert table.get("later") and table.get("dynamic")
+    calls.clear()
+    monkeypatch.setattr(tools, "_is_plugin_enabled", lambda n: n != _NAME)
+    watcher.scan_now(force=False)
+    assert not calls and not pool
+    assert table.get("first") is None and table.get("later") and table.get("dynamic")
+    watcher.unload_plugin("late")
+
+
+def test_failed_alignment_keeps_other_tools_and_defers_setup_until_publication(bound):
+    root, _, _, watcher, _ = bound
+    directory = root / "tools"
+    directory.mkdir()
+    source = directory / "entry.py"
+    write(
+        source,
+        "from app.plugins.sdk import pool_for\n"
+        "def register(registry):\n"
+        "    pool_for().inject(['session.read'], lambda _: None)\n"
+        "    registry.register('partial', {'description':'probe','parameters':"
+        "{'type':'object','properties':{}}}, impl=lambda:True, danger='safe')\n"
+        "    raise ValueError('broken')\n",
+    )
+    watcher.scan_now(force=False)
+    assert not watcher._registry.get("partial")
+    assert _NAME not in watcher._loaded
+
+
+@pytest.mark.parametrize("event", ["__manifest__", "skills", ("skills", "ui")])
+def test_disappeared_ui_is_reported_once_and_its_injection_released(bound, event):
+    root, svc, ui, _, reg = bound
+    (root / "ui").mkdir()
+    (root / "skills").mkdir()
+    entry = root / "ui/__init__.py"
+    write(
+        entry,
+        "from app.plugins.sdk import pool_for\n"
+        "def register_ui(registry):\n"
+        "    def start(values):\n"
+        "        registry.lifecycle.append(values['session.read'])\n"
+        "        return lambda: registry.lifecycle.append('stop')\n"
+        "    pool_for().inject(['session.read'], start)\n",
+    )
+    ui.lifecycle = []
+    assert svc._do_single_reload(_NAME, "__manifest__")["ui"]
+    assert ui.lifecycle == ["ui"]
+    entry.unlink()
+    result = svc._do_single_reload(_NAME, event)
+    assert result["skills"] and result["ui"]
+    assert ui.lifecycle == ["ui", "stop"] and not reg._effects and not ui.is_loaded(_NAME)
+    assert not svc._do_single_reload(_NAME, "skills")["ui"]
+    assert ui.lifecycle == ["ui", "stop"]

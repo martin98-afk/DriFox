@@ -1650,6 +1650,7 @@ class CodeWebViewer(ServoView):
             self._settled_canvas = bool(event.get("settled_canvas") and self._incremental_canvas)
             self._stream_plan = bool(event.get("stream_plan") and self._settled_canvas)
             self._live_tail = bool(event.get("live_tail") and self._stream_plan)
+            self._adaptive_rows = bool(event.get("adaptive_rows") and self._settled_canvas)
             self._session_replay = (
                 self._settled_canvas and os.getenv("DRIFOX_SESSION_SCENE", "1" if "stream_plan" in event else "0") == "1"
             )
@@ -1704,7 +1705,7 @@ class CodeWebViewer(ServoView):
             return
         # 已停放的完整静态原图没有可切换的绘制带。尺寸、倍率改变时仍走常规校验。
         if (
-            self.__dict__.get("_quad_canvas") and self._frames_paused
+            (self.__dict__.get("_quad_canvas") or self.__dict__.get("_adaptive_rows")) and self._frames_paused
             and not self._paint_y and not self._image_y and not self.__dict__.get("_plane_active")
             and not self._streaming and not self._has_charts
             and self._canvas_visibility is not None and self._canvas_visibility.has_snapshot()

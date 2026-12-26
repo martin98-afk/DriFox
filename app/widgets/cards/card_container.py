@@ -1378,6 +1378,12 @@ class CompletionCardContainer(CardContainer):
     def remove_card(self, card_id):
         if self._plugin_id == card_id:
             self._on_card_hidden(card_id)
+        widget = self._cards.get(card_id)
+        if widget is not None:
+            # 会话切回时会重新 add_card，解绑旧连接，避免重复触发布局刷新。
+            widget.destroyed.disconnect(self._forget_deleted_cards)
+            if hasattr(widget, "heightChanged"):
+                widget.heightChanged.disconnect(self._schedule_expand)
         super().remove_card(card_id)
 
     def _apply_background_style(self):
@@ -1391,8 +1397,8 @@ class CompletionCardContainer(CardContainer):
     def add_card(self, card_id: str, card_widget: QWidget):
         """添加入容器（不做 bottomCard 圆角修正：补全卡自带完整圆角）"""
         CardContainer.add_card(self, card_id, card_widget)
-        if self._home_view is not None and hasattr(card_widget, "set_completion_budget"):
-            card_widget.set_completion_budget(max(0, self._composer.y() - 24))
+        if hasattr(card_widget, "set_completion_budget"):
+            card_widget.set_completion_budget(max(0, self._composer.y() - 24) if self._home_view is not None else None)
 
 
 class BottomCardContainer(CardContainer):

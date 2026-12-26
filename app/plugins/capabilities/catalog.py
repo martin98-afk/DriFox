@@ -207,7 +207,7 @@ CATALOG: Dict[str, CapabilitySpec] = {
             "注销本插件注册的工具（仅限 source 为自己的工具）",
             _BOTH,
         ),
-        _spec("tool.inject", _H, "向 LLM 注入工具（改变模型可见行为）", _UI),
+        _spec("tool.inject", _H, "为本插件注册工具 schema 过滤器（改变模型可见行为）", _BOTH),
         _spec("tool.execute", _H, "执行任意工具", _BOTH, ["get_tool_executor"], value_style="value"),
         # ── 对话引擎 ──
         _spec("engine.session", _H, "创建对话引擎会话（消耗 token）", _UI, ["create_engine_session"]),

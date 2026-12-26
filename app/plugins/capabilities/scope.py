@@ -4,8 +4,15 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Callable
+from weakref import WeakSet
 
 from loguru import logger
+
+
+class Grant:
+    """同一批池和已取出的函数共享上限。旧许可只收窄，闲置期间也不能漏掉一次撤权。"""
+
+    ceiling: frozenset[str] | None = None
 
 
 class PluginScope:
@@ -14,7 +21,21 @@ class PluginScope:
         self._lock = threading.Lock()
         self._callbacks: dict[object, Callable[[], object]] = {}
         self.closed = False
-        self.policy_version = 0
+        # 试载工具时先登记启动动作，待注册表提交并释放扫描锁后统一激活。
+        self.pending_setups: dict[Callable[[], None], None] | None = None
+        self.grant = Grant()
+        self._previous: WeakSet[Grant] | None = None
+
+    def restrict(self, declared: frozenset[str] | None) -> None:
+        """注册表锁内调用。仅持有旧许可的弱引用，不保留池、宿主或历史清单链。"""
+        if declared is None:
+            return
+        if self._previous is None:
+            self._previous = WeakSet()
+        self._previous.add(self.grant)
+        for grant in self._previous:
+            grant.ceiling = declared if grant.ceiling is None else grant.ceiling & declared
+        self.grant = Grant()
 
     def on_dispose(self, callback: Callable[[], object]) -> Callable[[], None]:
         """返回可提前执行的清理函数。手动释放与卸载并发时，只有一个调用方能取到动作。"""

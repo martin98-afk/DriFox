@@ -86,9 +86,15 @@ def tool_registry_api(
     if registry is not None:
         return RegistryProxy(registry, kind)
 
-    from app.plugins.capabilities.resolve import caps_for
+    from app.plugins.capabilities.resolve import _caller_target, caps_for
 
-    api = caps_for(cap, plugin=_caller_plugin(module_globals), surface="tool")
+    # 在 SDK 边界解析真实调用文件。等进入 caps_for 再取帧只会看见宿主的本文件，
+    # 未传 globals() 的插件会误用内置权限，传入其它模块的 globals() 还会串用清单。
+    try:
+        caller, _ = _caller_target("", "tool")
+    except PermissionError:
+        return None
+    api = caps_for(cap, plugin=caller or _caller_plugin(module_globals), surface="tool")
     return api() if api is not None else None
 
 

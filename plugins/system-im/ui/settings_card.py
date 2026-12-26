@@ -176,9 +176,7 @@ class ImGatewaySettingsCard(QWidget):
         self._timer.setInterval(_POLL_MS)
         self._timer.timeout.connect(self._refresh)
         self._setup_ui()
-        self._rebuild_platform_rows()
         self._refresh()
-        self._timer.start()
 
     # ── UI ──
 
@@ -254,16 +252,27 @@ class ImGatewaySettingsCard(QWidget):
         """按注册表重建平台行（幂等：清单未变时零操作）。"""
         defs = self._platform_defs()
         ids = [d.platform_id for d in defs]
-        if ids == list(self._rows):
-            return
-        for row in self._rows.values():
-            self._platform_layout.removeWidget(row)
-            row.deleteLater()
-        self._rows.clear()
-        for d in defs:
-            row = _PlatformRow(d.platform_id, d.display_name, self._platform_box)
-            self._rows[d.platform_id] = row
-            self._platform_layout.addWidget(row)
+        changed = ids != list(self._rows)
+        old = self._rows
+        if changed:
+            for pid in old.keys() - set(ids):
+                row = old[pid]
+                self._platform_layout.removeWidget(row)
+                row.hide()
+                row.deleteLater()
+            self._rows = {}
+        for index, d in enumerate(defs):
+            row = old.get(d.platform_id)
+            title = d.display_name or d.platform_id
+            if row is None:
+                row = _PlatformRow(d.platform_id, title, self._platform_box)
+            elif row._display_name != title:
+                row._display_name = title
+                row.name_label.setText(title)
+            if changed:
+                self._rows[d.platform_id] = row
+                if self._platform_layout.indexOf(row) != index:
+                    self._platform_layout.insertWidget(index, row)
         visible = bool(defs)
         self._platform_box.setVisible(visible)
         self._empty_label.setVisible(not visible)
@@ -271,6 +280,8 @@ class ImGatewaySettingsCard(QWidget):
     # ── 状态 ──
 
     def _refresh(self) -> None:
+        # 平台插件可能在详情页可见时热更新。复用已有轮询，不另设刷新信号。
+        self._rebuild_platform_rows()
         service = _resolve_service()
         if service is None:
             self._service_state.setText("未就绪")
@@ -319,7 +330,6 @@ class ImGatewaySettingsCard(QWidget):
 
     def showEvent(self, event) -> None:  # noqa: N802 - Qt 命名
         super().showEvent(event)
-        self._rebuild_platform_rows()
         self._refresh()
         self._timer.start()
 

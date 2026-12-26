@@ -56,35 +56,71 @@ _watcher_suppress_lock = threading.Lock()
 _WATCHER_RESUME_GRACE_S = 1.0
 
 
-def suppress_plugin_watcher(duration: float = 180.0) -> None:
-    """引用计数式抑制插件热重载 watcher（并发安装/卸载安全，幂等叠加）
+# 以作用域而非插件名区分持有者。同名重装、不同插件和宿主自己的暂停不能互相抵消。
+_watcher_holds: dict[object, dict[object, tuple[float, Callable | None]]] = {}
 
-    Args:
-        duration: 截止时间戳叠加窗口（秒）。调用方忘记 release 时兜底自动过期。
-    """
-    try:
+
+def suppress_plugin_watcher(duration: float = 180.0, *, scope=None, check_access=None) -> None:
+    """安装期间暂停派发。配对恢复、作用域结束或超时均可释放。"""
+    import math
+
+    if not math.isfinite(duration) or duration < 0:
+        raise ValueError("暂停时长需要为有限的非负秒数")
+    with _watcher_suppress_lock:
+        if scope is not None and scope.closed:
+            raise RuntimeError("插件已卸载，不能暂停监听")
+        if scope not in _watcher_holds:
+            if scope is not None:
+                scope.on_dispose(lambda: _release_watcher_holds(scope, all_holds=True))
+            _watcher_holds[scope] = {}
+        until = time.time() + duration
+        _watcher_holds[scope][object()] = (until, check_access)
+        PluginHostService._watcher_suppress_refs += 1
+        PluginHostService._suppress_watcher_until = max(PluginHostService._suppress_watcher_until, until)
+
+
+def _release_watcher_holds(scope, *, all_holds: bool) -> None:
+    with _watcher_suppress_lock:
+        holds = _watcher_holds.get(scope)
+        if all_holds:
+            _watcher_holds.pop(scope, None)
+        if not holds:
+            return
+        count = len(holds) if all_holds else 1
+        if not all_holds:
+            holds.popitem()
+        PluginHostService._watcher_suppress_refs = max(0, PluginHostService._watcher_suppress_refs - count)
+        if not PluginHostService._watcher_suppress_refs:
+            PluginHostService._suppress_watcher_until = time.time() + _WATCHER_RESUME_GRACE_S
+
+
+def resume_plugin_watcher(*, scope=None) -> None:
+    """只释放调用方的一个暂停请求，重复释放不改变其它安装任务或宽限期。"""
+    _release_watcher_holds(scope, all_holds=False)
+
+
+def _expire_watcher_holds(now: float) -> None:
+    """监听线程兜底，避免缺少 finally 的插件永久阻止后续所有更新。"""
+    with _watcher_suppress_lock:
+        current = [(owner, key, *item) for owner, group in _watcher_holds.items() for key, item in group.items()]
+    # 授权检查可能获取能力注册表锁，不嵌套持有监听锁。使用令牌避免误撤同名新请求。
+    expired = []
+    for owner, key, until, check in current:
+        if now < until:
+            try:
+                if check is not None:
+                    check()
+                continue
+            except PermissionError:
+                pass
+        expired.append((owner, key))
+    if expired:
         with _watcher_suppress_lock:
-            PluginHostService._watcher_suppress_refs += 1
-            PluginHostService._suppress_watcher_until = max(
-                PluginHostService._suppress_watcher_until, time.time() + duration
-            )
-    except Exception as e:  # pragma: no cover - 防御极端 import 时序
-        logger.debug(f"[PluginHost] suppress_plugin_watcher 失败（不影响调用方）: {e}")
-
-
-def resume_plugin_watcher() -> None:
-    """释放一次 watcher 抑制引用。归零时解除抑制（截止时间戳清零）。
-
-    注意：仅解抑制，**不**触发重载——调用方需自行按操作结果安排
-    reload_plugin_targeted / reload_plugin_subsystems。
-    """
-    try:
-        with _watcher_suppress_lock:
-            PluginHostService._watcher_suppress_refs = max(0, PluginHostService._watcher_suppress_refs - 1)
-            if PluginHostService._watcher_suppress_refs == 0:
-                PluginHostService._suppress_watcher_until = time.time() + _WATCHER_RESUME_GRACE_S
-    except Exception as e:  # pragma: no cover - 防御极端 import 时序
-        logger.debug(f"[PluginHost] resume_plugin_watcher 失败（不影响调用方）: {e}")
+            for owner, key in expired:
+                if _watcher_holds.get(owner, {}).pop(key, None) is not None:
+                    PluginHostService._watcher_suppress_refs -= 1
+            if not PluginHostService._watcher_suppress_refs and PluginHostService._suppress_watcher_until > now:
+                PluginHostService._suppress_watcher_until = now + _WATCHER_RESUME_GRACE_S
 
 
 def run_on_main_thread(fn: Callable[[], Any], wait: bool = False, timeout: float = 5.0) -> bool:
@@ -831,8 +867,8 @@ class PluginHostService(QObject):
                     *watch_paths,
                     recursive=True,
                     debounce=500,
-                    # 连续写入仍按批交付，普通保存仅等待 50 ms 静默期，再由 Qt 合并同插件事件。
-                    step=50,
+                    # 短保存等 25 ms 静默，连续写入有 500 ms 上限。
+                    step=25,
                     rust_timeout=500,
                     yield_on_timeout=True,
                     stop_event=stop,
@@ -842,6 +878,9 @@ class PluginHostService(QObject):
                         return
                     # 静默时也能收口抑制期，不必等下一次编辑来唤醒 pending。
                     if not changes:
+                        from app.plugins.loaders.tool_preflight import expire_pending
+
+                        expire_pending()
                         if self._watcher_pending_reload and not self._watcher_suppressed():
                             self.consume_watcher_pending()
                         continue
@@ -890,11 +929,10 @@ class PluginHostService(QObject):
 
     def _watcher_suppressed(self) -> bool:
         """watcher 当前是否处于抑制窗口（引用计数 + 截止时间戳 + 启动基线期任一命中）"""
-        return (
-            self._watcher_suppress_refs > 0
-            or time.time() < self._suppress_watcher_until
-            or time.time() < self._watcher_baseline_until
-        )
+        now = time.time()
+        if self._watcher_suppress_refs:
+            _expire_watcher_holds(now)
+        return self._watcher_suppress_refs > 0 or now < max(self._suppress_watcher_until, self._watcher_baseline_until)
 
     def consume_watcher_pending(self) -> bool:
         """Consume suppressed file changes without falling back to a global reload."""
@@ -1006,6 +1044,7 @@ class PluginHostService(QObject):
         self._reload_timer = None
         self._reload_pending = False
         self._pending_reload_targets = set()
+        self._reload_batch = {}
         stop = self._plugin_watcher_stop
         if stop is not None:
             stop.set()
@@ -1089,7 +1128,7 @@ class PluginHostService(QObject):
             "agents" | "hooks" | "commands" | "themes" | "skills" | "mcp" | "lsp" | "ui"
             | "" (根目录/无法确定)
 
-        注意：watchfiles 的 2 秒防抖会把同一批变更聚合。一次 batch 中可能同时
+        注意：watchfiles 会把同一批变更聚合。一次 batch 中可能同时
         修改多个组件目录下的文件（如同时编辑 commands/ 和 skills/）。
         本方法只返回第一个匹配的组件，多组件场景请使用
         `_identify_all_components_from_changes()` 并配合 watch_loop 多次 emit。
@@ -1159,10 +1198,19 @@ class PluginHostService(QObject):
                 self._hot_reload_requested.emit(name, "")
                 continue
             group.pop("", None)
-            reload_events.filter_tools(name, group, prefixes)
-            components = {
-                c for c, events in group.items() if not self._is_watcher_duplicate(name, c, events)
-            }
+            # 先消重再做语法分析。大批安装不在监听线程逐插件编译，避免阻塞后续事件。
+            components = {c for c, events in group.items() if not self._is_watcher_duplicate(name, c, events)}
+            if len(groups) <= 8 and threading.current_thread() is self._plugin_watcher_thread:
+                from app.plugins.loaders.tool_preflight import prepare_changes
+
+                if "ui" in components:
+                    prepare_changes(group["ui"], ui=True)
+                if "tools" in components:
+                    prepare_changes(group["tools"])
+            if "tools" in components:
+                reload_events.filter_tools(name, group, prefixes)
+                if "tools" not in group:
+                    components.discard("tools")
             components = self._coalesce_manifest_dispatch(components, name)
             for component in sorted(components, key=lambda c: self._COMPONENT_ORDER.get(c, 99)):
                 self._hot_reload_requested.emit(name, component)
@@ -1373,6 +1421,12 @@ class PluginHostService(QObject):
 
     def _schedule_debounced_reload(self, plugin_name: str = "", component: str = "", *, delay=300):
         """固定窗口合并，不因连续保存而推迟首批。"""
+        # 尚未开始的插件可以就地合并。已经弹出的插件即使再次保存，也不得插到队首。
+        batch = self.__dict__.get("_reload_batch")
+        real_name = component if plugin_name == self._NEW_PLUGIN_SENTINEL else plugin_name
+        if batch and real_name in batch:
+            batch[real_name].add((plugin_name, component))
+            return
         self.__dict__.setdefault("_pending_reload_targets", set()).add((plugin_name, component))
         if self.__dict__.get("_reload_pending"):
             return
@@ -1384,51 +1438,51 @@ class PluginHostService(QObject):
         token = self._reload_timer = object()
 
         def run():
-            if self._reload_timer is token and self._pending_reload_targets:
+            if self._reload_timer is token and (self._pending_reload_targets or self.__dict__.get("_reload_batch")):
                 self._do_debounced_reload()
 
         QTimer.singleShot(delay, run)
 
     _RELOAD_BUDGET_MS = 6.0
 
-    def _do_debounced_reload(self):
-        """每个插件重扫、清缓存、广播各一次。主线程在插件边界让出事件循环。"""
-        from app.plugins.plugin_deps import declared_of, topo_order
+    def _take_reload_batch(self) -> dict[str, set[tuple[str, str]]]:
+        """一个批次只分组和拓扑排序一次，跨 Qt 分片保留原来的先后顺序。"""
         from app.plugins.managers.plugin_manager import PluginManager
+        from app.plugins.plugin_deps import declared_of, topo_order
 
+        targets = self.__dict__.get("_pending_reload_targets", set())
+        groups: dict[str, set[tuple[str, str]]] = {}
+        for name, component in targets:
+            if name:
+                real_name = component if name == self._NEW_PLUGIN_SENTINEL else name
+                groups.setdefault(real_name, set()).add((name, component))
+        names = sorted(groups)
+        if len(names) > 1:
+            pm = PluginManager.get_instance()
+            names = topo_order(names, {n: declared_of(pm.get_plugin(n)) for n in names})
+        # dict.popitem 从末尾取，空名全量请求始终在本批精准请求后执行。
+        batch = {"": set()} if not targets or ("", "") in targets else {}
+        batch.update((name, groups[name]) for name in reversed(names))
+        self._pending_reload_targets = set()
+        return batch
+
+    def _do_debounced_reload(self):
+        """在插件之间让出事件循环。正在重载的插件产生的新请求留给下一批。"""
         if self.__dict__.get("_reload_stopped"):
             return
         self._reload_timer = None
         self._reload_pending = True
         self._last_reload_at = time.time()
-        targets = self.__dict__.get("_pending_reload_targets", set())
-        self._pending_reload_targets = set()
-        groups: dict[str, set] = {}
-        for name, component in targets:
-            if name:
-                real_name = component if name == self._NEW_PLUGIN_SENTINEL else name
-                groups.setdefault(real_name, set()).add((name, component))
-        full = not targets or ("", "") in targets
+        batch = self.__dict__.get("_reload_batch")
+        if not batch:
+            batch = self._reload_batch = self._take_reload_batch()
+        deadline = time.perf_counter() + self._RELOAD_BUDGET_MS / 1000
         try:
-            names = sorted(groups)
-            if len(names) > 1:
-                pm = PluginManager.get_instance()
-                names = topo_order(names, {n: declared_of(pm.get_plugin(n)) for n in names})
-            deadline = time.perf_counter() + self._RELOAD_BUDGET_MS / 1000
-            for index, name in enumerate(names):
-                if index and time.perf_counter() >= deadline:
-                    for waiting in names[index:]:
-                        self._pending_reload_targets.update(groups[waiting])
-                    if full:
-                        self._pending_reload_targets.add(("", ""))
-                    return
-                group = groups[name]
-                # 前置项刚刚恢复，可能已为本批尚未处理的下游补排了一次完整加载。
-                # 在其重扫之前合并；重扫过程中收到的操作仍由下一批处理。
-                resumed = (name, "__manifest__")
-                if resumed in self._pending_reload_targets:
-                    self._pending_reload_targets.remove(resumed)
-                    group.add(resumed)
+            while batch and self._reload_batch is batch:
+                name, group = batch.popitem()
+                if not name:
+                    self.emit_plugin_changed(self.reload_plugin_subsystems())
+                    break
                 try:
                     if (self._NEW_PLUGIN_SENTINEL, name) in group:
                         result = self._do_single_reload(self._NEW_PLUGIN_SENTINEL, name)
@@ -1436,16 +1490,19 @@ class PluginHostService(QObject):
                         components = self._coalesce_manifest_dispatch({c for _, c in group}, name)
                         ordered = sorted(components, key=lambda c: self._COMPONENT_ORDER.get(c, 99))
                         result = self._do_single_reload(name, ordered[0] if len(ordered) == 1 else tuple(ordered))
-                    self._emit_targeted_plugin_changed(result, name)
+                    if self._reload_batch is batch:
+                        self._emit_targeted_plugin_changed(result, name)
                 except Exception:
                     logger.exception(f"[PluginHost] 插件 {name} 热更新失败，继续处理其余插件")
-            if full:
-                self.emit_plugin_changed(self.reload_plugin_subsystems())
+                if time.perf_counter() >= deadline:
+                    break
         finally:
-            self._reload_pending = bool(self._pending_reload_targets)
-            if self._reload_pending:
-                self._arm_reload_timer(1)
-            self._rebuild_watcher_prefixes()
+            # 插件回调可能在本次循环里关闭、重启宿主。旧批次不得修改新计时器。
+            if self._reload_batch is batch:
+                self._reload_pending = bool(batch or self._pending_reload_targets)
+                if self._reload_pending:
+                    self._arm_reload_timer(1)
+                self._rebuild_watcher_prefixes()
 
     def _emit_targeted_plugin_changed(self, result: dict, plugin_name: str) -> None:
         """Broadcast a debounced result with its plugin identity.
@@ -2193,7 +2250,7 @@ class PluginHostService(QObject):
             )
             if switched:
                 # 同名跨来源不能延用旧实例的能力或失败时回滚到另一份代码。
-                self._deactivate_instance(plugin_before)
+                result = self._deactivate_instance(plugin_before)
                 removed_components.clear()
                 component = "__manifest__"
             declared_prefixes = (getattr(plugin_rescanned, "manifest", None) or {}).get("module_prefixes") or []
@@ -2241,8 +2298,7 @@ class PluginHostService(QObject):
             registry = get_reloader_registry()
 
             # 单组件、多组件、声明变更共用一次快照和一次分派；声明移除仅做清理。
-            manifest_change = component == "__manifest__"
-            if manifest_change:
+            if component == "__manifest__":
                 requested = [c for c in COMPONENT_ORDER if plugin.has_component(c)]
             elif not component:
                 requested = [c for c in ("ui", "tools") if plugin.has_component(c)]
@@ -2252,18 +2308,20 @@ class PluginHostService(QObject):
                     requested = [c for c in COMPONENT_ORDER if c in requested or (
                         c in ("ui", "tools") and plugin.has_component(c)
                     )]
+            # 本次重扫会覆盖旧组件表。即便先收到其它组件的事件，也要在快照丢失前
+            # 处理已消失的入口，并把实际清理结果带给窗口，避免留下按钮或快捷键。
+            vanished = {c for c, existed in removed_components.items() if existed and not plugin.has_component(c)}
+            if vanished:
+                vanished.update(requested)
+                requested = [c for c in COMPONENT_ORDER if c in vanished]
             for comp in requested:
                 if comp not in _KC:
                     continue
                 target = plugin if plugin.has_component(comp) else None
                 outcome = registry.reload(ReloadContext(plugin_name, target, comp, False))
                 result[comp] = (outcome or 0) if comp == "agents" else bool(outcome)
-                if comp == "agents" and target is not None:
+                if comp == "agents" and (target is not None or removed_components.get("agents")):
                     result["hooks"] = result["commands"] = True
-            if manifest_change:
-                for comp in COMPONENT_ORDER:
-                    if removed_components.get(comp) and not plugin.has_component(comp):
-                        registry.reload(ReloadContext(plugin_name, None, comp, False))
 
             logger.info(
                 f"[PluginHost] Plugin [{plugin_name}] reloaded: "

@@ -11,12 +11,13 @@ from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager
 from threading import RLock, local
+from types import MappingProxyType
 from typing import Any, Dict, FrozenSet, List, Optional, Set, Tuple
 
 from loguru import logger
 
 from app.plugins.capabilities import catalog
-from app.plugins.capabilities.pool import CapabilityPool
+from app.plugins.capabilities.pool import CapabilityPool, PoolSpec
 from app.plugins.capabilities.scope import PluginScope
 from app.plugins.contracts.capabilities import CapabilityProvider
 
@@ -68,15 +69,11 @@ class CapabilityRegistry:
         # 全局审计去重：(plugin, surface, cap_id) -> 已记过。
         # 池实例可以有多个（每 ctx 一个），"某插件用过某能力"全局只需记一次。
         self._audited: Set[Tuple[str, str, str]] = set()
-        # S2：注册表版本戳——register/unregister/clear 任一注册面变化即递增，
-        # _pool_specs 缓存键含它，能力注册面变化即刻失效全部池规格。
+        # 版本戳通知已发出的池按需刷新。缓存只淘汰能看见变更的规格。
+        self._effects: dict[tuple[str, str], dict[Any, None]] = {}
         self._entries_version: int = 0
         self._surface_versions: dict[str, int] = {}
-        # S3：host 无关池规格缓存 (plugin, surface, declared 签名, 版本戳)
-        #     → (declared_for_pool, providers, ungated, legacy)。
-        # providers/allowed/legacy 只依赖 surface+declared，与 host 无关，
-        # 构造期一次预算，build_pool 每次仅按当前 host 现建池实例。
-        self._pool_specs: Dict[tuple, tuple] = {}
+        self._pool_specs: Dict[tuple, PoolSpec] = {}
 
     # ── 单例 ──
 
@@ -123,24 +120,38 @@ class CapabilityRegistry:
             logger.warning(f"[CapabilityExperimental] 注册未登记能力 cap={cap_id} owner={owner}")
         self._arity(provider)
         with self._lock:
+            key = (cap_id, surface)
             if legacy_key:
+                previous = self._legacy_entries.get((legacy_key, surface))
+                if previous and previous[0] == cap_id and previous[1] is provider:
+                    return
                 self._legacy_entries[(legacy_key, surface)] = (cap_id, provider)
-            else:
-                self._entries[(cap_id, surface)] = _Entry(provider, owner, experimental)
-            self._providers_changed({surface})
+                # 旧服务键重新指向其他权限时，旧键的回退行为也会发生变化。
+                self._providers_changed({surface})
+                return
+            entry = self._entries.get(key)
+            if entry and entry.provider is provider and entry.owner == owner and entry.experimental == experimental:
+                return
+            self._entries[key] = _Entry(provider, owner, experimental)
+            self._providers_changed({surface}, cap_id)
+            effects = tuple(self._effects.get(key, ()))
+        for effect in effects:
+            effect.refresh()
 
-    def _providers_changed(self, surfaces: set[str]) -> None:
+    def _providers_changed(self, surfaces: set[str], cap_id: str = "") -> None:
         self._entries_version += 1
         for surface in surfaces:
             self._surface_versions[surface] = self._entries_version
+        all_grants = not cap_id or cap_id in self.UNGATED
         for cache in (self._hostless_pools, self._pool_specs):
             for key in tuple(cache):
-                if key[1] in surfaces:
+                if key[1] in surfaces and (all_grants or key[2] is None or cap_id in key[2]):
                     cache.pop(key, None)
 
     def unregister(self, cap_id: str, *, surface: Optional[str] = None) -> None:
         with self._lock:
             affected = set()
+            aliases = False
             for key in tuple(self._entries):
                 if key[0] == cap_id and (surface is None or surface == key[1]):
                     self._entries.pop(key, None)
@@ -149,7 +160,11 @@ class CapabilityRegistry:
                 if owner == cap_id and (surface is None or surface == key[1]):
                     self._legacy_entries.pop(key, None)
                     affected.add(key[1])
-            self._providers_changed(affected)
+                    aliases = True
+            self._providers_changed(affected, "" if aliases else cap_id)
+            effects = [effect for side in affected for effect in self._effects.get((cap_id, side), ())]
+        for effect in effects:
+            effect.refresh()
 
     @contextmanager
     def stage_tool_reload(self, plugin: str, cleanup: ExitStack):
@@ -159,6 +174,7 @@ class CapabilityRegistry:
         if key in staged:
             raise RuntimeError(f"插件 {plugin} 重复进入工具注册")
         candidate = staged[key] = PluginScope(plugin)
+        candidate.pending_setups = {}
         with self._lock:
             self._tool_trials.add(candidate)
         retiring: PluginScope | None = candidate
@@ -176,6 +192,8 @@ class CapabilityRegistry:
                 if retiring is not None:
                     retiring.closed = True
                 self._scopes[key] = candidate
+                # ExitStack 逆序执行，finally 登记的旧作用域清理先于候选依赖启动。
+                cleanup.callback(self._start_published_effects, candidate)
                 for sig in tuple(self._hostless_pools):
                     if sig[:2] == key:
                         del self._hostless_pools[sig]
@@ -189,6 +207,15 @@ class CapabilityRegistry:
                 if retiring is not None:
                     retiring.closed = True
                     cleanup.callback(retiring.close)
+
+    def _start_published_effects(self, scope: PluginScope) -> None:
+        with self._lock:
+            pending, scope.pending_setups = scope.pending_setups, None
+        for start in pending or ():
+            try:
+                start()
+            except Exception:
+                logger.exception(f"[Capability] {scope.plugin} 提交后启动依赖失败")
 
     def scope_for(self, plugin: str, surface: str = "ui") -> PluginScope:
         """同插件的 UI 和后台工具独立释放，避免改界面中断正在执行的工具。"""
@@ -219,7 +246,8 @@ class CapabilityRegistry:
             self._pool_specs.clear()
 
     def registered(self, surface: Optional[str] = None) -> List[str]:
-        ids = {k[0] for k in self._entries if surface is None or k[1] == surface}
+        with self._lock:
+            ids = {k[0] for k in self._entries if surface is None or k[1] == surface}
         return sorted(ids)
 
     def has(self, cap_id: str, surface: str) -> bool:
@@ -253,48 +281,36 @@ class CapabilityRegistry:
         sig = (plugin, surface, None if decl is None else frozenset(decl))
         if reuse and (cached := self._hostless_pools.get(sig)) is not None:
             return cached
-        spec_sig = (*sig, self._surface_versions.get(surface, 0))
-        spec = self._pool_specs.get(spec_sig)
-        if spec is None:
-            allowed, ungated = self._select(surface, decl)
-            providers = {cid: self._entries[(cid, surface)].provider for cid in (allowed | ungated)}
-            legacy = {
-                key[0]: provider
-                for key, provider in self._legacy_entries.items()
-                if key[1] == surface
-            }
-            spec = (sig[2], providers, ungated, legacy)
-            if len(self._pool_specs) >= _CACHE_MAX:
-                self._pool_specs.clear()
-            self._pool_specs[spec_sig] = spec
-
-        pool = self._make_pool(surface, host, plugin, spec)
+        spec = self._spec_locked(sig)
+        pool = CapabilityPool(
+            plugin=plugin, surface=surface, host=host, registry=self,
+            declared=sig[2], providers=spec.providers, ungated=spec.ungated,
+            legacy_providers=spec.legacy, allowed=spec.allowed,
+        )
         if reuse:
             if len(self._hostless_pools) >= _CACHE_MAX:
                 self._hostless_pools.clear()
             self._hostless_pools[sig] = pool
         return pool
 
-    def _make_pool(
-        self, surface: str, host: Any, plugin: str, spec: tuple
-    ) -> CapabilityPool:
-        """S3 收窄：spec（host 无关池规格）+ host → 池实例。
-
-        声明解析与 providers 构建已上移 build_pool 的 spec 缓存；本方法只把
-        缓存规格绑定到当前 host。declared/providers/ungated/legacy 均为只读
-        共享（CapabilityPool 构造时自行拷贝），CapabilityDenied 类型与消息不变。
-        """
-        declared_pool, providers, ungated, legacy = spec
-        return CapabilityPool(
-            plugin=plugin,
-            surface=surface,
-            host=host,
-            declared=declared_pool,
-            providers=providers,
-            ungated=ungated,
-            legacy_providers=legacy,
-            registry=self,
+    def _spec_locked(self, sig: tuple) -> PoolSpec:
+        spec = self._pool_specs.get(sig)
+        if spec is not None:
+            return spec
+        _, surface, declared = sig
+        allowed, ungated = self._select(surface, declared)
+        ids = frozenset(allowed | ungated)
+        # 共享不可变索引，窗口、作用域和惰性值仍逐池绑定。条目本身标识一次注册。
+        spec = PoolSpec(
+            MappingProxyType({cid: self._entries[cid, surface] for cid in ids}),
+            frozenset(ungated),
+            MappingProxyType({k: binding for (k, side), binding in self._legacy_entries.items() if side == surface}),
+            ids,
         )
+        if len(self._pool_specs) >= _CACHE_MAX:
+            self._pool_specs.clear()
+        self._pool_specs[sig] = spec
+        return spec
 
     def _select(
         self, surface: str, declared: Optional[FrozenSet[str]]
@@ -303,7 +319,7 @@ class CapabilityRegistry:
         if declared is None:
             allowed = {cid for (cid, s) in self._entries if s == surface}
         else:
-            allowed = {cid for (cid, s) in self._entries if s == surface and cid in declared}
+            allowed = {cid for cid in declared if (cid, surface) in self._entries}
         return allowed - ungated, ungated
 
     # ── 声明解析 ──
@@ -381,24 +397,36 @@ class CapabilityRegistry:
         注册表版本戳（「重载插件」全量语义 / bootstrap 复位配套）。
         """
         with self._lock:
-            for trial in self._tool_trials:
-                if not plugin or trial.plugin == plugin:
-                    trial.policy_version += 1
+            scopes = [*self._scopes.values(), *self._tool_trials]
+            policies = {}
+            for scope in scopes:
+                name = scope.plugin
+                if scope.closed or (plugin and name != plugin):
+                    continue
+                if name not in policies:
+                    self._declared_cache.pop(name, None)
+                    try:
+                        declared = self.resolve_declared(name)
+                        policies[name] = None if declared is None else frozenset(declared)
+                    except Exception:
+                        logger.exception(f"[Capability] {name} 的授权解析失败，撤回旧授权")
+                        policies[name] = frozenset()
+                scope.restrict(policies[name])
             if plugin:
                 self._declared_cache.pop(plugin, None)
-                for (name, _), scope in self._scopes.items():
-                    if name == plugin:
-                        scope.policy_version += 1
                 for key in tuple(self._hostless_pools):
                     if key[0] == plugin:
                         self._hostless_pools.pop(key, None)
-                return
-            for scope in tuple(self._scopes.values()):
-                scope.policy_version += 1
-            self._declared_cache.clear()
-            self._hostless_pools.clear()
-            self._pool_specs.clear()
-            self._entries_version += 1
+            else:
+                self._declared_cache.clear()
+                self._hostless_pools.clear()
+                self._pool_specs.clear()
+                self._entries_version += 1
+            effects = dict.fromkeys(
+                effect for group in self._effects.values() for effect in group if effect.plugin in policies
+            )
+        for effect in effects:
+            effect.refresh()
 
     # ── 订阅跟踪（stream.subscribe 等需要显式释放的连接） ──
 

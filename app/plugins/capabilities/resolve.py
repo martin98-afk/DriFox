@@ -23,6 +23,7 @@ host 相关能力若确实拿不到窗口，按其自身的空值语义返回（
 from __future__ import annotations
 
 import pathlib
+import sys
 import weakref
 from typing import Any, FrozenSet, Optional
 
@@ -226,17 +227,34 @@ def _registry():
     return CapabilityRegistry.get_instance()
 
 
+def _loaded_caller(namespace: dict) -> tuple[str, str] | None:
+    """优先识别加载器持有的对象。旧回调与新回调可能有完全相同的文件名和模块名。"""
+    tool_scope = namespace.get("__drifox_tool_scope__")
+    if tool_scope is not None:
+        scope = tool_scope()
+        if scope is None or scope.closed or _registry().scope_for(scope.plugin, "tool") is not scope:
+            raise PermissionError("工具调用方不属于当前加载实例")
+        return scope.plugin, "tool"
+    ui = namespace.get("__drifox_webview_imports__")
+    if ui is not None:
+        module = sys.modules.get(namespace.get("__name__", ""))
+        if module is None or module.__dict__ is not namespace:
+            raise PermissionError("UI 调用方已卸载")
+        return ui.ui_path.parent.name, "ui"
+    return None
+
+
 def _caller_target(plugin: str, surface: str) -> tuple[str, str]:
     """补齐未显式传入的 (plugin, surface)：只取一次帧，不重复扫栈。
 
-    取帧深度 3：0=_caller_info / 1=_caller_target / 2=caps_for|pool_for /
+    取帧深度 3：0=_caller_info / 1=_caller_target / 2=caps_for|pool_for|tool_registry_api /
     3=真实调用方。**不能写 2**——那会拿到本模块自己的文件名，插件名恒为空，
     授权退化成「兼容期全量放行」（声明裁剪静默失效）。
     """
-    caller_plugin, caller_surface = _caller_info(3)
+    caller = sys._getframe(2)
+    caller_plugin, caller_surface = _loaded_caller(caller.f_globals) or _caller_info(3)
     if caller_plugin:
         import os
-        import sys
 
         from app.plugins.managers.plugin_manager import PluginManager
 
@@ -245,7 +263,7 @@ def _caller_target(plugin: str, surface: str) -> tuple[str, str]:
         active = pm.is_initialized() is True
         explicit_alias = bool(plugin and caller_plugin != plugin)
         if explicit_alias or active:
-            filename = sys._getframe(2).f_code.co_filename
+            filename = caller.f_code.co_filename
             # 目录与清单名不同的插件按已选中的真实来源归属；常规调用不做磁盘查询。
             if info is None and not plugin and active:
                 for candidate in pm.list_plugins():
@@ -283,6 +301,8 @@ def caps_for(cap_id: str, plugin: str = "", surface: str = "") -> Any:
         ensure_registered(surface)
         host = _resolve_host(plugin, surface)
         pool = reg.build_pool(surface=surface, host=host, plugin=plugin)
+        # 解析宿主可能重入重载。不得把重载期间创建的新池交给旧回调。
+        _loaded_caller(sys._getframe(1).f_globals)
         if cap_id not in pool:
             # 排障要点：原先只说「未授权或未注册」，两种根因（manifest 声明没生效 /
             # provider 未注册）在日志里无法区分，实测排查要多花一轮。这里带上
@@ -324,7 +344,9 @@ def pool_for(plugin: str = "", surface: str = "", host: Any = None) -> Optional[
         ensure_registered(surface)
         if host is None:
             host = _resolve_host(plugin, surface)
-        return reg.build_pool(surface=surface, host=host, plugin=plugin)
+        pool = reg.build_pool(surface=surface, host=host, plugin=plugin)
+        _loaded_caller(sys._getframe(1).f_globals)
+        return pool
     except Exception as e:
         logger.debug(f"[pool_for] 建池失败 plugin={plugin}: {e}")
         return None
@@ -333,7 +355,7 @@ def pool_for(plugin: str = "", surface: str = "", host: Any = None) -> Optional[
 def declared_for(plugin: str = "") -> Optional[FrozenSet[str]]:
     """该插件的已解析能力清单（None = 兼容期全量放行）。排查用。"""
     try:
-        plugin = plugin or _caller_plugin(skip=2)
+        plugin, _ = _caller_target(plugin, "")
         return _registry().resolve_declared(plugin)
     except Exception:
         return None

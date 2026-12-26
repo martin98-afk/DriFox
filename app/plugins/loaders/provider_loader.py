@@ -13,7 +13,7 @@
 - 用户插件目录 `<app_data>/plugins/`
 
 热重载：
-- 后台线程轮询签名（path, mtime, size），变更触发全量重扫
+- 宿主监听文件变更，定向试载成功后发布服务商
 - 幂等：重扫按插件名清理已不存在文件的注册
 - 优先级：user 插件可覆盖 system 插件的同名服务商（user > system）
 """
@@ -21,8 +21,12 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import sys
 import threading
+import weakref
+from dataclasses import dataclass, field
+from hashlib import sha256
 from pathlib import Path
 from typing import Dict, List, Optional, Set
 
@@ -101,19 +105,30 @@ def _is_component_enabled(plugin_name: str, component: str = "providers") -> boo
         return True
 
 
-def _iter_provider_modules(plugin_root: Path):
-    """遍历插件目录下所有 providers/*.py"""
+def _iter_provider_modules(plugin_root: Path, only: str = ""):
+    """定向重载只访问选中目录，注册来源使用清单名。"""
     if not plugin_root.is_dir():
         return
-    for plugin_dir in _ordered_plugin_dirs(plugin_root):
+    from app.plugins.managers.plugin_manager import PluginManager
+
+    pm = PluginManager.get_instance()
+    if only:
+        selected = pm.get_plugin(only) if pm.is_initialized() else None
+        directory = selected.path if selected else plugin_root / only
+        if directory.parent != plugin_root and directory.parent.resolve() != plugin_root.resolve():
+            return
+        candidates = ((directory, only),)
+    else:
+        aliases = {p.path: p.name for p in pm.list_plugins() if p.path.name != p.name} if pm.is_initialized() else {}
+        candidates = ((d, aliases.get(d, d.name)) for d in _ordered_plugin_dirs(plugin_root))
+    for plugin_dir, plugin_name in candidates:
         if not plugin_dir.is_dir() or not _is_selected_plugin_dir(plugin_dir):
             continue
         providers_dir = plugin_dir / "providers"
         if providers_dir.is_dir():
             for py in sorted(providers_dir.glob("*.py")):
-                if py.name.startswith("_"):
-                    continue
-                yield plugin_dir.name, py
+                if not py.name.startswith("_"):
+                    yield plugin_name, py
 
 
 class _ProviderRegistryProxy:
@@ -139,6 +154,8 @@ class _ProviderRegistryProxy:
         self._root_kind = _root_kind(root)
         self._root_tracker = root_tracker if root_tracker is not None else {}
         self.registered_names: Set[str] = set()
+        self.rejected = False
+        self.directory = root / plugin_name if root else None
 
     def register(self, provider, source: str = "") -> bool:
         """注册一个服务商定义（ProviderDef 或任意带 source 属性的定义对象）
@@ -147,31 +164,31 @@ class _ProviderRegistryProxy:
         """
         from app.plugins.registries.provider_registry import ProviderDef
 
-        if isinstance(provider, ProviderDef):
-            name = provider.name
-        elif hasattr(provider, "name"):
-            name = provider.name
-        else:
+        name = getattr(provider, "name", None)
+        if not isinstance(name, str) or not name.strip():
+            self.rejected = True
             logger.warning(f"[ProviderLoader] 非法服务商定义（缺少 name）: {provider}")
             return False
 
         # 插件自带图标目录：<plugin>/providers/icons/（深色）+ providers/icons_light/
         # （浅色，icon 自包含，与 tools 机制对称）
         if isinstance(provider, ProviderDef):
-            if self._root is not None:
-                _icons = Path(self._root) / self._plugin_name / "providers" / "icons"
+            if self.directory is not None:
+                _icons = self.directory / "providers" / "icons"
                 if _icons.is_dir():
                     provider.icon_dir = str(_icons)
-                _icons_light = Path(self._root) / self._plugin_name / "providers" / "icons_light"
+                _icons_light = self.directory / "providers" / "icons_light"
                 if _icons_light.is_dir():
                     provider.icon_dir_light = str(_icons_light)
 
         # 同名覆盖判定（root_kind 优先级）
         src_root = self._root_tracker.get(name) if self._root is not None else None
-        existing = self._registry.get(name)
+        existing = self._registry.peek(name)
         is_cross_root = src_root is not None and src_root != self._root
         if is_cross_root:
             # 跨根：仅允许高等级覆盖低等级
+            if existing is not None and not existing.source.startswith("plugin:"):
+                return False
             if _ROOT_KIND_PRIORITY.get(self._root_kind, 0) <= _ROOT_KIND_PRIORITY.get(_root_kind(src_root), 0):
                 return False
         else:
@@ -179,12 +196,12 @@ class _ProviderRegistryProxy:
             if existing is not None and existing.source != f"plugin:{self._plugin_name}":
                 return False
 
-        # 覆盖场景：先卸载旧来源（跨根 user 覆盖 system，或无 root 追踪时的同插件重载）
-        if existing is not None and existing.source != f"plugin:{self._plugin_name}":
-            self._registry.clear_source(existing.source)
-
-        source = source or f"plugin:{self._plugin_name}"
-        ok = self._registry.register(provider, source=source)
+        # 来源由加载器确定，忽略插件自报的 source。跨根覆盖只替换当前同名定义。
+        ok = self._registry.register(
+            provider, source=f"plugin:{self._plugin_name}", replace=existing if is_cross_root else None
+        )
+        if not ok:
+            self.rejected = True
         if ok:
             self.registered_names.add(name)
             if self._root is not None:
@@ -192,16 +209,22 @@ class _ProviderRegistryProxy:
         return ok
 
 
-def _load_module(plugin_name: str, path: Path):
+def _load_module(plugin_name: str, path: Path, *, strict: bool = False, source: str | None = None):
     """加载服务商插件模块（唯一模块名，避免命名冲突；显式 compile 绕过 pyc 缓存）"""
     mod_name = f"_plugin_provider_{plugin_name}_{path.stem}"
+    prior = sys.modules.get(mod_name)
+    if prior is not None and getattr(prior, "__drifox_provider_owner__", None) != plugin_name:
+        raise ImportError(f"服务商模块名已被占用: {mod_name}")
     sys.modules.pop(mod_name, None)
     # P5/P1b：exec 前 AST 聚合门（parse-once）——sys.modules 声明式放行判定
     # + register 入口检查 + 危险 import 审计，共享单次 ast.parse（原为 2 次）。
     # 服务商约定与 tool 一致：必须 register(registry)。
     try:
-        source = path.read_text(encoding="utf-8")
+        if source is None:
+            source = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as e:
+        if strict:
+            raise
         logger.warning(f"[ProviderLoader] 读取 {path} 失败: {e}")
         return None
     from app.plugins.loaders._ast_guard import guard_plugin_source
@@ -221,6 +244,8 @@ def _load_module(plugin_name: str, path: Path):
     )
     if guard.syntax_error or guard.rejected_writes or not guard.has_register:
         sys.modules.pop(mod_name, None)
+        if strict and (guard.syntax_error or guard.rejected_writes or prior is not None):
+            raise ImportError(f"服务商模块校验未通过: {path.name}")
         # 拒载原因已由聚合门输出 warning
         return None
     if guard.dangerous_imports:
@@ -232,6 +257,8 @@ def _load_module(plugin_name: str, path: Path):
         )
     spec = importlib.util.spec_from_file_location(mod_name, path)
     if spec is None or spec.loader is None:
+        if strict:
+            raise ImportError(str(path))
         logger.warning(f"[ProviderLoader] 无法加载 {path}")
         return None
     module = importlib.util.module_from_spec(spec)
@@ -244,29 +271,44 @@ def _load_module(plugin_name: str, path: Path):
     except Exception as e:
         logger.warning(f"[ProviderLoader] 加载 {path} 失败: {e}")
         sys.modules.pop(mod_name, None)
+        if strict:
+            raise
         return None
+    module.__drifox_provider_owner__ = plugin_name
     return module
 
 
 def _run_register(
-    registry: ProviderRegistry, plugin_name: str, py_path: Path, root: Path, root_tracker: dict
+    registry: ProviderRegistry,
+    plugin_name: str,
+    py_path: Path,
+    root: Path,
+    root_tracker: dict,
+    *,
+    strict=False,
+    source: str | None = None,
 ) -> Set[str]:
     """执行单个 providers/*.py 的 register(registry)，返回注册成功的服务商名集合"""
-    module = _load_module(plugin_name, py_path)
+    module = _load_module(plugin_name, py_path, strict=strict, source=source)
     if module is None:
         return set()
     register_fn = getattr(module, "register", None)
     if not callable(register_fn):
+        if strict:
+            raise ImportError(f"{py_path} 缺少 register(registry) 入口")
         logger.warning(f"[ProviderLoader] {py_path} 缺少 register(registry) 入口")
         return set()
 
     proxy = _ProviderRegistryProxy(registry, plugin_name, root, root_tracker)
+    proxy.directory = py_path.parent.parent
     try:
         register_fn(proxy)
+        if strict and proxy.rejected:
+            raise ValueError(f"{py_path} 服务商定义无效")
     except Exception:
         # 部分成功回滚：失败插件不留下半套服务商定义
         for name in proxy.registered_names:
-            p = registry.get(name)
+            p = registry.peek(name)
             if p is not None and p.source == f"plugin:{plugin_name}":
                 registry.clear_source(f"plugin:{plugin_name}")
                 logger.warning(f"[ProviderLoader] 回滚部分注册服务商: {name} ({plugin_name})")
@@ -277,27 +319,20 @@ def _run_register(
     return names
 
 
+def _owned_provider_modules(plugin_name: str) -> dict:
+    prefix = f"_plugin_provider_{plugin_name}_"
+    return {
+        name: module for name, module in sys.modules.copy().items()
+        if name.startswith(prefix) and getattr(module, "__drifox_provider_owner__", None) == plugin_name
+    }
+
+
 def _purge_provider_modules(plugin_name: str) -> int:
-    """从 sys.modules 摘除该插件的服务商模块（卸载后调用，防旧代码滞留）。
-
-    _load_module 以 ``_plugin_provider_<plugin>_<stem>`` 命名并常驻
-    sys.modules；不清理则旧模块对象（含模块级单例/import 的依赖）在进程内
-    滞留。与 builtin_reloaders._purge_gateway_plugin_modules 同构。
-    """
-    prefix = f"_plugin_provider_{plugin_name}"
-    removed = [
-        m
-        for m in list(sys.modules.keys())
-        if m == prefix or m.startswith(prefix + "_") or m.startswith(prefix + ".")
-    ]
-    for m in removed:
-        sys.modules.pop(m, None)
-    if removed:
-        import importlib
-
-        importlib.invalidate_caches()
-        logger.debug(f"[ProviderLoader] 已清理服务商模块 {len(removed)} 个: {plugin_name}")
-    return len(removed)
+    owned = _owned_provider_modules(plugin_name)
+    for name, module in owned.items():
+        if sys.modules.get(name) is module:
+            sys.modules.pop(name, None)
+    return len(owned)
 
 
 def load_providers(
@@ -338,17 +373,67 @@ def load_providers(
     return loaded
 
 
-class ProviderWatcher:
-    """服务商插件热重载 watcher：轮询签名检测变更，变更时全量重扫（幂等）。
+@dataclass
+class _ProviderIndex:
+    """只索引上一次成功加载的独立入口，保留摘要与名称，不保留源码、模块或宿主。"""
 
-    与 PluginToolWatcher 同构：签名 (path, mtime, size) 变更 → 全量重扫。
-    """
+    manifest: str
+    digests: dict[Path, bytes]
+    entries: dict[Path, set[str]] = field(default_factory=dict)
+    identities: dict[str, weakref.ReferenceType] = field(default_factory=dict)
+
+    @staticmethod
+    def read(plugin_name: str, paths: list[tuple[Path, Path]]) -> tuple[_ProviderIndex | None, dict[Path, str]]:
+        from app.plugins.managers.plugin_manager import PluginManager
+
+        plugin = PluginManager.get_instance().get_plugin(plugin_name)
+        manifest = getattr(plugin, "manifest", None) or {}
+        if manifest.get("independent_providers") is not True or manifest.get("module_prefixes") or not paths:
+            return None, {}
+        folder = plugin.path / "providers"
+        if any(path.parent != folder for _, path in paths):
+            return None, {}
+        # 只有直接子文件可以独立更新。辅助文件也参与比较，避免复用依赖已变的入口。
+        sources = {}
+        remaining = 2 * 1024 * 1024
+        for path in folder.glob("*.py"):
+            if path.is_symlink() or not path.is_file():
+                return None, {}
+            with path.open("rb") as stream:
+                raw = stream.read(remaining + 1)
+            remaining -= len(raw)
+            if remaining < 0:
+                return None, {}
+            sources[path] = raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+        if any(path not in sources for _, path in paths):
+            raise RuntimeError("服务商目录在读取期间变化")
+        digests = {path: sha256(source.encode()).digest() for path, source in sources.items()}
+        return _ProviderIndex(json.dumps(manifest, sort_keys=True), digests), sources
+
+    def reusable(self, previous, before, owned, modules) -> dict[Path, set[str]]:
+        if not previous or self.manifest != previous.manifest or self.digests.keys() != previous.digests.keys():
+            return {}
+        if previous.identities.keys() != owned or any(previous.identities[n]() is not before[n] for n in owned):
+            return {}
+        changed = {path for path, digest in self.digests.items() if previous.digests[path] != digest}
+        # 没有源码差异也可能是手动重载或外部资源更新，仍完整执行。
+        if not changed or not changed.issubset(previous.entries):
+            return {}
+        loaded = {Path(module.__file__) for module in modules.values()}
+        if not previous.entries.keys() <= loaded:
+            return {}
+        return {p: names for p, names in previous.entries.items() if p not in changed}
+
+
+class ProviderWatcher:
+    """宿主负责监听。启动时全量对齐，热重载时只试载目标服务商。"""
 
     def __init__(self, registry: Optional[ProviderRegistry] = None, roots: Optional[List[Path]] = None):
         self._registry = registry or ProviderRegistry.get_instance()
         self._roots = roots if roots is not None else _PLUGIN_ROOTS
         self._root_tracker: Dict[str, Path] = {}
         self._scan_lock = threading.Lock()
+        self._indexes: dict[str, _ProviderIndex] = {}
         # 快路径三条规定所需状态：
         # - _scanned_once：本 watcher 是否至少完整扫过一次（封死「外部直接
         #   load_providers 注册 + watcher 无记忆」失配窗口）
@@ -439,6 +524,7 @@ class ProviderWatcher:
             for source in self._registry.provider_sources():
                 self._registry.clear_source(source)
             self._root_tracker = {}
+            self._indexes.clear()
             # 2) 全量重扫注册
             try:
                 load_providers(
@@ -471,7 +557,7 @@ class ProviderWatcher:
     def _plugin_provider_names(self, plugin_name: str) -> Set[str]:
         """按注册表实际内容反查某插件注册的服务商名（对齐 scan_now 的"以注册表为准"）"""
         source = f"plugin:{plugin_name}"
-        return {n for n in self._registry.names() if self._registry.get(n).source == source}
+        return {n for n, p in self._registry.snapshot().items() if p.source == source}
 
     def _root_of_plugin(self, plugin_name: str) -> Optional[Path]:
         """反推某插件名所属扫描根（磁盘目录可能已删除）。
@@ -526,6 +612,7 @@ class ProviderWatcher:
         一次恢复被其覆盖的同名服务商（跨根覆盖恢复），不触发全量重扫。
         """
         with self._scan_lock:
+            self._indexes.pop(plugin_name, None)
             names = self._plugin_provider_names(plugin_name)
             removed_root = self._root_of_plugin(plugin_name)
             removed_rank = _ROOT_KIND_PRIORITY.get(_root_kind(removed_root), 0)
@@ -540,44 +627,67 @@ class ProviderWatcher:
             # 跨根覆盖恢复：仅重扫比目标根更低等级的根（被覆盖方）
             self._restore_lower_roots(removed_rank)
 
-    def reload_plugin(self, plugin_name: str) -> None:
-        """精准重载单个插件的服务商（安装/更新/启用路径），不波及他插件
+    def reload_plugin(self, plugin_name: str) -> bool:
+        """在独立表完成该插件全部模块的注册。失败时保留旧表、模块与来源记录。"""
+        if not plugin_name or Path(plugin_name).name != plugin_name or plugin_name in (".", ".."):
+            return False
+        if not _is_plugin_enabled(plugin_name) or not _is_component_enabled(plugin_name) or _is_plugin_load_blocked(plugin_name):
+            self.unload_plugin(plugin_name)
+            return True
 
-        语义：注销该插件旧服务商 → 恢复被其覆盖的低等级根同名服务商 →
-        重新注册该插件当前模块（高等级根再次覆盖）→ 最终状态与全量重扫一致。
-        """
         with self._scan_lock:
-            names = self._plugin_provider_names(plugin_name)
-            removed_root = self._root_of_plugin(plugin_name)
-            removed_rank = _ROOT_KIND_PRIORITY.get(_root_kind(removed_root), 0)
-            if names:
-                self._registry.clear_source(f"plugin:{plugin_name}")
-                for n in names:
-                    self._root_tracker.pop(n, None)
-                logger.info(f"[ProviderWatcher] 重载前注销插件服务商: {sorted(names)} ({plugin_name})")
-            # 摘除旧模块引用（#19 问题 4）：必须在下方重注册**之前**执行，
-            # 否则会把刚加载的新模块一并清掉。
-            _purge_provider_modules(plugin_name)
-            # 跨根覆盖恢复：仅重扫比目标根更低等级的根（被覆盖方）
-            self._restore_lower_roots(removed_rank)
-            # 重注册该插件当前模块（enabled 过滤与 load_providers 一致）
-            if not _is_plugin_enabled(plugin_name):
-                logger.info(f"[ProviderLoader] 跳过已禁用插件的服务商: {plugin_name}")
-                return
-            # D9：providers 组件整类被停用 → 只注销不重注册（与全量扫描一致）
-            if not _is_component_enabled(plugin_name):
-                logger.info(f"[ProviderLoader] 跳过 providers 组件已停用的重载: {plugin_name}")
-                return
-            # P1/P2：版本/平台门禁——load_blocked 插件不重注册其服务商
-            if _is_plugin_load_blocked(plugin_name):
-                logger.warning(f"[ProviderLoader] 跳过被门禁拦截插件的服务商重载: {plugin_name}")
-                return
-            for root in self._roots:
-                root_path = Path(root)
-                for pname, py in _iter_provider_modules(root_path):
-                    if pname != plugin_name:
+            source = f"plugin:{plugin_name}"
+            before = self._registry.snapshot()
+            old_names = {n for n, p in before.items() if p.source == source}
+            old_modules = _owned_provider_modules(plugin_name)
+            rank = _ROOT_KIND_PRIORITY.get(_root_kind(self._root_of_plugin(plugin_name)), 0)
+            try:
+                paths = [
+                    (Path(root), path)
+                    for root in self._roots
+                    for _, path in _iter_provider_modules(Path(root), only=plugin_name)
+                ]
+                index, sources = _ProviderIndex.read(plugin_name, paths)
+                keep = index.reusable(self._indexes.get(plugin_name), before, old_names, old_modules) if index else {}
+                registered = {name for names in keep.values() for name in names}
+                candidate = self._registry.stage_reload(source, before, registered)
+                roots = {n: root for n, root in self._root_tracker.items() if n not in old_names or n in registered}
+                for root, path in paths:
+                    if keep and (path in keep or path not in self._indexes[plugin_name].entries):
+                        # 文件集合与所有辅助源码均已核对，非入口无需重复执行加载器。
                         continue
-                    _run_register(self._registry, plugin_name, py, root_path, self._root_tracker)
+                    names = _run_register(
+                        candidate, plugin_name, path, root, roots, strict=True, source=sources.get(path)
+                    )
+                    registered.update(names)
+                    if index and names:
+                        index.entries[path] = names
+                if index:
+                    index.entries.update(keep)
+                    try:
+                        index.identities = {
+                            name: weakref.ref(item) for name, item in candidate.snapshot().items() if item.source == source
+                        }
+                    except TypeError:
+                        index = None  # 自定义定义不支持弱引用时保留完整试载语义。
+                self._registry.publish_reload(source, before, candidate)
+            except Exception:
+                _purge_provider_modules(plugin_name)
+                sys.modules.update(old_modules)
+                logger.exception("[ProviderLoader] {} 试载失败，保留原服务商", plugin_name)
+                return False
+            self._root_tracker = roots
+            if index:
+                self._indexes[plugin_name] = index
+            else:
+                self._indexes.pop(plugin_name, None)
+            for key, module in old_modules.items():
+                if sys.modules.get(key) is module and Path(module.__file__) not in keep:
+                    sys.modules.pop(key, None)
+            # 仅在有名字腾出时才可能需要补回被覆盖的低等级根。
+            if old_names - registered:
+                self._restore_lower_roots(rank)
+            return True
 
     def start(self, poll_interval: float = 2.0) -> None:
         """[已退役] 轮询线程不再启动。

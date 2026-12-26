@@ -104,3 +104,47 @@ def test_unchanged_sources_reuse_compilation_but_not_module_state(loaded, monkey
     os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
     assert registry.reload_plugin(NAME, root)
     assert registry.updates[-1] == 3 and compile_calls == [str(path)]
+
+
+def test_ui_entry_cache_tracks_content_rechecks_grants_and_releases_code(loaded, monkeypatch):
+    import ast
+    import gc
+    import weakref
+
+    registry, root = loaded
+    entry = root / "ui/__init__.py"
+    parsed = []
+    parse = ast.parse
+
+    def counted(source, *args, **kwargs):
+        if isinstance(source, str) and "register_ui" in source:
+            parsed.append(source)
+        return parse(source, *args, **kwargs)
+
+    monkeypatch.setattr(ast, "parse", counted)
+    code = weakref.ref(sys.modules[MODULE].__spec__.loader_state)
+    assert registry.reload_plugin(NAME, root)
+    assert sys.modules[MODULE].__spec__.loader_state is code() and not parsed
+    stamp = entry.stat()
+    write_text_keep_eol(entry, ENTRY.replace("append(version)", "append(88 + 11)"))
+    os.utime(entry, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    assert registry.reload_plugin(NAME, root) and registry.updates[-1] == 99
+    assert len(parsed) == 1
+    gc.collect()
+    assert code() is None
+
+    manifest = root / ".drifox-plugin/plugin.json"
+    manifest.parent.mkdir()
+    write_text_keep_eol(manifest, '{"module_prefixes":["temporary_ui_probe"]}')
+    # 注册一个自有别名，随后撤回声明。热缓存不得绕过新的清单。
+    write_text_keep_eol(entry, "import sys\nsys.modules['temporary_ui_probe'] = sys.modules[__name__]\n" + ENTRY)
+    monkeypatch.delitem(sys.modules, "temporary_ui_probe", raising=False)
+    try:
+        assert registry.reload_plugin(NAME, root)
+        old = sys.modules[MODULE]
+        write_text_keep_eol(manifest, "{}")
+        assert not registry.reload_plugin(NAME, root)
+        assert sys.modules[MODULE] is old
+        assert registry.updates[-1] == 1 and len(parsed) == 2
+    finally:
+        sys.modules.pop("temporary_ui_probe", None)

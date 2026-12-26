@@ -26,6 +26,8 @@ SPEC: Dict[str, tuple] = {
     "dependencies": ((dict,), None),
     "config_schema": ((dict,), None),
     "module_prefixes": ((list,), None),
+    "reload_paths": ((dict,), None),
+    "independent_providers": ((bool,), None),
     "capabilities": ((list,), None),  # 只有完全省略才适用旧插件兼容语义
     "ptc_parallel": ((bool,), None),  # 本插件 danger=safe 工具在脚本调用里默认允许并行（可工具级 ptc_parallel=False 关闭）
 }
@@ -80,6 +82,24 @@ def validate_manifest(
                 f"{tag}字段 {key} 类型不符（期望 {expect}，实际 {type(val).__name__}），按缺省处理"
             )
             _apply_default(out, key, default)
+    if paths := out.get("reload_paths"):
+        from app.plugins.kernel import KNOWN_COMPONENTS, ROOT_FILE_COMPONENTS
+
+        routes = {}
+        for path, targets in paths.items():
+            segments = path.lower().split("/") if isinstance(path, str) else [""]
+            if (
+                any(s in ("", ".", "..") or "\\" in s or ":" in s or "*" in s for s in segments)
+                or segments[0] in KNOWN_COMPONENTS
+                or segments[0] in ROOT_FILE_COMPONENTS
+                or not isinstance(targets, list)
+                or not targets
+                or not all(isinstance(t, str) and t in KNOWN_COMPONENTS for t in targets)
+            ):
+                warnings.append(f"{tag}忽略无效的共享源码重载规则 {path!r}")
+                continue
+            routes["/".join(segments)] = list(dict.fromkeys(targets))
+        out["reload_paths"] = routes
     return out, warnings
 
 

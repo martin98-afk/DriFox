@@ -123,12 +123,7 @@ def test_every_both_capability_has_tool_provider():
 
 
 def test_no_ui_only_capability_leaks_into_tool_surface():
-    """ui-only 能力（window.* / session.list / ui.* 等）不得在 tool surface 取到。
-
-    注：``tool.inject`` 是存量特例——catalog 声明 surfaces=_UI，但 tool_core
-    早年也注册了它（工具插件要注册 schema 过滤器）。属登记与实现不一致的
-    历史遗留，不在本轮范围，显式排除。
-    """
+    """仅在 UI 声明的能力不得出现在工具池，工具过滤器由两端共同提供。"""
     from app.plugins.capabilities import bootstrap
     from app.plugins.capabilities.catalog import CATALOG
     from app.plugins.capabilities.registry import CapabilityRegistry
@@ -140,9 +135,10 @@ def test_no_ui_only_capability_leaks_into_tool_surface():
     leaked = [
         cid
         for cid, spec in CATALOG.items()
-        if spec.surfaces == frozenset({"ui"}) and reg.has(cid, "tool") and cid != "tool.inject"
+        if spec.surfaces == frozenset({"ui"}) and reg.has(cid, "tool")
     ]
     assert not leaked, f"ui-only 能力泄漏到 tool surface: {leaked}"
+    assert CATALOG["tool.inject"].surfaces == {"ui", "tool"}
 
 
 # ──────────────── 模型 ────────────────

@@ -10,6 +10,7 @@ from PyQt5.QtCore import QEvent, QObject, QPoint, QRect, Qt, QTimer
 from PyQt5.QtGui import QCursor, QImage, QPainter, QRegion
 from PyQt5.QtWidgets import QApplication, QWidget
 
+from app.widgets.servo_features import history_frames_enabled
 from app.widgets.history_frame import MAX_HISTORY_IMAGE_BYTES, _style
 from app.widgets.history_scene import RasterScene, RowCache, can_reserve
 
@@ -64,7 +65,7 @@ class StaticCard:
         self.text = message["content"]
         # 正文由独立的原尺寸行带覆盖。外框不再编码和反复解开整个透明内区。
         areas = [card.rect()]
-        if os.getenv("DRIFOX_STAGE17") == "1" and self.ratio.is_integer():
+        if history_frames_enabled() and self.ratio.is_integer():
             areas = QRegion(card.rect()).subtracted(QRegion(rect)).rects()
         self.layers = []
         self.cost = 512 + 4 * len(self.text) + 128 * len(self.body.commands)
@@ -147,7 +148,7 @@ class SessionScene(QObject):
         super().__init__(body)
         self.owner = ref(chat)
         self.store = SceneStore()
-        self.cache = RowCache(self.store.users) if os.getenv("DRIFOX_STAGE17") == "1" else None
+        self.cache = RowCache(self.store.users) if history_frames_enabled() else None
         self.active = {}
         self.prepared = self.paints = self.hits = self.saved = 0
         self.idle = QTimer(self)
@@ -165,7 +166,7 @@ class SessionScene(QObject):
         current = self.__dict__.get("_live_surface")
         viewer = current() if current else None
         if (
-            os.getenv("DRIFOX_STAGE17") != "1" or os.getenv("DRIFOX_SEPARATE_STREAM") != "1"
+            not history_frames_enabled() or os.getenv("DRIFOX_SEPARATE_STREAM") != "1"
             or body is None or not body.__dict__.get("_servo_paired_surface")
             or not body.__dict__.get("_session_replay") or not self.store.items
             or (viewer is not None and not sip.isdeleted(viewer))

@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Callable, Dict, FrozenSet, List, Protocol, Tuple, runtime_checkable
@@ -48,6 +49,9 @@ class PoolContext:
     plugin: str
     surface: str
     registry: Any
+    # 与本次建池绑定的作用域和授权，供延迟执行的宿主代理使用。禁止按插件名重新取当前代。
+    scope: Any = field(default=None, repr=False, compare=False)
+    check_access: Callable[[], None] | None = field(default=None, repr=False, compare=False)
 
 
 @runtime_checkable
@@ -72,3 +76,12 @@ class ScopedCapabilityPoolView(CapabilityPoolView, Protocol):
     def require(self, *cap_ids: str) -> Dict[str, Any]: ...
 
     def on_dispose(self, callback: Callable[[], object]) -> Callable[[], None]: ...
+
+
+@runtime_checkable
+class InjectableCapabilityPoolView(ScopedCapabilityPoolView, Protocol):
+    """支持按能力依赖自动初始化、重新绑定和回收的池。"""
+
+    def inject(
+        self, required: Iterable[str], setup: Callable[[Dict[str, Any]], Callable[[], object] | None]
+    ) -> Callable[[], None]: ...
