@@ -26111,12 +26111,6 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 logger.warning(f"[TeamHandoff] 写入新成员会话团队 metadata 失败: {exc}")
         tm = self._get_team_manager()
         try:
-            if old_sid and tm.is_team_member(old_sid):
-                # 旧会话只离队（保留 DB/历史里的 team_run_id，仍可在历史团队组回看）
-                tm.leave_team(old_sid)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(f"[TeamHandoff] 旧成员会话离队失败: {exc}")
-        try:
             tm.join_team(
                 window_id=target_sid,
                 agent_name=agent_name,
@@ -26127,6 +26121,12 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[TeamHandoff] 新成员会话入队失败: {exc}")
             return False
+        try:
+            if old_sid and tm.is_team_member(old_sid):
+                # 旧会话只离队（保留 DB/历史里的 team_run_id，仍可在历史团队组回看）
+                tm.leave_team(old_sid)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[TeamHandoff] 旧成员会话离队失败: {exc}")
         if (ctx or {}).get("was_leader"):
             try:
                 tm.set_leader_window_id(target_sid)

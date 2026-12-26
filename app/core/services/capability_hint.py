@@ -66,7 +66,10 @@ _READ = re.compile(
     r"查询|查下|查查|查一下|获取|查看|看看|看一下|还有多少|读取|\b(?:get|read|fetch|check|query)\b", re.I
 )
 _CHANGE = re.compile(
-    r"修改|更新|删除|写入|扣减|覆盖|创建|新增|发送|提交|\b(?:update|modify|delete|write|create|send|submit)\b", re.I
+    r"(?P<update>修改|更新|覆盖|\b(?:update|modify)\b)|(?P<delete>删除|\bdelete\b)"
+    r"|(?P<write>写入|\bwrite\b)|(?P<create>创建|新增|新建|\bcreate\b)"
+    r"|(?P<send>发送|\bsend\b)|(?P<submit>提交|\bsubmit\b)|(?P<deduct>扣减)",
+    re.I,
 )
 _OUTPUT = re.compile(r"^(?:只|仅|最后)?(?:需)?(?:回复|输出|返回|给出|答复)|^return only\b", re.I)
 
@@ -99,7 +102,18 @@ def _domain_candidates(local, reg, part, relevance, generic):
             if key in matches
         ]
     if generic:
-        names.extend(name for _, name in local.specific(part))
+        # 仅凭词面匹配变更请求时，工具还要能做该动作。查最新版本不能替代更新版本。
+        change = _CHANGE.search(part)
+        for _, name in local.specific(part):
+            if change and name.casefold() not in part.casefold():
+                entry = reg.get(name)
+                if not entry:
+                    continue
+                desc = entry.description or entry.schema["function"].get("description") or ""
+                purpose = f"{name.replace('_', ' ')} {entry.cn_name} {desc[:512]}"
+                if not any(match.lastgroup == change.lastgroup for match in _CHANGE.finditer(purpose)):
+                    continue
+            names.append(name)
     return list(_specialists(reg, part, names))
 
 
@@ -212,6 +226,8 @@ def suggest(worker, events):
                 if len(domain) == 1 and action_request(part):
                     unique_steps.append(domain[0])
                 names.extend(domain)
+    # 只有用户请求本身匹配唯一目标时才核对单个工具。不能用过滤后的数量或标题建议推断。
+    single = names[0] if len(parts) == 1 and len(set(names)) == 1 else None
     sequence = (
         1 < len(parts) <= 3 and len(parts) == len(unique_steps) == len(set(unique_steps)) and names == unique_steps
     )
@@ -244,6 +260,7 @@ def suggest(worker, events):
         if len(candidates) == (12 if relevance and len(parts) == 1 else 3):
             break
 
+    review = getattr(events, "review", None)
     if action == "connect":
         connect = next((n for n in candidates if n.endswith("_connect")), None)
         listing = next(
@@ -253,6 +270,8 @@ def suggest(worker, events):
             return ""
 
         entries = [candidates[n] for n in (listing, connect) if n]
+        if review:
+            review.expected = tuple(entry.name for entry in entries)
         queries = (["列出已保存的 SSH 连接"] if listing else []) + ([text] if connect else [])
         advice = offer_hint(events, executor, denied, entries, queries, serial=True)
 
@@ -279,7 +298,6 @@ def suggest(worker, events):
             + "。未匹配或有歧义就询问用户。不要用 shell 翻查本地配置、历史或会话库。"
         )
     if not candidates:
-        review = getattr(events, "review", None)
         if getattr(review, "readback", False) and (getattr(worker, "_compaction_cache", None) or {}).get("active"):
             output = "仅输出所问原值，省略列表序号、格式标记和说明。" if review.raw else "按本次要求答复。"
             return "本轮仅回读，用可用的读取工具核实，不重做历史任务。" + output
@@ -289,9 +307,11 @@ def suggest(worker, events):
     if sequence and not serial:
         # 有步骤不可见时，不能把剩下的一项误当成整个任务。
         return ""
-    if serial and getattr(events, "review", None):
-        # 热重载后同名工具的语义或风险可能已变化，旧任务不得凭原提示自动补步。
-        events.review.catalog_version = reg.version()
+    if review and (serial or (len(candidates) == 1 and single in candidates)):
+        review.expected = tuple(candidates)
+        if serial:
+            # 热重载后同名工具的语义或风险可能已变化，旧任务不得凭原提示自动补步。
+            review.catalog_version = reg.version()
     advice = offer_hint(
         events,
         executor,

@@ -1,6 +1,7 @@
 """只替换模型传输，覆盖推荐、搜索、中转、执行、流式交付及落库。"""
 
 import json
+from importlib import import_module
 from types import SimpleNamespace
 
 import pytest
@@ -9,6 +10,7 @@ from app.core.conversation.chat_session import ChatSession
 from app.core.services.capability_delivery import DeliveryReview, action_request
 from app.core.workers.chat_worker import OpenAIChatWorker
 from app.plugins import sdk
+from app.plugins.loaders.plugin_tool_loader import _PluginRegistryProxy
 from app.plugins.session_events import TurnEvents
 from tests.core.test_capability_hint import _ssh, _worker
 from tests.core.test_capability_learning import lab as lab
@@ -98,6 +100,78 @@ def test_original_false_success_reproduction(lab, run):
 def test_search_alone_is_not_execution(lab, run):
     result = run([SEARCH, "26", "26"])
     assert len(result.requests) == 3 and "无法确认" in result.answer and not lab.calls
+
+
+@pytest.fixture
+def handoff(lab):
+    proxy = _PluginRegistryProxy(lab.reg, "system-handoff")
+    import_module("plugins.system-handoff.tools.update_handoff").register(proxy)
+    assert lab.reg.get("update_handoff")
+
+
+@pytest.mark.parametrize("task", ["更新drifox servo host v1.0.0到本地", "Update the local Servo host to v1.0.0"])
+def test_update_without_handoff_keeps_verified_summary(lab, run, handoff, task):
+    lab.add("edit", "编辑文件")
+    lab.add("bash", "执行终端命令")
+    draft = "已更新到 v1.0.0，渲染验证通过。"
+    result = run([("edit", {}), ("bash", {}), draft], task)
+    assert result.answer == draft
+    assert "update_handoff" not in result.requests[0]
+    assert lab.calls == ["edit", "bash"]
+
+
+def test_explicit_handoff_still_needs_handoff_result(lab, run, handoff):
+    lab.add("edit", "编辑文件")
+    result = run([("edit", {}), "已更新交接文档。"], "请更新交接文档")
+    assert "update_handoff" in result.requests[0]
+    assert "无法确认" in result.answer and lab.calls == ["edit"]
+
+
+@pytest.mark.parametrize(
+    ("task", "description"),
+    [
+        ("更新 Servo 到最新版本", "查询开发包最新版本号和仓库信息"),
+        ("更新一下当前会话的标题", "创建定时任务，向当前会话发送消息"),
+    ],
+)
+def test_matching_only_the_object_is_not_a_change_request_for_that_tool(lab, run, task, description):
+    lab.add("vendor_alpha", description)
+    lab.add("edit", "编辑文件")
+    result = run([("edit", {}), "已更新。"], task)
+    assert result.answer == "已更新。"
+    assert "vendor_alpha" not in result.requests[0]
+
+
+def test_matching_change_and_object_still_requires_the_specialist(lab, run):
+    lab.add("vendor_alpha", "更新星沙履历")
+    result = run([EXEC, "已更新星沙履历。"], "请更新星沙履历")
+    assert "vendor_alpha" in result.requests[0]
+    assert "无法确认" in result.answer
+
+
+def test_filtered_alternative_cannot_override_successful_direct_tool(lab, run):
+    lab.add("read", "查询星沙履历")
+    lab.add("vendor_alpha", "查询星沙履历")
+    draft = "已查到星沙履历。"
+    result = run([("read", {}), draft], "查询星沙履历")
+    assert "vendor_alpha" in result.requests[0]
+    assert result.answer == draft and lab.calls == ["read"]
+
+
+def test_late_title_suggestion_does_not_invalidate_completed_work(lab):
+    from app.core.services.capability_hint import title_job
+
+    lab.add("vendor_alpha", "查询星沙履历")
+    worker, events = _worker(lab, "更新本地组件")
+    job = title_job(events.sid, worker.session_messages)
+    notes = []
+    events.before_request(worker, notes)
+    assert not notes
+    events.review.observe([dict(name="edit", tool_call_id="a", success=True)])
+    job(["查询星沙履历"])
+    events.before_request(worker, notes)
+    assert "vendor_alpha" in str(notes)
+    assert not events.review.expected and not events.review.needs_proof(events)
 
 
 def test_unrelated_success_is_not_proof(lab, run):

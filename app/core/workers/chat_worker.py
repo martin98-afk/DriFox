@@ -3048,6 +3048,7 @@ class OpenAIChatWorker(QThread):
             )
 
     def run(self):
+        from app.core.context.activity import handoff_content_from_message
         from app.core.tools.turn_snapshot import TurnSnapshots
         from app.plugins.session_events import TurnEvents
 
@@ -3067,8 +3068,7 @@ class OpenAIChatWorker(QThread):
                 if msg.get("role") == "assistant":
                     break
                 if msg.get("_handoff_received") and msg.get("_hook_event") == "SessionStart":
-                    from app.core.context.activity import handoff_content_from_message
-
+                    event = {"kind": "handoff"}
                     event = {"kind": "handoff"}
                     handoff_content = handoff_content_from_message(msg)
                     if handoff_content:

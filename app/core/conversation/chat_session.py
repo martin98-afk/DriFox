@@ -21,6 +21,7 @@ from typing import Any, Callable, Dict, List, Optional
 from loguru import logger
 from PyQt5.QtCore import QObject
 
+from app.core.context.activity import handoff_content_from_message
 from app.core.conversation.message_content import (
     _is_hook_message,
     consolidate_messages,
@@ -231,22 +232,27 @@ class ChatSession:
                         continue
                 previous_user = len(owned)
             owned.append(msg)
+        handoff_index = -1
         handoff_content = ""
-        for msg in owned:
+        for index, msg in enumerate(owned):
             if msg.get("_handoff_received") and msg.get("_hook_event") == "SessionStart":
-                from app.core.context.activity import handoff_content_from_message
-
                 handoff_content = handoff_content_from_message(msg)
                 if handoff_content:
+                    handoff_index = index
                     break
         if handoff_content:
-            for msg in owned:
+            for msg in owned[handoff_index + 1 :]:
                 events = msg.get("_context_activity")
                 if not isinstance(events, list):
                     continue
+                filled = False
                 for event in events:
                     if isinstance(event, dict) and event.get("kind") == "handoff" and not event.get("content"):
                         event["content"] = handoff_content
+                        filled = True
+                        break
+                if filled:
+                    break
         return owned
 
     def get_context_messages(self) -> List[Dict[str, str]]:

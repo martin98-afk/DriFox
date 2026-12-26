@@ -591,9 +591,6 @@ def _turn_context(events, executor):
 
 def offer_hint(events, executor, denied, entries, steps, serial=False, relevance=None):
     """首轮提示同样只学习模型随后真正使用的候选。显式搜索会替换提示。"""
-    if review := getattr(events, "review", None):
-        if serial or len(entries) == 1:
-            review.expected = tuple(e.name for e in entries)
     if getattr(events, "_capability_discovery", None):
         return None
     try:
