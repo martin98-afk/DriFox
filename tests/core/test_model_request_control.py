@@ -190,6 +190,34 @@ def test_anthropic_error_status_and_backoff(protocols, monkeypatch, status, labe
         worker._close_http_client()
 
 
+def test_anthropic_quota_exhausted_429_fails_fast_with_error_card(protocols, monkeypatch):
+    """Anthropic/Kimi 的 429 额度耗尽不属于瞬时限速：重试只会让报错卡片长时间不出现。
+    一次尝试后应立即发 [配额不足] 报错，交给 UI 报错卡片展示。"""
+    worker = worker_for(config("anthropic_messages"))
+    messages = []
+    sent = []
+    delays = []
+    worker.error_occurred.connect(messages.append)
+    worker.retry_status.connect(lambda *args: delays.append(args))
+    quota = {"error": {"type": "exceeded_current_quota_error", "message": "You've reached your 5-hour usage limit"}}
+
+    def send(_transport, request):
+        sent.append(request)
+        return httpx.Response(429, json=quota, headers={"Retry-After": "30"})
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", send)
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    try:
+        with pytest.raises(RuntimeError) as caught:
+            worker._make_api_call(MESSAGES, use_cache=False)
+        worker._handle_error(caught.value)
+        assert len(sent) == 1
+        assert delays == []
+        assert messages == ["[配额不足] 模型用量已达上限（HTTP 429），请稍后再试或切换模型。"]
+    finally:
+        worker._close_http_client()
+
+
 def test_expired_selection_releases_slots_and_discards_late_output(monkeypatch):
     release = threading.Event()
     entered = threading.Barrier(5)

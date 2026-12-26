@@ -135,6 +135,9 @@ BILLING_PATTERNS = [
     "payment required",
     "billing hard limit",
     "exceeded your current quota",
+    "exceeded_current_quota",
+    "quota exceeded",
+    "usage limit",
     "account is deactivated",
     "plan does not include",
 ]
