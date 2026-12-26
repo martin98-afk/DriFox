@@ -120,3 +120,26 @@ def test_removing_unread_tab_stops_idle_animation(panel):
 
     assert panel._unread_count == 0
     assert not panel._anim_timer.isActive()
+
+
+def test_reselect_preserves_highlight_and_notification(panel, qtbot):
+    panel.add_tab("任务")
+    panel.set_active_index(0)
+    item = panel._items[0]
+    with patch.object(item, "_apply_title_style") as restyle, qtbot.waitSignal(panel.tabSelected) as signal:
+        panel.set_active_index(0)
+    assert signal.args == [0]
+    restyle.assert_not_called()
+
+
+def test_hover_hidden_midway_does_not_resume_on_show(panel, qtbot):
+    panel.add_tab("任务")
+    panel.add_tab("笔记")
+    panel.set_active_index(0)
+    item = panel._items[1]
+    item._hovered = True
+    item._refresh_tint()
+    assert item._tint_anim.state() == item._tint_anim.Running
+    panel.hide()
+    assert item._tint_anim.state() == item._tint_anim.Stopped
+    assert not item._hovered and item._tint_alpha == 0

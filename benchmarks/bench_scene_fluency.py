@@ -667,6 +667,38 @@ def scene_layout(ctx: dict) -> dict:
     viewer = getattr(card, "viewer", None)
     if viewer is None:
         return {"error": "no viewer"}
+    if not hasattr(viewer, "set_markdown"):
+        # Servo 正文由独立进程排版。测整窗改宽到最后一次布局稳定，单独记录同步派发时间。
+        card.append_text(_long_md(ctx["stream_chars"]))
+        card.finish_streaming()
+        _pump(mw, 500)
+        window = mw.window()
+        size = window.size()
+        initial_width = viewer.width()
+        widths = {initial_width}
+        dispatch = []
+        try:
+            for i in range(max(3, ctx["layout_iters"])):
+                start = time.perf_counter()
+                window.resize(size.width() + 8 + (i % 2) * 24, size.height())
+                dispatch.append((time.perf_counter() - start) * 1000)
+                _pump(mw, 16)
+                widths.add(viewer.width())
+            # 拖动预览期间正文允许冻结，松开后应跟上最终宽度。
+            _pump(mw, 450)
+            widths.add(viewer.width())
+        finally:
+            window.resize(size)
+        _pump(mw, 300)
+        widths.add(viewer.width())
+        if len(widths) < 2:
+            raise RuntimeError(f"正文宽度未发生变化，初始宽度 {initial_width}")
+        return {
+            "viewer": type(viewer).__name__,
+            "widths": sorted(widths),
+            "resize_dispatch_p95_ms": _pct(dispatch, 0.95),
+            "settle_ms": _wait_landed(card),
+        }
     _reset_block_probes()
     t_first = time.perf_counter()
     viewer.set_markdown(_long_md(ctx["stream_chars"]))
@@ -975,11 +1007,9 @@ def main() -> int:
     app = QApplication.instance() or QApplication(["scene-probe"])
     platform_name = QApplication.platformName()
     print(f"[platform] platformName={platform_name}", flush=True)
-    if args.live and platform_name != "windows":
-        # 硬断言：--live 必须拿到真实 Windows 平台，否则数据仍是离屏假数据
-        raise RuntimeError(
-            f"--live 需要真实 Windows 平台，当前 platformName={platform_name!r}"
-        )
+    native_platform = "cocoa" if sys.platform == "darwin" else "windows"
+    if args.live and platform_name != native_platform:
+        raise RuntimeError(f"--live 需要 {native_platform}，当前 platformName={platform_name!r}")
 
     from app.ui import Theme, setFontFamilies, setTheme
     from app.utils.config import Settings

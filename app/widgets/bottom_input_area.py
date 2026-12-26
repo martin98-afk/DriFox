@@ -761,9 +761,6 @@ class SendableTextEdit(TextEdit):
         输入历史、发送文本构建、附件反向同步等所有既有的 toPlainText() 调用点
         拿到的字符串与旧的「字面占位符」实现完全一致，无需任何改动。
         """
-        raw = super().toPlainText()
-        if _OBJECT_REPLACEMENT not in raw:
-            return raw
         return self._expand_mention_objects()
 
     def insert_quote(self, text: str) -> bool:
@@ -801,6 +798,10 @@ class SendableTextEdit(TextEdit):
         # 文本框边界也各占一个块分隔符。只有含对象的块需要跨 Qt 读取格式。
         doc = self.document()
         raw = doc.toRawText().replace("\ufdd0", "\u2029").replace("\ufdd1", "\u2029")
+        # 只从 Qt 拷贝一次全文。无对象时遵守 QTextEdit.toPlainText 的空格和换行语义；
+        # 有胶囊时保持原始软换行和不换行空格，避免额外构建一份随即丢弃的纯文本。
+        if _OBJECT_REPLACEMENT not in raw:
+            return raw.replace("\u2029", "\n").replace("\u2028", "\n").replace("\xa0", " ")
         # 只处理含对象的段落，普通正文按整片复制，长草稿无需为每行分配字符串。
         output: list[str] = []
         start = index = 0
@@ -3156,28 +3157,42 @@ class InputGlowUnderlay(QWidget):
         inset = self._radius + 1
         if rect.adjusted(inset, 1, -inset, -1).contains(dirty) or rect.adjusted(1, inset, -1, -inset).contains(dirty):
             return
-        # 同一轮廓重复绘制才分配缓存。动画、拖动和自动增高时直接绘制，避免逐帧分配。
+        # 圆角保持原始像素，直边只需一小段样本。拖宽、换行和多行粘贴复用同一张图。
         ratio = self.devicePixelRatioF()
-        key = (
-            self.size(), ratio, rect, self._radius, self._dark, self._color.rgb(),
-            self._primary_alpha, self._primary_blur, self._ambient_alpha, self._ambient_blur,
-        )
-        if key != self._ring_key:
-            self._ring_key = key
-            self._ring_image = None
-        elif self._ring_image is None and self.width() * self.height() * ratio**2 <= 1_000_000:
-            image = QPixmap(math.ceil(self.width() * ratio), math.ceil(self.height() * ratio))
-            image.setDevicePixelRatio(ratio)
-            image.fill(Qt.transparent)
-            layer = QPainter(image)
-            self._paint_outline(layer, rect)
-            layer.end()
-            self._ring_image = image
+        cap = self._radius + 2
+        side = 2 * cap + 4
+        pad = max(10, self._ambient_blur + 1, self._primary_blur + 1)
+        extent = side + 2 * pad
         painter = QPainter(self)
-        if self._ring_image is not None:
-            painter.drawPixmap(0, 0, self._ring_image)
-        else:
+        if min(rect.width(), rect.height()) < side or extent * ratio > 512 or not float(ratio).is_integer():
+            # 分数缩放时角的子像素相位取决于位置，按实际轮廓绘制以免产生接缝。
             self._paint_outline(painter, rect)
+        else:
+            key = (
+                ratio, self._radius, self._dark, self._color.rgb(),
+                self._primary_alpha, self._primary_blur, self._ambient_alpha, self._ambient_blur,
+            )
+            if key != self._ring_key or self._ring_image is None:
+                pixels = round(extent * ratio)
+                image = QPixmap(pixels, pixels)
+                image.setDevicePixelRatio(ratio)
+                image.fill(Qt.transparent)
+                layer = QPainter(image)
+                self._paint_outline(layer, QRectF(pad, pad, side, side))
+                layer.end()
+                self._ring_key, self._ring_image = key, image
+            edge = cap + pad
+            src = (0, edge, edge + 4, extent)
+            xs = (rect.left() - pad, rect.left() + cap, rect.right() - cap, rect.right() + pad)
+            ys = (rect.top() - pad, rect.top() + cap, rect.bottom() - cap, rect.bottom() + pad)
+            for x, y in ((0, 0), (1, 0), (2, 0), (0, 1), (2, 1), (0, 2), (1, 2), (2, 2)):
+                dest = QRectF(xs[x], ys[y], xs[x + 1] - xs[x], ys[y + 1] - ys[y])
+                if dirty.intersects(dest):
+                    source = QRectF(
+                        src[x] * ratio, src[y] * ratio,
+                        (src[x + 1] - src[x]) * ratio, (src[y + 1] - src[y]) * ratio,
+                    )
+                    painter.drawPixmap(dest, self._ring_image, source)
         painter.end()
 
     def hideEvent(self, event):
@@ -3188,7 +3203,7 @@ class InputGlowUnderlay(QWidget):
         painter.setRenderHint(QPainter.Antialiasing)
         # 上层控件只能画轮廓外侧，防止投影压暗文字或在工具栏接缝处叠色。
         outside = QPainterPath()
-        outside.addRect(QRectF(self.rect()))
+        outside.addRect(QRectF(painter.viewport()))
         outside.addRoundedRect(rect, self._radius, self._radius)
         painter.setClipPath(outside)
 

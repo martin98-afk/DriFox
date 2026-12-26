@@ -13,6 +13,7 @@ from pathlib import Path
 import struct
 import sys
 import tempfile
+from threading import Thread
 import time
 from weakref import ref
 
@@ -392,37 +393,46 @@ def _servo_host_running() -> bool | None:
         return None
 
 
-def _sweep_stale_profiles_once() -> None:
-    """进程内首次创建临时 profile 前，清理上次崩溃/强杀留下的孤儿目录。
-
-    view-*/chat-* 是临时 profile，正常路径会自行删除；崩溃或 taskkill 会残留。
-    只在没有其它 Servo 宿主进程时清扫（多实例下另一实例可能正用着这些目录），
-    且跳过最近修改的目录，避免与并发创建/使用冲突。
-    """
+def _sweep_stale_profiles_once() -> Thread | None:
+    """首次建页只调度一次。进程枚举和过期临时目录清扫都不占用 Qt 线程。"""
     global _profiles_swept
     if _profiles_swept:
-        return
+        return None
     _profiles_swept = True
     if os.environ.get("DRIFOX_SERVO_SWEEP", "").strip().lower() in {"0", "off", "false", "no"}:
-        return
-    if _servo_host_running() is not False:
-        return
+        return None
     try:
-        root = _profile_root()
-        if not root.is_dir():
-            return
-        cutoff = time.time() - 3600
+        # 固定清理边界，后台任务绝不接触窗口、QTemporaryDir 或新建的 profile。
+        worker = Thread(
+            target=_sweep_stale_profiles, args=(_profile_root(), time.time() - 3600),
+            name="servo-profile-sweep", daemon=True,
+        )
+        worker.start()
+        return worker
+    except (OSError, RuntimeError):
+        return None
+
+
+def _sweep_stale_profiles(root: Path, cutoff: float) -> None:
+    checked_hosts = False
+    try:
         for entry in root.iterdir():
-            if not entry.is_dir() or not entry.name.startswith(("view-", "chat-")):
+            if not entry.name.startswith(("view-", "chat-")):
                 continue
             try:
-                if entry.stat().st_mtime > cutoff:
+                if entry.is_symlink() or not entry.is_dir() or entry.stat().st_mtime > cutoff:
                     continue
+                if not checked_hosts:
+                    if _servo_host_running() is not False:
+                        return
+                    checked_hosts = True
+                # 枚举进程期间目录可能又被使用。
+                if entry.stat().st_mtime <= cutoff:
+                    shutil.rmtree(entry, ignore_errors=True)
             except OSError:
                 continue
-            shutil.rmtree(entry, ignore_errors=True)
-    except Exception:
-        pass
+    except OSError:
+        return
 
 
 class _ServoProcess(QProcess):

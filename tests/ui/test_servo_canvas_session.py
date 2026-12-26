@@ -99,6 +99,17 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
                 positions[i] = (id(card), viewer.height(), viewer.mapTo(viewport, QPoint()).y())
             return positions
 
+        script_batches = []
+        if probe == "all":
+            flush = CodeWebViewer._flush_history_scripts
+
+            def count_batch(viewer):
+                if scripts := viewer.__dict__.get("_history_scripts"):
+                    script_batches.append(len(scripts))
+                flush(viewer)
+
+            monkeypatch.setattr(CodeWebViewer, "_flush_history_scripts", count_batch)
+
         if probe:
             dismiss = HistoryCardCover.dismiss
 
@@ -233,6 +244,7 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
             waiting_steps=waiting_steps if probe else None,
             blank_ticks=blank_ticks if probe else None,
             scene_checks=len(checked_scenes) if probe == "all" else None,
+            script_batches=[len(script_batches), sum(script_batches)] if probe == "all" else None,
             anchor_samples=len(shifts) if probe == "all" else None,
             anchor_shifts=sum(delta > 1 for delta in shifts) if probe == "all" else None,
             max_shift=max(shifts, default=0) if probe == "all" else None,

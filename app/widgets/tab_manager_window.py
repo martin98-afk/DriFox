@@ -7942,7 +7942,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         frame；且 qframelesswindow 缓存的 ``__nsWindow`` 若指向已重建前的旧
         窗口，库后续所有设置都会落空。
 
-        修法：① ``updateFrameless()`` 让库重新绑定当前 NSWindow 并重置
+        状态与几何均正常时跳过修复。异常时：① ``updateFrameless()`` 让库重新绑定当前 NSWindow 并重置
         titlebar（幂等）；② 无条件确保 full 位戴上，并用「先摘后戴」制造一次
         真实变化，强制 AppKit 重算 contentView frame（对相同值 AppKit 是
         no-op，必须先摘后戴）。摘/戴在同一事件栈内完成，不经过绘制循环，无闪烁。
@@ -7958,6 +7958,20 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 if not self.isVisible():
                     return
                 self._trace_mac_titlebar_state(f"mac.refresh.{phase}.before")
+                # 正常首显和异步复核时，切换 styleMask 会让 AppKit 同步重排整窗。
+                # 仅检查 mask 无法识别标题栏挤占内容的情况，还要核对实际可用高度。
+                native = getNSWindow(int(self.winId()))
+                content = native.contentView()
+                if (
+                    int(native.styleMask()) & int(Cocoa.NSFullSizeContentViewWindowMask)
+                    and native.titlebarAppearsTransparent()
+                    and native.titleVisibility() == Cocoa.NSWindowTitleHidden
+                    and not native.isMovable()
+                    and content is not None
+                    and abs(content.frame().size.height - native.frame().size.height) < 0.5
+                ):
+                    self._trace_mac_titlebar_state(f"mac.refresh.{phase}.intact")
+                    return
                 # NSWindow 可能已被 Qt 重建：让库重新绑定当前窗口并重设
                 # titlebar（含交通灯可见性，幂等，失败不阻断摘戴）
                 try:

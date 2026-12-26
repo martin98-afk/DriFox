@@ -644,15 +644,21 @@ class _SidebarRow(QFrame):
         self._tint_anim = None
 
     def _set_tint_alpha(self, alpha):
-        self._tint_alpha = alpha
-        self.update()
+        if self._tint_alpha != alpha:
+            self._tint_alpha = alpha
+            self.update()
 
     def _refresh_tint(self):
         target = 0.12 if self._selected else 0.06 if self._hovered else 0.0
-        if not self.isVisible():
+        if not self.isVisible() or not Animations.motion_enabled():
             if self._tint_anim is not None:
                 self._tint_anim.stop()
             self._set_tint_alpha(target)
+            return
+        if self._tint_anim is not None and self._tint_anim.state() == QVariantAnimation.Running:
+            if self._tint_anim.endValue() == target:
+                return
+        elif self._tint_alpha == target:
             return
         if self._tint_anim is None:
             self._tint_anim = QVariantAnimation(self)
@@ -662,6 +668,13 @@ class _SidebarRow(QFrame):
             epsilon=0.002, curve=Animations.EASE_HOVER,
         ):
             self._set_tint_alpha(target)
+
+    def hideEvent(self, event):
+        if self._tint_anim is not None:
+            self._tint_anim.stop()
+        self._hovered = False
+        self._tint_alpha = 0.12 if self._selected else 0.0
+        super().hideEvent(event)
 
     def enterEvent(self, event):
         self._hovered = True
@@ -675,22 +688,26 @@ class _SidebarRow(QFrame):
 
     def paintEvent(self, event):
         super().paintEvent(event)
-        painter = None
-        if self._tint_alpha > 0:
-            if painter is None:
-                painter = QPainter(self)
-                painter.setRenderHint(QPainter.Antialiasing)
-            tint = QColor(_ACCENT_TINT if self._selected else _ROW_TINT)
-            tint.setAlphaF(self._tint_alpha)
-            painter.setBrush(tint)
-            painter.setPen(Qt.NoPen)
-            painter.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 8, 8)
-            if self._selected and not getattr(self, "_compact", False):
-                bar = QColor(_ACCENT_TINT)
-                painter.setBrush(bar)
-                painter.drawRoundedRect(QRectF(2.0, (self.height() - 16) / 2.0, 2.0, 16.0), 1.0, 1.0)
-        if painter is not None:
-            painter.end()
+        if self._tint_alpha <= 0:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(Qt.NoPen)
+        # 0..6% 是中性悬停，6..12% 平滑过渡到主题色。标记和底色共用一条曲线。
+        progress = max(0.0, min(1.0, self._tint_alpha / 0.06 - 1.0))
+        tint = QColor.fromRgbF(
+            *[a + (b - a) * progress for a, b in zip(_ROW_TINT.getRgbF()[:3], _ACCENT_TINT.getRgbF()[:3])],
+            self._tint_alpha,
+        )
+        painter.setBrush(tint)
+        painter.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 8, 8)
+        if progress and not getattr(self, "_compact", False):
+            bar = QColor(_ACCENT_TINT)
+            bar.setAlphaF(progress)
+            painter.setBrush(bar)
+            height = 6 + 10 * progress
+            painter.drawRoundedRect(QRectF(2.0, (self.height() - height) / 2.0, 2.0, height), 1.0, 1.0)
+        painter.end()
 
 
 class _InsetHLine(QWidget):
@@ -5458,7 +5475,7 @@ class TabPanel(QWidget):
         # 取消旧的选中态
         if 0 <= self._active_index < len(self._items):
             old_item = self._items[self._active_index]
-            if not self._item_team.get(self._active_index):
+            if self._active_index != index and not self._item_team.get(self._active_index):
                 old_item.set_selected(False)
             if isinstance(old_item, TabItem):
                 old_item._cancel_close_confirm()  # 切换选中时取消旧 tab 的关闭确认态
@@ -5650,12 +5667,17 @@ class TabPanel(QWidget):
         self._question_phase = (self._question_phase + 8) % 360
         for grp in self._team_groups.values():
             icon = grp._team_icon
-            if icon._ring_state and icon.isVisible():
+            if icon._ring_state and icon.isVisible() and not icon.visibleRegion().isEmpty():
                 icon.set_status_ring(icon._ring_state, self._anim_phase)  # ≈3s 一周期（慢呼吸）
         for item in self._items:
             # 跳过不可见标签（多标签横向滚动时大部分 item 已滚出视口）：
             # update() 对不可见控件只是排队一次无效重绘。
-            if isinstance(item, TabItem) and item.isVisible() and (item._streaming or item._stream_error or item._question or item._unread):
+            if (
+                isinstance(item, TabItem)
+                and (item._streaming or item._stream_error or item._question or item._unread)
+                and item.isVisible()
+                and not item._icon_widget.visibleRegion().isEmpty()
+            ):
                 # 状态环在 icon 内绘制，set_status_ring 内部已 self.update()。
                 # 不要再 item.update()：那是整行重绘，会把绘制面积从 26px 方块
                 # 放大到整行宽度（实测空闲重绘面积 ×30，CPU 2.3% vs 0.5%）。

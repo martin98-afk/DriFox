@@ -1,34 +1,8 @@
 # -*- coding: utf-8 -*-
-"""SlideTabAnimator — 给 QStackedWidget 补上「长条模型」方向性滑动切页。
+"""工作台方向切换。短距离退让后交接新页，快速反向时沿原路径返回。
 
-## 为什么是两段式
-
-QStackedWidget 同一时刻只显示一页（hidden→visible 传播），无法像并排页那样
-做 push 滑动。这里用两段式达成等价观感：
-
-1. 段1：整个 stack 带着**旧页画面**向出场侧滑出画外（旧内容真实跟随滑动）；
-2. 段间（完全出画）：``setCurrentIndex`` 换页 + 可选回调（新页首次构建 /
-   数据刷新等重活都在画外做，阻塞被掩蔽）；
-3. 段2：stack 瞬移到进场侧，带着**新页画面**滑入归位。
-
-## 时长与曲线
-
-两段式是双份成本：两段都取 ``SLOW_MS``(300) 意味着一次切页吃掉 600ms，
-且同用 OutCubic 使每段末尾各留一段长尾，观感是「滑一半顿一下再滑一半」。
-改按方向语义：段1 用 ``EXIT_MS`` + InCubic（加速带出，离场无需减速收尾），
-段2 用 ``ENTER_MS`` + OutCubic（减速进场，让眼睛跟上新页），两段接成一次
-连续位移。
-
-## 几何管理
-
-动画期间必须把 stack 从宿主布局里摘除并手动 ``setGeometry``/``move``：
-留在布局里时，布局管理器每次 activate 都会把子项几何拉回原位，滑动失效。
-收尾按摘除前的布局位置放回（``insertWidget`` 保持原有次序）。
-
-## 复用点
-
-- ``app/widgets/workbench_panel.py``（右侧工作台页签）
-- ``app/widgets/cards/card_stack_container.py``（停靠区堆叠卡 Pivot）
+切换时从布局临时摘下 stack，保留页面自身的布局和输入能力。
+不做整页截图，也不让旧页滑出一整屏后露出空白。
 """
 
 from typing import Callable, Optional
@@ -42,9 +16,9 @@ from app.utils.design_tokens import Animations
 class SlideTabAnimator(QObject):
     """QStackedWidget 的方向性两段式滑动切页控制器（每栈一个实例）。"""
 
-    # 两段各自的时长：离场快（不拖沓）、进场稍长（看清新页），合计 ~390ms
-    SLIDE_OUT_MS = Animations.EXIT_MS
-    SLIDE_IN_MS = Animations.ENTER_MS
+    # 点击反馈后立即交接，进场与按钮高光使用同一节奏。
+    SLIDE_OUT_MS = Animations.PRESS_MS
+    SLIDE_IN_MS = Animations.HOVER_MS
 
     def __init__(self, stack: QStackedWidget, layout: QLayout, parent: Optional[QObject] = None):
         super().__init__(parent if parent is not None else stack)
@@ -60,7 +34,7 @@ class SlideTabAnimator(QObject):
         self._target = -1
         self._dir = 0
         self._pending_dir = 0  # 最后一次选择的进场方向，当前可见帧仍沿原方向移动
-        self._phase = ""  # out 滑出 / in 滑入 / back 倒放回原位 / back_in 倒放到画外
+        self._phase = ""  # out 滑出 / in 滑入 / back 倒放回原位 / back_in 倒放至交接点
         self._on_switched: Optional[Callable[[], None]] = None
 
     # ── 状态 ──
@@ -155,8 +129,11 @@ class SlideTabAnimator(QObject):
             anim.setCurrentTime(0)
         anim.start()
 
+    def _travel(self) -> int:
+        return min(24, round(self._geo.width() * 0.05))
+
     def _on_tick(self, t: float) -> None:
-        w = self._geo.width()
+        w = self._travel()
         if self._phase in ("out", "back"):
             # 旧页画面向出场侧滑出；back 为离场倒放，t 递减回 0 即原位
             self._stack.move(self._geo.x() - round(w * self._dir * t), self._geo.y())
@@ -170,7 +147,7 @@ class SlideTabAnimator(QObject):
             self._finish(interrupted=False)
             return
         if self._phase in ("out", "back_in"):
-            # 栈已完全出画，此时才采用最后一次选择的进场方向。
+            # 到达交接点，此时才采用最后一次选择的进场方向。
             self._dir = self._pending_dir
             self._phase = "in"
             self._swap_page()
@@ -180,7 +157,7 @@ class SlideTabAnimator(QObject):
                 # 面板在槽间被隐藏/销毁：不再做滑入，直接收敛
                 self._finish(interrupted=True)
                 return
-            self._stack.move(self._geo.x() + self._geo.width() * self._dir, self._geo.y())
+            self._stack.move(self._geo.x() + self._travel() * self._dir, self._geo.y())
             self._start_anim()
             return
         self._finish(interrupted=False)
@@ -193,7 +170,7 @@ class SlideTabAnimator(QObject):
             return False
 
     def _swap_page(self) -> None:
-        """段间：画外换页并执行回调（新页构建 / 刷新阻塞被掩蔽）"""
+        """段间：换页并执行数据刷新回调"""
         cb = self._on_switched
         self._on_switched = None
         try:

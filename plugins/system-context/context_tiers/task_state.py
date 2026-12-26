@@ -96,14 +96,15 @@ class TaskStateTier:
             budget = count_messages_tokens([msg])
             # 压缩插件已从原文保留的部分不可再次从中间剪断，避免丢失否定词或最新更正。
             protected = msg.get("_excerpt_length", 0)
-            prefix, body = body[:protected], body[protected:]
+            end = len(body) - msg.get("_evidence_length", 0)
+            prefix, body, evidence = body[:protected], body[protected:end], body[end:]
             lo, hi = 0, len(body)
             best = None
             while lo <= hi:
                 mid = (lo + hi) // 2
                 tail = mid // 2
                 excerpt = body[: mid - tail] + "…" + body[len(body) - tail :]
-                candidate = {**msg, "content": header + prefix + excerpt,
+                candidate = {**msg, "content": header + prefix + excerpt + evidence,
                              "_excerpt_length": len(header) + len(prefix)}
                 if count_messages_tokens([candidate]) <= budget:
                     best = candidate

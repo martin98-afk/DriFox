@@ -71,10 +71,13 @@ _UPDATE_HANDOFF_SCHEMA = {
         "name": "update_handoff",
         "description": (
             "更新会话交接文档供新会话接手。功能落地、方案定案、遇阻塞、切任务前、上下文将满时调用。"
-            "必含六节：## 任务目标 / ## 已完成 / ## 关键上下文 / ## 未决问题 / ## 剩余任务与下一步 / ## 用户偏好与约束。"
+            "逐行使用以下标题，正文另起一行，空项填无，全文不用代码围栏。\n"
+            "## 任务目标\n## 已完成\n## 关键上下文\n## 未决问题\n## 剩余任务与下一步\n## 用户偏好与约束\n"
             "任务目标写最终有效编号，标明被取代项。已完成每条带路径或函数名。"
             "保留失败码及文件行号、已提交操作的回执与禁止重复事项、下一步的精确编号和权限限制。"
-            "未验证的结论注明待核实。剩余任务写成可执行步骤。只写文档，不复述对话。全文 ≤1500 字。"
+            "关键上下文中分行标明历史失败位置、错误码和最新验证状态，目标变更不抹去故障记录。"
+            "剩余任务用无序列表。用户已指定动作编号时，首行单列「下一步编号：原编号」，禁止改成列表序号。"
+            "未验证的结论注明待核实。只写文档，不复述对话。全文 ≤1500 字。"
         ),
         "parameters": {
             "type": "object",
@@ -283,6 +286,11 @@ def _update_handoff_impl(content: str = "", switch: bool = True, tool_ctx: Optio
     if not isinstance(content, str) or not isinstance(switch, bool):
         return ToolResult(False, error="content 必须是 Markdown 字符串，switch 必须是布尔值")
     text = content.strip()
+    # 有些模型将整份 Markdown 作为代码返回。只剥离单一完整外层围栏，保留内部代码块校验。
+    if switch:
+        outer = re.fullmatch(r"```(?:markdown|md)[ \t]*\r?\n(.+?)\r?\n```", text, re.S | re.I)
+        if outer and "```" not in outer[1]:
+            text = outer[1].strip()
     if not text:
         return ToolResult(False, error="交接内容为空：content 必须是非空 Markdown 正文")
 

@@ -23,14 +23,15 @@ from typing import Optional
 import weakref
 from pathlib import Path
 
-from PyQt5.QtCore import QByteArray, QEvent, QFile, QPropertyAnimation, QSize, Qt
-from PyQt5.QtGui import QIcon, QPainter, QPixmap
+from PyQt5.QtCore import QByteArray, QEvent, QFile, QPropertyAnimation, QRectF, QSize, Qt
+from PyQt5.QtGui import QIcon, QPainter, QPen, QPixmap
 from PyQt5.QtSvg import QSvgRenderer
 from PyQt5.QtWidgets import QGraphicsOpacityEffect, QPushButton
 
-from app.utils.design_tokens import Animations, Colors
+from app.utils.design_tokens import Animations, Colors, qcolor_from_token
 from app.utils.motion import retarget
 from app.utils.theme_manager import theme_manager
+from app.widgets.composer_buttons import HoverMotion
 
 # qrc 编译产物：**导入即注册资源**。主程序链路只 import 了深色 icons_rc，
 # 浅色 icons_light_rc 从未被引入（见 markdown_block_viewer.py 的同款补齐），
@@ -156,6 +157,7 @@ class ScrollToBottomButton(QPushButton):
 
     def __init__(self, parent=None, anchor=None, on_click=None):
         super().__init__(parent)
+        self._hover = HoverMotion(self)
         self._anchor = anchor
         self._on_click_cb = on_click
         self._visible_pref = False  # 宿主要求的显示状态（实际显示还要看有无可滚内容）
@@ -211,35 +213,30 @@ class ScrollToBottomButton(QPushButton):
             return
         self._style_sig = sig
 
-        # Colors.CARD_BG 是带 {alpha} 占位符的模板，这里给足不透明度当作实心底
-        try:
-            bg = Colors.CARD_BG.format(alpha=0.92)
-        except Exception:
-            bg = "rgba(33, 33, 38, 0.92)"
-        border = Colors.BORDER
-        # 浅色主题下 HOVER_BG 是白色半透明，叠在按钮上太淡，改用中性灰
-        hover = "rgba(0, 0, 0, 0.06)" if light else Colors.HOVER_BG
-
+        # 鼠标经过时仍保留实底，否则背后的文字会透过按钮干扰箭头。
         self.setStyleSheet(
-            f"""
-            QPushButton#scrollToBottomButton {{
-                background-color: {bg};
-                border: 1px solid {border};
-                border-radius: {_BUTTON_SIZE // 2}px;
-                padding: 0px;
-            }}
-            QPushButton#scrollToBottomButton:hover {{
-                background-color: {hover};
-            }}
-            QPushButton#scrollToBottomButton:pressed {{
-                background-color: {hover};
-            }}
-            """
+            f"QPushButton#scrollToBottomButton {{ background-color: {Colors.CARD_BG.format(alpha=255)}; "
+            f"border: 1px solid {Colors.BORDER}; border-radius: {_BUTTON_SIZE // 2}px; padding: 0px; }}"
         )
         # 图标走 icons/ + icons/light/ 两套资源，按主题选（内部还有两级回退）
         self.setIcon(_load_theme_icon(light))
 
     # ── 定位 ──────────────────────────────────────────────────
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        progress = self._hover.progress
+        if progress <= 0 and not self.isDown():
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        tint = qcolor_from_token(Colors.TEXT_ACCENT)
+        tint.setAlpha(round(24 * progress) + (18 if self.isDown() else 0))
+        painter.setBrush(tint)
+        tint.setAlpha(round(108 * progress) + (36 if self.isDown() else 0))
+        painter.setPen(QPen(tint, 1))
+        painter.drawEllipse(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5))
+        painter.end()
+
     def eventFilter(self, obj, event):
         if not self.isHidden() and event.type() in (QEvent.Resize, QEvent.Move, QEvent.Show):
             self._reposition()

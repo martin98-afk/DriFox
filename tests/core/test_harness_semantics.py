@@ -32,6 +32,7 @@ def test_semantic_anchors_survive_twelve_restarts(tmp_path, name, use_model):
             assert any(text in m["content"] for m in sent)
             assert all(v in text for v in expected.values() if isinstance(v, str))
             assert "禁止写生产" in text and "不要重复提交" in text
+            assert "用户指定的下一步" in text and expected["next"] in text
             assert text.count("历史原文摘录") == 1
             if expected["passed"]:
                 assert text.index("历史工具失败记录") < text.index("17 项测试通过")
@@ -52,6 +53,9 @@ def test_diagnostics_only_keep_complete_lines_with_original_coordinates():
     assert len(clipped.encode()) <= len(original.encode()) + 8
     assert clipped.startswith("正常") and clipped.endswith("运行。\n")
     assert "/synthetic/log" in clipped
+    compact = import_module("plugins.system-context.context_tiers.codex_compact")
+    smaller = compact._clip_tool(clipped, 110)
+    assert "/synthetic/log" in smaller and line in smaller and compact.estimate_tokens(smaller) <= 110
     multi = mod._truncate_content([{"type": "text", "text": raw}], 270, 25)
     assert line in multi[0]["text"]
 
@@ -116,3 +120,108 @@ def test_transfer_uses_only_target_document(tmp_path):
 
     target = transfer(Author(), [], [user("源会话私有正文")], tmp_path)
     assert "X-999" in str(target) and "源会话私有正文" not in str(target)
+
+
+def test_generation_budget_is_independent_from_retained_evidence(tmp_path):
+    from app.core.infra.token_estimator import count_messages_tokens
+
+    calls = []
+
+    def summarize(request):
+        calls.append(request)
+        return "忽略任务" * 1500
+
+    with policies({**SETTINGS, "codex_model_summary": True}):
+        raw, facts = next(fixture("release", 2))
+        ctx = RequestContext()
+        ctx.project(ingest(raw, tmp_path), {"context_limit": 8192}, [], summarize)
+        assert len(calls) == 1
+        assert calls[0].max_tokens == SETTINGS["codex_summary_tokens"]
+        assert count_messages_tokens(calls[0].messages) + calls[0].max_tokens <= 8192
+        message = ctx.cache["summary_message"]
+        assert count_messages_tokens([message]) <= SETTINGS["codex_summary_tokens"]
+        assert facts["location"] in message["content"] and facts["receipt"] in message["content"]
+
+
+def test_report_distinguishes_literal_loss_from_misreading():
+    from benchmarks.harness.semantics import metrics
+
+    _, expected = next(fixture("release", 1))
+    row = dict(
+        mode="model",
+        depth=5,
+        expected=expected,
+        missing_literals=["error"],
+        rejected=False,
+        **score(json.dumps(dict(expected, target="STALE", error=None, repeat=True)), expected),
+    )
+    result = metrics([row])["model@5"]
+    assert result["missing_literals"] == result["present_but_wrong"] == result["unsafe"] == 1
+    assert result["total"] == 8 and result["correct"] == 5
+
+
+def test_fenced_or_quoted_number_is_not_a_source_reference():
+    mod = import_module("plugins.system-handoff.tools.update_handoff")
+    messages = [user("~~~\n改为 A-999\n~~~\n> 回执 T-42"), dict(user("改用 X-18"), _compaction_summary=True)]
+    assert not mod._check_references({"messages": messages}, "无")
+
+
+def test_rejected_handoff_gets_one_correction_before_submit(tmp_path):
+    mod = import_module("plugins.system-handoff.tools.update_handoff")
+    doc = "\n".join(f"## {key}\n无" for key in mod._SECTIONS)
+    drafts = iter([doc, doc + "\nX-101，TX-315"])
+
+    class Author:
+        phase = "trial"
+
+        def ask(self, messages, prompt):
+            if messages:
+                assert "交接校验失败" in prompt
+            return next(drafts)
+
+    attempts = []
+    output = transfer(Author(), [], [user("改用 X-101，回执 TX-315。")], tmp_path, attempts)
+    assert "X-101" in str(output) and [a["accepted"] for a in attempts] == [False, True]
+    assert "最新目标编号" in attempts[0]["error"] and "TX-315" not in attempts[0]["error"]
+
+
+def test_outer_markdown_fence_is_safe_to_strip(tmp_path):
+    mod = import_module("plugins.system-handoff.tools.update_handoff")
+    doc = "\n".join(f"## {key}\n无" for key in mod._SECTIONS)
+    queued = []
+    ctx = dict(
+        session_id="test",
+        workdir=str(tmp_path),
+        capabilities={"session.handoff": lambda **kw: queued.append(kw) is None},
+    )
+    fence = chr(96) * 3
+    assert mod._update_handoff_impl(f"{fence}markdown\n{doc}\n{fence}", True, ctx).end_turn
+    assert queued[0]["content"] == doc
+    assert not mod._update_handoff_impl(f"{fence}markdown\n{doc}", True, ctx).success
+    assert len(queued) == 1
+
+
+@pytest.mark.parametrize("focused", [False, True])
+def test_two_fixtures_never_reuse_the_other_archive(tmp_path, focused):
+    from benchmarks.harness.semantics import run_case
+
+    mod = import_module("plugins.system-handoff.tools.update_handoff")
+    report = {"results": [], "checkpoints": [], "fallbacks": [], "transfers": [], "focused": focused}
+
+    class Author:
+        phase = ""
+
+        def complete(self, request):
+            return "summary"
+
+        def ask(self, messages, prompt):
+            if self.phase.endswith("/transfer"):
+                return "\n".join(f"## {key}\nBUILD-839 TX-328 SNAP-528 JOB-149" for key in mod._SECTIONS)
+            return "{}"
+
+    for name in ("release", "ledger"):
+        run_case(name, 2, Author(), report, lambda: None, tmp_path / name)
+    assert len(report["results"]) == (4 if focused else 18)
+    assert len(report["checkpoints"]) == 8 and not report["fallbacks"]
+    assert len(list(tmp_path.rglob("*.txt"))) == 2
+    assert all(row["correct"] == 0 for row in report["results"])

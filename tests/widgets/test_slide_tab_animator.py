@@ -207,3 +207,17 @@ def test_retarget_continues_from_visible_position(anim):
     assert stack.currentIndex() == 1
     assert layout.indexOf(stack) == 0
     assert swaps == [2, 1]
+
+
+def test_wide_page_keeps_content_visible_at_handoff(anim):
+    a, stack, _, host = anim
+    host.resize(1200, 600)
+    assert a.switch(1, 1)
+    a._anim.setCurrentTime(a.SLIDE_OUT_MS - 1)
+    assert -24 <= stack.x() < 0
+    a._anim.setCurrentTime(a.SLIDE_OUT_MS)
+    assert stack.currentIndex() == 1
+    assert 0 < stack.x() <= 24
+    assert a.SLIDE_OUT_MS <= Animations.PRESS_MS
+    a.finish_now()
+    assert stack.geometry() == host.rect()

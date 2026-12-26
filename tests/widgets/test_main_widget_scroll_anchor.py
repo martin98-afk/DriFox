@@ -1313,3 +1313,27 @@ def test_reading_offset_stays_in_reply_after_estimated_height_shrinks(qtbot):
     layout.activate()
     win._restore_reading_offset()
     assert bar.value() == card.y()
+
+
+def test_scroll_button_hover_keeps_solid_surface_and_reverses(qtbot, monkeypatch):
+    from PyQt5.QtCore import QEvent
+    from PyQt5.QtWidgets import QApplication, QWidget
+    from app.utils.design_tokens import Animations
+    from app.widgets.scroll_to_bottom_button import ScrollToBottomButton
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    host = QWidget()
+    qtbot.addWidget(host)
+    button = ScrollToBottomButton(host)
+    host.show()
+    button.show()
+    QApplication.sendEvent(button, QEvent(QEvent.Enter))
+    motion = button._hover
+    motion.setCurrentTime(motion.duration() // 2)
+    mid = motion.progress
+    assert 0 < mid < 1
+    QApplication.sendEvent(button, QEvent(QEvent.Leave))
+    assert motion.progress == mid
+    button.hide()
+    assert motion.progress == 0
+    assert motion.state() == motion.Stopped

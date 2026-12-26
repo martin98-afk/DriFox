@@ -48,8 +48,11 @@ class _ScrollWatch(QObject):
     def _trim(self):
         # 持续滚动时也回收已远离视口的画布，避免长会话一路唤醒到末尾。
         for member in list(self.members):
-            if not sip.isdeleted(member) and not member._parked:
-                member._sync(settled=True)
+            if not sip.isdeleted(member):
+                if not member._parked:
+                    member._sync(settled=True)
+                elif member._decoded is not None:
+                    member._release_decoded()
 
     def _settled(self):
         self._sweep.stop()
@@ -75,7 +78,7 @@ class CanvasVisibility(QObject):
         self._card = None
         self._viewport = None
         self._parked = False
-        self._frozen = None
+        self._frozen = self._decoded = None
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
         self._timer.timeout.connect(self._sync)
@@ -89,7 +92,7 @@ class CanvasVisibility(QObject):
     def detach(self):
         self._timer.stop()
         self._idle.stop()
-        self._frozen = None
+        self._frozen = self._decoded = None
         if _SNAPSHOTS.pop(self, 0) and (view := self._view()) is not None and not sip.isdeleted(view):
             view._image = QImage()
         for widget in self._watched:
@@ -149,6 +152,7 @@ class CanvasVisibility(QObject):
         if not self._parked or view is None or sip.isdeleted(view) or not view.isVisible():
             return
         self.thaw(view)
+        self._decoded = None
         _SNAPSHOTS.pop(self, None)
         self._parked = False
         if self._scroll is not None and not sip.isdeleted(self._scroll):
@@ -165,8 +169,33 @@ class CanvasVisibility(QObject):
             image = frozen.decode(view)
             if image is not None:
                 view._image = image
+                if (
+                    self._parked and view.__dict__.get("_frame_budget")
+                    and not view.__dict__.get("_paired_surface") and self._scroll is not None
+                ):
+                    # 停放页短暂曝光并未恢复网页。保留压缩源，滑过后不用再次编码。
+                    self._decoded = (image.cacheKey(), frozen)
+                    self._scroll.page_resumed()
             else:
                 _SNAPSHOTS.pop(self, None)
+
+    def _release_decoded(self):
+        view = self._view()
+        if view is None or sip.isdeleted(view) or self._decoded is None:
+            return
+        key, frozen = self._decoded
+        if key != view._image.cacheKey() or self not in _SNAPSHOTS or not frozen.matches(view):
+            self._decoded = None
+            return
+        viewport = self._viewport
+        if viewport is None or sip.isdeleted(viewport) or not viewport.isAncestorOf(view):
+            return
+        y = view.mapTo(viewport, QPoint()).y()
+        height = viewport.height()
+        if y >= 2 * height or y + view.height() <= -height:
+            self._decoded = None
+            self._frozen = frozen
+            view._image = QImage()
 
     def _freeze(self, view):
         image = view._image
@@ -233,6 +262,8 @@ class CanvasVisibility(QObject):
             or view.__dict__.get("_exporting_image")
             or view.__dict__.get("_image_export")
         )
+        if park and settled and self._parked and self._decoded is not None:
+            self._release_decoded()
         if park and not view._frames_paused:
             # 短正文正按同一个物理槽连续交接，中途停放会使整组几何失效。
             # 只保护有行数配额的活跃滚动，停下后仍按真实距离回收。

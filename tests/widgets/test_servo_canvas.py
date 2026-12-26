@@ -98,8 +98,16 @@ def test_compact_budget_freezes_only_verified_pixels(page):
     view._history_frame_verified = True
     control._settled()
     assert control._frozen and view._image.isNull()
+    source = control._frozen
     control.thaw(view)
     assert view._image == original
+    control._scroll._trim()
+    assert control._frozen is source and view._image.isNull()
+    control.thaw(view)
+    assert view._image == original
+    view._image.setPixel(0, 0, 0)
+    control._scroll._trim()
+    assert control._frozen is None and not view._image.isNull()
 
 
 def test_reclaim_waits_for_mixed_page_handoff(page):

@@ -2119,9 +2119,7 @@ class WorkbenchPanel(QWidget):
             index = self._stack.currentIndex()
         prev_idx = self._logical_index if 0 <= self._logical_index < self._stack.count() else self._stack.currentIndex()
         changed = index != prev_idx
-        # 长条模型滑动切页：方向 = 目标页在 tab 条中的左右位置差（用户点击才动画，
-        # 程序化切换如切窗恢复直接落位不闪）。重活（refresh_data）放在段间回调，
-        # 与新页首帧一起在画外完成，滑动过程中无卡顿。
+        # 用户点击时做短距离方向过渡，程序化切窗恢复直接落位。
         direction = 0
         if user and changed:
             direction = 1 if index > prev_idx else -1

@@ -14582,7 +14582,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         vp_start, vp_end = rng
         restored = 0
         scrolling = self._has_recent_user_scroll_input()
-        deadline = time.perf_counter() + _SCROLL_RENDER_BUDGET_S
+        replay = getattr(self.__dict__.get("chat_container"), "_scene_replay", False)
+        budget = _SCROLL_RENDER_BUDGET_S if scrolling and (ahead or not replay) else 0.007
+        deadline = time.perf_counter() + budget
         # 先恢复视口上沿的阅读位置。合并占位切开时倒序插入，字典顺序会先锁住下方卡片。
         if ahead:
             bar = self.chat_scroll_area.verticalScrollBar()
@@ -14610,9 +14612,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             anchor = self.chat_layout.indexOf(ph)
             if anchor < 0:
                 continue
-            if scrolling and restored and time.perf_counter() >= deadline and (
-                ahead or not getattr(self.__dict__.get("chat_container"), "_scene_replay", False) or restored >= 3
-            ):
+            # 直接定位和场景回放也不能无限同步建卡。保留回放快速补齐相邻
+            # 问答的机会，但慢卡超过一帧的一半时先归还事件循环。
+            if restored and time.perf_counter() >= deadline:
                 # 下一拍重新取视口，只恢复用户届时还看得见的占位。
                 self._scroll_sync_timer.start(16)
                 break
@@ -14636,21 +14638,34 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             self._recount_rendered_cards()
         return restored
 
-    def _restore_pending_placeholder_batches(self, pending_restore: list[tuple[int, int]]) -> None:
-        """恢复待重建批次，批次顺序仍按会话中的正序处理。"""
-        restored = False
+    def _schedule_restore_continuation(self) -> None:
+        # 新滚动会重启 500ms 防抖。只在视口仍静止时续跑，不捕获旧会话或旧布局下标。
+        QTimer.singleShot(16, self._continue_idle_restore)
+
+    def _continue_idle_restore(self) -> None:
+        if not self._is_destroyed and not self._virtual_scroll_timer.isActive():
+            self._recycle_out_of_view_batches()
+
+    def _restore_pending_placeholder_batches(self, pending_restore: list[tuple[int, int]]) -> int:
+        """静止后也分拍补建，下一拍重新读取当前视口，不保留已过期的布局位置。"""
+        restored = 0
+        deadline = time.perf_counter() + 0.007
         for batch_idx, anchor in pending_restore:
             if batch_idx >= len(self._message_batch) or not self._message_batch[batch_idx]:
                 continue
+            if restored and time.perf_counter() >= deadline:
+                self._schedule_restore_continuation()
+                break
             with _defer_placeholder_layout(self):
                 self._render_message_to_card(
                     self._message_batch[batch_idx : batch_idx + 1],
                     batch_offset=batch_idx,
                     anchor_layout_index=anchor,
                 )
-            restored = True
+            restored += 1
         if restored:
             self._recount_rendered_cards()
+        return restored
 
     def _layout_index_for_batch(self, batch_index: int) -> int:
         """按消息批次归属计算布局插入点，供占位丢失时恢复使用。
@@ -14806,9 +14821,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 # 卡片真实高度与占位的差值由 `_on_message_card_height_changed`
                 # 的单卡增量补偿处理（那条路径读的是稳定几何，语义也不同）。
                 _restore_t0 = time.perf_counter()
-                self._restore_pending_placeholder_batches(pending_restore)
-                logger.info(
-                    f"[virtual-scroll] 原位重建 {len(pending_restore)} 个视口附近占位批次 "
+                restored = self._restore_pending_placeholder_batches(pending_restore)
+                logger.debug(
+                    f"[virtual-scroll] 原位重建 {restored} 个视口附近占位批次 "
                     f"cost={(time.perf_counter() - _restore_t0) * 1000:.1f}ms"
                 )
 
@@ -15288,6 +15303,20 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         rng = self._viewport_batch_range()
         if rng is not None:
             return rng
+        # 实时追加的回复在登记批次前没有 _message_index。长回复独占视口时，
+        # 仍以最后一个历史批次为邻居，避免把所有已加载的占位都当成可见卡片。
+        batches = self.__dict__.get("_batch_cards")
+        if batches and self.__dict__.get("chat_layout") is not None:
+            for i in reversed(range(self.chat_layout.count())):
+                item = self.chat_layout.itemAt(i)
+                widget = item.widget() if item is not None else None
+                if widget is None or widget.isHidden():
+                    continue
+                if not isinstance(widget, MessageCard) or widget._message_index is not None or getattr(widget, "_is_welcome", False):
+                    break
+                if not widget.visibleRegion().isEmpty():
+                    last = len(batches) - 1
+                    return (last, last)
         return (self._visible_batch_start, max(self._visible_batch_start, self._visible_batch_end - 1))
 
     def _virtual_buffer_batches(self) -> int:

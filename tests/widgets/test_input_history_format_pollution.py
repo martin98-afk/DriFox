@@ -161,3 +161,14 @@ def test_file_first_draft_expands_only_once_per_edit(qapp, monkeypatch):
     area.insertPlainText("字")
     assert drafts == [before + "字"]
     assert calls == [True]
+
+
+def test_plain_draft_matches_qt_unicode_and_table_boundaries(qtbot):
+    from PyQt5.QtWidgets import QTextEdit
+
+    area = SendableTextEdit()
+    qtbot.addWidget(area)
+    area.setHtml("<p>🚀&nbsp;A<br>B</p><table><tr><td>X</td><td>Y</td></tr></table>")
+    assert area.toPlainText() == QTextEdit.toPlainText(area)
+    area.setPlainText("段落\u2029软换行\u2028不换行空格\xa0\n🎯")
+    assert area.toPlainText() == QTextEdit.toPlainText(area)

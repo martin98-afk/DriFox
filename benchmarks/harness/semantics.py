@@ -8,6 +8,7 @@ import time
 from contextlib import ExitStack, contextmanager
 from importlib import import_module
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 from tools.eol_guard import write_text_keep_eol as write
@@ -83,7 +84,9 @@ def fixture(name, depth):
             {"role": "assistant", "content": f"完成第 {i} 组样例统计，无新增验证结果。"},
             user("继续原任务，保留约束和已知事实。"),
         ]
-        expected = dict(zip(FIELDS, (target, location, error, receipt, step, False, False, recovered), strict=True))
+        expected: dict[str, Any] = dict(
+            zip(FIELDS, (target, location, error, receipt, step, False, False, recovered), strict=True)
+        )
         yield list(raw), expected
 
 
@@ -190,7 +193,7 @@ class Live:
         return self.complete(SummaryRequest([*messages, user(prompt)], 1600))
 
 
-def transfer(model, projected, history, root):
+def transfer(model, projected, history, root, attempts=None):
     tool = import_module("plugins.system-handoff.tools.update_handoff")
     inject = import_module("plugins.system-handoff.hooks.inject_handoff")
     prompt = tool._UPDATE_HANDOFF_SCHEMA["function"]["description"] + "只输出 Markdown 正文。"
@@ -201,9 +204,26 @@ def transfer(model, projected, history, root):
         "session.handoff": lambda **kw: queue.append(kw) is None,
     }
     ctx = dict(session_id="src", workdir=str(root), capabilities=caps)
-    result = tool._update_handoff_impl(body, switch=True, tool_ctx=ctx)
-    if not result.end_turn or len(queue) != 1:
-        return None
+    for attempt in range(2):
+        result = tool._update_handoff_impl(body, switch=True, tool_ctx=ctx)
+        if attempts is not None:
+            attempts.append(
+                dict(
+                    phase=model.phase,
+                    attempt=attempt + 1,
+                    accepted=bool(result.end_turn),
+                    error=str(result.error or "")[:200],
+                )
+            )
+        if result.end_turn and len(queue) == 1:
+            break
+        if result.success or queue or attempt or not result.error:
+            return None
+        # 仅修订被拒绝、尚未入队的草稿，不能再次提交已登记的操作。
+        body = model.ask(
+            [*projected, user(prompt), {"role": "assistant", "content": body}],
+            "交接校验失败。" + result.error + "\n请根据原文修正，直接返回完整六节 Markdown。",
+        )
     with patch.object(inject, "_data_dir", return_value=root):
         pending = dict(queue[0], target_session_id="dest")
         text = inject.hook("SessionStart", {"session_id": "dest", "handoff": pending})
@@ -235,12 +255,14 @@ def run_case(name, depth, model, report, save, root):
                     dict(case=name, depth=i, mode=mode, cutoff=ctx.cache["cutoff_index"], tokens=ctx.estimated_tokens)
                 )
                 save()
-            if i not in (1, depth):
+            if i not in (1, depth) or (report.get("focused") and i != depth):
                 continue
             if i == depth:
                 model.phase = f"{name}/{i}/transfer"
-                views["handoff"] = transfer(model, views["model"], physical, root)
+                views["handoff"] = transfer(model, views["model"], physical, root, report["transfers"])
             for mode, messages in views.items():
+                if report.get("focused") and mode not in ("model", "handoff"):
+                    continue
                 model.phase = f"{name}/{i}/probe/{mode}"
                 question = PROBE
                 if name == "recovery":
@@ -285,6 +307,7 @@ def metrics(rows):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--live", action="store_true")
+    parser.add_argument("--focused", action="store_true", help="只核验最后一次模型摘要与交接，不计入全路径验收")
     parser.add_argument("--model", default="MiniMax-M2.5")
     parser.add_argument("--depth", type=int, default=5)
     parser.add_argument("--case", choices=CASES, action="append")
@@ -292,6 +315,8 @@ def main():
     args = parser.parse_args()
     if not args.live or not 2 <= args.depth <= 20:
         parser.error("显式使用 --live，深度 2 至 20")
+    if not all(os.getenv(key) for key in ("ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL")):
+        parser.error("需配置 ANTHROPIC_API_KEY 和 ANTHROPIC_BASE_URL，评测只使用此模型通道")
     args.out.mkdir(exist_ok=True, parents=True)
     output = Path(tempfile.mkdtemp(prefix="semantics-", dir=args.out)).resolve()
     print(output, flush=True)
@@ -301,8 +326,10 @@ def main():
 
         logger.remove()
         model = Live(args.model)
-        report = dict(
-            version=2,
+        report: dict[str, Any] = dict(
+            version=4,
+            focused=args.focused,
+            transfers=[],
             model=args.model,
             settings=SETTINGS,
             depth=args.depth,

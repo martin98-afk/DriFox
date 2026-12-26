@@ -309,3 +309,26 @@ def test_send_fade_reverses_and_respects_reduced_motion(qtbot, monkeypatch):
     button.set_send_enabled(False)
     assert button._activation == 0
     assert button._fade.state() == button._fade.Stopped
+
+
+def test_resize_reuses_outline_without_rescaling_corners(qtbot):
+    w = _make_underlay()
+    qtbot.addWidget(w)
+    w.set_glow(42, 4, 30, 8)
+    w.resize(420, 120)
+    w.set_pill_geometry(12, 12, 396, 96)
+    first = w.grab().toImage()
+    cache = w._ring_image
+    w.resize(860, 208)
+    w.set_pill_geometry(12, 12, 836, 184)
+    second = w.grab().toImage()
+    assert cache is not None and w._ring_image is cache
+    assert cache.width() < first.width() // 2
+    for x in (0, -48):
+        for y in (0, -48):
+            def corner(image):
+                return image.copy(image.width() + x if x else 0, image.height() + y if y else 0, 48, 48)
+
+            assert corner(first) == corner(second)
+    assert second.pixelColor(second.width() // 2, 11).alpha() > 0
+    assert second.pixelColor(second.width() // 2, second.height() // 2).alpha() == 0
