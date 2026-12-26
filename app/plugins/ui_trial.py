@@ -679,6 +679,20 @@ class UITrial:
             raise ValueError("用户插件根目录不能是链接")
         return root / name
 
+    def matches_installation(self) -> bool:
+        """继续标注前核对安装来源，避免把新版插件的意见发给过期副本。"""
+        if not self.plugin or self.baseline is None:
+            return False
+        try:
+            target = self._target(self.plugin)
+            info = PluginManager.get_instance().get_plugin(self.plugin)
+            return bool(
+                info and info.plugin_type == "user" and info.overridden_by != "system"
+                and info.path.resolve() == target and _fingerprint(_tree(target)) == self.baseline
+            )
+        except OSError, ValueError:
+            return False
+
     def matches_work(self, entry: str = "") -> bool:
         """相同内容的重复保存或随后到达的交付通知不需要销毁实例。"""
         current = self.ready or self._pending

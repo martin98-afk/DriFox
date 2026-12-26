@@ -48,6 +48,7 @@ from app.plugins.registries.sidebar_entries import (
     collect_sidebar_entries as _collect_sidebar_entries,
     get_pinned_plugins as _get_pinned,
     set_plugin_pinned as _set_plugin_pinned,
+    sort_plugin_entries as _sort_plugin_entries,
 )
 from app.utils.app_icon import AppIcon as FIF
 from app.ui import (
@@ -3118,11 +3119,12 @@ class TabPanel(QWidget):
             row.hide()
             row.deleteLater()
 
-        # 自定义区只保存数据。插件变动不需要切换整个侧栏模式或重建会话树。
+        # 固定只在侧栏增加快捷入口。保留扩展入口、计数和内置弹窗中的取消固定操作。
+        hub_infos = _sort_plugin_entries(custom_infos + [item for item in system_infos if item[3] in pinned])
         self._custom_plugin_entries = [
-            (kind, key, title, plugin_name, kind == "card") for kind, key, title, plugin_name, _priority in custom_infos
+            (kind, key, title, plugin_name, kind == "card") for kind, key, title, plugin_name, _priority in hub_infos
         ]
-        self._custom_plugin_badge.setText(str(len(custom_infos)))
+        self._custom_plugin_badge.setText(str(len(hub_infos)))
         self._apply_plugin_badges(badges)
         self._apply_plugin_bar_visibility()
         # 条目快照已变：通知自行渲染插件入口的消费方（能力池 plugin.entries）

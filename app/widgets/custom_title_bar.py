@@ -2041,6 +2041,9 @@ class CustomTitleBar(TitleBarBase):
             self._tab_container.setVisible(False)
         if self._active_id == tab_id:
             self._active_id = None
+            if self.sidebar_pages:
+                # 窄栏可能在这帧同时展开，旧选中框的几何不再属于任何按钮。
+                self._indicator_ctl.reset()
             if reactivate and self._tabs:
                 # 增删后整组按钮在平移补位，胶囊跟随瞬移，不做滑动
                 self.set_active_tab(next(iter(self._tabs)), animate=False)

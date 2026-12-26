@@ -338,6 +338,48 @@ def test_focus_transfer_dismisses_menu_and_pin_does_not_open(hub, qtbot):
     assert hub.page.isVisible()
 
 
+def test_pin_and_unpin_in_place_including_after_reopening(hub, qtbot, monkeypatch):
+    from app.utils import app_state
+
+    pinned = set()
+    monkeypatch.setattr(sidebar_entries, "get_pinned_plugins", lambda: pinned)
+    monkeypatch.setattr(app_state, "set", lambda key, names: (pinned.clear(), pinned.update(names)))
+    monkeypatch.setattr(hub.reg, "refresh_sidebar_launcher", Mock())
+    hub.reg.register_sidebar_item("system", "native", "系统常驻", group="system")
+    js = hub.js
+    original = js("entries.map(e => e.id)")
+    assert original == ["card:same", "window:same", "sidebar:action"]
+    js("search.input.value = '窗口'; search.input.dispatchEvent(new Event('input'))")
+    qtbot.waitUntil(lambda: js("document.querySelector('.hub-open .hub-title')?.textContent") == "B 窗口")
+    hub.point(".hub-open .hub-title")
+    qtbot.waitUntil(lambda: js("document.querySelector('.hub-pin-action').offsetWidth") > 0)
+    hub.point(".hub-pin-action")
+    qtbot.waitUntil(lambda: js("document.querySelector('.hub-intent').textContent") == "固定")
+    assert js("document.querySelector('.hub-card.previewing').dataset.dock") == "pin"
+    assert not pinned
+    js("window.pinButton = document.querySelector('.hub-pin-action')")
+    hub.point(".hub-pin-action", Qt.MouseButton.LeftButton)
+    qtbot.waitUntil(lambda: pinned == {"test-window"})
+    qtbot.waitUntil(lambda: js("document.querySelector('.hub-pin-action')?.title") == "取消固定")
+    assert js("entries.map(e => e.id)") == original
+    assert js("pinButton === document.querySelector('.hub-pin-action') && pinButton.offsetWidth > 0")
+    assert js("document.querySelector('.hub-intent').textContent") == "取消固定"
+    assert js("search.input.value") == "窗口"
+    assert js("document.querySelector('.hub-count').textContent") == "1 / 3"
+    assert hub.page.isVisible() and not hub.reg.get_open_windows()
+    hub.page.hide()
+    hub.page.show_card()
+    qtbot.waitUntil(lambda: js("document.querySelector('.hub-pin')?.title") == "取消固定")
+    hub.point(".hub-pin")
+    qtbot.waitUntil(lambda: js("document.querySelector('.hub-card.previewing')?.dataset.dock") == "unpin")
+    hub.point(".hub-pin", Qt.MouseButton.LeftButton)
+    qtbot.waitUntil(lambda: not pinned)
+    qtbot.waitUntil(lambda: js("!document.querySelector('.hub-pin')"))
+    assert js("entries.map(e => e.id)") == original
+    assert hub.page.isVisible() and not hub.reg.get_open_windows()
+    hub.reg.toggle_floating_card.assert_not_called()
+
+
 def test_position_preview_has_no_side_effect_and_center_click_still_activates(hub, qtbot):
     js = hub.js
     hub.api["move"] = Mock(return_value=True)
@@ -947,6 +989,81 @@ def test_draft_drawer_rename_trash_undo_and_erase(studio, qtbot):
     assert page.rpc_manage_draft(second.folder.name, "delete")["ok"]
     assert page.rpc_manage_draft(second.folder.name, "erase")["ok"]
     assert page.rpc_drafts()["deleted"] == [] and first.folder.exists()
+
+
+def test_installed_plugin_annotate_copy_and_continue_after_install(studio, qtbot, tmp_path, monkeypatch):
+    from app.plugins.ui_trial import UITrial
+    from tools.eol_guard import write_text_keep_eol as write
+
+    page = studio.page
+    root = tmp_path / "plugins/test-card"
+    (root / ".drifox-plugin").mkdir()
+    write(root / "config.json", '{"private":"retained"}')
+    write(root / ".drifox-plugin/plugin.json", json.dumps({
+        "name": root.name, "version": "0.1.0", "components": {"ui": True}, "api_version": 2, "capabilities": [],
+    }))
+    original = """from PyQt5.QtWidgets import QPushButton, QVBoxLayout, QWidget
+
+class Editor(QWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.button = QPushButton("喂食")
+        self.button.setObjectName("feedCat")
+        QVBoxLayout(self).addWidget(self.button)
+
+def register_ui(registry):
+    registry.register_floating_card("test-card", "other", QWidget, "right")
+    registry.register_floating_card("test-card", "same", Editor, "left", title="小猫")
+"""
+    write(root / "ui/__init__.py", original)
+    sender = Mock()
+    monkeypatch.setattr(ui_core, "_send_studio", sender)
+    assert not page.rpc_annotate("test-card", "same", "window")["ok"]
+    assert not page.rpc_annotate("test-window", "same", "window")["ok"]
+    assert not page._projects
+    studio.point(".hub-open .hub-title")
+    qtbot.waitUntil(lambda: studio.js("document.querySelector('.hub-annotate').offsetWidth") > 0)
+    studio.point(".hub-annotate", Qt.MouseButton.LeftButton)
+    qtbot.waitUntil(lambda: page.trial.isVisible())
+    trial = page.trial
+    track = page._track
+    assert not trial.error, trial.error
+    assert track.entry == "same" and track.session.ready.entry == "same"
+    work = track.session.work / "test-card"
+    assert not (work / "config.json").exists()
+    assert trial.install.text() == "更新"
+    studio.writer.assert_not_called()
+    sender.assert_not_called()
+    bar = trial.feedback
+    qtbot.waitUntil(lambda: bar.overlay is not None and bar.overlay.isVisible())
+    qtbot.mouseClick(bar.overlay, Qt.MouseButton.LeftButton, pos=trial.widget.button.geometry().center())
+    bar.overlay.editor.input.setText("改成蓝色")
+    bar.overlay.editor.save.click()
+    assert "feedCat" in bar.annotation and "改成蓝色" in bar.annotation
+    trial.leave()
+    assert page.rpc_annotate("test-card")["ok"]
+    assert page.trial is trial and bar.overlay and len(page._projects) == 1
+    assert "改成蓝色" in bar.annotation
+    bar.send.click()
+    _, session, _, _, context, feedback, _ = sender.call_args.args
+    assert session is track.session and "feedCat" in context and "改成蓝色" in feedback
+    assert str(work) in context and str(root) not in context and "保留这个 entry" in context
+    write(work / "ui/__init__.py", original.replace("喂食", "喂小鱼"))
+    qtbot.waitUntil(lambda: bool(trial.widget and trial.widget.button.text() == "喂小鱼"))
+    assert (root / "ui/__init__.py").read_text() == original
+    assert UITrial.restore_all()[0].record["entry"] == "same"
+
+    # 模拟正式版已更新，旧记录再改要以新安装内容为准，不能写回已安装记录。
+    write(root / "ui/__init__.py", original.replace("喂食", "喂小鱼"))
+    monkeypatch.setattr(session, "install", lambda: setattr(session, "installed", True))
+    trial.install.click()
+    trial.install.click()
+    assert trial.edit.isVisible() and trial.edit.text() == "标注修改"
+    trial.edit.click()
+    assert page.trial is not trial and page.trial.feedback.overlay is not None
+    assert page.trial.widget.button.text() == "喂小鱼"
+    assert page._track.session.work != session.work and session.installed
+    assert (root / "config.json").read_text() == '{"private":"retained"}'
 
 
 def test_annotation_intercepts_click_and_preserves_a_failed_note(studio, qtbot, monkeypatch):

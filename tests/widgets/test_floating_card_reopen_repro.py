@@ -922,6 +922,39 @@ def test_plugin_window_can_dock_and_return_to_original_shell(qtbot):
     tm.set_workbench_visible(False)
 
 
+@pytest.mark.parametrize("exit_way", ["tab", "window", "trash", "move"])
+def test_docked_window_leaves_no_stale_sidebar_selection(qtbot, exit_way):
+    from app.widgets.tab_manager_window import CHAT_TAB_ID
+
+    tm, reg = _make_env("left", "unused")
+    tm.set_workbench_visible(False)
+    reg.register_window("test-plugin", "viewer", _EditorCard, title="独立窗口")
+    bar = tm.titleBar
+    _drop_entry(tm, reg, "window", "viewer", "full")
+    card = reg.get_open_windows()["viewer"]._content
+    qtbot.waitUntil(lambda: card.isVisible() and bar._active_id != CHAT_TAB_ID)
+    key = bar._active_id
+    assert key and key in bar._tabs
+    qtbot.waitUntil(lambda: not bar._indicator_ctl.running)
+    if exit_way == "tab":
+        bar.tab_close_clicked.emit(key)
+    elif exit_way == "window":
+        assert reg.close_window("viewer")
+    elif exit_way == "trash":
+        qtbot.keyClick(card.findChild(CardDockHandle), Qt.Key.Key_Delete)
+    else:
+        _drop_entry(tm, reg, "window", "viewer", "right")
+    qtbot.waitUntil(lambda: key not in bar._tabs)
+    _pump()
+    assert bar._active_id == CHAT_TAB_ID
+    assert tm._replace_active.get(tm._current_scope_key()) == CHAT_TAB_ID
+    qtbot.waitUntil(lambda: not bar._indicator_ctl.running)
+    assert bar._indicator_ctl.indicator.geometry() == bar._tabs[CHAT_TAB_ID].geometry()
+    assert not bar._tabs[CHAT_TAB_ID].isHidden()
+    reg.close_window("viewer")
+    tm.set_workbench_visible(False)
+
+
 def test_workspace_page_can_return_to_content_area(qtbot, monkeypatch):
     class Page(_EditorCard):
         def __init__(self, parent, context):

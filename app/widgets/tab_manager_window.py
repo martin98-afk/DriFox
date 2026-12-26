@@ -5669,9 +5669,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             # 只剩常驻插件的 full 卡（或全部关闭）：高亮/状态回聊天。
             # remove_tab 移除激活 tab 时已把高亮设为剩余第一个（聊天），此处
             # 同步 _replace_active 语义并幂等设高亮（防御 tab 注册顺序变化）。
-            self._cache_slide_direction(self._replace_active.get(cur_wid), CHAT_TAB_ID)
-            self._replace_active[cur_wid] = CHAT_TAB_ID
-            self.titleBar.set_active_tab(CHAT_TAB_ID)
+            self._set_replace_active(CHAT_TAB_ID)
             return
         nid = remaining[-1]
         from app.widgets.cards.card_manager import CardManager, GLOBAL_WINDOW_ID
@@ -5777,15 +5775,18 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         cur_wid = self._current_scope_key()
         open_dict = self._replace_open.get(cur_wid, {})
         active = self._replace_active.get(cur_wid)
-        if not active or active == CHAT_TAB_ID:
+        if active == CHAT_TAB_ID:
+            return
+        # 换位、销毁可以直接摘掉活动页签，没有后续的关闭事件负责补位。
+        # 同一拍里若已切到其他页（含常驻插件），不要抢回高亮。
+        if not active and self.titleBar._active_id is not None:
             return
         tabs = getattr(self.titleBar, "_tabs", {})
         if active in open_dict and active in tabs and self._is_replace_visible(active):
             return
         visibles = [cid for cid in open_dict if cid in tabs and self._is_replace_visible(cid)]
         target = visibles[-1] if visibles else CHAT_TAB_ID
-        self._replace_active[cur_wid] = target
-        self.titleBar.set_active_tab(target)
+        self._set_replace_active(target)
 
     def _schedule_replace_highlight(self) -> None:
         """合并同一事件循环内的高亮重算请求（延迟一拍等卡片状态落定）"""
@@ -6058,6 +6059,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             if card_id not in self._plugin_titlebar_tab_ids:
                 # 关的是激活卡时不自动激活第一个：高亮由补位激活接管
                 self.titleBar.remove_tab(card_id, reactivate=not was_active_current)
+        if was_active_current:
+            self._schedule_replace_highlight()
         return was_active_current
 
     def close_replace_card(self, card_id: str) -> None:

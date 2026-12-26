@@ -53,6 +53,7 @@ class PreviewTrack:
         "placement",
         "together",
         "title",
+        "entry",
         "loaded_signal",
         "live",
         "waiting",
@@ -347,6 +348,7 @@ class TrialPanel(QWidget):
         self.content = None
         self.widget = None
         self.error = ""
+        self._mark_on_ready = False
         self._attempt = 0
         self._probe = None
         self._play_state = None
@@ -521,6 +523,7 @@ class TrialPanel(QWidget):
         super().hideEvent(a0)
 
     def reset(self):
+        self._mark_on_ready = False
         self.feedback.toggle(False)
         self.name.set_name("")
         self._heading()
@@ -544,7 +547,18 @@ class TrialPanel(QWidget):
             self.track.session.close()
         self.track = None
 
+    def begin_annotation(self):
+        # 打包版预检和 Web 握手异步完成，等待真实控件就绪后再挂标注层。
+        if self.track is None or self.error or self.track.session.installed:
+            return
+        self._mark_on_ready = self.widget is None or self.track.session.ready is None
+        if not self._mark_on_ready and not self.feedback.overlay:
+            if self.reviewing:
+                self.cancel_review()
+            self.feedback.toggle(True)
+
     def leave(self):
+        self._mark_on_ready = False
         self.feedback.toggle(False)
         if self.reviewing:
             self.cancel_review()
@@ -817,6 +831,7 @@ class TrialPanel(QWidget):
         track.placement = PLACEMENTS.get(revision.placement, track.placement)
         self.title.setText("实时预览" if track.live else f"第 {len(track.session.revisions)} 版")
         self.toolbar.show()
+        self.adjust.show()
         self.name.set_name(track.alias or track.title)
         self.like.setVisible(not track.session.installed)
         self._favorite_icon()
@@ -827,9 +842,9 @@ class TrialPanel(QWidget):
         if not track.live and track.session.liked == len(track.session.revisions):
             self.like.setDisabled(True)
         if track.session.installed:
-            self.choice_panel.hide()
-            self.install.setText("立即打开")
-            self.title.setText("已安装")
+            self._show_installed()
+        elif self._mark_on_ready:
+            self.begin_annotation()
         track.save()
 
     def render_choices(self):
@@ -936,6 +951,13 @@ class TrialPanel(QWidget):
         return True
 
     def revise(self):
+        if self.track and self.track.session.installed and self.track.session.ready:
+            session = self.track.session
+            result = self.hub.annotate_installed(session.plugin, session.ready.entry, session.ready.title)
+            if not result["ok"]:
+                self.notice.setText(result["error"])
+                self.notice.show()
+            return
         if self.reviewing:
             self.cancel_review()
             return
@@ -997,17 +1019,24 @@ class TrialPanel(QWidget):
             self.notice.setText(f"安装未完成\n{exc}")
             self.notice.show()
             return
+        self._show_installed()
+        self.notice.setText(f"「{revision.title}」已安装。以后可以从插件列表打开。")
+        self.notice.show()
+        self.hub.refresh()
+
+    def _show_installed(self):
         self.choice_panel.hide()
         self.feedback.hide()
         self.feedback.clear()
         self.like.hide()
+        self.adjust.hide()
         self.title.setText("已安装")
-        can_open = revision.placement in PLACEMENTS or revision.placement == "top"
+        self.edit.setText("标注修改")
+        self.edit.show()
+        placement = self.track.session.ready.placement
+        can_open = placement in PLACEMENTS or placement == "top"
         self.install.setText("立即打开" if can_open else "已安装")
         self.install.setEnabled(can_open)
-        self.notice.setText(f"「{revision.title}」已安装。以后可以从插件列表打开。")
-        self.notice.show()
-        self.hub.refresh()
 
     def cancel_review(self):
         if self.track is None:

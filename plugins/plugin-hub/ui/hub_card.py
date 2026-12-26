@@ -2,7 +2,7 @@
 """PluginHubCard —— 左侧浮动卡「插件扩展」
 
 数据面全部走能力池 ``plugin.entries``（与主程序侧栏同源，插件不自行重算分组）：
-- ``grouped()``           → {"system": [...], "custom": [...]}，本卡只列 custom
+- ``grouped()``           → {"system": [...], "custom": [...]}，展示 custom 及用户固定的条目
 - ``icon_path(plugin)``   → 当前主题图标
 - ``activate(kind, key)`` → 按条目激活（sidebar 回调 / window 开关 / card 开关）
 - ``move(kind, key, pos)``→ 卡片方位迁移（仅 card 类）
@@ -43,6 +43,8 @@ from app.plugins.sdk import (
     get_font_family_css,
     get_unified_scrollbar_style,
 )
+
+from .entries import hub_entries
 
 _PLUGIN = "plugin-hub"
 _CARD_ID = "plugin-hub"
@@ -136,22 +138,20 @@ class PluginHubCard(QWidget):
             return None
 
     def _snapshot(self) -> tuple:
-        """一次取齐能力面与当前 custom 条目（后续建格子复用同一份 api）"""
+        """一次取齐能力面与当前扩展条目（后续建格子复用同一份 api）"""
         api: Dict[str, Any] = self._entries_api() or {}
         grouped = api.get("grouped")
         if not callable(grouped):
             return api, []
         try:
-            snap = grouped()
-            custom = snap.get("custom") if isinstance(snap, dict) else None
-            return api, list(custom or [])
+            return api, hub_entries(grouped())
         except Exception as e:  # noqa: BLE001
-            logger.debug(f"[plugin-hub] 取 custom 分组失败: {e}")
+            logger.debug(f"[plugin-hub] 取扩展条目失败: {e}")
             return api, []
 
     @staticmethod
     def _entries_sig(entries: List[Dict[str, Any]]) -> tuple:
-        """条目签名：驱动重建的全部可变字段（顺序敏感，pin 会改排序）"""
+        """条目签名：驱动重建的全部可变字段（包括固定状态）"""
         return tuple(
             (
                 str(e.get("kind") or ""),
@@ -296,7 +296,7 @@ class PluginHubCard(QWidget):
         self._grid_items = []
 
     def reload(self):
-        """按当前 custom 条目重建网格（条目增删/主题切换/卡片显示时调用）
+        """按当前扩展条目重建网格（条目增删/主题切换/卡片显示时调用）
 
         短路：条目签名与样式签名都没变时整树不动。开着关着反复点时，
         原来每次都要清空重建全部格子并逐个重设 QSS，是首开之后最主要的

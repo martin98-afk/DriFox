@@ -61,7 +61,7 @@ html, body { overflow: hidden; }
 .hub-icon img { display: block; width: 22px; height: 22px; object-fit: contain; }
 .hub-card:hover .hub-icon { transform: translateY(-1px); }
 .hub-open:active .hub-icon, .hub-create:active .hub-create-icon { transform: scale(.93); }
-.hub-badge, .hub-pin { flex: none; max-width: 48px; overflow: hidden; white-space: nowrap; padding: 1px 5px; border-radius: 5px; background: var(--sunken); color: var(--text-secondary); font-size: .75em; }
+.hub-badge { flex: none; max-width: 48px; overflow: hidden; white-space: nowrap; padding: 1px 5px; border-radius: 5px; background: var(--sunken); color: var(--text-secondary); font-size: .75em; }
 
 /* 创作入口独占一行。长列表滚动时随首行移出，不挤占其余插件。 */
 .hub-create {
@@ -104,6 +104,23 @@ html, body { overflow: hidden; }
 [data-dock="completion"] .hub-pane { transform: translateY(8%) scale(.86, .32); }
 [data-dock="external"] .hub-pane { transform: translate(28%, -49%) scale(.78, .87); border: 1px solid var(--ink); }
 
+/* 图钉只影响常驻栏。实心格表示新增入口，空格表示移除入口。 */
+.hub-card:not([data-dock]) .hub-diagram { visibility: hidden; }
+.hub-pin-map { display: none; position: absolute; inset: 6px 0 2px 12px; place-items: center; border-left: 1px solid var(--hairline); }
+.hub-pin-map::before {
+    content: ''; position: absolute; box-sizing: border-box; left: -9px; top: 1px; width: 5px; height: 5px; border-radius: 2px;
+    background: var(--accent); box-shadow: 0 7px var(--text-muted), 0 14px var(--text-muted);
+}
+[data-dock="unpin"] .hub-pin-map::before { background: transparent; border: 1px solid var(--accent); }
+[data-dock="pin"] .hub-pane, [data-dock="unpin"] .hub-pane { display: none; }
+[data-dock="pin"] .hub-pin-map, [data-dock="unpin"] .hub-pin-map { display: grid; }
+.hub-card .hub-pin {
+    position: absolute; left: calc(var(--pad) + var(--icon) - 17px); top: calc(50% + var(--icon) / 2 - 14px);
+    display: grid; place-items: center; width: 19px; height: 19px; min-height: 0; min-width: 0; padding: 0;
+    border-radius: 50%; border: 2px solid var(--face); background: var(--accent);
+}
+.hub-card .hub-pin.btn:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 80%, #000); transform: scale(1.12); }
+
 /* 悬停操作只占副标题这一行，名称、图标始终可左键启动。 */
 .hub-actions {
     display: none; align-items: center; position: absolute; height: 26px;
@@ -141,7 +158,11 @@ html, body { overflow: hidden; }
 .compact-tiles .hub-actions .btn { min-width: 0; }
 .compact-tiles .hub-actions { right: 5px; }
 .compact-tiles .hub-card:hover .hub-diagram, .compact-tiles .hub-card:focus-within .hub-diagram { opacity: 0; }
-.compact-tiles .hub-card:not([data-dock]) .hub-intent { display: none; }
+.compact-tiles .hub-card[data-dock="pin"] .hub-diagram, .compact-tiles .hub-card[data-dock="unpin"] .hub-diagram {
+    opacity: 1; transform: translateY(-13px);
+}
+.compact-tiles .hub-pin-map::before, .mini-art .hub-pin-map::before { box-shadow: 0 7px var(--text-muted); }
+.compact-tiles [data-dock="pin"] .hub-intent, .compact-tiles [data-dock="unpin"] .hub-intent { display: none; }
 .compact-tiles .hub-intent { top: 9px; bottom: auto; right: 3px; width: 49px; font-size: 10px; white-space: nowrap; overflow: hidden; }
 .small-art .hub-art { transform: scale(.85); }
 .small-art .hub-create .hub-title { font-size: min(1.13em, 15px); }

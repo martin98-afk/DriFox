@@ -539,8 +539,9 @@ class TestPluginEntryGroupResolve:
 
         # 固定项置顶：排在系统条目之前（标题字母序靠后也不影响）
         assert [row._card_id for row in panel._system_plugin_buttons] == ["pinned_card", "sys_card"]
-        assert panel._custom_plugin_entries == []
-
+        assert [e[1] for e in panel._custom_plugin_entries] == ["pinned_card"]
+        assert panel._custom_plugin_badge.text() == "1"
+        assert not panel._custom_plugin_card.isHidden()
 
 
 class TestTabItemTitleHoverScroll:
@@ -595,10 +596,17 @@ class TestPluginPinFlow:
                 on_context(entries[0][2], ("pin", "custom_plugin"))
             assert isolated_app_state.get("pinned_plugins") == ["custom_plugin"]
             assert [r._card_id for r in panel._system_plugin_buttons] == ["custom_card"]
-            assert panel._custom_plugin_entries == []
+            assert [entry[1] for entry in panel._custom_plugin_entries] == ["custom_card"]
+            assert not panel._custom_plugin_card.isHidden()
+            assert panel._custom_plugin_badge.text() == "1"
+            assert len(panel._plugin_infos) == 1
 
-            # 取消固定由插件管理入口分发，不再依赖常驻行的右键菜单。
-            panel._on_custom_plugin_context(("card", "custom_card", "自定义卡", "custom_plugin"), ("pin", "custom_plugin"))
+            # 全部固定之后仍然能从相同入口取消固定。
+            with patch("app.widgets.tab_panel._PluginGridMenu") as menu:
+                menu.return_value.width.return_value = menu.return_value.height.return_value = 100
+                panel._show_custom_plugin_menu()
+                _, entries, _, _, on_context = menu.call_args.args
+                on_context(entries[0][2], ("pin", "custom_plugin"))
             assert isolated_app_state.get("pinned_plugins") == []
             assert [entry[1] for entry in panel._custom_plugin_entries] == ["custom_card"]
 

@@ -2,7 +2,7 @@
 """plugin-hub 插件 UI 注册入口
 
 职责：
-- 注册左侧浮动卡「插件扩展」（``container="left"``）：网格列出 custom 分组条目，
+- 注册左侧浮动卡「插件扩展」（``container="left"``）：网格列出自定义条目和用户固定的条目，
   左键激活，悬停或右键切方位 / 弹出，菜单可固定到常驻区。
 - 注册侧栏条目并声明 ``metadata["replaces_builtin_entry"] = "custom_plugins"``：
   宿主据此把写死的「插件扩展」行交给本插件（位置与样式仍由宿主维护），

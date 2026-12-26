@@ -138,6 +138,7 @@ def collect_sidebar_entries(pm: Any = None) -> Dict[str, Any]:
     replacements 为声明接管内置入口的条目（按入口 ID 索引，不进上述分组）。
     条目字段：kind / key / title / plugin_name / group / priority /
     icon_path / badge / pinned / container（当前停靠位置）/ launcher（每次新建页面）。
+    sidebar 条目另含 card_id，供试改定位到绑定的实际页面。
     """
     from app.plugins.contracts.ui_slots import parse_sidebar_badge
     from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
@@ -198,6 +199,7 @@ def collect_sidebar_entries(pm: Any = None) -> Dict[str, Any]:
                 registry.card_placement(card_id) if bound else "",
                 bool(bound and bound.metadata.get("launcher_command")),
             )
+            | {"card_id": card_id if bound else ""}
         )
     for info in window_infos:
         # 合成弹窗（popout_card 生成）不出现在左侧栏，避免与源卡片重复条目

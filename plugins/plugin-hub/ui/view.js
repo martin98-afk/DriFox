@@ -48,11 +48,11 @@ const list = kit.list(grid, {
 
 function sameTile(a, b) {
     return Boolean(a && b && a.id === b.id && a.title === b.title && a.plugin === b.plugin &&
-        a.kind === b.kind && a.launcher === b.launcher && a.editable === b.editable && a.container === b.container && a.badge === b.badge && a.pinned === b.pinned && a.icon === b.icon);
+        a.kind === b.kind && a.launcher === b.launcher && a.editable === b.editable && a.container === b.container && a.badge === b.badge && a.icon === b.icon);
 }
 function sameRow(a, b) {
     return Boolean(a && b && a.tiles.length === b.tiles.length &&
-        a.tiles.every((tile, index) => sameTile(tile, b.tiles[index])));
+        a.tiles.every((tile, i) => sameTile(tile, b.tiles[i]) && tile.pinned === b.tiles[i].pinned));
 }
 function tiles() {
     const visible = entries.filter(item => !query || `${item.title} ${item.plugin} ${item.kind}`.toLowerCase().includes(query));
@@ -86,10 +86,21 @@ async function call(method, args = {}) {
     } catch (error) { toastError(error); }
 }
 function renderRow(node, row) {
-    node.textContent = '';
     node.classList.remove('list-item');
     node.classList.add('hub-row');
-    for (const tile of row.tiles) node.append(renderTile(tile));
+    // 固定时保留命中的按钮和整行 DOM，鼠标静止也能连续操作。
+    row.tiles.forEach((tile, i) => {
+        const card = node.children[i];
+        if (card && sameTile(card.tile, tile)) {
+            if (card.tile.pinned !== tile.pinned) card.updatePin?.(tile.pinned);
+            return;
+        }
+        const next = renderTile(tile);
+        next.tile = tile;
+        if (card) card.replaceWith(next);
+        else node.append(next);
+    });
+    while (node.children.length > row.tiles.length) node.lastElementChild.remove();
 }
 // 悬停、右键和键盘共用同一组操作，方位顺序与侧栏原生菜单一致。
 const positions = [
@@ -103,6 +114,9 @@ function placement(tile) {
     if (tile.container === 'top') return '上方';
     if (tile.container === 'completion') return '输入框上方';
     return positions.find(([key]) => key === tile.container)?.[1] || '选择位置';
+}
+function pinLabel(pinned) {
+    return pinned ? {icon:'unpin', label:'取消固定', hint:'取消固定'} : {icon:'pin', label:'固定到常驻区', hint:'固定'};
 }
 function entryActions(tile) {
     const {key, kind} = tile;
@@ -125,11 +139,14 @@ function entryActions(tile) {
     }
     if (tile.plugin) {
         actions.push({
-            icon:'pin', label:tile.pinned ? '取消固定' : '固定到常驻区', hint:tile.pinned ? '取消固定' : '固定',
+            ...pinLabel(tile.pinned), pin:true,
             action:() => call('pin', {key, kind, pinned:!tile.pinned}),
         });
     }
     if (tile.editable) {
+        if (!tile.launcher && (kind !== 'sidebar' || tile.container)) {
+            actions.push({icon:'mark', label:'标注修改', action:() => call('annotate', {plugin:tile.plugin, key, kind})});
+        }
         actions.push({icon:'edit', label:'让 AI 修改', menuOnly:true, action:() => studio.open(tile.plugin)});
     }
     return actions;
@@ -150,28 +167,51 @@ function appendActions(card, open, tile) {
     const hint = el('span', 'hub-intent');
     hint.setAttribute('aria-hidden', 'true');
     const home = tile.container || (tile.kind === 'window' ? 'external' : '');
-    if (home) {
-        const diagram = el('span', 'hub-diagram');
-        diagram.setAttribute('aria-hidden', 'true');
-        diagram.append(el('span', 'hub-pane'));
-        open.append(diagram);
-        card.dataset.dock = home;
-    }
+    const diagram = el('span', 'hub-diagram');
+    diagram.setAttribute('aria-hidden', 'true');
+    diagram.append(el('span', 'hub-pane'));
+    open.append(diagram);
+    if (home) card.dataset.dock = home;
     function preview(option) {
-        const dock = option && option.icon !== 'pin' ? option.icon : home;
+        const dock = option?.icon === 'mark' ? home : option?.icon || home;
         if (dock) card.dataset.dock = dock;
+        else delete card.dataset.dock;
         hint.textContent = option?.hint || option?.label || '';
         card.classList.toggle('previewing', !!option);
     }
     for (const option of options) {
         if (option === '-' || option.menuOnly) continue;
         const button = kit.button('', {variant:'ghost', title:option.label, onClick:option.action});
-        button.append(icon(option.icon, 15, option.checked ? '--accent' : '--text-secondary'));
+        if (!option.pin) button.append(icon(option.icon, 15, option.checked ? '--accent' : '--text-secondary'));
         // 每行只留一个 Tab 停靠点，方向键打开同一份菜单。
         button.tabIndex = -1;
         if (option.icon === 'external') button.classList.add('hub-popout');
-        else if (option.icon === 'pin') button.classList.add('hub-pin-action');
-        else button.classList.add('hub-position');
+        else if (option.icon === 'mark') button.classList.add('hub-annotate');
+        else if (option.pin) {
+            button.classList.add('hub-pin-action');
+            const rail = el('span', 'hub-pin-map');
+            diagram.append(rail);
+            const badge = kit.button('', {variant:'ghost', title:'取消固定', onClick:option.action});
+            badge.classList.add('hub-pin');
+            badge.tabIndex = -1;
+            badge.append(icon('pin', 12, '#fff'));
+            badge.onmouseover = () => preview(option);
+            badge.onmouseleave = () => preview(null);
+            card.updatePin = pinned => {
+                tile.pinned = pinned;
+                Object.assign(option, pinLabel(pinned));
+                button.title = option.label;
+                button.setAttribute('aria-label', option.label);
+                button.replaceChildren(icon(option.icon, 15, pinned ? '--accent' : '--text-secondary'));
+                rail.replaceChildren(icon(option.icon, 16, '--accent'));
+                if (pinned) card.append(badge);
+                else badge.remove();
+                if (card.classList.contains('previewing') && ['pin','unpin'].includes(card.dataset.dock)) {
+                    preview(button.matches(':hover') ? option : null);
+                }
+            };
+            card.updatePin(tile.pinned);
+        } else button.classList.add('hub-position');
         if (option.checked) button.classList.add('current');
         button.onmouseover = () => preview(option);
         controls.append(button);
@@ -306,7 +346,6 @@ function renderTile(tile) {
     const name = el('span', 'hub-name');
     name.append(title);
     if (tile.badge) name.append(el('span', 'hub-badge', tile.badge));
-    if (tile.pinned) name.append(el('span', 'hub-pin', '固定'));
     label.append(name);
     const place = placement(tile);
     if (place) {
@@ -506,13 +545,17 @@ function makeStudio() {
         const missing = plugin && !targets.some(item => item.plugin === plugin);
         start.disabled = submitBtn.disabled = saving || !brief.value.trim() || !!missing;
         error.textContent = missing ? '插件已卸载，请换一个。' : '';
-        for (const btn of feedback.children) btn.setAttribute('aria-pressed',String(brief.value.includes(btn.title)));
+        for (const btn of feedback.children) {
+            if (btn !== annotate) btn.setAttribute('aria-pressed',String(brief.value.includes(btn.title)));
+        }
     }
     function update() {
         const item = targets.find(item => item.plugin === plugin);
         const editing = plugin || revising;
         start.querySelector('span').textContent = editing ? '发送修改' : '开始制作';
         feedback.hidden = !editing;
+        annotate.hidden = !plugin || revising || !entries.some(t => t.plugin === plugin &&
+            !t.launcher && (t.kind !== 'sidebar' || t.container));
         label.textContent = editing ? '改插件' : '创建插件';
         target.hidden = revising || (!plugin && !targets.length);
         target.querySelector('span').textContent = plugin ? (item?.title || plugin) + ' · 换一个' : innerWidth < 326 ? '改已有' : '修改已有插件';
@@ -634,6 +677,11 @@ function makeStudio() {
         if (e.key === 'Enter' && !e.shiftKey && (e.target === brief || e.ctrlKey || e.metaKey)) { e.preventDefault(); submit(false,true); }
     };
     const feedback = el('div','studio-feedback');
+    const annotate = kit.button('标注修改', {size:'sm',icon:'mark',onClick:() => {
+        persist();
+        call('annotate', {plugin});
+    }});
+    feedback.append(annotate);
     for (const [name,text] of [['更简洁','常用操作放在最前面，次要选项收起。'],['字大一点','放大文字和按钮，窄屏也能看全。'],['操作有反馈','操作后显示结果，失败时提示我下一步怎么做。']]) {
         feedback.append(kit.button(name, {size:'sm', title:text, onClick:() => {
             const next = brief.value.includes(text) ? brief.value.replace(text,'').trim() : (brief.value.trim() + ' ' + text).trim();
@@ -772,9 +820,9 @@ drifox.on('entries', data => {
     library.sync(data.track);
     updateGallery(data.track);
     const targets = data.targets || [];
-    studio.setTargets(targets);
     const editable = new Set(targets.map(item => item.plugin));
     entries = (data.entries || []).map(item => ({...item, editable:editable.has(item.plugin)}));
+    studio.setTargets(targets);
     render();
 });
 drifox.on('load-error', message => { body.textContent = ''; body.append(el('div','hub-error',message)); });
