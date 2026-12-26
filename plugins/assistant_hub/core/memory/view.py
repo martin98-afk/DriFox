@@ -27,9 +27,7 @@ def strip_entry_ids(text: str) -> str:
     """剥掉正文开头的 [id] 标签（可连续多个），其余原样保留。"""
     return _LEAD_IDS.sub("", str(text or "")).strip()
 
-# 注入成本口径：条目正文 + "- " + "[id] "（id 固定 7 位）。配额、预检、
-# 健康统计一律用这一套，别再混用文件字符数：文件里的 id、分区标题、空行
-# 都不是模型真正要读的内容，按文件算会让预算与注入量对不上。
+# 正文前的 "- [m123456] " 为 12 字，另计标题、条目和分区间的换行。
 ENTRY_OVERHEAD = 12
 SECTION_OVERHEAD = 4  # "## " + 换行
 
@@ -83,16 +81,23 @@ def entry_cost(entry: Dict[str, Any]) -> int:
     return len(str(entry.get("text") or "")) + ENTRY_OVERHEAD
 
 def state_cost(state: Dict[str, Any]) -> int:
-    """全部 active 条目的注入总成本（与 pack_injection 的 used 同口径）。"""
-    return sum(entry_cost(e) for items in _active_by_section(state).values() for e in items)
+    """所有生效条目完整装入时的实际字符数。"""
+    costs = section_costs(state)
+    return sum(costs.values()) + max(0, len(costs) - 1)
+
 
 def section_costs(state: Dict[str, Any]) -> Dict[str, int]:
-    """按分区的注入成本（未分区的区名照实返回）。"""
-    return {name: sum(entry_cost(e) for e in items) for name, items in _active_by_section(state).items()}
+    return {
+        name: len(name) + SECTION_OVERHEAD + sum(entry_cost(e) for e in items) + len(items) - 1
+        for name, items in _active_by_section(state).items()
+    }
+
 
 def parsed_cost(items: List[Dict[str, Any]]) -> int:
-    """待写入条目的注入成本（replace 预检用）。"""
-    return sum(len(str(i.get("text") or "")) + ENTRY_OVERHEAD for i in (items or []))
+    """每个分区标题只出现一次，所有条目和分区间各有一个换行。"""
+    names = {str(item.get("section") or "未分区") for item in items}
+    headers = sum(len(name) + SECTION_OVERHEAD for name in names)
+    return headers + sum(entry_cost(item) for item in items) + max(0, len(items) - 1)
 
 
 def _injection_priority(entry: dict) -> tuple:

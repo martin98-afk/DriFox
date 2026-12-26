@@ -101,6 +101,8 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
         assert view._scene_rows and view._frame_notice_requested
     if os.getenv("DRIFOX_ASSERT_SESSION_ROWS") == "1":
         assert view._session_rows and body._session_rows
+    if os.getenv("DRIFOX_ASSERT_COMPACT_LINES") == "1":
+        assert view._compact_lines and body._compact_lines
     host = psutil.Process(int(view._process.processId()))
     assert Path(host.exe()).samefile(servo_host_path())
     processes = (host, psutil.Process())
@@ -519,6 +521,10 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
         )
     print("画布分组", initial_canvas, "滚动后", canvas_stats(), flush=True)
     scroll["settled_mib"] = footprint()
+    if watch := body.__dict__.get("_servo_scroll_watch"):
+        encoder = watch.__dict__.get("encoder")
+        scroll["row_jobs"] = watch.row_jobs
+        scroll["row_hits"] = watch.row_hits + (encoder.hits if encoder else 0)
     before_creation = usage()
     creation_start = time.perf_counter()
     card = chat._append_assistant_message()

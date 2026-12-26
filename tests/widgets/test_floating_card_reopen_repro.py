@@ -467,10 +467,10 @@ def test_drag_thumbnail_follows_pointer_then_lands(qtbot, monkeypatch):
     start = grip.mapToGlobal(grip.rect().center())
     _drag_event(grip, QEvent.Type.MouseButtonPress, start)
     _drag_event(grip, QEvent.Type.MouseMove, middle)
-    thumb = grip._thumbnail
-    assert thumb is not None and thumb._progress == 1
+    instant = grip._thumbnail
+    assert instant is not None and instant._progress == 1
     qtbot.keyClick(card.editor, Qt.Key.Key_Escape)
-    assert thumb.isHidden() and grip._thumbnail is None and grip._preview is None
+    assert instant.isHidden() and grip._thumbnail is None and grip._preview is None
     assert tm.workbench_panel.isAncestorOf(card)
     tm.set_workbench_visible(False)
 

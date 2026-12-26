@@ -104,6 +104,8 @@ class RowEncoder:
 
     def __init__(self):
         self.encoder = None
+        self.pending = None
+        self.hits = 0
 
     def compress(self, strip):
         if self.encoder is None:
@@ -129,10 +131,16 @@ def scroll_encoder(view):
     return watch.encoder
 
 
+def strip_rows(width, height, compact):
+    # 同步压缩和后台预压缩共用边界。独立帧可以按物理行范围单独移交。
+    limit = height if compact and width <= 64 else 128
+    return max(1, min(limit, 512 * 1024 // (width * 4)))
+
+
 class RasterScene:
     def __init__(
         self, pixels, width, height, image_format=QImage.Format_RGBA8888_Premultiplied, *,
-        incremental=False, workspace=None,
+        incremental=False, workspace=None, prepared=None,
     ):
         self.image_format = image_format
         self.incremental = incremental
@@ -143,12 +151,15 @@ class RasterScene:
         self.length = 0
         # 行带不跨像素行。按缓存占用限制单次解码的峰值。
         # 窄边在一条指令内完成，正文保留按曝光带解码与旧帧复用的粒度。
-        limit = height if workspace is not None and width <= 64 else 128
-        rows = max(1, min(limit, 512 * 1024 // stride))
+        rows = strip_rows(width, height, workspace is not None)
         for y in range(0, height, rows):
             end = min(y + rows, height)
-            strip = pixels[y * stride : end * stride]
-            data = encoder.compress(strip) if encoder else codec.compress(strip, level=1)
+            data = prepared.get((y, end)) if prepared else None
+            if data is None:
+                strip = pixels[y * stride : end * stride]
+                data = encoder.compress(strip) if encoder else codec.compress(strip, level=1)
+            elif workspace is not None:
+                workspace.hits += 1
             resource = _strips.get(data)
             if resource is None:
                 resource = _Strip(data)
@@ -159,7 +170,29 @@ class RasterScene:
     def __len__(self):
         return self.length
 
-    def decode(self, size, *, share_rows=False, ratio=1, recycled=None):
+    def borrow_image(self, size, ratio):
+        """只有每条指令都指向同一张未变化的原图时，才借出只读 Qt 副本。"""
+        if not self.commands or not (source := self.commands[0][2].source):
+            return None
+        owner, key, _, _ = source
+        image = owner()
+        if (
+            image is None or image.cacheKey() != key or image.size() != size
+            or image.devicePixelRatioF() != ratio or image.format() != self.image_format
+            or image.bytesPerLine() != size.width() * 4
+        ):
+            return None
+        stride = image.bytesPerLine()
+        for y, end, strip in self.commands:
+            entry = strip.source
+            if (
+                not entry or entry[0]() is not image or entry[1] != key
+                or entry[2] != y * stride or entry[3] != (end - y) * stride
+            ):
+                return None
+        return QImage(image)
+
+    def decode(self, size, *, share_rows=False, ratio=1, recycled=None, immutable=False):
         # 仅同一滚动区、同像素格式和行距的已解码副本可移交。共享行只需保留原字节。
         previous = ()
         if recycled is not None:
@@ -171,14 +204,20 @@ class RasterScene:
             ):
                 previous = source.commands
         if not previous:
+            borrowed = self.borrow_image(size, ratio) if immutable and share_rows else None
+            if borrowed is not None:
+                return borrowed
             image = QImage(size, self.image_format)
             image.setDevicePixelRatio(ratio)
         stride = image.bytesPerLine()
-        bits = image.bits()
-        bits.setsize(image.sizeInBytes())
+        bits = None
         for index, (y, end, resource) in enumerate(self.commands):
             if index < len(previous) and previous[index] == (y, end, resource):
                 continue
+            if bits is None:
+                # 所有行都相同的移交保持原缓存键，不触发 Qt 写时复制。
+                bits = image.bits()
+                bits.setsize(image.sizeInBytes())
             if share_rows and resource.source is not None:
                 resource.copy_rows(bits, y * stride, (end - y) * stride)
             else:

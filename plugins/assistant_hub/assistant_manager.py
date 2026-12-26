@@ -33,6 +33,7 @@ import sys
 import threading
 import time
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import wraps
@@ -186,7 +187,7 @@ class Assistant:
             memory_tone_ratio=int(data.get("memory_tone_ratio", 30) or 30),
             user_addressing=str(data.get("user_addressing") or ""),
             mode=str(data.get("mode") or ("primary" if bool(data.get("primary", False)) else "all")),
-            permission=data.get("permission") if isinstance(data.get("permission"), dict) else {},
+            permission=data["permission"] if isinstance(data.get("permission"), dict) else {},
             executor=data.get("executor") if isinstance(data.get("executor"), dict) else None,
             created_at=str(data.get("created_at") or ""),
             updated_at=str(data.get("updated_at") or ""),
@@ -316,7 +317,7 @@ def _load_core_module(key: str, rel: str):
         # 早先这里用 sys_modules() 包一层以绕开静态扫描 —— 属规避手法，已纠正。
         sys.modules[f"assistant_hub_core.{key}"] = module
         spec.loader.exec_module(module)
-        module._source_mtime = mtime
+        setattr(module, "_source_mtime", mtime)
         _CORE_MODULES[key] = module
         return module
 
@@ -1143,6 +1144,9 @@ class AssistantManager:
     def _core_view(self):
         return _load_core_module("memory.view", "memory/view.py")
 
+    def _core_ontology(self):
+        return _load_core_module("memory.ontology", "memory/ontology.py")
+
     def _core_recall(self):
         return _load_core_module("memory.recall", "memory/recall.py")
 
@@ -1256,6 +1260,21 @@ class AssistantManager:
             + "\n</memory_system>"
         )
 
+    @_memory_transaction
+    def bind_memory_concept(self, aid, workdir, scope, ref, base, concept):
+        if scope not in ("global", "project"):
+            raise ValueError("本体只可绑定到全局或项目长期记忆")
+        return self._core_ontology().bind(self, aid, workdir, scope, ref, base, concept)
+
+    def memory_ontology(self, aid, workdir):
+        return self._core_ontology().describe(self, aid, workdir)
+
+    def search_memory_records(self, aid: str, workdir: str, query: str) -> list:
+        a = self.get(aid)
+        if a is None or not a.memory_enabled:
+            return []
+        return self._core_recall().search_records(self, aid, workdir, query)
+
     def recall_memory(self, aid, workdir, query, *, session_id="", limit=6) -> str:
         a = self.get(aid)
         if a is None or not a.memory_enabled:
@@ -1291,16 +1310,18 @@ class AssistantManager:
 
         # 项目记忆
         p_text = (store.read_project_memory(workdir, aid) or "").strip() if workdir else ""
-        if p_text:
-            packed_project = self._core_view().pack_project(p_text, limits["project"])
-            if packed_project["text"]:
-                body = self._core_view().as_data(packed_project["text"])
-                parts.append("<project_memory>\n以下是本项目的工作记忆。\n\n" + body + "\n</project_memory>")
+        packed_project = self._core_view().pack_project(p_text, limits["project"])["text"]
+        if packed_project:
+            body = self._core_view().as_data(packed_project)
+            parts.append("<project_memory>\n以下是本项目的工作记忆。\n\n" + body + "\n</project_memory>")
 
         if session_id:
             self._core_recall().remember_snapshot(
                 (self._assistant_dir(aid), workdir, session_id),
-                state, packed["omitted"], p_text, packed_project["text"] if p_text else "",
+                state,
+                packed["omitted"],
+                p_text,
+                packed_project,
             )
         # 近期日志索引 + 超期蒸馏提示
         if workdir:
@@ -1581,7 +1602,11 @@ class AssistantManager:
                 return {"ok": False, "error": f"未知分区 {section}"}
         limit = self.memory_max_chars(aid)["global"]
         if projected > limit and projected > previous:
-            return {"ok": False, "error": f"写入被拒绝：{projected} 字超过上限 {limit}，请先合并旧条目"}
+            return {
+                "ok": False,
+                "over": projected - limit,
+                "error": f"写入被拒绝：{projected} 字超过上限 {limit}，请先合并旧条目",
+            }
         return None
 
     @_memory_transaction
@@ -1595,11 +1620,12 @@ class AssistantManager:
         if not entry["text"]:
             return {"ok": False, "error": "content 不能为空"}
         state = self.memory_state(aid)
-        for old in mod.active_entries(state):
+        active = mod.active_entries(state)
+        for old in active:
             if (old["section"], old["text"]) == (entry["section"], entry["text"]):
                 return {"ok": True, "id": old["id"], "entry": old, "duplicate": True, "chars": view.state_cost(state)}
         previous = view.state_cost(state)
-        projected = previous + view.entry_cost(entry)
+        projected = view.parsed_cost([*active, entry])
         if error := self._check_global_change(aid, previous, projected):
             return error
         if entry["id"] in state["entries"]:
@@ -1647,7 +1673,7 @@ class AssistantManager:
             return {"ok": True, "id": entry_id, "message": f"{entry_id} 内容未变化"}
         view = self._core_view()
         previous = view.state_cost(state)
-        projected = previous - view.entry_cost(old) + view.entry_cost(entry)
+        projected = view.parsed_cost([entry if e["id"] == entry_id else e for e in mod.active_entries(state)])
         if error := self._check_global_change(aid, previous, projected, section):
             return error
         if source:
@@ -1677,8 +1703,8 @@ class AssistantManager:
             return {"ok": False, "error": "content 不能为空"}
         view = self._core_view()
         previous = view.state_cost(state)
-        removed = sum(view.entry_cost(state["entries"][i]["active"]) for i in sources)
-        if error := self._check_global_change(aid, previous, previous - removed + view.entry_cost(entry), section):
+        retained = [e for e in mod.active_entries(state) if e["id"] not in sources]
+        if error := self._check_global_change(aid, previous, view.parsed_cost([*retained, entry]), section):
             return error
         if entry["id"] in state["entries"]:
             entry["id"] = mod.new_id(state["entries"])
@@ -1939,8 +1965,14 @@ class AssistantManager:
             return self.replace_global_memory(aid, content, confirm=consolidate, base=base, require_base=True)
         if kind == "project" and workdir:
             return store.write_memory_guarded(
-                store.project_memory_path(workdir, aid), content, base, consolidate, snapshot,
-                before=before, limit=self.memory_max_chars(aid)["project"], require_base=True,
+                store.project_memory_path(workdir, aid),
+                content,
+                base,
+                consolidate,
+                snapshot,
+                before=before,
+                limit=self.memory_max_chars(aid)["project"],
+                require_base=True,
             )
         return {"ok": False, "error": "bad_kind"}
 
@@ -1996,7 +2028,7 @@ class AssistantManager:
         if not dates:
             return ""
         return prompts.build_distill_gate(
-            dates[:store.DISTILL_BATCH],
+            dates[: store.DISTILL_BATCH],
             str(store.project_memory_path(workdir, aid)),
             str(store.global_memory_path(self._assistant_dir(aid))),
             self.memory_sections(aid),
@@ -2130,8 +2162,9 @@ class AssistantManager:
             try:
                 snap = pool["window.current"]
                 snap = snap() if callable(snap) else snap
-                if snap and snap.get("workdir"):
-                    return str(snap["workdir"])
+                if isinstance(snap, Mapping):
+                    # 归属窗口明确未选项目时，不能回退到另一个活跃窗口。
+                    return str(snap.get("workdir") or "")
             except Exception as e:
                 logger.debug(f"[assistant_hub] 取能力池窗口快照失败，回退全局链: {e}")
         try:

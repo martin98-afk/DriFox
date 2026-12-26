@@ -1654,6 +1654,7 @@ class CodeWebViewer(ServoView):
             self._adaptive_rows = bool(event.get("adaptive_rows") and self._settled_canvas)
             self._scene_rows = bool(self._adaptive_rows and event.get("scene_rows"))
             self._session_rows = bool(self._scene_rows and event.get("session_rows"))
+            self._compact_lines = bool(self._session_rows and event.get("compact_lines"))
             self._session_replay = (
                 self._settled_canvas and os.getenv("DRIFOX_SESSION_SCENE", "1" if "stream_plan" in event else "0") == "1"
             )
@@ -14721,6 +14722,8 @@ class PlainTextViewer(QWidget):
         _safe_update_height 的 sip.isdeleted 双保险。
         """
         if immediate:
+            if self.__dict__.get("_fixed_history"):
+                self._height_debounce_timer.stop()
             self._pending_incremental = False
             self._safe_update_height(incremental)
             return
@@ -14797,7 +14800,8 @@ class PlainTextViewer(QWidget):
         doc = QTextDocument()
         doc.setDefaultFont(src.defaultFont())
         doc.setDocumentMargin(src.documentMargin())
-        self._install_mention_handler(doc)
+        if self._segments or not self.__dict__.get("_fixed_history"):
+            self._install_mention_handler(doc)
         return doc
 
     def _try_incremental_height(self) -> bool:
@@ -14979,6 +14983,15 @@ class PlainTextViewer(QWidget):
         # 尺寸未变也要同步策略：隐藏态/旧窄宽排版残留导致的自锁在显示后尺寸不变，
         # 只有策略翻转才能让 viewport 恢复全宽并让 QTextEdit 按全宽重排。
         self._sync_scrollbar_policy(h)
+        if self.__dict__.get("_fixed_history") and not self._segments and self.size() == QSize(bubble_w, h):
+            self._settled_measure = self._measurement_key()
+
+    def _measurement_key(self):
+        doc = self.text_edit.document()
+        return (
+            doc.revision(), doc.defaultFont(), doc.documentMargin(), self._width_cap,
+            self.width(), self.height(), self.logicalDpiX(), self.logicalDpiY(), self.devicePixelRatioF(),
+        )
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -15006,6 +15019,13 @@ class PlainTextViewer(QWidget):
 
     def _do_resize_update(self):
         """防抖后执行高度更新"""
+        if (
+            self.__dict__.get("_settled_measure") and not self._segments
+            and self._settled_measure == self._measurement_key()
+        ):
+            # 已经按完全相同的文本和字体同步定型。显示后仍校准内部滚动条。
+            self._sync_scrollbar_policy(self.height())
+            return
         self._update_height()
 
     def update_height(self):

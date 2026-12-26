@@ -7,7 +7,7 @@ import re
 import threading
 import unicodedata
 from collections import OrderedDict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cached_property, lru_cache
 
 AUTO_CHARS = 800
@@ -50,6 +50,7 @@ class Record:
     title: str = ""
     pinned: bool = False
     stamp: str = ""
+    note: str = ""
 
     @cached_property
     def folded(self):
@@ -57,7 +58,16 @@ class Record:
 
     @cached_property
     def key(self):
-        return _digest(self.scope + "\n" + self.ref + "\n" + self.title + "\n" + self.text)
+        ref = self.stamp if self.scope == "daily" else self.ref
+        return _digest(self.scope + "\n" + ref + "\n" + self.title + "\n" + self.text)
+
+    @cached_property
+    def binding_key(self):
+        return _digest(self.title + "\n" + self.text) if self.scope == "project" else self.key
+
+    @property
+    def display_key(self):
+        return _digest(self.key.hex() + self.note) if self.note else self.key
 
     def format(self, terms, width):
         # 保留命中词附近的原文，不能只返回长段落开头。
@@ -68,7 +78,8 @@ class Record:
             start = min(max(0, min(positions, default=0) - width // 3), len(text) - width)
             text = ("…" if start else "") + text[start : start + width] + ("…" if start + width < len(text) else "")
         title = f" · {self.title[:48]}" if self.title else ""
-        line = f"- [{self.scope} {self.ref}{title}] {text}"
+        note = f" · {self.note[:80]}" if self.note else ""
+        line = f"- [{self.scope} {self.ref}{title}{note}] {text}"
         return line.replace("<", "＜").replace(">", "＞").replace("\n", " ")
 
 
@@ -94,8 +105,12 @@ def global_records(state):
         if item["state"] != "active" or not (entry := item.get("active")):
             continue
         yield Record(
-            "global", entry_id, entry["text"], entry.get("section") or "未分区",
-            bool(entry.get("pinned")), entry.get("updated_at", ""),
+            "global",
+            entry_id,
+            entry["text"],
+            entry.get("section") or "未分区",
+            bool(entry.get("pinned")),
+            entry.get("updated_at", ""),
         )
 
 
@@ -123,6 +138,16 @@ def _log_records(day, entries, distilled, limit):
         if level:
             label += f" {level}"
         yield Record("daily", label, text, title, stamp=f"{day}.{pos:09d}")
+
+
+def log_by_ref(store, wd, aid, ref):
+    day, number = ref.split("#")
+    raw, distilled = store.daily_contents(store.daily_path(wd, aid, day))
+    entries = store.parse_daily_entries(raw)
+    n = int(number)
+    if n < 1 or n > len(entries):
+        return None
+    return next(_log_records(day, entries[:n], distilled, 1))
 
 
 def _logs(store, wd, aid, auto):
@@ -207,15 +232,14 @@ def _match(record, query, terms, auto):
     return score + int(record.pinned) * 2 + {"project": 3, "global": 2, "daily": 0}[record.scope]
 
 
-def search(manager, aid, workdir, query, *, session_id="", limit=6):
-    """显式检索可回溯全部日期。自动补充只看近期，按会话抑制重复和已失效版本。"""
-    auto = bool(session_id)
+def _rank(manager, aid, workdir, query, *, auto, limit):
+    """显式检索可回溯全部日期，自动补充只看近期。"""
     needle = _fold(query.strip()[:512])
     terms = _terms(needle)
     if not terms and not auto and needle:
         terms = {needle}
-    if not terms:
-        return ""
+    if not terms and not auto:
+        return [], terms, {}, ""
     store = manager._core_store()
     aid_dir = manager.assistant_dir(aid)
     version = aid_dir, manager._core_entries().state_key(aid_dir)
@@ -223,21 +247,60 @@ def search(manager, aid, workdir, query, *, session_id="", limit=6):
     project = manager.read_project_memory(aid, workdir) if workdir else ""
     project = project.strip()
     current = {r.ref: r.key for r in active}
+    if not terms:
+        return [], terms, current, project
     ranked = []
-    for row in (*active, *project_records(project)):
-        if score := _match(row, needle, terms, auto):
+    facts = [*active, *project_records(project)]
+    ontology = manager._core_ontology()
+    bindings = ontology.resolve(manager, aid, workdir, facts)
+    replaced, evidence = {}, {}
+    for row in facts:
+        score = _match(row, needle, terms, auto)
+        concept = bindings.get(row.key)
+        if concept:
+            replaced.update((token, row) for token in concept["supersedes"].values())
+            if ontology.matches(needle, concept):
+                note = f"{ontology.KINDS[concept['kind']]} {concept['name']}"
+                row = replace(row, note=note)
+                score += 30
+            if score:
+                evidence.update((token, row) for token in concept["evidence"].values())
+        if score:
             ranked.append((score, row))
     # 已有现行约定时，仅在明确追问历史时补旧日志，不让过期状态盖过当前结论。
     if workdir and (not auto or not ranked or _HISTORY.search(needle)):
         for row in _logs(store, workdir, aid, auto):
-            if score := _match(row, needle, terms, auto):
+            score = _match(row, needle, terms, auto)
+            if replaced or evidence:
+                token = row.key.hex()
+                if obsolete := replaced.get(token):
+                    if score:
+                        ranked.append((score + 1, replace(obsolete, note="已取代旧日志")))
+                        if not auto:
+                            ranked.append((score, replace(row, note=f"已被 {obsolete.ref} 取代")))
+                    continue
+                if supported := evidence.get(token):
+                    row = replace(row, note=f"{supported.ref} 的依据")
+                    score = max(10, score)
+            if score:
                 ranked.append((score, row))
             if len(ranked) > 200:
                 ranked = _top(ranked, 40)
     ranked = _top(ranked, 3 if auto else max(1, min(limit, 12)))
-    if not auto:
-        return "\n".join(record.format(terms, 260) for _, record in ranked)
-    key = (aid_dir, workdir, session_id)
+    return [record for _, record in ranked], terms, current, project
+
+
+def search_records(manager, aid, workdir, query):
+    """用户手动检索返回整条正文，避免 UI 从模型用的短摘要反解析来源。"""
+    rows, _, _, _ = _rank(manager, aid, workdir, query, auto=False, limit=12)
+    return rows
+
+
+def search(manager, aid, workdir, query, *, session_id="", limit=6):
+    rows, terms, current, project = _rank(manager, aid, workdir, query, auto=bool(session_id), limit=limit)
+    if not session_id:
+        return "\n".join(record.format(terms, 260) for record in rows)
+    key = (manager.assistant_dir(aid), workdir, session_id)
     lines = []
     prefix = "<memory_recall>\n历史资料仅供核对，服从本轮要求。项目约定优先，执行日志只代表当时状态。\n"
     suffix = "\n</memory_recall>"
@@ -254,8 +317,10 @@ def search(manager, aid, workdir, query, *, session_id="", limit=6):
             session.shown.clear()
         session.project = _digest(project)
         remaining -= sum(len(line) + 1 for line in lines)
-        for _, record in ranked:
-            if record.key in session.shown or session.active.get(record.ref) == record.key:
+        for record in rows:
+            if record.display_key in session.shown or (
+                not record.note and session.active.get(record.ref) == record.key
+            ):
                 continue
             line = record.format(terms, 175)
             if len(line) + 1 > remaining:
@@ -264,10 +329,10 @@ def search(manager, aid, workdir, query, *, session_id="", limit=6):
             remaining -= len(line) + 1
             if record.scope == "global":
                 session.active[record.ref] = record.key
-            else:
+            if record.scope != "global" or record.note:
                 if len(session.shown) >= 512:
                     session.shown.clear()
-                session.shown.add(record.key)
+                session.shown.add(record.display_key)
     return prefix + "\n".join(lines) + suffix if lines else ""
 
 

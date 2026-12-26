@@ -303,7 +303,7 @@ def load_sections(aid_dir: Path) -> List[Dict[str, str]]:
                 "hint": str(it.get("hint") or "").strip(),
                 "detail": str(it.get("detail") or "").strip(),
                 # 旧文件无 tone：按默认表同名补齐，自定义区回落 rational
-                "tone": tone_of({"name": name, "tone": it.get("tone")}),
+                "tone": tone_of({"name": name, "tone": str(it.get("tone") or "")}),
             }
         )
     return out
@@ -1106,7 +1106,7 @@ def write_memory_guarded(
                 newline = "\r\n" if "\r\n" in raw else "\n"
                 original = raw.replace("\r\n", "\n")
                 old_text = original.strip()
-            except (OSError, ValueError):
+            except OSError, ValueError:
                 # 内容读不到：shrink 检查会拿空串失效，同样拒写
                 return {"ok": False, "error": "unreadable"}
         else:
@@ -1185,7 +1185,7 @@ def append_daily(
                 stream.seek(max(0, path.stat().st_size - 4096))
                 tail = stream.read().decode("utf-8", errors="ignore").replace("\r\n", "\n")
             last = tail.rstrip().rsplit("\n\n", 1)[-1]
-            if _ENTRY_HEAD_RE.match(last) and last[len(head):] == payload:
+            if _ENTRY_HEAD_RE.match(last) and last[len(head) :] == payload:
                 return {"ok": True, "duplicate": True, "date": day, "file": str(path)}
         with open(path, "a", encoding="utf-8") as f:
             if not is_new:
@@ -1200,6 +1200,7 @@ def append_daily(
 
 def clear_memory(aid_dir: Path, workdir: str | Path = "") -> None:
     """清除该助手的全部记忆：全局 MEMORY.md + 项目记忆目录（含 MEMORY.md 与日志）。"""
+    (Path(aid_dir) / "ontology.json").unlink(missing_ok=True)
     g = global_memory_path(aid_dir)
     with _lock_for(g):
         try:
@@ -1212,6 +1213,7 @@ def clear_memory(aid_dir: Path, workdir: str | Path = "") -> None:
     d = project_dir(workdir, Path(aid_dir).name)
     if not d.exists():
         return
+    (d / "ontology.json").unlink(missing_ok=True)
     for f in d.glob("*.md"):
         lock = _lock_for(f)
         with lock:
@@ -1417,5 +1419,9 @@ def migrate_project_memory(aid_dir: Path, old_workdir: str, new_workdir: str) ->
         moved.append(f.name)
     if not moved:
         return {"ok": False, "error": "no_source"}
+    ontology = src_dir / "ontology.json"
+    if ontology.is_file() and not (dst_dir / ontology.name).exists():
+        _atomic_write(dst_dir / ontology.name, ontology.read_text(encoding="utf-8"))
+        moved.append(ontology.name)
     touch_workdir(aid_dir, new_workdir)
     return {"ok": True, "moved": moved}

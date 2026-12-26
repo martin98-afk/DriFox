@@ -136,6 +136,7 @@ class HistoryFrame:
             RasterScene(
                 memoryview(pixels), image.width(), self.size.height(), self.image_format,
                 incremental=incremental, workspace=workspace,
+                prepared=workspace.pending.take(image) if workspace and workspace.pending else None,
             )
             if replay else codec.compress(memoryview(pixels), level=1)
         )
@@ -180,8 +181,14 @@ class HistoryFrame:
     def decode(self, target, *, share_rows=False, recycled=None):
         if not self.matches(target):
             return None
+        return self.decode_verified(share_rows=share_rows, recycled=recycled)
+
+    def decode_verified(self, *, share_rows=False, recycled=None, immutable=False):
+        """调用方已在当前同步栈中核对尺寸、主题和倍率。"""
         if isinstance(self.data, RasterScene):
-            return self.data.decode(self.size, share_rows=share_rows, ratio=self.ratio, recycled=recycled)
+            return self.data.decode(
+                self.size, share_rows=share_rows, ratio=self.ratio, recycled=recycled, immutable=immutable,
+            )
         data = codec.decompress(self.data)
         image = QImage(data, self.size.width(), self.size.height(), self.image_format)
         image.setDevicePixelRatio(self.ratio)

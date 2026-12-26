@@ -179,3 +179,51 @@ def test_worker_threads_do_not_use_single_shot():
         f"assistant_card.py 有 {len(calls)} 处 QTimer.singleShot 调用（应只有 1 处主线程用法）；"
         "后台线程里 QTimer.singleShot 永不触发，请改用 self._main_thread_call.emit(...)"
     )
+
+
+def test_search_memory_in_card(tmp_path, monkeypatch, qtbot):
+    from PyQt5.QtWidgets import QWidget
+
+    manager_type = card_mod.AssistantManager
+    monkeypatch.setattr(manager_type, "_instance", None)
+    mgr = manager_type.get_instance(root_dir=str(tmp_path / "hub"))
+    aid = mgr.active_id()
+    wd = str(tmp_path / "project")
+    mgr.append_memory_entry(aid, "工具与环境", "光标锁定需核对原生事件")
+    mgr.write_project_memory(aid, wd, "## 视口\n- 光标锁定沿用既有视口坐标")
+    mgr.append_daily(aid, wd, "光标锁定已完成离屏验证", "2024-06-11", summary="回归")
+    mgr.mark_daily_distilled(aid, wd, "2024-06-11")
+    host = QWidget()
+    qtbot.addWidget(host)
+    host.resize(900, 650)
+    monkeypatch.setattr(card_mod, "_host_window", lambda: host)
+    monkeypatch.setattr(mgr, "_current_workdir", lambda *args: wd)
+    captured = []
+    monkeypatch.setattr(card_mod, "_open_dialog", captured.append)
+    card = card_mod.AssistantCardWidget()
+    qtbot.addWidget(card)
+    card._memory._search_btn.click()
+    dialog = captured.pop()
+    dialog._query.setText("光标锁定")
+    dialog._query.returnPressed.emit()
+    qtbot.waitUntil(lambda: dialog._results.count() == 3)
+    details = []
+    for i in range(3):
+        dialog._results.setCurrentRow(i)
+        details.append(dialog._detail.toPlainText())
+    assert any("全局记忆" in d and "原生事件" in d for d in details)
+    assert any("项目记忆" in d and "视口坐标" in d for d in details)
+    assert any("执行日志" in d and "已归档" in d and "离屏验证" in d for d in details)
+    dialog._query.setText("木星轨道")
+    dialog._submit.click()
+    qtbot.waitUntil(lambda: dialog._submit.isEnabled())
+    assert "没有找到" in dialog._hint.text()
+    assert dialog._results.count() == 0 and not dialog._detail.toPlainText()
+    wd = ""
+    card._memory._search_btn.click()
+    dialog = captured.pop()
+    assert "仅搜索全局记忆" in dialog._hint.text()
+    dialog._query.setText("光标锁定")
+    dialog._submit.click()
+    qtbot.waitUntil(lambda: dialog._results.count() == 1)
+    assert "全局记忆" in dialog._detail.toPlainText()

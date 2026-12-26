@@ -81,7 +81,7 @@ def _load_manager_via_bridge():
             spec.loader.exec_module(module)
         except Exception:
             return None
-        module._bridge_mtime = mtime
+        setattr(module, "_bridge_mtime", mtime)
         _bridge_mod = module
         return module
 
@@ -202,7 +202,7 @@ def _memory_page(text, page, size):
     page = max(1, min(pages, _to_int(page, 1)))
     start = (page - 1) * size
     more = f"下一页加 page={page + 1}，" if page < pages else ""
-    return f"（全文 {len(text)} 字，第 {page}/{pages} 页，{more}请勿用单页覆盖全文）\n" + text[start:start + size]
+    return f"（全文 {len(text)} 字，第 {page}/{pages} 页，{more}请勿用单页覆盖全文）\n" + text[start : start + size]
 
 
 def _review_args(mgr, tool_ctx):
@@ -224,6 +224,8 @@ def _read_impl(tool_ctx, **kw) -> ToolResult:
     wd = _workdir(tool_ctx)
 
     try:
+        if scope == "ontology":
+            return ToolResult(True, content=mgr.memory_ontology(aid, wd))
         if scope == "recall" or (not scope and kw.get("search")):
             query = str(kw.get("search") or "").strip()
             if not query:
@@ -295,7 +297,7 @@ def _read_impl(tool_ctx, **kw) -> ToolResult:
                 used = int(mgr.memory_usage_chars(aid)["global"])
                 fp = mgr.memory_fingerprint(aid, "global")
             text = _memory_page(text, kw.get("page"), lim * 2)
-            budget = f"（上限 {lim}，已用 {used}，剩 {max(0, lim - used)} 字；已用按注入成本计：正文 + 每行 id 开销）"
+            budget = f"（上限 {lim}，已用 {used}，剩 {max(0, lim - used)} 字；已用含标题、条目 id 和换行）"
             if used > lim:
                 budget += "\n**ACTION REQUIRED**：全局记忆已超上限，先合并去重或按 id 删过时条目再写。"
             return ToolResult(True, content=((text or "（全局记忆为空）") + f"\n{budget}\n(base: {fp})"))
@@ -473,6 +475,19 @@ def _write_impl(tool_ctx, **kw) -> ToolResult:
     mode = str(kw.get("mode") or default_mode).strip().lower()
     if kw.get("dry_run") and (scope != "global" or mode != "replace"):
         return ToolResult(False, error="dry_run 只支持 global replace，本次未写入")
+    if mode in ("bind", "unbind"):
+        concept = kw.get("concept") if mode == "bind" else None
+        if mode == "bind" and not isinstance(concept, dict):
+            return ToolResult(False, error="bind 需要 concept 对象")
+        if content:
+            return ToolResult(False, error="绑定关系不修改正文，请分开写入")
+        try:
+            msg = mgr.bind_memory_concept(
+                aid, _workdir(tool_ctx), scope, str(kw.get("id") or ""), str(kw.get("base") or ""), concept
+            )
+            return ToolResult(True, content=msg)
+        except (ValueError, TypeError, OSError, KeyError) as exc:
+            return ToolResult(False, error=f"本体绑定失败：{exc}")
     if mode == "patch" and (scope != "project" or not kw.get("before") or not kw.get("base")):
         return ToolResult(False, error="项目 patch 需要 before 原文及上次读到的 base")
     if scope == "daily" and kw.get("mode") and mode != "append":
@@ -560,6 +575,7 @@ def _write_impl(tool_ctx, **kw) -> ToolResult:
             # 全局记忆分区：schema 非空时强制归属（空 = 自由格式，全部跳过）
             sections = mgr.memory_sections(aid) if scope == "global" else []
             dry_run = bool(kw.get("dry_run")) and scope == "global" and mode == "replace"
+            counts = "自由格式"
             if sections:
                 names = [str(s.get("name") or "") for s in sections]
                 if mode == "append":
@@ -588,6 +604,7 @@ def _write_impl(tool_ctx, **kw) -> ToolResult:
                             False,
                             error=_section_diag_text(v, mode="replace"),
                         )
+                    counts = _counts_text(v)
             if mode == "append":
                 # 当前 manager 在同一把锁内去重、校验限额、提交。旧版保留工具层预检。
                 if not hasattr(mgr, "replace_global_memory"):
@@ -599,6 +616,8 @@ def _write_impl(tool_ctx, **kw) -> ToolResult:
                     if new_total > lim:
                         return ToolResult(False, error=_over_quota_hint(mgr, aid, scope, section, new_total - lim, lim))
                 r = _retry(lambda: mgr.append_memory(aid, scope, content, workdir=wd, section=section))
+                if r.get("over"):
+                    return ToolResult(False, error=_over_quota_hint(mgr, aid, scope, section, r["over"], lim))
                 if not r.get("ok"):
                     return ToolResult(False, error=f"追加失败: {r.get('error')}")
                 ref = f" [{r['id']}]" if r.get("id") else ""
@@ -639,8 +658,9 @@ def _write_impl(tool_ctx, **kw) -> ToolResult:
                     ),
                 )
             if dry_run:
-                counts = _counts_text(v) if sections else "自由格式"
-                return ToolResult(True, content=f"分区校验通过（dry_run，未落盘）。{counts}，预计 {projected}/{lim} 字。")
+                return ToolResult(
+                    True, content=f"分区校验通过（dry_run，未落盘）。{counts}，预计 {projected}/{lim} 字。"
+                )
             base = str(kw.get("base") or "").strip()
             consolidate = bool(kw.get("consolidate"))
             if scope == "global" and hasattr(mgr, "replace_global_memory"):
@@ -729,7 +749,7 @@ def _write_impl(tool_ctx, **kw) -> ToolResult:
                     return ToolResult(True, content="当前没有未打标日志。")
                 done, merged_total, failures = [], 0, []
                 options = _review_args(mgr, tool_ctx)
-                batch = dates[:mgr.distill_batch_size()] if options else dates
+                batch = dates[: mgr.distill_batch_size()] if options else dates
                 for d in batch:
                     r = _retry(lambda d=d: mgr.mark_daily_distilled(aid, wd, d, **options))
                     if not r.get("ok"):
@@ -801,7 +821,10 @@ _READ_SCHEMA = {
         "parameters": {
             "type": "object",
             "properties": {
-                "scope": {"type": "string", "description": "recall/global/project/daily/sections"},
+                "scope": {
+                    "type": "string",
+                    "description": "recall/global/project/daily/sections/ontology（查看实体与证据）",
+                },
                 "id": {"type": "string", "description": "global 条目全文"},
                 "date": {
                     "type": "string",
@@ -862,8 +885,23 @@ _WRITE_SCHEMA = {
                     "type": "string",
                     "description": (
                         "project/global：append（默认）或 replace；project 可用 patch 修改一处；global 另有 "
-                        "update/delete（软删）/merge/plan"
+                        "update/delete（软删）/merge/plan。global/project 用 bind 或 unbind 管理实体，需 id 和 base"
                     ),
+                },
+                "concept": {
+                    "type": "object",
+                    "description": "bind 以明确事实绑定实体。evidence 和 supersedes 仅项目可用，引用日期#当日序号。",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "kind": {
+                            "type": "string",
+                            "enum": ["component", "tool", "decision", "constraint", "preference"],
+                        },
+                        "aliases": {"type": "array", "items": {"type": "string"}},
+                        "evidence": {"type": "array", "items": {"type": "string"}},
+                        "supersedes": {"type": "array", "items": {"type": "string"}},
+                    },
+                    "required": ["name", "kind"],
                 },
                 "before": {"type": "string", "description": "project patch 唯一原文，content 为替代文本，须带 base"},
                 "index": {
@@ -900,7 +938,7 @@ _WRITE_SCHEMA = {
                 },
                 "id": {
                     "type": "string",
-                    "description": "global 更新或删除的条目 ID",
+                    "description": "全局条目 ID，项目 bind/unbind 用召回返回的 L行号",
                 },
                 "ids": {
                     "type": "array",

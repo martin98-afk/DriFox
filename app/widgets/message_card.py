@@ -2692,6 +2692,8 @@ class MessageCard(SimpleCardWidget):
         width = self.__dict__.pop("_history_width", 0)
         if width and width == self._last_synced_width:
             self.viewer = PlainTextViewer(self._viewer_container, initial_cap=width - 24)
+            body = self.parentWidget()
+            self.viewer._fixed_history = bool(body is not None and body.__dict__.get("_compact_lines"))
         else:
             self.viewer = PlainTextViewer(self._viewer_container)
         self.viewer.contentHeightChanged.connect(self._update_height)

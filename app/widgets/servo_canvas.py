@@ -23,6 +23,7 @@ class _ScrollWatch(QObject):
         self.reused_images = 0
         self.reused_bytes = 0
         self.prepared_images = 0
+        self.row_jobs = self.row_hits = 0
         self._lead = None
         self._edge = None
         self.decoded = WeakSet()
@@ -112,7 +113,7 @@ class _ScrollWatch(QObject):
                     control._parked and control._frozen is not None and control in _SNAPSHOTS
                     and view.__dict__.get("_scene_rows") and view.__dict__.get("_compact_canvas")
                     and view._image.isNull() and not view._streaming and not view._has_charts
-                    and control._frozen.matches(view)
+                    and (view.__dict__.get("_compact_lines") or control._frozen.matches(view))
                 ):
                     control.thaw(view, spare_only=True)
                 return
@@ -219,7 +220,8 @@ class _ScrollWatch(QObject):
             self._lead.stop()
         self._position = self.parent().y()
         self._checked_mix = self._mixed_rows = False
-        self.__dict__.pop("encoder", None)
+        if encoder := self.__dict__.pop("encoder", None):
+            self.row_hits += encoder.hits
         self.__dict__.pop("_frame_cost", None)
         for member in list(self.members):
             if not sip.isdeleted(member):
@@ -325,6 +327,7 @@ class CanvasVisibility(QObject):
                         body._adaptive_rows = self._view().__dict__.get("_adaptive_rows", False)
                         body._scene_rows = self._view().__dict__.get("_scene_rows", False)
                         body._session_rows = self._view().__dict__.get("_session_rows", False)
+                        body._compact_lines = self._view().__dict__.get("_compact_lines", False)
                         body._servo_paired_surface = self._view().__dict__.get("_paired_surface", False)
                         body._scene_replay = self._view().__dict__.get("_scene_replay", False)
                         body._frame_budget = self._view().__dict__.get("_frame_budget", False)
@@ -493,9 +496,13 @@ class CanvasVisibility(QObject):
         frozen, self._frozen = self._frozen, None
         if frozen is not None and view._image.isNull():
             recycled = None
+            verified = bool(view.__dict__.get("_compact_lines") and frozen.matches(view))
+            if spare_only and view.__dict__.get("_compact_lines") and not verified:
+                self._frozen = frozen
+                return
             if (
                 view.__dict__.get("_adaptive_rows") and view.__dict__.get("_compact_canvas")
-                and self._scroll is not None and not sip.isdeleted(self._scroll) and frozen.matches(view)
+                and self._scroll is not None and not sip.isdeleted(self._scroll) and (verified or frozen.matches(view))
             ):
                 recycled = self._scroll.recycle_image(frozen)
             if spare_only:
@@ -503,9 +510,12 @@ class CanvasVisibility(QObject):
                     self._frozen = frozen
                     return
                 self._scroll.prepared_images += 1
-            image = frozen.decode(view, share_rows=bool(
-                view.__dict__.get("_quad_canvas") or view.__dict__.get("_incremental_canvas")
-            ), recycled=recycled)
+            share = bool(view.__dict__.get("_quad_canvas") or view.__dict__.get("_incremental_canvas"))
+            # 移交只改屏外原图引用，不运行事件循环。避免在同一次曝光重复求字体和几何。
+            if verified:
+                image = frozen.decode_verified(share_rows=share, recycled=recycled, immutable=True)
+            else:
+                image = frozen.decode(view, share_rows=share, recycled=recycled)
             if image is not None:
                 view._image = image
                 if (

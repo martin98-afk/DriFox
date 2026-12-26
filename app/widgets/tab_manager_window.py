@@ -3011,7 +3011,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 QSplitterHandle {{
                     background: transparent;
                     border-top: 2px solid {Colors.BORDER};
-                    margin: 2px 10px;
+                    margin: 2px 0;
                     border-radius: 1px;
                 }}
                 QSplitterHandle[splitterHot="true"] {{

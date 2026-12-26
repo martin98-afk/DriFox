@@ -1739,14 +1739,14 @@ class SectionEditDialog(MaskDialogBase):
 class MemorySection(_Section):
     """记忆分区：开关 + 状态 + 全局记忆/项目记忆/工作日志查看 + 清除。
 
-    记忆体系照抄 WorkBuddy：全局 MEMORY.md（跨项目）+ 项目 .drifox/memory/（笔记+日志），
-    模型经 memory_read/memory_write 自主读写；UI 只做查看与清理。
+    模型经 memory_read/memory_write 读写。用户可以跨层搜索、查看、整理与清理。
     """
 
     toggleMemory = pyqtSignal(bool)
     viewGlobal = pyqtSignal()
     viewProject = pyqtSignal()
     viewDaily = pyqtSignal()
+    searchRequested = pyqtSignal()
     clearAll = pyqtSignal()
     limitsChanged = pyqtSignal(int, int)
     restoreRequested = pyqtSignal()
@@ -1876,7 +1876,7 @@ class MemorySection(_Section):
         self._project_row.clicked.connect(self.viewProject.emit)
         self._wrap_v.addWidget(self._project_row)
 
-        self._daily_row = _RowItem("工作日志", "按天记录的详细过程")
+        self._daily_row = _RowItem("执行日志", "按天记录结论和验证结果")
         self._daily_row.clicked.connect(self.viewDaily.emit)
         self._wrap_v.addWidget(self._daily_row)
 
@@ -1886,6 +1886,11 @@ class MemorySection(_Section):
         # 清除记忆
         clear_row = QHBoxLayout()
         clear_row.setContentsMargins(0, 4, 0, 0)
+        self._search_btn = QPushButton("搜索记忆")
+        self._search_btn.setStyleSheet(_btn_style())
+        self._search_btn.setToolTip("搜索全局记忆、当前项目记忆和执行日志，包括已归档的日志")
+        self._search_btn.clicked.connect(self.searchRequested.emit)
+        clear_row.addWidget(self._search_btn)
         clear_row.addStretch()
         clear_btn = QPushButton("清除记忆")
         clear_btn.setStyleSheet(_btn_style(danger=True))

@@ -2,8 +2,7 @@
 """assistant_hub — 智能体助手中心（系统插件）
 
 参考 OpenHanako core/agent.ts + server/routes/agents.ts 的"助手（assistant /
-persona / pinned）"数据模型，并把 WorkBuddy 的双层记忆体系（全局 MEMORY.md +
-项目 .drifox/memory/）复刻到 DriFox 的 PyQt5 体系内。
+persona / pinned）"数据模型。三层记忆支持在助手中心搜索，亦可按本轮问题补充到会话。
 
 设计要点
 =========
@@ -20,10 +19,11 @@ persona / pinned）"数据模型，并把 WorkBuddy 的双层记忆体系（全�
    - assistant.yaml               — 元数据（name / yuan / color / 主助手标记 / 工具档位 / 记忆开关）
    - AGENTS.public.md             — 对外人格（无须内部细节时使用）
    - pinned.md                    — 人工提示（手动添加，永不衰减）
-   - MEMORY.md                    — 全局记忆（跨项目，模型经 memory_write 维护）
+   - entries/                     — 全局记忆事件与版本历史（跨项目）
+   - MEMORY.md                    — 全局记忆的 Markdown 阅读视图
    项目记忆随项目走，存 ``{项目根}/.drifox/memory/<assistant_id>/``：
    - MEMORY.md                    — 项目长期笔记
-   - YYYY-MM-DD.md                — 每日工作日志（append-only）
+   - YYYY-MM-DD.md                — 每日执行日志，整理后改名为 YYYY-MM-DD.distilled.md
    - avatars/assistant.{png,jpg,…} — 头像（被 QSS 渲染为圆形）
    人格（persona）分两层：内置人格存 ``plugins/assistant_hub/personas/<id>/persona.md``
    （随版本发布，只读）；用户自建存 ``<app_data>/assistant_hub/personas/<id>/persona.md``

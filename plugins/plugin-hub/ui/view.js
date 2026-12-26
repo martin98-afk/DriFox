@@ -32,7 +32,7 @@ const list = kit.list(grid, {
 
 function sameTile(a, b) {
     return Boolean(a && b && a.id === b.id && a.title === b.title && a.plugin === b.plugin &&
-        a.kind === b.kind && a.container === b.container && a.badge === b.badge && a.pinned === b.pinned && a.icon === b.icon);
+        a.kind === b.kind && a.editable === b.editable && a.container === b.container && a.badge === b.badge && a.pinned === b.pinned && a.icon === b.icon);
 }
 function sameRow(a, b) {
     return Boolean(a && b && a.tiles.length === b.tiles.length &&
@@ -83,6 +83,7 @@ function placement(tile) {
     if (tile.kind === 'window') return '独立窗口';
     if (tile.kind !== 'card') return '侧栏操作';
     if (tile.container === 'top') return '上方';
+    if (tile.container === 'completion') return '输入框上方';
     return positions.find(([key]) => key === tile.container)?.[1] || '选择位置';
 }
 function entryActions(tile) {
@@ -105,6 +106,9 @@ function entryActions(tile) {
             icon:'pin', label:tile.pinned ? '取消固定' : '固定到常驻区', hint:tile.pinned ? '取消固定' : '固定',
             action:() => call('pin', {key, kind, pinned:!tile.pinned}),
         });
+    }
+    if (tile.editable) {
+        actions.push({icon:'edit', label:'让 AI 修改', menuOnly:true, action:() => studio.open(tile.plugin)});
     }
     return actions;
 }
@@ -138,7 +142,7 @@ function appendActions(card, open, tile) {
         card.classList.toggle('previewing', !!option);
     }
     for (const option of options) {
-        if (option === '-') continue;
+        if (option === '-' || option.menuOnly) continue;
         const button = kit.button('', {variant:'ghost', title:option.label, onClick:option.action});
         button.append(icon(option.icon, 15, option.checked ? '--accent' : '--text-secondary'));
         // 每行只留一个 Tab 停靠点，方向键打开同一份菜单。
@@ -214,7 +218,7 @@ function createTile() {
     const plus = el('span', 'hub-create-icon');
     plus.append(icon('plus', 18, '#ffffff'));
     card.append(art, plus, el('span', 'hub-title', '创建插件'));
-    card.onclick = () => call('create');
+    card.onclick = () => studio.open();
     return card;
 }
 
@@ -254,7 +258,7 @@ function renderTile(tile) {
 
 // 搜索框回车直达首个命中，避开输入法确认候选词的回车。
 document.addEventListener('keydown', event => {
-    if (openMenu || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+    if (!studio.panel.hidden || openMenu || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
     if (event.ctrlKey || event.metaKey || event.altKey) return;
     if (event.key === '/' && event.target !== search.input) {
         event.preventDefault();
@@ -280,5 +284,188 @@ window.addEventListener('resize', () => {
     if (columns !== next) { columns = next; render(); }
 });
 body.addEventListener('scroll', () => closeMenu(false), true);
-drifox.on('entries', data => { entries = data.entries || []; render(); });
+
+// 制作页和插件列表共用同一个 Web 文档，切回时保留搜索词和滚动位置。
+function makeStudio() {
+    const panel = el('section', 'studio');
+    panel.hidden = true;
+    const bar = el('div', 'studio-bar');
+    const back = kit.button('', {variant:'ghost', icon:'chevron', title:'返回插件列表', onClick:leave});
+    const caption = el('strong', '', '创建 UI 插件');
+    const other = kit.button('其他类型', {variant:'ghost', size:'sm', title:'让 AI 创建工具、命令等其他插件',
+        onClick:() => submit(true)});
+    bar.append(back, caption, other);
+    const scroller = el('div', 'studio-scroll');
+    const form = el('div', 'studio-form');
+    const idea = el('div', 'studio-idea');
+    const target = kit.button('修改已有插件', {variant:'ghost', size:'sm', icon:'edit', onClick:pickTarget});
+    target.classList.add('studio-target');
+    target.setAttribute('aria-haspopup','menu');
+    const label = el('label', '', '想做个什么插件？');
+    label.htmlFor = 'studio-brief';
+    const brief = el('textarea');
+    brief.id = 'studio-brief';
+    brief.maxLength = 2000;
+    brief.rows = 3;
+    const examples = el('div', 'studio-examples');
+    const sampleData = [
+        ['随手记', '做一个随手记，按项目保存便签，支持搜索和一键复制。', 'right'],
+        ['番茄钟', '做一个番茄钟，可以开始、暂停和重置，专注结束时提醒我休息。', 'left'],
+        ['润色助手', '润色当前输入框的草稿，并排对比原文和建议，确认后再替换。', 'completion'],
+    ];
+    const layout = el('div', 'studio-layout');
+    const diagram = el('div', 'studio-diagram');
+    diagram.setAttribute('aria-hidden', 'true');
+    diagram.innerHTML = '<div class="studio-screen"><i></i><i></i><i></i><div class="studio-sidebar"></div>' +
+        '<div class="studio-chat"></div><div class="studio-message"></div><div class="studio-input"></div>' +
+        '<div class="studio-pane"><b></b><i></i><i></i></div></div>';
+    const diagramLabel = el('div','studio-legend');
+    const reset = kit.button('保持原位', {size:'sm', variant:'ghost', onClick:() => select('keep')});
+    const row = el('div','studio-row');
+    row.append(el('strong','','显示位置'), reset);
+    const choices = el('div', 'studio-choices');
+    choices.setAttribute('role','group');
+    choices.setAttribute('aria-label','显示位置');
+    const footer = el('div', 'studio-footer');
+    const submitBtn = kit.button('添加到对话', {variant:'primary', onClick:() => submit(false)});
+    submitBtn.append(icon('chevron',14,'--switch-knob'));
+    const note = el('span', '', '保留已有草稿，确认后再发送');
+    const error = el('span', 'studio-error');
+    error.setAttribute('role','alert');
+    footer.append(error, submitBtn, note);
+    const desc = new Map([
+        ['left', ['左侧栏', '适合随时查看的工具和列表']],
+        ['right', ['工作台', '边聊边用，保留对话空间']],
+        ['bottom', ['下方', '适合日志、终端和横向面板']],
+        ['full', ['聊天区', '适合需要大画布的复杂操作']],
+        ['completion', ['输入框上方', '跟随当前草稿，每个会话独立']],
+        ['window', ['独立窗口', '在主窗口外单独使用']],
+    ]);
+    let position = 'right', plugin = '', saving = false, draftTimer = 0;
+    let targets = [];
+    function state() { return {brief:brief.value, position, plugin}; }
+    function persist() {
+        clearTimeout(draftTimer);
+        if (!saving) drifox.rpc('draft', {...state(), active:!panel.hidden}).catch(toastError);
+    }
+    function update() {
+        const item = targets.find(item => item.plugin === plugin);
+        caption.textContent = plugin ? '修改 UI 插件' : '创建 UI 插件';
+        label.textContent = plugin ? '想改进什么？' : '想做个什么插件？';
+        target.hidden = !plugin && !targets.length;
+        target.querySelector('span').textContent = plugin ? (item?.title || plugin) + ' · 换一个' : '修改已有插件';
+        brief.placeholder = plugin ? '描述想改的地方和需要保留的行为…' : '描述你想实现的功能，或试试下方灵感…';
+        examples.hidden = !!plugin;
+        reset.hidden = !plugin;
+        reset.classList.toggle('on', position === 'keep');
+        diagram.hidden = position === 'keep';
+        diagram.dataset.dock = position;
+        diagramLabel.textContent = desc.get(position)?.[1] || '保持插件原有的入口和位置';
+        for (const btn of choices.children) btn.setAttribute('aria-pressed',String(btn.dataset.dock === position));
+        submitBtn.disabled = saving || !brief.value.trim() || (!!plugin && !item);
+        error.textContent = plugin && !item ? '插件已卸载，请换一个。' : '';
+    }
+    function select(value) {
+        position = value;
+        update();
+        persist();
+    }
+    function pickTarget() {
+        const rect = target.getBoundingClientRect();
+        const actions = targets.map(t => ({label:t.title, checked:t.plugin === plugin, action:() => open(t.plugin)}));
+        if (plugin) actions.unshift({label:'新建插件', icon:'plus', action:() => open('')}, '-');
+        kit.menu(rect.left, rect.bottom + 3, actions, target);
+    }
+    function open(value, focus = true) {
+        if (value !== undefined && value !== plugin) {
+            plugin = value;
+            position = plugin ? 'keep' : 'right';
+            brief.value = '';
+        }
+        head.hidden = body.hidden = true;
+        panel.hidden = false;
+        update();
+        if (focus) brief.focus();
+        persist();
+    }
+    function leave() {
+        panel.hidden = true;
+        head.hidden = body.hidden = false;
+        persist();
+        grid.querySelector('.hub-create')?.focus();
+    }
+    async function submit(generic) {
+        if (saving || (!generic && submitBtn.disabled)) return;
+        clearTimeout(draftTimer);
+        saving = true;
+        submitBtn.disabled = other.disabled = back.disabled = true;
+        error.textContent = '';
+        try {
+            const result = await drifox.rpc('create', generic ? {} : state());
+            if (!result.ok) throw new Error(result.error || '写入失败，请重试。');
+            if (!generic) {
+                plugin = '';
+                position = 'right';
+                brief.value = '';
+            }
+            leave();
+        } catch (e) {
+            error.textContent = e.message || String(e);
+        } finally {
+            saving = false;
+            submitBtn.disabled = !brief.value.trim();
+            other.disabled = back.disabled = false;
+        }
+    }
+    for (const [name,text,side] of sampleData) {
+        examples.append(kit.button(name, {size:'sm', title:text, onClick:() => {
+            if (brief.value.trim() && !sampleData.some(row => row[1] === brief.value)) {
+                brief.focus();
+                return;
+            }
+            brief.value = text;
+            select(side);
+            brief.focus();
+        }}));
+    }
+    for (const [key,[name,hint]] of desc) {
+        const glyph = {completion:'inbox',window:'external'}[key] || key;
+        const btn = kit.button(name, {icon:glyph, size:'sm', title:hint, onClick:() => select(key)});
+        btn.dataset.dock = key;
+        choices.append(btn);
+    }
+    brief.oninput = () => {
+        update();
+        clearTimeout(draftTimer);
+        draftTimer = setTimeout(persist, 160);
+    };
+    brief.onblur = persist;
+    panel.onkeydown = e => {
+        if (openMenu || e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+        if (e.key === 'Escape') { e.preventDefault(); leave(); }
+        if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); submit(false); }
+    };
+    idea.append(target, label, brief, examples);
+    layout.append(row, diagram, diagramLabel, choices);
+    form.append(idea, layout);
+    scroller.append(form);
+    panel.append(bar, scroller, footer);
+    root.append(panel);
+    drifox.on('studio-draft', draft => {
+        plugin = draft.plugin;
+        position = draft.position;
+        brief.value = draft.brief;
+        if (draft.active) open(undefined, false);
+    });
+    return {panel, open, setTargets(items) { targets = items; if (!panel.hidden) update(); }};
+}
+const studio = makeStudio();
+
+drifox.on('entries', data => {
+    const targets = data.targets || [];
+    studio.setTargets(targets);
+    const editable = new Set(targets.map(item => item.plugin));
+    entries = (data.entries || []).map(item => ({...item, editable:editable.has(item.plugin)}));
+    render();
+});
 drifox.on('load-error', message => { body.textContent = ''; body.append(el('div','hub-error',message)); });

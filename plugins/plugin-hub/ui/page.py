@@ -12,6 +12,7 @@ from PyQt5.QtWidgets import QApplication, QWidget
 
 from app.plugins.sdk import EV_PLUGIN_ENTRIES_CHANGED, EV_THEME_CHANGED, caps_for
 
+from .studio import PLACEMENTS, editable_entries, make_request
 from .webui import WebUIPage
 
 _PLUGIN = "plugin-hub"
@@ -32,6 +33,7 @@ class PluginHubPage(WebUIPage):
     def __init__(self, parent=None):
         self._events = None
         self._watching = False
+        self._studio_draft = None
         super().__init__(parent)
         self._subscribe_events()
 
@@ -140,10 +142,19 @@ class PluginHubPage(WebUIPage):
                     "icon": self._icon_data(entry, api),
                 }
             )
-        return {"entries": rows, "count": len(rows)}
+        return {"entries": rows, "count": len(rows), "targets": self._targets(api)}
+
+    def _targets(self, api: dict) -> list[dict]:
+        try:
+            factory = caps_for("plugin.read", plugin=_PLUGIN, surface="ui")
+            return editable_entries(api, factory()) if callable(factory) else []
+        except Exception:
+            return []
 
     def build(self) -> None:
         self.emit("entries", self._payload())
+        if self._studio_draft:
+            self.emit("studio-draft", self._studio_draft)
 
     def refresh(self) -> None:
         self.emit("entries", self._payload())
@@ -219,14 +230,37 @@ class PluginHubPage(WebUIPage):
         self.refresh()
         return {"ok": result is not False}
 
-    def rpc_create(self) -> dict:
+    def rpc_draft(self, brief: str = "", position: str = "", plugin: str = "", active: bool = True) -> None:
+        # 隐藏 8 秒后 Web 文档会销毁，未交给输入框的需求仅留在本卡内存中。
+        if position in (*PLACEMENTS, "keep") and isinstance(brief, str) and isinstance(plugin, str):
+            self._studio_draft = {
+                "brief": brief[:2000], "position": position, "plugin": plugin, "active": bool(active)
+            }
+
+    def rpc_create(self, brief: str | None = None, position: str = "", plugin: str = "") -> dict:
+        if brief is None:  # 通用插件仍可直接从原入口开始。
+            prompt, title, context = _CREATE_PROMPT, "", ""
+        else:
+            target = None
+            if plugin:
+                target = next((row for row in self._targets(self._api()) if row["plugin"] == plugin), None)
+                if target is None:
+                    return {"ok": False, "error": "这个插件已不在可修改列表中，请重新选择。"}
+            try:
+                prompt, title, context = make_request(brief, position, target)
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
         try:
             writer = caps_for("input.write", plugin=_PLUGIN, surface="ui")
             if not callable(writer):
-                return {"ok": False}
-            writer(_CREATE_PROMPT, append=True, focus=True)
+                raise RuntimeError("输入框不可用")
+            if context:
+                writer(prompt, context_title=title, context_text=context, focus=True)
+                self._studio_draft = None
+            else:
+                writer(prompt, append=True, focus=True)
         except Exception:
-            return {"ok": False}
+            return {"ok": False, "error": "暂时无法写入输入框，请打开一个对话再试。"}
         return self.rpc_close()
 
     def rpc_close(self) -> dict:

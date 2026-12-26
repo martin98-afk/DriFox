@@ -330,6 +330,13 @@ html, body { overflow: hidden; }
    曾导致选中态常显按钮（去掉 focus-within 规则） */
 #root .tree-body .list-item:hover .chat-actions,
 #root .tree-body .list-item.pointer-hover .chat-actions { visibility: visible; }
+/* Servo 对 visibility:hidden 的 SVG 仍逐帧光栅化：每行两个 hover 才显示的
+   按钮图标让滚动帧从 21ms 涨到 45ms+。默认 display:none 不参与绘制，
+   hover 时才恢复（布局占位仍由 .chat-actions 的 flex 盒子保持，列宽不变）。 */
+#root .tree-body .chat-actions svg { display: none; }
+#root .tree-body .list-item:hover .chat-actions svg,
+#root .tree-body .list-item.pointer-hover .chat-actions svg { display: inline; }
+#root .tree-body.dragging .list-item .chat-actions svg { display: none; }
 #root .row-action { width: 22px; height: 22px; padding: 0; justify-content: center; border-radius: 6px; color: var(--text-secondary); }
 #root .row-action:hover { color: var(--text); background: var(--hover); }
 /* 当前项目名可点击清除，给分组标题和悬停按钮留出空间。 */

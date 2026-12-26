@@ -47,7 +47,7 @@ def _ensure_manager_module():
     sys.modules[_MANAGER_MODULE_NAME] = module
     try:
         spec.loader.exec_module(module)
-        module._source_mtime = mtime
+        setattr(module, "_source_mtime", mtime)
     except Exception as e:
         logger.error(f"[assistant_hub.hooks] 加载 assistant_manager 失败: {e}")
         return None

@@ -45,7 +45,6 @@
             target.scrollLeft = value;
         }
     }
-    }
 
     function createTrack(vertical) {
         const rail = document.createElement("div");
@@ -136,6 +135,8 @@
         bar.offset = offset;
         applyStyle(bar.thumb.style, bar.thumbStyle, {[bar.vertical ? "top" : "left"]: offset + "px"});
     }
+
+    function axes(element, page) {
         const style = getComputedStyle(element);
         const body = page && element === root && style.overflow === "visible" ? getComputedStyle(document.body) : null;
         if (style.scrollbarWidth === "none") return [false, false];
@@ -175,8 +176,6 @@
 
     function flush() {
         scheduled = false;
-    function flush() {
-        scheduled = false;
         // 滚动/拖拽期间不做任何布局读取：virtual 列表滚动时行增删持续触发
         // MutationObserver，滚动中的刷新（含读尺寸/位置）都会强制同步重排。
         // 停手后由 scrollIdleTimer 重新 schedule，布局已提交再全量刷新一次。
@@ -208,6 +207,8 @@
         dragging = null;
         schedule();
     }
+
+    const observer = new ResizeObserver(schedule);
     observer.observe(root);
     observer.observe(document.body);
     // 定高容器追加内容时，自身的边框尺寸不变；合并同一帧内的 DOM 变更。

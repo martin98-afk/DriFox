@@ -55,7 +55,7 @@ def test_plan_geometry(stream_card, qtbot):
     """)
     live = bool(view.__dict__.get("_live_tail"))
     times = [[], [], []]
-    joins = hits = 0
+    joins = hits = compact = 0
     for i, suffix in enumerate("甲乙丙"):
         order = (i, (i + 1) % 3, (i + 2) % 3) if live else (i % 2, 1 - i % 2)
         for prepared in order:
@@ -68,15 +68,18 @@ def test_plan_geometry(stream_card, qtbot):
             if os.getenv("DRIFOX_STREAM_TRACE") == "1":
                 qtbot.wait(20)
                 joins = max(joins, _hits(view, "流式尾段拼接"))
+                compact = max(compact, _hits(view, "封闭行合并"))
                 hits = max(hits, _hits(view))
     qtbot.wait(60)
     print("PLAN_RESULT", json.dumps(dict(
-        normal=times[0], prepared=times[1], tail=times[2], trace_hits=hits, trace_joins=joins
+        normal=times[0], prepared=times[1], tail=times[2], trace_hits=hits, trace_joins=joins, trace_lines=compact
     )), flush=True)
     if os.getenv("DRIFOX_STREAM_TRACE") == "1":
         assert hits
         if live:
             assert joins
+        if os.getenv("DRIFOX_ASSERT_COMPACT_LINES") == "1":
+            assert view._compact_lines and compact
     for pattern in ((1, 2) if live else ()):
         times = []
         for prepared in (0, 2):

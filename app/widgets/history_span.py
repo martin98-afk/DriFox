@@ -202,6 +202,10 @@ class HistoryCardCover(QWidget):
                 ):
                     # Qt 已抹去角点。下一次复用时随重置一起清理，避免为离屏的 1px 重新生成一帧。
                     viewer._history_cleanup = cleanup
+                    if viewer.__dict__.get("_compact_lines"):
+                        from app.widgets.history_encode import prepare_history_rows
+
+                        prepare_history_rows(viewer, watch)
                 else:
                     page.runJavaScript(cleanup)
             if self._web_surface is not None:
