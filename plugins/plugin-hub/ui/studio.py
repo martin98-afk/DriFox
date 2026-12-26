@@ -63,6 +63,8 @@ def make_request(
             + '","hint":"具体试用动作"}，name 用小写英文和短横线。position 按需求调整。'
             "接着写完整 PyQt5 代码，最后一行必须是 # play 。类名 PluginPage(QWidget)，构造参数 parent=None。"
             "用约40行实现核心动作，优先使用按钮和标签。先初始化状态再连接信号。不要加额外功能。若要自绘，使用 QRectF、QPointF 和 QPen(QColor(...),宽度)，核对元组解包。"
+            "自绘控件要给出适配窄栏的有效宽高或 sizeHint，避免居中布局将画布压至零宽。"
+            "为重复控件或所在行设置稳定的 objectName，方便用户标注。"
             f"宿主自动创建并提交第 1 版。再读 {work.parent / 'reply.json'} 的 page 和 result.json。后续只改 page 指向的文件，不改 first.py。"
             "只有必须使用 Web 或多个模块时才走以下 create 流程。"
         )

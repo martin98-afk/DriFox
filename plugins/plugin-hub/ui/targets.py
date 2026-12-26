@@ -95,8 +95,16 @@ def native_target(root, p):
     if isinstance(node, QAbstractButton):
         caption = " ".join(node.text().split())[:48]
         name = f"按钮 · {caption}" if caption else "按钮"
+        if caption:
+            same = [w for w in root.findChildren(QAbstractButton) if w.isVisibleTo(root) and w.text()==node.text()]
+            if len(same)>1 and node in same:
+                name += f"  {same.index(node)+1}/{len(same)}"
     elif isinstance(node, (QLineEdit, QTextEdit, QPlainTextEdit)):
         name = "输入框"
+        if isinstance(node,QLineEdit) and node.echoMode()==QLineEdit.EchoMode.Normal:
+            placeholder = " ".join(node.placeholderText().split())[:36]
+            if placeholder:
+                name += " · " + placeholder
     elif isinstance(node, QComboBox):
         name = "选择框"
     elif isinstance(node, QLabel):
@@ -191,7 +199,10 @@ def pick(root, p, callback):
                 return
         callback(Target("位置", QRect(p, p), p, root.size()))
 
-    web.page().runJavaScript(_PICK + "(" + json.dumps(xy) + ")", found)
+    try:
+        web.page().runJavaScript(_PICK + "(" + json.dumps(xy) + ")", found)
+    except (RuntimeError,AttributeError):
+        found(None)
 
 
 def web_bounds(root, selectors, callback):
@@ -204,4 +215,7 @@ def web_bounds(root, selectors, callback):
             if isinstance(results, list) and len(results) == len(selectors):
                 callback([_web_rect(web, root, r) for r in results])
 
-        web.page().runJavaScript(_RECTS + "(" + json.dumps(selectors) + ")", found)
+        try:
+            web.page().runJavaScript(_RECTS + "(" + json.dumps(selectors) + ")", found)
+        except (RuntimeError,AttributeError):
+            return

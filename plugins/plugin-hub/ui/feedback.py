@@ -91,7 +91,11 @@ class FeedbackBar(QFrame):
         if layer and layer.editing >= 0:
             i = layer.editing
             note = notes[i]
-            notes[i] = Note(note.target, layer.editor.input.text().strip() or note.text)
+            text = layer.editor.input.text().strip() or note.text
+            if not text and len(notes)>1:
+                notes.pop(i)
+            else:
+                notes[i] = Note(note.target, text)
         return self.input.text(), notes
 
     def restore(self, snapshot):
@@ -124,6 +128,7 @@ class FeedbackBar(QFrame):
             self.overlay = None
         if active and self.panel.widget is not None:
             self.overlay = Marker(self, self.panel.widget)
+            self.overlay.reposition()
         self.pin.setChecked(self.overlay is not None)
         self._pin_icon()
         self.sync()

@@ -115,6 +115,7 @@ class Marker(QWidget):
         self.editing = -1
         self.pending = False
         self._request = 0
+        self._layout_id = 0
         self._rects = {}
         self._hover_timer = QTimer(self)
         self._hover_timer.setSingleShot(True)
@@ -132,7 +133,6 @@ class Marker(QWidget):
         self.show()
         self.raise_()
         self.setFocus()
-        self.reposition()
 
     def eventFilter(self, a0, a1):  # noqa: N802
         if a1 and a1.type() in (QEvent.Type.Resize, QEvent.Type.Move, QEvent.Type.LayoutRequest):
@@ -146,24 +146,27 @@ class Marker(QWidget):
     def reposition(self):
         if not self._active():
             return
-        web = {}
+        self._layout_id += 1
+        serial = self._layout_id
+        web = []
+        self._rects = {}
         for note in self.bar.notes:
             target = note.target
             if target.path:
                 self._rects[id(target)] = resolve(self.root, target)
             elif target.selector:
-                web[target.selector] = id(target)
+                web.append(target)
         self._place_editor()
         self.update()
         if web:
 
             def moved(rects):
-                if self._active():
-                    self._rects.update(zip(web.values(), rects))
+                if self._active() and serial == self._layout_id:
+                    self._rects.update((id(target),rect) for target,rect in zip(web,rects))
                     self._place_editor()
                     self.update()
 
-            web_bounds(self.root, list(web), moved)
+            web_bounds(self.root, [t.selector for t in web], moved)
 
     def bounds(self, target):
         return self._rects.get(id(target), target.scaled(self.size()))
@@ -264,7 +267,7 @@ class Marker(QWidget):
         web = web_view(self.root)
         while node and node is not self.root:
             parent = node.parentWidget()
-            if isinstance(parent, QAbstractScrollArea) and parent.viewport() is node or node is web:
+            if (isinstance(parent, QAbstractScrollArea) and parent.viewport() is node) or node is web:
                 receiver = (node.focusProxy() or node) if node is web else node
                 pos = QPointF(receiver.mapFrom(self.root, a0.pos()))
                 event = QWheelEvent(
@@ -287,6 +290,9 @@ class Marker(QWidget):
 
     def _invalidate(self):
         self._request += 1
+        if self.pending:
+            self.pending = False
+            self.bar.sync()
         self._hover_timer.stop()
         self.hover = None
         self.hover_index = -1
@@ -297,8 +303,8 @@ class Marker(QWidget):
             self._invalidate()
 
     def _hover(self):
+        self._request += 1
         request = self._request
-
         def found(target):
             if self._active() and self._request == request:
                 self.hover = target
@@ -359,7 +365,9 @@ class Marker(QWidget):
 
         def found(target):
             if self._active() and request == self._request:
+                self._request += 1
                 self.pending = False
+                self._rects.pop(id(target),None)
                 self.bar.notes.append(Note(target, ""))
                 self.edit(len(self.bar.notes) - 1)
 
@@ -369,6 +377,9 @@ class Marker(QWidget):
             self.pending = True
             self.bar.sync()
             pick(self.root, p, found)
+            if self.pending:
+                # 宿主挂起或页面正在导航时，不能让发送按钮一直锁住。
+                QTimer.singleShot(800, lambda: found(Target("位置",box,p,self.size())) if self._active() and self.pending else None)
 
     def paintEvent(self, a0):  # noqa: N802
         pen = QPainter(self)
