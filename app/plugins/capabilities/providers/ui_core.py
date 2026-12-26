@@ -2047,15 +2047,50 @@ def _command_reload(host: Any):
     return api
 
 
+def _send_studio(host, session, prompt, title, context, feedback):
+    """用户在灵感位明确点发送时，只发送本次需求和引用，保留主输入区。"""
+    from app.utils.input_context import create_context
+    from app.widgets.context_review import confirm_input
+
+    tm = _resolve_tab_window()
+    chat = getattr(tm, "get_current_window", lambda: None)() or _resolve_active_host(host)
+    if not chat or not getattr(chat, "_get_current_model_config", lambda: None)():
+        raise ValueError("请先在聊天区选择模型，或先放入对话。")
+    if not prompt.startswith("/ui-plugin-studio ") or not confirm_input(chat, prompt):
+        raise ValueError("已取消发送，想法已保留。")
+    question = getattr(chat, "_question_floating_widget", None)
+    card = getattr(chat, "_current_assistant_card", None)
+    if question is not None and question.isVisible() and getattr(question, "_questions", None):
+        if not feedback or getattr(card, "_studio_folder", None) != session.folder:
+            raise ValueError("请先回答聊天区里的问题，再继续制作。")
+        question.submit_answer_text(feedback)
+        return
+    if getattr(chat, "_is_streaming", False) or getattr(chat, "_deferred_send_pending", 0):
+        raise ValueError("AI 还在回复，意见已保留，等它完成后再发送。")
+    reference = create_context(title, context)
+    chat._on_send_clicked(prompt, preserve_input=True, attachment_paths=[reference])
+    current = getattr(chat, "_current_assistant_card", None)
+    if not current or current is card:
+        raise ValueError("消息未发出，请检查当前对话。")
+    current._studio_folder = session.folder
+
+
 def _plugin_trial(host: Any, ctx: Any):
     """仅由插件扩展持有，不能从被试用的页面请求安装。"""
-    def create(plugin: str = "", *, restore: bool = False):
+    def create(plugin: str = "", *, restore: bool = False, submit=None, trash=None):
         from app.plugins.ui_trial import UITrial
 
         if ctx.plugin != "plugin-hub":
             raise PermissionError("只有插件扩展可创建试制区")
         if ctx.check_access:
             ctx.check_access()
+        if submit is not None:
+            return _send_studio(host, *submit)
+        if trash is not None:
+            if trash == "list":
+                return UITrial.deleted()
+            key, erase = trash
+            return UITrial.recover(key, erase=erase)
         return UITrial.restore_all() if restore else UITrial(plugin)
 
     return create

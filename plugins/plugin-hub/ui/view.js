@@ -327,10 +327,9 @@ function makeGallery() {
     waiting.append(card, path);
     const trial = kit.button('返回试用', {variant:'primary', onClick:() => launch(false)});
     const resume = kit.button('继续制作', {icon:'edit', onClick:() => studio.revise()});
-    const projects = el('div', 'track-projects');
-    const dismiss = kit.button('移除这条制作记录', {size:'sm',variant:'ghost',title:'保留试制工作区',
-        onClick:() => call('dismiss_track')});
-    details.append(waiting, trial, resume, projects, dismiss);
+    const dismiss = kit.button('删除草稿', {size:'sm',variant:'ghost',title:'移入回收站，可恢复',
+        onClick:() => library.manage(data.id, 'delete')});
+    details.append(waiting, trial, resume, dismiss);
     track.append(banner, details);
     let data, launched;
     function launch(announced) {
@@ -344,27 +343,15 @@ function makeGallery() {
         if (open && !data.deferred && data.signal && data.signal !== launched) launch(true);
         if (!open) scheduleFit(grid);
     }
-    banner.onclick = () => toggle(details.hidden);
+    banner.onclick = () => {
+        if (details.hidden && (data.version || data.signal || data.failed || data.live)) launch(false);
+        else toggle(details.hidden);
+    };
     search.input.addEventListener('focus', () => { if (!details.hidden) toggle(false); });
     track.onkeydown = e => {
         if (e.key === 'Escape') { toggle(false); banner.focus(); }
     };
-    return (event, expand = false, history = null) => {
-        if (history) {
-            projects.textContent = '';
-            projects.hidden = !history.length;
-            if (history.length) projects.append(el('strong','','其他制作记录'));
-            for (const item of history) {
-                const title = item.plugin || item.brief;
-                const btn = kit.button(title, {size:'sm', variant:'ghost', icon:'chevron', title:item.brief, onClick:async () => {
-                    try {
-                        const reply = await drifox.rpc('switch_project', {track_id:item.id});
-                        if (reply.ok) updateGallery(reply.track, true);
-                    } catch(e) { toastError(e); }
-                }});
-                projects.append(btn);
-            }
-        }
+    return (event, expand = false) => {
         const changed = data?.id !== event?.id;
         data = event;
         track.hidden = !data;
@@ -380,7 +367,7 @@ function makeGallery() {
         status.textContent = unfinished ? '已找回 · 未提交' : data.signal ? '新版已送达' : data.waiting ?
             (data.progress ? '正在制作' : data.version ? '等待新版' : data.started ? '已收到制作文件' : '灵感已就位') :
             data.failed ? '加载未完成' : data.live ? '实时预览' : data.installed ? data.plugin + ' · 已安装' :
-            data.plugin + ' · 第 ' + data.version + ' 版';
+            (data.alias || data.plugin) + ' · 第 ' + data.version + ' 版';
         idea.textContent = data.brief;
         dock.textContent = data.placement;
         path.hidden = !data.waiting;
@@ -464,12 +451,20 @@ function makeStudio() {
     choices.setAttribute('role','group');
     choices.setAttribute('aria-label','显示位置');
     const footer = el('div', 'studio-footer');
-    const submitBtn = kit.button('添加到对话', {variant:'primary', onClick:() => submit(false)});
-    submitBtn.append(icon('chevron',14,'--switch-knob'));
-    const note = el('span', '', '保留已有草稿，确认后再发送');
+    const submitBtn = kit.button('放入对话', {title:'先检查草稿，稍后发送', variant:'ghost', onClick:() => submit(false)});
+    const start = kit.button('开始制作', {variant:'primary',title:'直接发送这条想法，保留聊天框已有内容', onClick:() => submit(false,true)});
+    start.classList.add('studio-start');
+    const clear = kit.button('清空', {size:'sm',variant:'ghost',onClick:() => {
+        brief.value = '';
+        drafts.delete(plugin);
+        updateBrief();
+        persist();
+        brief.focus();
+    }});
+    bar.insertBefore(clear, other);
     const error = el('span', 'studio-error');
     error.setAttribute('role','alert');
-    footer.append(error, submitBtn, note);
+    footer.append(error, submitBtn, start);
     const desc = new Map([
         ['left', ['左侧栏', '适合随时查看的工具和列表']],
         ['right', ['工作台', '边聊边用，保留对话空间']],
@@ -500,13 +495,15 @@ function makeStudio() {
     }
     function updateBrief() {
         const missing = plugin && !targets.some(item => item.plugin === plugin);
-        submitBtn.disabled = saving || !brief.value.trim() || !!missing;
+        clear.hidden = !brief.value;
+        start.disabled = submitBtn.disabled = saving || !brief.value.trim() || !!missing;
         error.textContent = missing ? '插件已卸载，请换一个。' : '';
         for (const btn of feedback.children) btn.setAttribute('aria-pressed',String(brief.value.includes(btn.title)));
     }
     function update() {
         const item = targets.find(item => item.plugin === plugin);
         const editing = plugin || revising;
+        start.querySelector('span').textContent = editing ? '发送修改' : '开始制作';
         caption.textContent = editing ? '修改插件' : '创建插件';
         hero.hidden = !!editing;
         feedback.hidden = !editing;
@@ -560,7 +557,11 @@ function makeStudio() {
             brief.value = cached?.brief || '';
             together = cached?.together ?? together;
         }
-        head.hidden = body.hidden = true;
+        library.close();
+        head.hidden = true;
+        body.hidden = false;
+        body.classList.add('composing');
+        body.scrollTop = 0;
         panel.hidden = false;
         expandPosition(false);
         update();
@@ -571,17 +572,18 @@ function makeStudio() {
     function leave() {
         panel.hidden = true;
         head.hidden = body.hidden = false;
+        body.classList.remove('composing');
         persist();
         if (!saving) grid.querySelector('.hub-create')?.focus();
     }
-    async function submit(generic) {
+    async function submit(generic, direct = false) {
         if (saving || (!generic && submitBtn.disabled)) return;
         clearTimeout(draftTimer);
         saving = true;
-        submitBtn.disabled = other.disabled = back.disabled = true;
+        start.disabled = submitBtn.disabled = other.disabled = back.disabled = true;
         error.textContent = '';
         try {
-            const result = await drifox.rpc('create', generic ? {} : state());
+            const result = await drifox.rpc('create', generic ? {} : {...state(),direct});
             if (!result.ok) throw new Error(result.error || '写入失败，请重试。');
             if (!generic) {
                 if (!revising) drafts.delete(plugin);
@@ -596,7 +598,7 @@ function makeStudio() {
             error.textContent = e.message || String(e);
         } finally {
             saving = false;
-            submitBtn.disabled = !brief.value.trim();
+            start.disabled = submitBtn.disabled = !brief.value.trim();
             other.disabled = back.disabled = false;
         }
     }
@@ -615,7 +617,7 @@ function makeStudio() {
     panel.onkeydown = e => {
         if (openMenu || e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
         if (e.key === 'Escape') { e.preventDefault(); leave(); }
-        if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); submit(false); }
+        if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); submit(false,true); }
     };
     const feedback = el('div','studio-feedback');
     for (const [name,text] of [['更简洁','常用操作放在最前面，次要选项收起。'],['字大一点','放大文字和按钮，窄屏也能看全。'],['操作有反馈','操作后显示结果，失败时提示我下一步怎么做。']]) {
@@ -635,7 +637,7 @@ function makeStudio() {
     form.append(idea, layout);
     scroller.append(form);
     panel.append(bar, scroller, footer);
-    root.append(panel);
+    root.insertBefore(panel,body);
     drifox.on('studio-draft', draft => {
         revising = !!draft.revising;
         together = draft.together !== false;
@@ -648,8 +650,93 @@ function makeStudio() {
 }
 const studio = makeStudio();
 
+function makeLibrary() {
+    const drawer = el('section','draft-list');
+    drawer.hidden = true;
+    const toggle = kit.button('草稿', {size:'sm',variant:'ghost',onClick:() => drawer.hidden ? show() : closeDrawer()});
+    toggle.classList.add('draft-toggle');
+    head.insertBefore(toggle,close);
+    root.insertBefore(drawer,body);
+    function closeDrawer() {
+        drawer.hidden = true;
+        root.classList.remove('browsing');
+        toggle.setAttribute('aria-expanded','false');
+    }
+    search.input.addEventListener('focus',closeDrawer);
+    drawer.onkeydown = e => { if (e.key === 'Escape') closeDrawer(); };
+    async function manage(id,action,name='') {
+        try {
+            const result = await drifox.rpc('manage_draft',{track_id:id,action,name});
+            if (!result.ok) throw new Error(result.error);
+            await show(action === 'delete' ? id : '');
+        } catch(e) { toastError(e); }
+    }
+    async function resume(item) {
+        try {
+            const result = await drifox.rpc('switch_project',{track_id:item.id});
+            if (!result.ok) throw new Error('暂时无法打开，请刷新草稿');
+            closeDrawer();
+            const t = result.track;
+            updateGallery(t, true);
+            if (t.version || t.failed || t.started || t.signal) await call('trial',{track_id:item.id});
+            else studio.revise();
+        } catch(e) { toastError(e); }
+    }
+    function action(text,fn) {
+        return kit.button(text,{size:'sm',variant:'ghost',onClick:fn});
+    }
+    async function show(undo='') {
+        try {
+            const {drafts,deleted} = await drifox.rpc('drafts');
+            drawer.textContent = '';
+            drawer.hidden = false;
+            root.classList.add('browsing');
+            toggle.setAttribute('aria-expanded','true');
+            if (undo) {
+                const tip = el('div','draft-row');
+                tip.append(el('span','grow','已移到回收站'),action('撤销',()=>manage(undo,'restore')));
+                drawer.append(tip);
+            }
+            drawer.append(el('strong','','我的草稿 · '+drafts.length));
+            if (!drafts.length) drawer.append(el('div','studio-hint','开始制作后，作品会自动保存在这里。'));
+            for (const item of drafts) {
+                const row = el('div','draft-row');
+                const name = item.alias || item.plugin || item.brief;
+                const label = el('button','draft-title');
+                label.title = item.brief;
+                label.append(el('strong','',name),el('span','',item.installed ? '已安装' : item.failed ? '需要修复' :
+                    item.version ? '第 '+item.version+' 版 · '+item.placement : '继续制作'));
+                label.onclick = () => resume(item);
+                row.append(label,action('改名',()=>{
+                    row.textContent = '';
+                    const input = el('input');
+                    input.value = name.slice(0,48);
+                    input.maxLength = 48;
+                    const save = ()=>manage(item.id,'rename',input.value);
+                    input.onkeydown = e => { if (e.key==='Enter' && !e.isComposing) save(); };
+                    row.append(input,action('保存',save),action('取消',()=>show()));
+                    input.focus(); input.select();
+                }),action('删除',()=>manage(item.id,'delete')));
+                drawer.append(row);
+            }
+            if (deleted.length) drawer.append(el('strong','','回收站 · '+deleted.length),el('div','studio-hint','只清理试制副本，不影响已安装的插件。'));
+            for (const item of deleted) {
+                const row = el('div','draft-row');
+                row.append(el('span','draft-title',item.name),action('恢复',()=>manage(item.id,'restore')),action('彻底删除',()=>{
+                    row.textContent = '';
+                    row.append(el('span','draft-title','永久删除「'+item.name+'」？'),action('取消',()=>show()),action('确认删除',()=>manage(item.id,'erase')));
+                }));
+                drawer.append(row);
+            }
+            drawer.scrollTop = 0;
+        } catch(e) { toastError(e); }
+    }
+    return {close:closeDrawer,manage};
+}
+const library = makeLibrary();
+
 drifox.on('entries', data => {
-    updateGallery(data.track, false, data.projects || []);
+    updateGallery(data.track);
     const targets = data.targets || [];
     studio.setTargets(targets);
     const editable = new Set(targets.map(item => item.plugin));

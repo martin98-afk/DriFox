@@ -12,6 +12,7 @@ from PyQt5.QtWidgets import QHBoxLayout, QLabel, QPlainTextEdit, QPushButton, QV
 
 from app.plugins.sdk import theme_manager
 
+from .feedback import FeedbackBar
 from .studio import PLACEMENTS
 
 
@@ -19,6 +20,7 @@ class PreviewTrack:
     def __init__(self, session):
         self.session = session
         self.folder = session.folder
+        self.alias = ""
         self.brief = ""
         self.placement = ""
         self.together = True
@@ -42,6 +44,7 @@ class PreviewTrack:
         self._saved = None
 
     _fields = (
+        "alias",
         "brief",
         "placement",
         "together",
@@ -164,6 +167,7 @@ class PreviewTrack:
             "live": self.live,
             "deferred": self.deferred,
             "brief": self.brief,
+            "alias": self.alias,
             "placement": self.placement,
             "together": self.together,
             "signal": self.signal if self.signal != self.loaded_signal else "",
@@ -318,6 +322,9 @@ class TrialPanel(QWidget):
         self._play_state = None
         self._state_notice = ""
         self._watch = _PreviewWatch(self)
+        self._autosave = QTimer(self)
+        self._autosave.setInterval(1200)
+        self._autosave.timeout.connect(self._checkpoint)
         self._checking = QTimer(self)
         self._checking.setInterval(150)
         self._checking.timeout.connect(self._check_web)
@@ -357,8 +364,10 @@ class TrialPanel(QWidget):
         self._layout.addWidget(self.choice_panel)
         self.notice = _label()
         self._layout.addWidget(self.notice)
+        self.feedback = FeedbackBar(self)
+        self._layout.addWidget(self.feedback)
         self.controls = QHBoxLayout()
-        self.edit = QPushButton("再改改", self)
+        self.edit = QPushButton("更多调整", self)
         self.like = QPushButton("☆ 喜欢", self)
         self.install = QPushButton("安装", self)
         for button in (self.edit, self.like, self.install):
@@ -378,6 +387,7 @@ class TrialPanel(QWidget):
         dark = not theme_manager.is_light_theme()
         text = "#eff1f6" if dark else "#1b2942"
         accent = "#99baff" if dark else "#275fcb"
+        self.feedback.style_bar(text, accent)
         self.top.setStyleSheet(
             "QWidget#trialTop {background: qlineargradient(x1:0,y1:0,x2:1,y2:1,"
             "stop:0 #3556a3,stop:1 #162746); border-radius:12px;}"
@@ -417,14 +427,19 @@ class TrialPanel(QWidget):
 
     def showEvent(self, a0):  # noqa: N802
         super().showEvent(a0)
+        self._autosave.start()
         if self.track:
             self._watch.delay.start()
 
     def hideEvent(self, a0):  # noqa: N802
+        self._autosave.stop()
+        self._checkpoint()
         self._watch.stop()
         super().hideEvent(a0)
 
     def reset(self):
+        self.feedback.clear()
+        self.feedback.hide()
         self._watch.stop()
         if self.reviewing:
             self.cancel_review()
@@ -483,6 +498,19 @@ class TrialPanel(QWidget):
             except Exception, SystemExit:
                 self._state_notice = "本版未能恢复上次试用进度。"
 
+    def _checkpoint(self):
+        track = self.track
+        if not track or track.session.installed or not track.session.ready:
+            return
+        export = getattr(self.widget, "export_studio_state", None)
+        if callable(export):
+            try:
+                payload = json.dumps(export(), ensure_ascii=False, allow_nan=False).encode()
+                if len(payload) <= 32768:
+                    track.session.checkpoint((track.session.plugin, track.session.ready.entry, payload))
+            except (Exception, SystemExit):
+                pass
+
     def preserve_play(self):
         if self.track and self.widget:
             self._remember_play(self.track)
@@ -524,7 +552,7 @@ class TrialPanel(QWidget):
         self.reviewing = False
         self.retry.setText("重载")
         self.notice.hide()
-        self.edit.setText("再改改")
+        self.edit.setText("更多调整")
         self.install.setText("安装" if track.session.baseline is None else "更新")
         self.install.setDisabled(True)
         self.like.setText("☆ 喜欢")
@@ -664,6 +692,7 @@ class TrialPanel(QWidget):
         track = self.track
         revision = track.session.ready
         self._resume_play(track, revision)
+        self.feedback.setVisible(not track.session.installed)
         if revision.choice:
             self.render_choices()
         if not revision.choice or track.selection != {
@@ -765,15 +794,28 @@ class TrialPanel(QWidget):
         self.like.setDisabled(True)
         self.title.setText("★★★  已选中")
 
+    def send_feedback(self, text, annotation=""):
+        if not self.track or self.track is not self.hub._track or self.reviewing:
+            return False
+        result = self.hub.rpc_create(text,"keep",revising=True,direct=True,annotation=annotation)
+        if not result.get("ok"):
+            self.notice.setText(result.get("error") or "没有发出，请重试。")
+            self.notice.show()
+            return False
+        if self.error:
+            self.notice.setText("已交给 AI，修好后会自动更新。")
+            self.notice.show()
+        return True
+
     def revise(self):
         if self.reviewing:
             self.cancel_review()
             return
+        if self.error and self.track:
+            self.send_feedback("修复这次预览错误，保留其余功能。" if self.track.failed else "继续完成试选，保留已有内容。")
+            return
         self.leave()
-        if self.error and self.track and not self.track.failed:
-            self.hub.run_js("studio.revise('continue')")
-        else:
-            self.hub.run_js("studio.revise(true)" if self.error else "studio.revise()")
+        self.hub.run_js("studio.revise()")
 
     def review(self):
         if self.track is None:
@@ -793,6 +835,8 @@ class TrialPanel(QWidget):
             return
         if not self.reviewing:
             self.reviewing = True
+            self.feedback.hide()
+            self.feedback.clear()
             self.choice_panel.hide()
             action = "更新" if session.baseline is not None else "安装"
             self.notice.setText(
@@ -818,6 +862,7 @@ class TrialPanel(QWidget):
             self.notice.show()
             return
         self.choice_panel.hide()
+        self.feedback.hide()
         self.title.setText("★★★  已安装")
         can_open = revision.placement in PLACEMENTS or revision.placement == "top"
         self.install.setText("立即打开" if can_open else "已安装")
@@ -833,7 +878,8 @@ class TrialPanel(QWidget):
         if self.track.session.ready and self.track.session.ready.choice:
             self.render_choices()
         self.notice.setToolTip("")
+        self.feedback.setVisible(not self.track.session.installed)
         self.show_hint()
-        self.edit.setText("再改改")
+        self.edit.setText("更多调整")
         self.install.setText("安装" if self.track.session.baseline is None else "更新")
         self.like.show()

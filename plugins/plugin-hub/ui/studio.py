@@ -55,7 +55,16 @@ def make_request(
     else:
         prompt = f"/ui-plugin-studio 帮我制作一个 DriFox UI 插件，{brief.strip()}"
         label = "UI 插件"
-        task = "用 create 让宿主生成唯一插件目录和清单，等成功回执后再把示例功能替换成我需要的功能。"
+        dock = position if position in PLACEMENTS else "right"
+        task = (
+            f"需求已明确时第一步直接用一次 write 写 {work / 'first.py'}，不要先读文件、报进度或创建目录。"
+            '首行是 Python 注释 # {"name":"英语短名","title":"标题","position":"'
+            + dock + '","hint":"具体试用动作"}，name 用小写英文和短横线。position 按需求调整。'
+            "接着写完整 PyQt5 代码，最后一行必须是 # play 。类名 PluginPage(QWidget)，构造参数 parent=None。"
+            "用约40行实现核心动作，优先使用按钮和标签。先初始化状态再连接信号。不要加额外功能。若要自绘，使用 QRectF、QPointF 和 QPen(QColor(...),宽度)，核对元组解包。"
+            f"宿主自动创建并提交第 1 版。再读 {work.parent / 'reply.json'} 的 page 和 result.json。后续只改 page 指向的文件，不改 first.py。"
+            "只有必须使用 Web 或多个模块时才走以下 create 流程。"
+        )
     prompt += "\n只在灵感位试制，等我确认后再安装。"
     if position == "keep" and (target or revising):
         location = "保留当前入口和默认显示位置。"
@@ -74,7 +83,7 @@ def make_request(
         "一起做。"
         "想法还模糊时先调用 question，每次只问一个会改变成品的问题，给两三个具体选项并说清点了会怎样，允许你来定。"
         "已说过的不用问。等我回答，第一轮选择后马上实现一个能玩的核心动作并提交试用，别连续提问。"
-        "先实现 ui/page.py 和 apply_studio_choice(self, value)，再写 ui/studio-choice.json 让我在同一页试选。无需试选时别创建该文件。"
+        "后续要做试选时先实现 ui/page.py 和 apply_studio_choice(self, value)，再写 ui/studio-choice.json 让我在同一页试选。无需试选时别创建该文件。"
         "有计数、草稿等进度时从第一版就用 export_studio_state 和 restore_studio_state 保留试用进度。"
         "每版运行后邀请我试一个动作，再用 question 让我选下一处变化或就用这版。"
         "先看回答。选就用这版时停止改动，由我确认安装。需要修改时，先读 result.json 看当前选择，再读要改的文件获取最新内容，然后修改、提交、验证。"
@@ -90,8 +99,8 @@ def make_request(
                 "即便当前项目就是 DriFox 仓库，也不要搜索、读取或修改宿主源码、其他插件、项目文件或开发环境。"
                 "不要寻找安装路径、调用 shell、运行脚本、安装依赖或尝试在外部导入 app。"
                 "接口不明只查任务内 API.md 和实际加载回执，无法确认就说明限制。",
-                mode,
                 task,
+                mode,
                 location,
                 "使用公开 SDK 和最小能力声明。根据功能选择原生 PyQt5 或 SDK 的 Servo WebView，禁止引入 QFW。"
                 "适配深浅色、窄宽布局和键盘操作。自绘图形在浅色和深色背景上都要有清晰轮廓和对比度。使用宿主抓手，换位不要重置输入、选择和滚动。",

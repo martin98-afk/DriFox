@@ -306,6 +306,7 @@ class UITrial:
         self._module = ""
         if self.folder.parent.is_symlink() or self.folder.parent.is_junction():
             raise ValueError("试制根目录不能是链接")
+        self._last_save = None
         self._request_id = 0
         self.record: dict = {}
         if _resume:
@@ -415,6 +416,87 @@ class UITrial:
             },
         )
 
+    @staticmethod
+    def _trash_root() -> Path:
+        root = get_app_data_dir().resolve() / "plugin-studio" / ".trash"
+        if root.resolve() != root or root.is_junction() or root.parent.is_junction():
+            raise ValueError("回收站路径已改变")
+        return root
+
+    @classmethod
+    def deleted(cls) -> list[dict]:
+        root = cls._trash_root()
+        if not root.is_dir():
+            return []
+        rows = []
+        for folder in root.iterdir():
+            if not re.fullmatch("[0-9a-f]{32}", folder.name) or folder.is_symlink() or folder.is_junction():
+                continue
+            try:
+                record = _read_record(folder / "record.json")
+                track = record["track"]
+                rows.append({"id": folder.name, "name": track.get("alias") or track.get("title") or track.get("brief") or "未命名作品"})
+            except (OSError, ValueError, AttributeError, KeyError, TypeError, RecursionError):
+                continue
+        return rows
+
+    def trash(self) -> None:
+        root = self._trash_root()
+        if self.folder != root.parent / self.folder.name or self.folder.resolve() != self.folder:
+            raise ValueError("制作记录路径已改变")
+        root.mkdir(exist_ok=True, mode=0o700)
+        target = root / self.folder.name
+        if target.exists() or target.is_symlink():
+            raise ValueError("回收站已有同名记录")
+        self.folder.rename(target)
+        _play_cache.pop(self.folder, None)
+
+    @classmethod
+    def recover(cls, key: str, *, erase: bool = False):
+        if not isinstance(key, str) or not re.fullmatch("[0-9a-f]{32}", key):
+            raise ValueError("记录编号无效")
+        root = cls._trash_root()
+        path = root / key
+        if path.resolve() != path or path.is_junction() or not path.is_dir():
+            raise ValueError("记录不存在")
+        if erase:
+            shutil.rmtree(path)
+            return None
+        dest = root.parent / key
+        if dest.exists() or dest.is_symlink():
+            raise ValueError("原位置已有作品，请保留两份并检查")
+        path.rename(dest)
+        try:
+            return cls(_resume=key)
+        except Exception:
+            dest.rename(path)
+            raise
+
+    def checkpoint(self, state) -> None:
+        """只存插件主动导出的数值进度。草稿文字、密钥等字符串不自动写盘。"""
+        if not state or self.installed or self.folder.resolve() != self.folder or not self.folder.is_dir():
+            return
+        name, entry, payload = state
+        if name != self.plugin or len(payload) > 32768:
+            return
+        if self._last_save == state:
+            return
+        data = json.loads(payload)
+        if not isinstance(data, dict):
+            return
+        kept = {key: value for key, value in data.items() if isinstance(key, str) and
+                re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]{0,40}", key) and not re.search("pass|pin|token|key|secret|phone|otp|account|card|code",key,re.I) and type(value) in (int, float, bool)}
+        if not kept:
+            return
+        record = {"name": name, "entry": entry, "data": kept}
+        _studio_write(self.folder, "play.json", record)
+        self._last_save = state
+
+    def discard_empty(self) -> None:
+        if self.folder.resolve() == self.folder and not self.revisions and not self.record and not self._request_id:
+            if not any(path.name != "request.json" for path in self.work.iterdir()):
+                shutil.rmtree(self.folder)
+
     def dismiss(self) -> None:
         if self.folder.resolve() != self.folder:
             raise ValueError("试制目录已改变")
@@ -429,7 +511,18 @@ class UITrial:
                 _play_cache.pop(next(iter(_play_cache)))
 
     def take_play(self) -> tuple[str, str, bytes] | None:
-        return _play_cache.pop(self.folder, None)
+        state = _play_cache.pop(self.folder, None)
+        if state is not None or self.installed:
+            return state
+        try:
+            path = self.folder / "play.json"
+            if path.stat().st_size <= 65536:
+                saved = _read_record(path)
+                if saved["name"] == self.plugin and isinstance(saved["data"], dict):
+                    return self.plugin, saved["entry"], json.dumps(saved["data"], allow_nan=False).encode()
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+            pass
+        return None
 
     @staticmethod
     def _resource(relative: str) -> Path:
@@ -456,6 +549,40 @@ class UITrial:
             raise ValueError("插件名已占用，请另取名称")
         helpers["scaffold"](self.work / name, title.strip(), position, mode)
 
+    def _accept_first(self) -> None:
+        """首版只需一次完整写入。尾标到达前不创建目录，也不执行半截代码。"""
+        path = self.work / "first.py"
+        if self.plugin or self._request_id or path.is_symlink() or not path.is_file():
+            return
+        if path.stat().st_size > 65536:
+            return
+        raw = path.read_bytes()
+        if raw == getattr(self, "_invalid_first", None) or not raw.rstrip().endswith(b"\n# play"):
+            return
+        first = raw.splitlines()[0]
+        if not first.startswith(b"# "):
+            return
+        try:
+            meta = json.loads(first[2:])
+            if not isinstance(meta, dict):
+                raise ValueError("首行需要 name、title 和 position")
+            self._create_draft({**meta, "ui": "native"})
+        except (ValueError, RuntimeError, OSError) as exc:
+            self._invalid_first = raw
+            _studio_write(self.folder, "reply.json", {"id": 0, "ok": False, "error": str(exc)[:300]})
+            return
+        name = meta["name"]
+        dest = self.work / name / "ui/page.py"
+        dest.write_bytes(raw)
+        self._request_id = 1
+        self.plugin = name
+        _studio_write(self.work, "request.json", {"id": 1})
+        _studio_write(self.folder, "ready.json", {"revision": "1", "hint": str(meta.get("hint", ""))[:70]})
+        _studio_write(
+            self.folder, "reply.json",
+            {"id": 1, "ok": True, "revision": "1", "plugin": name, "page": str(dest)},
+        )
+
     def accept_request(self) -> None:
         """处理当前试制任务的文件请求。模型只需读写文件，不必启动本地解释器。"""
         path = self.work / "request.json"
@@ -467,6 +594,9 @@ class UITrial:
             data = json.loads(path.read_bytes())
         except OSError, ValueError, RecursionError:
             return  # 编辑器可能先截断再写入，等完整的下一次通知。
+        if data == {"id": 0}:
+            self._accept_first()
+            return
         number = data.get("id") if isinstance(data, dict) else None
         if type(number) is not int or not self._request_id < number <= 2**53 - 1:
             return

@@ -23861,6 +23861,13 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         )
 
         assistant_card._turn_id = turn_id
+        if _raw_input_text and _raw_input_text.startswith("/ui-plugin-studio "):
+            from app.plugins.contracts.message_layout import studio_mode
+
+            assistant_card._studio_flow = True
+            assistant_card._output_mode = studio_mode(assistant_card._output_mode)
+            if getattr(assistant_card, "viewer", None) is not None:
+                assistant_card.viewer._output_mode = assistant_card._output_mode
         if session_ticket:
             assistant_card._session_ticket = session_ticket
             assistant_card._session_input = session_input

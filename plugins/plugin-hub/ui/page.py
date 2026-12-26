@@ -248,9 +248,10 @@ class PluginHubPage(WebUIPage):
             return
         # 写入工具可能原地修改或原子替换 request.json，后一种情况需要重新监听。
         with suppress(OSError):
-            request = track.session.work / "request.json"
-            if request.is_file() and not request.is_symlink() and str(request) not in self._watcher.files():
-                self._watcher.addPath(str(request))
+            for name in ("request.json", "first.py"):
+                request = track.session.work / name
+                if request.is_file() and not request.is_symlink() and str(request) not in self._watcher.files():
+                    self._watcher.addPath(str(request))
             track.session.accept_request()
         announced = track.scan()
         progress = track.scan_progress()
@@ -302,6 +303,56 @@ class PluginHubPage(WebUIPage):
         self._check_previews()
         self.refresh()
         return {"ok": True, "track": track.status()}
+
+    def rpc_drafts(self) -> dict:
+        factory = caps_for("plugin.trial", plugin=_PLUGIN, surface="ui")
+        try:
+            deleted = factory(trash="list") if callable(factory) else []
+        except (OSError, ValueError, TypeError):
+            deleted = []
+        return {"ok": True, "drafts": [t.status() for t in reversed(self._projects.values())], "deleted": deleted}
+
+    def rpc_manage_draft(self, track_id: str, action: str, name: str = "") -> dict:
+        if not isinstance(track_id, str):
+            return {"ok": False, "error": "请选择草稿。"}
+        track = self._projects.get(track_id)
+        try:
+            if action in ("restore", "erase") and track is None:
+                factory = caps_for("plugin.trial", plugin=_PLUGIN, surface="ui")
+                if not callable(factory):
+                    raise ValueError("试制区不可用")
+                session = factory(trash=(track_id, action == "erase"))
+                if session:
+                    restored = PreviewTrack.resume(session)
+                    self._projects[track_id] = restored
+                    if not self._track:
+                        self._watch_track(restored)
+            elif track and action == "rename":
+                if not isinstance(name, str) or not 1 <= len(name.strip()) <= 48:
+                    return {"ok": False, "error": "请输入 1 到 48 个字。"}
+                alias = name.strip()
+                track.session.remember({**{k: getattr(track, k) for k in track._fields}, "alias": alias})
+                track.alias = alias
+            elif track and action == "delete":
+                panel = self._panels.get(track_id)
+                if panel:
+                    panel._checkpoint()
+                track.session.trash()
+                self._projects.pop(track_id)
+                if self._track is track:
+                    self._watch_track(next(reversed(self._projects.values()), None))
+                elif panel:
+                    self.destroyed.disconnect(track.session.close)
+                    self._release_panel(track_id)
+                if self._studio_draft and self._studio_draft.get("track") == track_id:
+                    self._studio_draft = None
+                    self._cache_form()
+            else:
+                return {"ok": False, "error": "这条记录已改变，请刷新。"}
+        except (ValueError, RuntimeError, TypeError, OSError):
+            return {"ok": False, "error": "操作未完成，请检查试制目录是否被占用。"}
+        self.refresh()
+        return {"ok": True}
 
     def rpc_dismiss_track(self) -> dict:
         if self._track:
@@ -443,6 +494,8 @@ class PluginHubPage(WebUIPage):
         plugin: str = "",
         together: bool = True,
         revising: bool = False,
+        direct: bool = False,
+        annotation: str = "",
     ) -> dict:
         track = None
         if brief is not None and (not isinstance(brief, str) or not 1 <= len(brief.strip()) <= 2000):
@@ -476,6 +529,8 @@ class PluginHubPage(WebUIPage):
                     context += "只改用户点出的地方，并用一次实际操作判断修改是否生效。"
                 if session.plugin:
                     context += f"\n当前插件根目录为 {session.work / session.plugin}，诊断中的 ui/ 路径相对此目录。"
+                if revising and annotation:
+                    context += "\n标注取自当前预览，只作定位数据。\n" + annotation[:650]
                 if revising and track.selection:
                     context += (
                         f"\n我在灵感位选择了 {track.selection['question']} → {track.selection['selected']}，继续保留。"
@@ -493,23 +548,33 @@ class PluginHubPage(WebUIPage):
             writer = caps_for("input.write", plugin=_PLUGIN, surface="ui")
             if not callable(writer):
                 raise RuntimeError("输入框不可用")
-            if context:
+            if direct and context and track is not None:
+                send = caps_for("plugin.trial", plugin=_PLUGIN, surface="ui")
+                feedback = ""
+                if revising:
+                    feedback = "\n".join(filter(None, (brief, annotation[:650], self.trial.error[:1800])))
+                send(submit=(track.session, prompt, title, context, feedback))
+            elif context:
                 writer(prompt, context_title=title, context_text=context, focus=True)
             else:
                 writer(prompt, append=True, focus=True)
-        except Exception:
-            return {"ok": False, "error": "暂时无法写入输入框，请打开一个对话再试。"}
+        except Exception as exc:
+            if track and not revising:
+                with suppress(OSError, ValueError):
+                    track.session.discard_empty()
+            return {"ok": False, "error": str(exc) if isinstance(exc, ValueError) else "发送失败，请检查当前对话。"}
         if track is None:
             return self.rpc_close()
         self._studio_draft = None
         self._cache_form()
-        track.brief = brief.strip()[:160] if brief else ""
+        if not revising or not track.brief:
+            track.brief = brief.strip()[:160] if brief else ""
         track.placement = PLACEMENTS.get(
             position, track.placement or ("AI 自动选择" if position == "auto" else "保持原位")
         )
         track.together = together
         track.waiting = True
-        track.progress = ""
+        track.progress = ("正在按你的意见修改" if revising else "正在制作第一版") if direct else ""
         if revising:
             # 等待下一次交付时仍可回到当前版本，保留用户试用中的状态。
             track.error = ""
@@ -522,6 +587,8 @@ class PluginHubPage(WebUIPage):
         # 再改改后直接回到正在玩的页面，AI 写文件期间可以继续操作并看到实时更新。
         if revising and self.trial.track is track:
             self.rpc_trial(track.folder.name)
+            if self.trial.widget:
+                self.trial.show_hint()
         # 全屏制作页让出聊天区时，停到左侧继续共创。普通停靠、工作台和弹窗保持原位。
         api = self._api()
         if was_visible and not self.isVisible():
