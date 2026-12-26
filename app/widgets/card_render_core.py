@@ -1116,6 +1116,10 @@ def _looks_like_table_separator(line: str) -> bool:
     return len(stripped.strip("|").split("|")) >= 2
 
 
+# Python-Markdown 要求闭栏与开栏的字符及长度相同，且闭栏后只有空白。
+_FENCE_MARKER_RE = re.compile(r"`{3,}|~{3,}")
+
+
 def _normalize_table_blocks(md_text: str) -> str:
     """给缺失空行的 markdown 表格补前后空行。
 
@@ -1139,19 +1143,19 @@ def _normalize_table_blocks(md_text: str) -> str:
         return md_text
     lines = md_text.split("\n")
     out: list = []
-    in_fence = False
+    fence_marker = ""
     i = 0
     n = len(lines)
     while i < n:
         line = lines[i]
-        if line.lstrip(" \t")[:3] in ("```", "~~~"):
-            in_fence = not in_fence
-            out.append(line)
-            i += 1
-            continue
-        if (
-            not in_fence
-            and "|" in line
+        stripped = line.strip()
+        if fence_marker:
+            if line.rstrip() == fence_marker:
+                fence_marker = ""
+        elif opening := _FENCE_MARKER_RE.match(stripped):
+            fence_marker = opening.group()
+        elif (
+            "|" in line
             and i + 1 < n
             and _looks_like_table_separator(lines[i + 1])
         ):
@@ -1203,14 +1207,17 @@ def _escape_bare_hash_headers(md_text: str) -> str:
     if "#" not in md_text:
         return md_text
     out: list = []
-    in_fence = False
+    fence_marker = ""
     raw_tag = ""  # 非空 = 正处于 <style>/<script> 原样块内
     for line in md_text.split("\n"):
-        if line.lstrip(" \t")[:3] in ("```", "~~~"):
-            in_fence = not in_fence
+        stripped = line.strip()
+        if fence_marker:
+            if line.rstrip() == fence_marker:
+                fence_marker = ""
             out.append(line)
             continue
-        if in_fence:
+        if opening := _FENCE_MARKER_RE.match(stripped):
+            fence_marker = opening.group()
             out.append(line)
             continue
         if raw_tag:
@@ -1251,12 +1258,12 @@ def _sanitize_incomplete_markdown(md_text: str, *, final: bool = False) -> str:
     fence_marker = ""
     fence_open_line = -1
     for _li, _line in enumerate(md_text.split("\n")):
-        _tok = _line.lstrip(" \t")[:3]
+        stripped = _line.strip()
         if fence_marker:
-            if _tok == fence_marker:
+            if _line.rstrip() == fence_marker:
                 fence_marker = ""
-        elif _tok in ("```", "~~~"):
-            fence_marker = _tok
+        elif opening := _FENCE_MARKER_RE.match(stripped):
+            fence_marker = opening.group()
             fence_open_line = _li
     if fence_marker:
         # 流式中间态：末尾未闭合 fence 若是图表语言，改语言标记降级为骨架占位。
@@ -1272,11 +1279,9 @@ def _sanitize_incomplete_markdown(md_text: str, *, final: bool = False) -> str:
         # 插件注册的 fence 也要改标（否则半截源码会被当成品渲染）。
         lines = md_text.split("\n")
         stripped = lines[fence_open_line].strip()
-        lang_token = stripped[3:].strip()
-        if (
-            lang_token.lower() in ("mermaid", "echarts", "html", "widget", "svg")
-            or _get_plugin_fence_renderer(lang_token.lower()) is not None
-        ):
+        opening = _CHART_FENCE_OPEN_RE.match(stripped)
+        if opening and _is_render_fence_lang(opening.group(2)):
+            lang_token = opening.group(2)
             lines[fence_open_line] = lines[fence_open_line].replace(
                 lang_token, f"{lang_token}-{'incomplete' if final else 'streaming'}", 1
             )
@@ -1326,7 +1331,7 @@ def _svg_stream_prefix(text: str, state=None, *, chart_ends=None) -> str:
         if token[0] in "`~":
             line_end = text.find("\n", match.end())
             info = text[match.end():line_end if line_end >= 0 else None].strip().lower()
-            close = re.compile(r"^ {0,3}" + token[0] + "{" + str(len(token)) + r",}[ \t]*$", re.M)
+            close = re.compile(r"^" + token + r"[ \t]*$", re.M)
             end = close.search(text, line_end + 1) if line_end >= 0 else None
             if end is None:
                 return text[:start] if info == "svg" or (line_end < 0 and "svg".startswith(info)) else text
@@ -1406,16 +1411,20 @@ def _protect_inline_svg_blocks(md_text: str) -> str:
     out_lines = []
     buf: list = []
     in_svg = False
-    in_fence = False
+    fence_marker = ""
     for line in lines:
         stripped = line.strip()
         if not in_svg:
-            # fix: 补 ~~~ 形态（对齐 _sanitize_incomplete_markdown 双形态口径）：
-            # SVG 保护圈的 fence 翻转此前只认 ```，~~~ 围栏内的 SVG 会被误撕。
-            # 保持既有「行首三连翻转」简化语义，不引入 marker 配对。
-            if stripped.startswith("```") or stripped.startswith("~~~"):
-                in_fence = not in_fence
-            if not in_fence and re.match(r"<svg(?=[\s/>]|$)", stripped, re.I) and _svg_block_end(stripped, 0) is None:
+            if fence_marker:
+                if line.rstrip() == fence_marker:
+                    fence_marker = ""
+                out_lines.append(line)
+                continue
+            if opening := _FENCE_MARKER_RE.match(stripped):
+                fence_marker = opening.group()
+                out_lines.append(line)
+                continue
+            if re.match(r"<svg(?=[\s/>]|$)", stripped, re.I) and _svg_block_end(stripped, 0) is None:
                 in_svg = True
                 buf = [line]
                 continue
@@ -2336,7 +2345,7 @@ def _scan_chart_fences(text: str) -> tuple[int, bool]:
         stripped = text[start:consumed].strip()
         if not marker:
             opening = _CHART_FENCE_OPEN_RE.match(stripped)
-            marker = opening.group(1) if opening else stripped[:3]
+            marker = opening.group(1) if opening else _FENCE_MARKER_RE.match(stripped).group()
             if opening:
                 lang = opening.group(2)
                 # 只在本次扫描内复用，下一批可立即看到插件注册表的变化。
@@ -2344,7 +2353,7 @@ def _scan_chart_fences(text: str) -> tuple[int, bool]:
                     render_langs[lang] = _is_render_fence_lang(lang)
                 if render_langs[lang]:
                     chart_pos = start
-        elif stripped.startswith(marker):
+        elif start == line_start and stripped == marker:
             marker = ""
             chart_pos = -1
     return chart_pos, bool(marker)
@@ -2384,7 +2393,6 @@ def _last_para_break_outside_fence(md: str) -> int:
     """
     if "```" not in md and "~~~" not in md:
         return md.rfind("\n\n")
-    inside = False
     marker = ""
     last = -1
     i = 0
@@ -2395,16 +2403,16 @@ def _last_para_break_outside_fence(md: str) -> int:
             j = i
             while j < n and md[j] in " \t":
                 j += 1
-            tok = md[j : j + 3]
-            if tok in ("```", "~~~"):
-                if not inside:
-                    inside = True
-                    marker = tok
-                elif tok == marker:
-                    inside = False
-                i = j + 3
+            if opening := _FENCE_MARKER_RE.match(md, j):
+                if not marker:
+                    marker = opening.group()
+                else:
+                    end = md.find("\n", opening.end())
+                    if i == j and md[j : end if end >= 0 else n].rstrip() == marker:
+                        marker = ""
+                i = opening.end()
                 continue
-        if not inside and md.startswith("\n\n", i):
+        if not marker and md.startswith("\n\n", i):
             last = i
             i += 2
             continue
@@ -2441,7 +2449,6 @@ def _last_closed_fence_end(md: str) -> int:
     """
     if "```" not in md and "~~~" not in md:
         return -1
-    inside = False
     marker = ""
     last_end = -1
     i = 0
@@ -2451,17 +2458,15 @@ def _last_closed_fence_end(md: str) -> int:
             j = i
             while j < n and md[j] in " \t":
                 j += 1
-            tok = md[j : j + 3]
-            if tok in ("```", "~~~"):
-                if not inside:
-                    inside = True
-                    marker = tok
-                elif tok == marker:
-                    inside = False
-                    # 闭合行可能带语言/说明后缀（```js），结束点取该行换行之后
-                    _eol = md.find("\n", j)
-                    last_end = (_eol + 1) if _eol != -1 else n
-                i = j + 3
+            if opening := _FENCE_MARKER_RE.match(md, j):
+                if not marker:
+                    marker = opening.group()
+                else:
+                    end = md.find("\n", opening.end())
+                    if i == j and md[j : end if end >= 0 else n].rstrip() == marker:
+                        marker = ""
+                        last_end = end + 1 if end >= 0 else n
+                i = opening.end()
                 continue
         i += 1
     return last_end
@@ -3419,7 +3424,6 @@ def _inject_hook_blocks(md_text: str, completed: bool = True) -> str:
 # - 公式不进 markdown 管线，天然免疫 _ ^ \ 的转义
 # - fence / inline code 内永不提取
 # - 未闭合定界符（流式半截）不命中，保持原文
-_RE_KATEX_FENCE_OPEN = re.compile(r"(```|~~~)")
 _RE_KATEX_INLINE_CODE = re.compile(r"`[^`\n]+`")
 _RE_KATEX_SENTINEL = re.compile("\x00(\\d+)\x00")
 _RE_KATEX_DISPLAY_DOLLAR = re.compile(r"\$\$(.+?)\$\$", re.DOTALL)
@@ -3487,18 +3491,18 @@ def _extract_formulas(md_text: str) -> str:
     in_fence = False
     fence_marker = ""
     for line in md_text.split("\n"):
-        stripped = line.lstrip()
+        stripped = line.strip()
         if in_fence:
             buf.append(line)
-            if stripped.startswith(fence_marker):
+            if line.rstrip() == fence_marker:
                 segments.append((True, "\n".join(buf)))
                 buf, in_fence, fence_marker = [], False, ""
         else:
-            m = _RE_KATEX_FENCE_OPEN.match(stripped)
+            m = _FENCE_MARKER_RE.match(stripped)
             if m:
                 if buf:
                     segments.append((False, "\n".join(buf)))
-                buf, in_fence, fence_marker = [line], True, m.group(1)
+                buf, in_fence, fence_marker = [line], True, m.group()
             else:
                 buf.append(line)
     # 流式半截 fence 到结尾：整段视为 fence，不提取
@@ -3574,9 +3578,9 @@ def _extract_fenced_code(md_text: str) -> tuple[list[str], str]:
     fence_marker = ""
     offset = 0  # 当前行之前累计的字符数（协议块状态取样用）
     for line in md_text.split("\n"):
-        stripped = line.lstrip()
+        stripped = line.strip()
         if buf is None:
-            m = _RE_KATEX_FENCE_OPEN.match(stripped)
+            m = _FENCE_MARKER_RE.match(stripped)
             # 🐛 孤儿 fence 熔断（2026-10-12 消息卡内容截断根因）：
             # 开栏时若处于未闭合协议块（<think>/<tool>/注册 tag）内部，
             # 这是协议块内容里的字面 fence（典型：模型思考里贴代码忘写闭合）。
@@ -3591,13 +3595,13 @@ def _extract_fenced_code(md_text: str) -> tuple[list[str], str]:
                 or tag_open_count > 0
                 or _PARTIAL_TAG_TAIL_RE.search(md_text[max(0, offset - _PARTIAL_TAG_TAIL_WINDOW) : offset])
             ):
-                fence_marker = m.group(1)
+                fence_marker = m.group()
                 buf = [line]
             else:
                 out_lines.append(line)
         else:
             buf.append(line)
-            if stripped.startswith(fence_marker):
+            if line.rstrip() == fence_marker:
                 fences.append("\n".join(buf))
                 out_lines.append(f"\x00F{len(fences) - 1}\x00")
                 buf = None
@@ -4553,14 +4557,14 @@ def _extract_closed_segments(md: str):
         was_open = fence_open
         if "`" in seg or "~" in seg:
             for line in seg.split("\n"):
-                tok = line.lstrip(" \t")[:3]
+                stripped = line.strip()
                 if fence_open:
-                    if tok == fence_marker:
+                    if line.rstrip() == fence_marker:
                         fence_open = False
                         fence_marker = ""
-                elif tok in ("```", "~~~"):
+                elif opening := _FENCE_MARKER_RE.match(stripped):
                     fence_open = True
-                    fence_marker = tok
+                    fence_marker = opening.group()
                     fence_start = i
         if fence_open:
             # fence 开启未闭合（本段开栏 / fence 内延续 / 闭后又开）→ 不产出，

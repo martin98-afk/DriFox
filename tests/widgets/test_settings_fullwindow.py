@@ -44,7 +44,10 @@ def test_settings_card_fullwindow_layout_and_back_button(qtbot, qapp):
 @pytest.fixture()
 def tm_with_settings(qtbot, qapp, monkeypatch):
     from app.utils import window_drag_state
+    from app.widgets.cards import global_card_controller
 
+    # 控制器绑定当前主窗，不能把已销毁的设置宿主留给后续完整窗口用例。
+    monkeypatch.setattr(global_card_controller, "_controller", None)
     # 临时主窗销毁时可能仍有未到期的 moveEvent 防抖，不能污染后一条用例。
     monkeypatch.setattr(window_drag_state, "any_window_dragging", False)
     TabManagerWindow._instance = None

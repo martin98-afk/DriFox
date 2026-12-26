@@ -663,16 +663,19 @@ class SessionManager(QObject):
     def get_session_names(self) -> List[str]:
         return [s.name for s in self.sessions]
 
-
     def set_current_session(self, session: ChatSession):
-        # 三个分支（首次 / 索引越界 / 覆盖当前位）语义一致：append 或覆盖后设为当前，
-        # 末尾统一执行淘汰与非活跃消息体释放。
         self._attach_loader(session)
         if self.current_index < 0 or self.current_index >= len(self.sessions):
             self.sessions.append(session)
             self.current_index = len(self.sessions) - 1
         else:
             self.sessions[self.current_index] = session
+        # 重开历史会话可能重建同 ID 对象。移除旧副本，确保按 ID 取到新对象的模型与消息。
+        for index in range(len(self.sessions) - 1, -1, -1):
+            if index != self.current_index and self.sessions[index].session_id == session.session_id:
+                self.sessions.pop(index)
+                if index < self.current_index:
+                    self.current_index -= 1
         self._touch_session(session.session_id)
         self._evict_if_needed()
         self._release_stale_messages()

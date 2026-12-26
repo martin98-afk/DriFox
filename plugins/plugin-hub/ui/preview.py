@@ -7,7 +7,7 @@ from pathlib import Path
 import traceback
 from uuid import uuid4
 
-from PyQt5.QtCore import QFileSystemWatcher, Qt, QTimer
+from PyQt5.QtCore import QFileSystemWatcher, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor, QPalette
 from PyQt5.QtWidgets import QHBoxLayout, QLabel, QPlainTextEdit, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 
@@ -341,6 +341,8 @@ class _TrialName(QLabel):
 class TrialPanel(QWidget):
     """原生和 Web 页面都挂到同一块内容区。切回列表时暂存当前控件。"""
 
+    leave_requested = pyqtSignal()
+
     def __init__(self, hub):
         super().__init__(hub)
         self.hub = hub
@@ -349,6 +351,7 @@ class TrialPanel(QWidget):
         self.widget = None
         self.error = ""
         self._mark_on_ready = False
+        self._suppress_leave_signal = False
         self._attempt = 0
         self._probe = None
         self._play_state = None
@@ -566,6 +569,8 @@ class TrialPanel(QWidget):
         if self.hub.view:
             self.hub.view.show()
         self.hub.refresh()
+        if not self._suppress_leave_signal:
+            self.leave_requested.emit()
 
     def _remember_play(self, track):
         """跨版只传同一任务、同一入口主动导出的少量交互状态，不写入文件或回执。"""
@@ -972,7 +977,11 @@ class TrialPanel(QWidget):
                 "修复这次预览错误，保留其余功能。" if self.track.failed else "继续完成试选，保留已有内容。"
             )
             return
-        self.leave()
+        self._suppress_leave_signal = True
+        try:
+            self.leave()
+        finally:
+            self._suppress_leave_signal = False
         self.hub.run_js("studio.revise()")
 
     def review(self):

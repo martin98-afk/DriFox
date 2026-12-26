@@ -37,6 +37,7 @@ from PyQt5.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QScrollArea,
     QVBoxLayout,
     QWidget,
 )
@@ -1052,6 +1053,8 @@ class _SettingsFullWindowHost(QWidget):
         anim = owner._wb_anim
         moving = anim is not None and anim.state() == QVariantAnimation.Running
         canvas = owner.rect() if moving else rect
+        old_mask = self.mask()
+        old_width = old_mask.boundingRect().width() if not old_mask.isEmpty() else self.width()
         if self.geometry() != canvas:
             self.setGeometry(canvas)
         inset = owner._splitter.handleWidth() if rect.width() < owner.width() else 0
@@ -1060,8 +1063,28 @@ class _SettingsFullWindowHost(QWidget):
         edge = rect.width() - inset
         if 0 < edge < self.width():
             self.setMask(QRegion(0, 0, edge, self.height()))
-        elif not self.mask().isEmpty():
+        elif not old_mask.isEmpty():
             self.clearMask()
+        if edge > old_width and self.isVisible():
+            self._update_exposed(QRegion(old_width, 0, edge - old_width, self.height()))
+
+    def _update_exposed(self, region: QRegion) -> None:
+        """补画裁剪刚刚放开的区域。整窗卡和宿主的坐标原点都在窗口左上角。"""
+        card = self._owner._settings_fullwindow_card
+        if region.isEmpty() or card is None or _sip.isdeleted(card) or not card.isVisible():
+            return
+        # Qt 会从父控件的重绘区扣除不透明子控件。设置页的外层、导航和正文
+        # 都有独立的实底滚动内容，单独 update 卡片会留下底层对话和前一帧阴影。
+        # 首帧布局后才显示的滚动区也要覆盖，不能在 show 时缓存可见列表。
+        for scroll in card.findChildren(QAbstractScrollArea):
+            if not scroll.isVisible():
+                continue
+            surface = scroll.widget() if isinstance(scroll, QScrollArea) else scroll.viewport()
+            if surface is None:
+                continue
+            local = region.translated(-surface.mapTo(card, QPoint())).intersected(surface.rect())
+            if not local.isEmpty():
+                surface.update(local)
 
     def animate(self, opening: bool) -> None:
         """只裁剪卡片，宿主仍接收未展开区域的点击，底下保留真实对话画面。"""
@@ -1087,9 +1110,12 @@ class _SettingsFullWindowHost(QWidget):
         card = self._owner._settings_fullwindow_card
         if card is None or _sip.isdeleted(card):
             return
+        previous = card.mask()
         if progress >= 1:
             self._edge = QPainterPath()
             card.clearMask()
+            if not previous.isEmpty():
+                self._update_exposed(QRegion(card.rect()).subtracted(previous))
             return
         # 左下角固定，只给向外运动的右上角留圆角，收尾时贴合窗口边缘。
         width = round(32 + (card.width() - 32) * progress)
@@ -1104,7 +1130,10 @@ class _SettingsFullWindowHost(QWidget):
                 self.update(0, bounds.top() - 8, bounds.right() + 9, 32)
                 self.update(bounds.right() - 23, bounds.top(), 32, bounds.height())
         self._edge = path
-        card.setMask(QRegion(path.toFillPolygon().toPolygon()).intersected(card.rect()))
+        visible = QRegion(path.toFillPolygon().toPolygon()).intersected(card.rect())
+        card.setMask(visible)
+        if not self.closing:
+            self._update_exposed(visible.subtracted(previous))
 
     def paintEvent(self, event):
         if self._edge.isEmpty():

@@ -112,6 +112,35 @@ def test_open_reply_header_keeps_summary_beside_title(qtbot):
     assert not header.disclosure.accessibleDescription()
 
 
+def test_header_click_on_rich_summary_toggles(qtbot):
+    """富文本摘要 QLabel 不能吞掉点击；点摘要与点标题一样切换折叠。"""
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtTest import QTest
+
+    from app.widgets.inline_disclosure import InlinePanelSection
+
+    class _RichSummary(QWidget):
+        heightChanged = pyqtSignal()
+        summaryChanged = pyqtSignal()
+
+        def panel_summary(self):
+            return {
+                "html": "1 个文件&nbsp;&nbsp; <span style='color: #217348'>+48</span>",
+                "description": "1 个文件，新增 48 行，删除 0 行",
+            }
+
+    host = QWidget()
+    qtbot.addWidget(host)
+    section = InlinePanelSection(_RichSummary(host), "更改", "差异对比", collapsed=False, parent=host)
+    host.resize(480, 160)
+    host.show()
+    QTest.mouseClick(section.header._extra_label, Qt.LeftButton)
+    assert section.collapsed
+    assert section.header._extra_label.toolTip() == "1 个文件，新增 48 行，删除 0 行"
+    QTest.mouseClick(section.header._extra_label, Qt.LeftButton)
+    assert not section.collapsed
+
+
 def test_ensure_is_idempotent(card, registry):
     registry.register_card_inline_panel("demo", "panel", _DemoPanel)
 

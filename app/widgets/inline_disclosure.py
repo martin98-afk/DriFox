@@ -75,6 +75,10 @@ class InlinePanelHeader(QFrame):
         self._extra_label = QLabel(self)
         self._extra_label.setObjectName("sectionSummary")
         layout.addWidget(self._extra_label)
+        # QLabel 默认 LinksAccessibleByMouse 会为富文本摘要建文本控制，
+        # 点击摘要文字被它接管而不再冒泡到 header 的 mouseReleaseEvent。
+        for label in (self._icon_label, self._title_label, self._extra_label):
+            label.setTextInteractionFlags(Qt.NoTextInteraction)
         if summary_beside_title:
             self._extra_label.setMinimumWidth(1)
             layout.addStretch(1)

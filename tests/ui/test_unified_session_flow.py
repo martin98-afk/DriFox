@@ -361,6 +361,47 @@ def test_switch_away_keeps_background_stream_and_switch_back_restores_ui(flow):
     assert mw._is_streaming is False
 
 
+def test_switch_model_after_reopening_session_changes_next_request(flow, monkeypatch):
+    mw, qtbot = flow["mw"], flow["qtbot"]
+    configs = {
+        "old-provider": {"provider_name": "Old", "模型名称": "old-model", "API_URL": "https://old.invalid"},
+        "new-provider": {"provider_name": "New", "模型名称": "new-model", "API_URL": "https://new.invalid"},
+    }
+    monkeypatch.setattr(mw, "_valid_configs", configs)
+    monkeypatch.setattr(mw, "_load_model_configs", lambda *args, **kwargs: None)
+    monkeypatch.setattr(mw, "_update_balance_display", lambda: None)
+    monkeypatch.setattr(mw.cfg, "set", lambda *args, **kwargs: None)
+
+    manager = mw.session_manager
+    original = manager.create_new_session()
+    sid = original.session_id
+    flow["seeded"].add(sid)
+    original.metadata["model"] = {"config_id": "old-provider", "model_name": "old-model"}
+    original.messages = [{"role": "user", "content": "已有对话"}]
+    mw.history_manager.save_session(
+        messages=original.messages, title="模型切换", session_id=sid, metadata=original.metadata
+    )
+    mw.history_manager.flush()
+
+    # 新建草稿会使原会话留在缓存里，重新打开历史时会构造同 ID 的新对象。
+    draft = manager.create_new_session()
+    flow["seeded"].add(draft.session_id)
+    mw._switch_to_session_by_id(sid)
+    assert manager.get_current_session() is not original
+    mw._on_model_selected_from_popup("new-provider", "new-model")
+    mw._on_send_clicked("换模型后继续")
+    engine = flow["engines"][sid]
+    qtbot.waitUntil(lambda: bool(engine.sent))
+
+    request = engine.sent[-1][1]["_llm_config"]
+    assert (request["config_id"], request["模型名称"], request["API_URL"]) == (
+        "new-provider",
+        "new-model",
+        "https://new.invalid",
+    )
+    assert [s for s in manager.get_all_sessions() if s.session_id == sid] == [manager.get_current_session()]
+
+
 def test_background_stream_finish_persists_and_visible_after_switch_back(flow):
     tm, mw, backend, svc, engines, qtbot = (
         flow["tm"], flow["mw"], flow["backend"], flow["svc"], flow["engines"], flow["qtbot"]

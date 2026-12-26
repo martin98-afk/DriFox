@@ -106,6 +106,7 @@
   `_make_service_bridge` 按会话 `session_id` 发布事件 + 无头落盘（`messages_updated` 合并写回 + 持久化，
   `stream_finished`/`error` 持久化；`message_merge.py` 抽共享纯函数，主窗口同源委托）。
   切换当前会话（`set_current_session`）不停已派发的后台会话 run。
+  `SessionManager` 为每个会话 ID 只保留一个对象。重开历史会话时替换旧副本，发送按 ID 读取最新的模型选择。
   测试：`tests/core/test_session_runner_dispatch.py`、`tests/core/test_backend_session_runner.py`。
 - **P2b UI 接入完成（当前会话引擎绑定 / 切会话不停流 / 切回重建）**：
   `ChatBackend.bind_ui_session(sid)`（`_ui_session_id` 动态分发：服务桥总是执行、UI 回调仅当前 UI 绑定会话；

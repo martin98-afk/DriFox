@@ -1009,29 +1009,114 @@ class Editor(QLineEdit):
 def test_draft_drawer_rename_trash_undo_and_erase(studio, qtbot):
     page, js = studio.page, studio.js
     assert page.rpc_create("花园")["ok"]
+def test_draft_drawer_rename_trash_undo_and_erase(studio, qtbot):
+    page, js = studio.page, studio.js
+    assert page.rpc_create("花园")["ok"]
     first = page._track
     assert page.rpc_create("草地")["ok"]
     second = page._track
     js("document.querySelector('.draft-toggle').click()")
-    qtbot.waitUntil(lambda: js("document.querySelectorAll('.draft-row').length") == 2)
-    js("document.querySelector('.draft-row .btn').click()")
-    js("document.querySelector('.draft-row input').value='花园二号';document.querySelector('.draft-row .btn').click()")
-    qtbot.waitUntil(lambda: second.alias == "花园二号")
+    qtbot.waitUntil(lambda: js("document.querySelectorAll('.draft-item').length") == 2)
+    # 点击草稿列表时隐藏底下的插件市场，且底部不再出现回收站区块
+    assert js("document.querySelector('.hub-body').offsetHeight === 0")
+    assert js("!document.querySelector('.draft-trash')")
+
+    # 通过行尾更多菜单原地展开改名框（不离开草稿页）
+    js("document.querySelectorAll('.draft-more')[0].click()")
+    qtbot.waitUntil(lambda: js("!!document.querySelector('.menu li li, li[role=menuitem]')"))
+    js("Array.from(document.querySelectorAll('li[role=menuitem]')).find(li => li.textContent.includes('改名')).click()")
+    qtbot.waitUntil(lambda: js("!!document.querySelector('.draft-item.editing input.draft-input')"))
+    assert js("document.querySelector('.hub-body').offsetHeight === 0")
+    # 不能为 Servo 留原生 placeholder，否则聚焦时显示成整段选中文本
+    assert js("document.querySelector('.draft-input').hasAttribute('placeholder')") is False
+    # 焦点放在输入框里按 Esc / 点击输入框都不能触发「继续草稿」离开当前页
+    js("const inp=document.querySelector('.draft-input'); inp.focus(); document.activeElement === inp")
+    js("const i=document.querySelector('.draft-input'); i.value='草地二号'; i.dispatchEvent(new Event('input'));")
+    assert page._track is second and js("!document.querySelector('.draft-list').hidden")
+    # 保存按钮在展开区最后一行最后一个按钮
+    js("document.querySelector('.draft-expand.open .draft-btn-save').click()")
+    qtbot.waitUntil(lambda: second.alias == "草地二号")
     qtbot.waitUntil(
         lambda: js(
-            "!!document.querySelector('.draft-title') && document.querySelector('.draft-title').textContent.includes('花园二号')"
+            "Array.from(document.querySelectorAll('.draft-item-title')).some(n => n.textContent.includes('草地二号'))"
         )
     )
-    js("document.querySelector('.draft-row .btn:last-child').click()")
-    qtbot.waitUntil(lambda: page._track is first)
+    qtbot.waitUntil(lambda: js("!document.querySelector('.draft-expand.open')"))
+    # 改名后仍然停留在草稿页，不回插件首页
+    assert js("!document.querySelector('.draft-list').hidden && document.querySelector('.hub-body').offsetHeight === 0")
+
+    # 点第一行「继续制作」原地展开提示词输入框，补想法填到底部输入框（这里无 input_area 应报失败提示并不跳页）
+    js("document.querySelector('.draft-cta').click()")
+    qtbot.waitUntil(lambda: js("!!document.querySelector('textarea.draft-input')"))
+    assert js("document.querySelector('textarea.draft-input').hasAttribute('placeholder')") is False
+    assert js("studio.panel.hidden === true")
+    js("const t=document.querySelector('textarea.draft-input'); t.value='加个浇水按钮'; t.dispatchEvent(new Event('input'));")
+    js("document.querySelector('.draft-btn-fill').click()")
+    qtbot.waitUntil(lambda: js("document.querySelector('.draft-inline-msg.err') !== null"))
+    assert js("document.querySelector('.draft-list').hidden === false")
+    js("document.querySelector('textarea.draft-input').dispatchEvent(new KeyboardEvent('keydown', {key:'Escape', bubbles:true}))")
+    qtbot.waitUntil(lambda: js("!document.querySelector('.draft-expand.open')"))
+
+    # 移到回收站（顶部第二行 = 草地二号），顶部「撤销」出现，回收站不会出现在底部
+    js("Array.from(document.querySelectorAll('.draft-item'))[0].querySelector('.draft-more').click()")
+    qtbot.waitUntil(lambda: js("document.querySelectorAll('li[role=menuitem]').length >= 2"))
+    js("Array.from(document.querySelectorAll('li[role=menuitem]')).find(li => li.textContent.includes('回收站')).click()")
+    qtbot.waitUntil(lambda: js("document.querySelector('.draft-list').textContent.includes('撤销')") and page._track is first)
     assert not second.folder.exists()
-    qtbot.waitUntil(lambda: js("document.querySelector('.draft-list').textContent.includes('撤销')"))
-    js("document.querySelector('.draft-row .btn').click()")
-    qtbot.waitUntil(lambda: second.folder.exists())
-    assert page._projects[second.folder.name].alias == "花园二号"
+    assert js("!document.querySelector('.draft-trash-row')")
+
+    # 通过顶部「回收站」独立 tab 查看和恢复，恢复后自动回到同一个回收站页
+    js("document.querySelectorAll('.draft-toggle')[1].click()")
+    qtbot.waitUntil(lambda: js("document.querySelectorAll('.draft-trash-row').length === 1"))
+    assert js("document.querySelector('.draft-page-head strong').textContent.includes('回收站')")
+    js("document.querySelector('.draft-trash-row .draft-inline-btn').click()")
+    qtbot.waitUntil(lambda: second.folder.exists() and js("document.querySelectorAll('.draft-trash-row').length === 0"))
+    assert page._projects[second.folder.name].alias == "草地二号"
     assert page.rpc_manage_draft(second.folder.name, "delete")["ok"]
     assert page.rpc_manage_draft(second.folder.name, "erase")["ok"]
     assert page.rpc_drafts()["deleted"] == [] and first.folder.exists()
+
+
+def test_draft_inline_prompt_fill_writes_input_area_without_sending_or_leaving(studio, qtbot):
+    from PyQt5.QtWidgets import QPlainTextEdit, QVBoxLayout, QWidget
+
+    from app.utils.input_context import create_context
+
+    class FakeHost(QWidget):
+        pass
+
+    page, js = studio.page, studio.js
+    host = page.window()
+    area = QPlainTextEdit(host)
+    host.input_area = area
+    host._attachments = []
+
+    class Sig:
+        @staticmethod
+        def emit(paths):
+            area.setProperty("context_paths", list(paths))
+
+    area.files_dropped = Sig
+    assert page.rpc_create("灯泡")["ok"]
+    track = page._track
+
+    studio.writer.reset_mock()
+    res = page.rpc_fill_draft(track.folder.name, "灯泡", "改成暖黄色可以调亮度")
+    assert res["ok"], res
+    assert "暖黄色" in area.toPlainText()
+    studio.writer.assert_not_called()  # 不通过旧 studio writer 自动提交给聊天
+    assert not res.get("sent")
+
+    js("document.querySelector('.draft-toggle').click()")
+    qtbot.waitUntil(lambda: js("document.querySelectorAll('.draft-item').length") == 1)
+    js("document.querySelector('.draft-item').style.opacity = '1'; document.querySelector('.draft-cta').click()")
+    qtbot.waitUntil(lambda: js("!!document.querySelector('textarea.draft-input')"))
+    js("const t=document.querySelector('textarea.draft-input'); t.value='换个蓝色图标，再宽一点'; t.dispatchEvent(new Event('input'));")
+    js("document.querySelector('.draft-btn-fill').click()")
+    qtbot.waitUntil(lambda: "蓝色图标" in area.toPlainText())
+    # 成功后留在草稿页/编辑框自动收起，不回插件首页
+    qtbot.waitUntil(lambda: js("!document.querySelector('.draft-expand.open')"))
+    assert js("document.querySelector('.draft-list').hidden === false && studio.panel.hidden === true")
 
 
 def test_installed_plugin_annotate_copy_and_continue_after_install(studio, qtbot, tmp_path, monkeypatch):
@@ -1204,12 +1289,13 @@ class PluginPage(QLineEdit):
         qtbot.waitUntil(
             lambda: js("!document.querySelector('.draft-list').hidden && !!document.querySelector('.draft-title')")
         )
+        assert js("document.querySelector('.hub-body').offsetHeight === 0")
         js("document.querySelector('.draft-title').click()")
         qtbot.waitUntil(page.trial.isVisible)
         assert page.trial.widget is widget
         page.trial.back.click()
-        qtbot.waitUntil(lambda: js("document.querySelector('.draft-title').offsetHeight>0"))
-        assert js("!document.querySelector('.track-detail') && document.querySelector('.hub-body').offsetHeight>0")
+        qtbot.waitUntil(lambda: js("document.querySelector('.draft-title') && document.querySelector('.draft-title').offsetHeight>0"))
+        assert js("!document.querySelector('.track-detail') && document.querySelector('.hub-body').offsetHeight === 0")
         js("document.querySelector('.draft-toggle').click()")
         qtbot.waitUntil(
             lambda: js(

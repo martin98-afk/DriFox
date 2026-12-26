@@ -3249,6 +3249,12 @@ QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q \
 
 交互回归见 `tests/widgets/test_settings_fullwindow.py`、`tests/widgets/test_model_selection_isolation.py`、`tests/widgets/test_t016_model_search_visibility.py` 和 `tests/ui/test_settings_first_use.py`。
 
+### 设置动画的合成帧回归
+
+只改变设置卡片的裁剪区时，Qt 未必会重画内层不透明的滚动内容，已展开区域会留下旧对话和多道边缘阴影。设置宿主现在计算每帧新露出的区域，转换到各可见滚动内容的坐标后分别请求更新。工作台收起时露出的右侧区域也按此处理。保留左下角开合，无需逐帧重排或截取整页。
+
+在完整窗口测试中用纯色标记底层，直接读取 Qt 离屏窗口已经合成的像素。控件自身的 grab 会补画内容，不能用来检查这类残影。修复前右侧工作台展开和关闭两种场景都能复现，修复后在 1 倍和 2 倍缩放可采样区域内均无标记色穿透。回归见 `tests/ui/test_settings_first_use.py::test_settings_reveal_paints_exposed_scroll_surfaces`，覆盖展开、返回中途反向和切到外观页后重开。
+
 <a id="history-web-list"></a>
 
 ## 2026-12-27 会话列表切换与滚动

@@ -165,13 +165,18 @@ def _aggregate_records(ctx):
     均值从 40+ 拉到个位数；纯工具调用尤其容易命中（模型不吐正文/思考，
     sink 曾只在 content/reasoning 打 TTFT）。少一个样本好过贡献错误数值。
     """
-    from .trace_collector import TraceCollectorHub
-    from .trace_models import EntryKind
+    global _ENTRY_KIND_CLS
+    if _ENTRY_KIND_CLS is None:
+        import importlib as _il
+        _EK = _il.import_module(__name__ + ".trace_models").EntryKind
+
+        _ENTRY_KIND_CLS = _EK
+    EntryKind = _ENTRY_KIND_CLS
 
     mw = ctx.get("main_widget")
     if mw is None:
         return None
-    collector = _footer_hub(TraceCollectorHub).collector_for(mw)
+    collector = (_FOOTER_HUB or _get_footer_hub()).collector_for(mw)
     if collector is None:
         return None
     # 投影未跟上会话切换时不聚合：加载历史会话瞬间 collector.records 可能还
@@ -260,24 +265,27 @@ def _fmt_tps(tps: float) -> str:
 # 页脚与轨迹卡共享的窗口采集器 hub（模块级单例；
 # 轨迹卡未打开也能对任意窗口惰性建 collector 并重投影落盘消息）
 _FOOTER_HUB = None
+_ENTRY_KIND_CLS = None
+
+
+def _get_footer_hub():
+    """进程级共享 hub（与轨迹卡片同一份；跨热重载保留 collector 的订阅与计时）。"""
+    import importlib
+
+    tc_mod = importlib.import_module(__name__ + ".trace_collector")
+    return tc_mod.get_process_shared_hub()
 
 
 def _footer_hub(hub_cls):
-    global _FOOTER_HUB
-    if _FOOTER_HUB is None:
-        from PyQt5.QtCore import QCoreApplication
-
-        _FOOTER_HUB = hub_cls(QCoreApplication.instance())
-    return _FOOTER_HUB
+    return _FOOTER_HUB if _FOOTER_HUB is not None else _get_footer_hub()
 
 
 def register_ui(registry) -> None:
     """注册 agent_trace 的 UI 组件。"""
     global _FOOTER_HUB
-    if _FOOTER_HUB is not None:
-        _FOOTER_HUB.dispose()
-        _FOOTER_HUB.deleteLater()
-        _FOOTER_HUB = None
+    # 热重载不销毁共享 hub：collector 后台持续收集，重开卡片或切回页签只是重绑显示。
+    # 仅丢弃本模块缓存的 hub 弱引用占位（重新从进程级单例拿）。
+    _FOOTER_HUB = None
     # 延迟 import — card widget 依赖 PyQt5，注册期不必即时加载
     from .trace_card import TraceCardWidget
 

@@ -445,9 +445,14 @@ function renderTile(tile) {
     return card;
 }
 
-// 搜索框回车直达首个命中，避开输入法确认候选词的回车。
+// 搜索框回车直达首个命中，避开输入法确认候选词的回车。草稿/回收站页内部 Esc 自行收起。
 document.addEventListener('keydown', event => {
-    if (!studio.panel.hidden || root.classList.contains('browsing') || openMenu || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+    if (!studio.panel.hidden || openMenu || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+    if (event.target && event.target.closest && event.target.closest('.draft-list')) return;
+    if (root.classList.contains('browsing')) {
+        if (event.key === 'Escape') { event.preventDefault(); library.close(); }
+        return;
+    }
     if (event.ctrlKey || event.metaKey || event.altKey) return;
     if (event.key === '/' && event.target !== search.input) {
         event.preventDefault();
@@ -461,7 +466,6 @@ document.addEventListener('keydown', event => {
     }
 });
 
-// Qt 侧空白区点击、切页和窗口切换都可从这里结束交互，不清空搜索词。
 window.dismissHubInteraction = () => {
     dismissActions();
     document.activeElement?.blur();
@@ -714,7 +718,7 @@ function makeStudio() {
         body.classList.remove('composing');
         persist();
         if (!saving && document.activeElement !== search.input) {
-            if (returnToDrafts) library.show();
+            if (returnToDrafts) library.show('drafts');
             else grid.querySelector('.hub-create')?.focus();
         }
         returnToDrafts = false;
@@ -804,100 +808,459 @@ search.input.addEventListener('focus',()=>{ if (!studio.panel.hidden) studio.lea
 function makeLibrary() {
     const drawer = el('section','draft-list');
     drawer.hidden = true;
-    const toggle = kit.button('草稿', {size:'sm',variant:'ghost',onClick:() => drawer.hidden ? show() : closeDrawer()});
-    toggle.classList.add('draft-toggle');
-    head.insertBefore(toggle,close);
+    let mode = ''; // '' | 'drafts' | 'trash'
+    let returnFromTrial = false;
+
+    const draftsBtn = kit.button('草稿', {size:'sm',variant:'ghost',title:'查看和继续制作草稿',onClick:() => toggleMode('drafts')});
+    draftsBtn.classList.add('draft-toggle');
+    const trashBtn = kit.button('回收站', {size:'sm',variant:'ghost',title:'查看和恢复回收站里的草稿',onClick:() => toggleMode('trash')});
+    trashBtn.classList.add('draft-toggle','draft-trash-tab');
+    head.insertBefore(trashBtn,close);
+    head.insertBefore(draftsBtn,trashBtn);
     root.insertBefore(drawer,body);
-    function closeDrawer() {
+
+    drifox.on('return-drafts', () => {
+        // leave_requested 只在 trial.leave() 且 View 恢复显示时发出，直接回草稿列表
+        if (returnFromTrial) {
+            returnFromTrial = false;
+            show('drafts');
+        }
+    });
+
+    function syncTabs() {
+        draftsBtn.setAttribute('aria-expanded', String(mode === 'drafts'));
+        trashBtn.setAttribute('aria-expanded', String(mode === 'trash'));
+        draftsBtn.setAttribute('aria-pressed', String(mode === 'drafts'));
+        trashBtn.setAttribute('aria-pressed', String(mode === 'trash'));
+    }
+    function closeLibrary(restoreFocus = true) {
+        const prev = mode;
+        mode = '';
         drawer.hidden = true;
+        drawer.textContent = '';
+        body.hidden = false;
         root.classList.remove('browsing');
-        toggle.setAttribute('aria-expanded','false');
+        syncTabs();
+        if (restoreFocus) (prev === 'trash' ? trashBtn : draftsBtn).focus();
     }
-    search.input.addEventListener('focus',closeDrawer);
-    drawer.onkeydown = e => { if (e.key === 'Escape') closeDrawer(); };
-    async function manage(id,action,name='') {
-        try {
-            const result = await drifox.rpc('manage_draft',{track_id:id,action,name});
-            if (!result.ok) throw new Error(result.error);
-            await show(action === 'delete' ? id : '');
-        } catch(e) { toastError(e); }
+    function closeDrawer(restoreFocus = false, userDriven = false) {
+        if (userDriven) returnFromTrial = false;
+        // 非用户主动的 closeLibrary(false)（如 blur 收起）保留草稿列表内容本身，便于恢复判断
+        if (mode) closeLibrary(restoreFocus);
     }
-    function describe(item) {
-        return item.installed ? '已安装' : item.failed ? '需要修复' :
-            item.version ? '第 '+item.version+' 版 · '+item.placement : '继续制作';
+    function toggleMode(next) {
+        returnFromTrial = false;
+        if (mode === next) closeLibrary(true);
+        else show(next);
     }
-    function sync(item) {
-        if (drawer.hidden || !item) return;
-        const row = Array.from(drawer.querySelectorAll('.draft-title')).find(node=>node.dataset.id===item.id);
-        if (row) {
-            row.firstChild.textContent = item.alias || item.plugin || item.brief;
-            row.lastChild.textContent = describe(item);
+    search.input.addEventListener('focus', () => { returnFromTrial = false; closeDrawer(false); });
+
+    const prevDismiss = window.dismissHubInteraction;
+    window.dismissHubInteraction = () => {
+        if (prevDismiss) prevDismiss();
+        closeDrawer(false);
+    };
+
+    drawer.addEventListener('keydown', e => {
+        if (e.key !== 'Escape' || e.defaultPrevented) return;
+        const openBox = Array.from(drawer.querySelectorAll('.draft-expand.open'))[0];
+        e.preventDefault();
+        e.stopPropagation();
+        if (openBox) collapseExpand(openBox);
+        else closeLibrary(true);
+    });
+
+    // 叠层提示：不使用原生 placeholder，规避 Servo 将它画成整块选中态的兼容问题
+    function fieldWithHint(tag, hintText, ariaLabel, maxLen) {
+        const wrap = el('span','draft-field');
+        const input = el(tag,'draft-input');
+        input.setAttribute('aria-label',ariaLabel);
+        if (maxLen) input.maxLength = maxLen;
+        if (tag === 'textarea') input.rows = 2;
+        const hint = el('span','draft-field-hint' + (tag === 'textarea' ? ' multi' : ''),hintText);
+        hint.setAttribute('aria-hidden','true');
+        const syncHint = () => { hint.hidden = !!input.value; };
+        input.addEventListener('input', syncHint);
+        input.addEventListener('change', syncHint);
+        wrap.append(input,hint);
+        syncHint();
+        return {wrap, input, syncHint};
+    }
+    function focusEnd(input) {
+        input.focus({preventScroll:true});
+        const len = input.value.length;
+        try { input.setSelectionRange(len,len); } catch (_) {}
+    }
+
+    // 原地展开/收起动画（不离开草稿页、不重绘其它行）
+    function expandRow(row, buildContent) {
+        for (const ex of Array.from(row.querySelectorAll(':scope > .draft-expand'))) ex.remove();
+        row.classList.add('editing','expanding');
+        row.querySelector('.draft-item-info')?.classList.add('dimmed');
+        const expand = el('div','draft-expand');
+        const inner = el('div','draft-expand-inner');
+        expand.append(inner);
+        buildContent(inner, expand);
+        row.append(expand);
+        const fullH = inner.scrollHeight + 4;
+        expand.style.maxHeight = '0px';
+        expand.style.opacity = '0';
+        requestAnimationFrame(() => {
+            requestAnimationFrame(() => {
+                expand.classList.add('open');
+                expand.style.maxHeight = (fullH + 20) + 'px';
+                expand.style.opacity = '1';
+            });
+        });
+        setTimeout(() => { if (expand.isConnected && expand.classList.contains('open')) expand.style.maxHeight = 'none'; }, 260);
+        return expand;
+    }
+    function collapseExpand(expand, afterRemove) {
+        if (!expand || !expand.isConnected) return;
+        const row = expand.closest('.draft-item');
+        const h = expand.firstChild ? expand.firstChild.scrollHeight : expand.offsetHeight;
+        expand.classList.remove('open');
+        expand.style.maxHeight = (h + 12) + 'px';
+        expand.style.opacity = '1';
+        void expand.offsetHeight;
+        expand.style.maxHeight = '0px';
+        expand.style.opacity = '0';
+        setTimeout(() => {
+            expand.remove();
+            if (row && row.isConnected && !row.querySelector(':scope > .draft-expand')) {
+                row.classList.remove('editing','expanding');
+                row.querySelector('.draft-item-info')?.classList.remove('dimmed');
+                if (afterRemove) afterRemove();
+            }
+        }, 230);
+    }
+
+    function closeExpandNow(row) {
+        if (!row) return;
+        for (const ex of Array.from(row.querySelectorAll(':scope > .draft-expand'))) ex.remove();
+        row.classList.remove('editing','expanding');
+        row.querySelector('.draft-item-info')?.classList.remove('dimmed');
+    }
+    async function postManage(id,action,name='') {
+        const result = await drifox.rpc('manage_draft',{track_id:id,action,name});
+        if (!result.ok) throw new Error(result.error || '操作失败，请重试。');
+        return result;
+    }
+
+    function refreshRowLabels(row,item) {
+        row.title = ((item.brief || item.plugin) ? (item.brief || item.plugin) + '\n' : '') + '点开预览这个草稿';
+        const t = row.querySelector('.draft-item-title');
+        const m = row.querySelector('.draft-item-meta');
+        if (t) t.textContent = preferredTitle(item);
+        if (m) m.textContent = metaText(item);
+        const more = row.querySelector('.draft-more');
+        if (more) more.setAttribute('aria-label','更多操作：'+preferredTitle(item));
+        const cta = row.querySelector('.draft-cta');
+        if (cta) {
+            cta.textContent = item.failed ? '修复' : (item.version || item.signal || item.live) ? '改一改' : '继续制作';
         }
     }
+
+    // 改名：原地展开，不出现原生 placeholder 选中态；保存只改这一行文字
+    function openRename(row,item) {
+        let exRef = null;
+        exRef = expandRow(row, (inner, ex) => {
+            const field = fieldWithHint('input','给草稿起个名字（最多 48 字）','草稿名称',48);
+            field.input.value = item.alias || '';
+            field.syncHint();
+            const bar = el('div','draft-inline-bar');
+            const status = el('span','draft-inline-msg','Enter 保存 · Esc 取消');
+            const finish = () => collapseExpand(ex, () => row.focus());
+            const cancel = kit.button('取消', {size:'sm',variant:'ghost',onClick:ev => { ev.stopPropagation(); finish(); }});
+            const save = kit.button('保存', {size:'sm',variant:'primary',onClick:ev => { ev.stopPropagation(); submit(); }});
+            cancel.classList.add('draft-btn-text');
+            save.classList.add('draft-btn-save');
+            bar.append(status,cancel,save);
+            inner.append(field.wrap,bar);
+
+            const stopRow = ev => ev.stopPropagation();
+            field.wrap.addEventListener('mousedown', stopRow);
+            field.wrap.addEventListener('click', stopRow);
+            bar.addEventListener('mousedown', stopRow);
+            bar.addEventListener('click', stopRow);
+            field.input.addEventListener('keydown', ev => {
+                if (ev.isComposing || ev.keyCode === 229) return;
+                ev.stopPropagation();
+                if (ev.key === 'Enter') { ev.preventDefault(); submit(); }
+                else if (ev.key === 'Escape') { ev.preventDefault(); finish(); }
+            });
+            setTimeout(() => { if (field.input.isConnected) focusEnd(field.input); }, 45);
+
+            async function submit() {
+                const val = field.input.value.trim();
+                if (save.disabled) return;
+                if (val === (item.alias || '')) { finish(); return; }
+                if (val.length > 48) { status.textContent = '草稿名最多 48 个字'; status.classList.add('err'); return; }
+                save.disabled = true;
+                try {
+                    await postManage(item.id,'rename',val);
+                    item.alias = val;
+                    refreshRowLabels(row,item);
+                    collapseExpand(ex, () => row.focus());
+                } catch (err) {
+                    save.disabled = false;
+                    status.textContent = err.message || String(err);
+                    status.classList.add('err');
+                }
+            }
+        });
+        return exRef;
+    }
+
+    // 提示词输入：原地展开，确认后把提示词填进聊天输入框，不自动发送、不跳首页
+    function openPromptInput(row,item) {
+        expandRow(row, (inner, ex) => {
+            const original = (item.brief || item.alias || item.plugin || '').trim();
+            const field = fieldWithHint('textarea','说说想做成什么样，或想改哪里（如：能添加待办并勾选完成）…','修改想法提示词',1900);
+            const bar = el('div','draft-inline-bar');
+            const status = el('span','draft-inline-msg','填到底部输入框，确认后再发送');
+            const finish = () => collapseExpand(ex, () => row.focus());
+            const cancel = kit.button('收起', {size:'sm',variant:'ghost',onClick:ev => { ev.stopPropagation(); finish(); }});
+            const fill = kit.button('填到输入框', {size:'sm',variant:'primary',onClick:ev => { ev.stopPropagation(); submitPrompt(); }});
+            cancel.classList.add('draft-btn-text');
+            fill.classList.add('draft-btn-save','draft-btn-fill');
+            bar.append(status,cancel,fill);
+            inner.append(field.wrap,bar);
+
+            const stopRow = ev => ev.stopPropagation();
+            field.wrap.addEventListener('mousedown', stopRow);
+            field.wrap.addEventListener('click', stopRow);
+            bar.addEventListener('mousedown', stopRow);
+            bar.addEventListener('click', stopRow);
+            field.input.addEventListener('keydown', ev => {
+                ev.stopPropagation();
+                if (ev.isComposing || ev.keyCode === 229) return;
+                if (ev.key === 'Escape') { ev.preventDefault(); finish(); }
+                else if (ev.key === 'Enter' && (ev.metaKey || ev.ctrlKey)) { ev.preventDefault(); submitPrompt(); }
+            });
+            setTimeout(() => { if (field.input.isConnected) focusEnd(field.input); }, 45);
+
+            async function submitPrompt() {
+                const val = field.input.value.trim();
+                if (fill.disabled) return;
+                if (!val) { status.textContent = '先写一句你的想法或修改点'; status.classList.add('err'); focusEnd(field.input); return; }
+                fill.disabled = true;
+                status.textContent = '正在填入…';
+                status.classList.remove('err');
+                try {
+                    const res = await drifox.rpc('fill_draft',{track_id:item.id, brief:original, text:val});
+                    if (!res || !res.ok) throw new Error((res && res.error) || '填入失败，请确认已打开一个对话。');
+                    if (!item.brief) item.brief = val.slice(0,60);
+                    refreshRowLabels(row,item);
+                    status.textContent = '已填入底部输入框 ✓';
+                    setTimeout(() => { if (ex.isConnected) collapseExpand(ex); }, 560);
+                } catch (err) {
+                    fill.disabled = false;
+                    status.textContent = err.message || String(err);
+                    status.classList.add('err');
+                }
+            }
+        });
+    }
+
+    function preferredTitle(item) {
+        return item.alias || item.brief || item.plugin || '未命名草稿';
+    }
+    function describe(item) {
+        if (item.failed) return '加载未完成 · 点「修复」处理';
+        if (item.installed) return '已安装';
+        const place = item.placement && !['保持原位','AI 自动选择','位置待定'].includes(item.placement) ? item.placement : '';
+        if (item.version) return (place ? place + ' · ' : '') + '第 ' + item.version + ' 版';
+        return place || (item.plugin ? '想法草图' : '待开工');
+    }
+    function metaText(item) {
+        if (item.alias && item.brief) return item.brief.slice(0,28);
+        return describe(item);
+    }
+    function dockCode(item) {
+        return item.placement === '左侧栏' ? 'left' : item.placement === '右侧工作台' ? 'right' :
+               item.placement === '下方停靠区' ? 'bottom' : 'full';
+    }
+
+    function buildDraftRow(item) {
+        const row = el('div','draft-item');
+        row.dataset.id = item.id;
+        row.tabIndex = 0;
+
+        const plot = el('span','draft-dock-ico');
+        plot.dataset.dock = dockCode(item);
+        plot.setAttribute('aria-hidden','true');
+        plot.append(el('i',''));
+
+        const titleBtn = el('button','draft-title');
+        titleBtn.type = 'button';
+        titleBtn.title = (item.brief && item.brief !== preferredTitle(item) ? item.brief + '\n' : '') + '点开预览或继续制作';
+        titleBtn.append(el('span','draft-item-title',preferredTitle(item)),el('span','draft-item-meta',metaText(item)));
+        titleBtn.onclick = e => { e.stopPropagation(); resume(item); };
+
+        const info = el('div','draft-item-info');
+        info.append(titleBtn);
+
+        const hasVer = !!(item.version || item.signal || item.live);
+        const promptBtn = kit.button(item.failed ? '修复' : hasVer ? '改一改' : '继续制作', {size:'sm',onClick:e => { e.stopPropagation(); openPromptInput(row,item); }});
+        promptBtn.classList.add('draft-cta');
+        promptBtn.title = '在草稿页展开输入框，填到聊天输入框';
+
+        const more = kit.button('', {size:'sm',variant:'ghost',title:'更多操作',icon:'more'});
+        more.classList.add('draft-more');
+        more.setAttribute('aria-label','更多操作：'+preferredTitle(item));
+        more.setAttribute('aria-expanded','false');
+        more.onclick = e => {
+            e.preventDefault();
+            e.stopPropagation();
+            if (row.classList.contains('editing')) closeExpandNow(row);
+            if (openMenu && more.getAttribute('aria-expanded') === 'true') { closeMenu(false); return; }
+            const rect = more.getBoundingClientRect();
+            kit.menu(rect.right - 136, rect.bottom + 3, [
+                {label:'改名',icon:'edit',action:() => openRename(row,item)},
+                '-',
+                {label:'移到回收站',icon:'trash',danger:true,action:() => deleteDraft(item)}
+            ], more);
+        };
+
+        row.append(plot,info,promptBtn,more);
+        row.onclick = e => {
+            if (row.classList.contains('editing') || e.target.closest('button') || e.target.closest('.draft-expand')) return;
+            resume(item);
+        };
+        row.onkeydown = e => {
+            if (e.target !== row || row.classList.contains('editing')) return;
+            if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); resume(item); }
+        };
+        return row;
+    }
+
+    async function deleteDraft(item) {
+        try {
+            await postManage(item.id,'delete');
+            await show(mode === 'trash' ? 'trash' : 'drafts', mode === 'drafts' ? item.id : '');
+        } catch (err) { toastError(err); }
+    }
+
+    function trashRow(item) {
+        const row = el('div','draft-trash-row');
+        row.dataset.id = item.id;
+        function normalState() {
+            row.textContent = '';
+            const nameNode = el('span','draft-trash-name',item.name);
+            nameNode.title = item.name;
+            const restoreBtn = kit.button('恢复', {size:'sm',onClick:() => manageTrash(item.id,'restore')});
+            restoreBtn.classList.add('draft-inline-btn');
+            const eraseBtn = kit.button('彻底删除', {size:'sm',variant:'ghost',onClick:confirmState});
+            eraseBtn.classList.add('draft-inline-btn','muted');
+            row.append(nameNode,restoreBtn,eraseBtn);
+        }
+        function confirmState() {
+            row.textContent = '';
+            const q = el('span','draft-trash-name confirm','永久删除「'+item.name+'」？');
+            q.title = '永久删除后不可恢复';
+            const yes = kit.button('确认删除', {size:'sm',onClick:() => manageTrash(item.id,'erase')});
+            yes.classList.add('draft-inline-btn','danger');
+            const no = kit.button('取消', {size:'sm',variant:'ghost',onClick:() => { normalState(); row.querySelector('button:last-child')?.focus(); }});
+            no.classList.add('draft-inline-btn','muted');
+            row.append(q,yes,no);
+        }
+        normalState();
+        return row;
+    }
+
+    async function manageTrash(id,action) {
+        try {
+            await postManage(id,action);
+            await show('trash');
+        } catch (e) { toastError(e); }
+    }
+    async function manageUndo(id) {
+        try {
+            await postManage(id,'restore');
+            await show('drafts');
+        } catch (e) { toastError(e); }
+    }
+
+    function sync(item) {
+        if (mode !== 'drafts' || drawer.hidden || !item) return;
+        const row = Array.from(drawer.querySelectorAll('.draft-item')).find(n => n.dataset.id === item.id);
+        if (!row || row.classList.contains('editing')) return;
+        const cached = lastDrafts.find(d => d.id === item.id);
+        const merged = cached ? {...cached,...item,alias:item.alias || cached.alias} : item;
+        refreshRowLabels(row,merged);
+    }
+
+    let lastDrafts = [];
     async function resume(item) {
         try {
             const result = await drifox.rpc('switch_project',{track_id:item.id});
             if (!result.ok) throw new Error('暂时无法打开，请刷新草稿');
             const t = result.track;
-            updateGallery(t);
             if (t.version || t.failed || t.started || t.signal || t.live) {
+                returnFromTrial = true;
+                closeLibrary(false);
+                updateGallery(t);
                 await call('trial',{track_id:item.id});
             } else {
+                closeLibrary(false);
+                updateGallery(t);
                 studio.revise(false,t.brief,true);
             }
-        } catch(e) { toastError(e); }
+        } catch(e) {
+            returnFromTrial = false;
+            toastError(e);
+        }
     }
-    function action(text,fn) {
-        return kit.button(text,{size:'sm',variant:'ghost',onClick:fn});
-    }
-    async function show(undo='') {
+
+    async function show(which = 'drafts', undo = '') {
         try {
             if (!studio.panel.hidden) studio.leave();
             const {drafts,deleted} = await drifox.rpc('drafts');
+            lastDrafts = drafts || [];
+            mode = which;
             drawer.textContent = '';
             drawer.hidden = false;
+            body.hidden = true;
             root.classList.add('browsing');
-            toggle.setAttribute('aria-expanded','true');
-            if (undo) {
-                const tip = el('div','draft-row undo');
-                tip.append(el('span','grow','已移到回收站'),action('撤销',()=>manage(undo,'restore')));
-                drawer.append(tip);
+            syncTabs();
+
+            const wrap = el('div','draft-page');
+            const header = el('div','draft-page-head');
+            const title = el('strong', '', mode === 'drafts' ? '我的草稿' : '回收站');
+            const countEl = el('span', 'draft-count', mode === 'drafts' ? String(drafts.length) : String(deleted.length));
+            title.append(countEl);
+            header.append(title);
+            wrap.append(header);
+
+            if (mode === 'drafts') {
+                if (undo) {
+                    const tip = el('div','draft-undo');
+                    const btn = kit.button('撤销', {size:'sm',variant:'ghost',onClick:()=>manageUndo(undo)});
+                    btn.classList.add('draft-undo-btn');
+                    tip.append(el('span','grow','已移到回收站'),btn);
+                    wrap.append(tip);
+                }
+                if (!drafts.length) {
+                    const empty = el('div','draft-empty');
+                    empty.append(el('p','','还没有草稿'),el('span','','点「+ 创建插件」开始制作后，作品会自动保存在这里。'));
+                    wrap.append(empty);
+                }
+                for (const item of drafts) wrap.append(buildDraftRow(item));
+            } else {
+                wrap.append(el('div','draft-trash-hint','这里只存放试制副本，不影响已安装的插件。'));
+                if (!deleted.length) {
+                    wrap.append(el('div','draft-empty simple','回收站是空的'));
+                } else {
+                    for (const item of deleted) wrap.append(trashRow(item));
+                }
             }
-            drawer.append(el('strong','','我的草稿 · '+drafts.length));
-            if (!drafts.length) drawer.append(el('div','studio-hint','开始制作后，作品会自动保存在这里。'));
-            for (const item of drafts) {
-                const row = el('div','draft-row');
-                const name = item.alias || item.plugin || item.brief;
-                const label = el('button','draft-title');
-                label.title = item.brief;
-                label.dataset.id = item.id;
-                label.append(el('strong','',name),el('span','',describe(item)));
-                label.onclick = () => resume(item);
-                row.append(label,action('改名',()=>{
-                    row.textContent = '';
-                    const input = el('input');
-                    input.value = name.slice(0,48);
-                    input.maxLength = 48;
-                    const save = ()=>manage(item.id,'rename',input.value);
-                    input.onkeydown = e => { if (e.key==='Enter' && !e.isComposing) save(); };
-                    row.append(input,action('保存',save),action('取消',()=>show()));
-                    input.focus(); input.select();
-                }),action('删除',()=>manage(item.id,'delete')));
-                drawer.append(row);
-            }
-            if (deleted.length) drawer.append(el('strong','','回收站 · '+deleted.length),el('div','studio-hint','只清理试制副本，不影响已安装的插件。'));
-            for (const item of deleted) {
-                const row = el('div','draft-row');
-                row.append(el('span','draft-title',item.name),action('恢复',()=>manage(item.id,'restore')),action('彻底删除',()=>{
-                    row.textContent = '';
-                    row.append(el('span','draft-title','永久删除「'+item.name+'」？'),action('取消',()=>show()),action('确认删除',()=>manage(item.id,'erase')));
-                }));
-                drawer.append(row);
-            }
+            drawer.append(wrap);
             drawer.scrollTop = 0;
         } catch(e) { toastError(e); }
     }
-    return {close:closeDrawer,show,sync};
+
+    return {close:closeDrawer,show,closeLibrary,sync};
 }
 const library = makeLibrary();
 

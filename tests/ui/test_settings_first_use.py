@@ -140,3 +140,88 @@ def test_settings_with_workbench_preview_dock_and_drag(ui_app, qtbot):
     card._nav_back_btn.click()
     qtbot.waitUntil(host.isHidden)
     assert tm.is_workbench_visible() and tm._content_area.isVisible()
+
+
+@pytest.mark.parametrize("docked", [True, False])
+def test_settings_reveal_paints_exposed_scroll_surfaces(ui_app, qtbot, monkeypatch, docked):
+    """直接读取已合成的帧。控件 grab 会补画漏掉的内容，掩盖旧对话和阴影残留。"""
+    from PyQt5.QtCore import QRect
+    from PyQt5.QtGui import QImage
+    from PyQt5.QtWidgets import QWidget
+
+    from app.utils.motion import Animations
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    tm, app = ui_app["tm"], ui_app["app"]
+    qtbot.waitUntil(lambda: not ui_app["chat_window"]._initialization_in_progress, timeout=30000)
+    old_size, was_docked = tm.size(), tm.is_workbench_visible()
+    tm.resize(1100, 800)
+    tm.set_workbench_visible(docked, animate=False, persist=False, auto=False)
+    host = tm._settings_fullwindow_host
+    anim = host._reveal
+    # 底层加一块容易识别的纯色，覆盖后的任一残留像素都能被检测到。
+    marker = QWidget(tm)
+    marker.setStyleSheet("background-color: #f00883")
+    marker.setGeometry(tm.rect())
+    marker.show()
+    marker.raise_()
+
+    def leaked_pixels(rect):
+        image = tm.screen().grabWindow(tm.winId()).toImage().convertToFormat(QImage.Format_RGB32)
+        scale = tm.devicePixelRatioF()
+        sample = QRect(*(round(v * scale) for v in rect.getRect())).intersected(image.rect())
+        assert not sample.isEmpty()
+        crop = image.copy(sample)
+        return crop.constBits().asstring(crop.byteCount()).count(bytes((131, 8, 240, 255)))
+
+    def check_frame(fraction):
+        anim.setCurrentTime(round(anim.duration() * fraction))
+        app.processEvents()
+        app.processEvents()
+        rect = card.mask().boundingRect() if not card.mask().isEmpty() else card.rect()
+        # 略过右上圆角及标题栏，检查导航、正文和前一帧阴影所在区域。
+        assert leaked_pixels(rect.adjusted(0, 38, -30, 0)) == 0
+
+    try:
+        probe = QRect(80, 120, 80, 80)
+        qtbot.waitUntil(lambda: leaked_pixels(probe) > 0)
+        gear = tm._tab_panel._personal_account_row._settings_btn
+        gear.click()
+        qtbot.waitUntil(lambda: anim.state() == anim.Running)
+        card = tm._settings_fullwindow_card
+        anim.pause()
+        for fraction in (0.32, 0.48, 0.75, 1.0):
+            check_frame(fraction)
+        card._nav_back_btn.click()
+        anim.pause()
+        check_frame(0.2)
+        assert leaked_pixels(probe) > 0
+        # 中途反向打开，再换到原生控件较多的页面，验证第二次开合。
+        gear.click()
+        anim.pause()
+        check_frame(0.45)
+        check_frame(1.0)
+        card._set_active_page("appearance")
+        app.processEvents()
+        card._nav_back_btn.click()
+        anim.setCurrentTime(anim.duration())
+        qtbot.waitUntil(host.isHidden)
+        gear.click()
+        qtbot.waitUntil(lambda: anim.state() == anim.Running)
+        anim.pause()
+        assert card._current_tab == "appearance"
+        check_frame(0.4)
+        check_frame(1.0)
+        card._set_active_page("personal")
+        card._nav_back_btn.click()
+        anim.setCurrentTime(anim.duration())
+        qtbot.waitUntil(host.isHidden)
+    finally:
+        if host.isVisible():
+            anim.setCurrentTime(anim.duration())
+            if host.isVisible():
+                tm._settings_fullwindow_card._on_close()
+        marker.hide()
+        marker.deleteLater()
+        tm.set_workbench_visible(was_docked, animate=False, persist=False, auto=False)
+        tm.resize(old_size)

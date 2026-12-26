@@ -33,6 +33,7 @@ tiktoken 估算），之后命中 ``meta["tokens"]`` 缓存，不再重算。
 
 from __future__ import annotations
 
+from enum import Enum
 from typing import Any, Dict, List, Optional, Tuple
 
 from PyQt5.QtCore import QRect, QRectF, Qt, pyqtSignal
@@ -563,8 +564,15 @@ class TimelinePanel(QWidget):
 
         bar_h = min(18, max(12, track.height() - 2))
         bar_y = track.y() + (track.height() - bar_h) // 2
+        target_lane_val = lane.value if isinstance(lane, Lane) else str(lane)
         for idx, rec in enumerate(recs):
-            if rec.lane != lane:
+            # 按 value 比较而非 Enum 身份：跨模块代（热重载）时 rec.lane 可能属于
+            # 另一个模块的 Lane/LaneMock，只要枚举值或字符串一致就是同一泳道。
+            rec_lane = rec.lane
+            rec_lane_val = rec_lane.value if isinstance(rec_lane, Lane) else (
+                getattr(rec_lane, "value", rec_lane) if isinstance(rec_lane, Enum) else str(getattr(rec_lane, "value", rec_lane))
+            )
+            if rec_lane_val != target_lane_val:
                 continue
             s_v = rec.start_ts if rec.start_ts > 0 else t0
             e_v = max(rec.span_end_ts, s_v)

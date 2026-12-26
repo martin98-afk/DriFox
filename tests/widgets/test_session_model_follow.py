@@ -200,9 +200,9 @@ class TestFollowSessionModel:
 
 
 class TestWiring:
-    """AST：两条历史会话加载路径必须调用 _follow_session_model"""
+    """AST：两条历史会话应用路径须从消息恢复旧会话的模型。"""
 
-    @pytest.mark.parametrize("method_name", ["_load_session_from_record", "_switch_to_session_by_id"])
+    @pytest.mark.parametrize("method_name", ["_apply_loaded_history", "_switch_to_session_by_id"])
     def test_load_paths_follow_model(self, method_name):
         method = _method(method_name)
         called = any(

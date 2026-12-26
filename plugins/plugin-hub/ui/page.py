@@ -45,6 +45,7 @@ class PluginHubPage(WebUIPage):
         super().__init__(parent)
         self.trial = TrialPanel(self)
         self._layout.addWidget(self.trial, 1)
+        self.trial.leave_requested.connect(lambda: self.emit('return-drafts'))
         self._watcher = QFileSystemWatcher(self)
         self._watcher.directoryChanged.connect(self._check_previews)
         self._watcher.fileChanged.connect(self._check_previews)
@@ -318,6 +319,57 @@ class PluginHubPage(WebUIPage):
         self.refresh()
         return {"ok": True, "track": track.status()}
 
+    def rpc_fill_draft(self, track_id: str, brief: str, text: str) -> dict:
+        """在草稿页原地补的提示词：写进聊天输入框并挂上下文胶囊，不自动发送、不跳出草稿页。"""
+        if not isinstance(track_id, str) or not track_id:
+            return {"ok": False, "error": "请选择草稿。"}
+        track = self._projects.get(track_id)
+        text_val = text.strip() if isinstance(text, str) else ""
+        if not track or track.folder.name != track_id:
+            return {"ok": False, "error": "这条草稿已不存在，请刷新后重试。"}
+        if not 1 <= len(text_val) <= 2000:
+            return {"ok": False, "error": "修改想法请用 1 到 2000 个字描述。"}
+        try:
+            track.session.prepare()
+            starter = (brief or track.brief or "").strip()
+            continuing = bool(track.started or track.session.plugin or track.session.revisions)
+            position = "keep"
+            if not continuing and track.placement:
+                position = next((k for k, v in PLACEMENTS.items() if v == track.placement), "auto")
+            prompt, title, context = make_request(text_val, position, None, True, track.session.work, continuing)
+            if starter and starter != text_val:
+                context += f"\n这份草稿的原始想法：{starter[:600]}。只结合本次补充理解意图。"
+            body_text = text_val if not continuing else f"{title}，{text_val}"
+
+            host, w = None, self.parentWidget()
+            while w is not None:
+                if getattr(w, "input_area", None) is not None:
+                    host = w
+                    break
+                w = w.parentWidget()
+            input_area = getattr(host, "input_area", None) if host is not None else None
+            if input_area is None:
+                raise RuntimeError("当前对话输入框不可用，请确认已打开一个对话。")
+
+            from app.utils.input_context import create_context
+
+            from PyQt5.QtGui import QTextCharFormat
+            cpath = create_context(title or "修改草稿", context + "\n\n" + prompt)
+            input_area.files_dropped.emit([cpath])
+            cursor = input_area.textCursor()
+            cursor.movePosition(cursor.End)
+            if input_area.toPlainText().strip():
+                cursor.insertText("\n\n" + body_text, QTextCharFormat())
+            else:
+                cursor.insertText(body_text, QTextCharFormat())
+            input_area.setTextCursor(cursor)
+            if not track.brief:
+                track.brief = text_val[:200]
+                track.save(touch=True)
+        except (OSError, ValueError, RuntimeError) as exc:
+            return {"ok": False, "error": str(exc) if isinstance(exc, ValueError) else "填入输入框失败，请确认已打开对话页。"}
+        return {"ok": True}
+
     def rpc_drafts(self) -> dict:
         factory = caps_for("plugin.trial", plugin=_PLUGIN, surface="ui")
         try:
@@ -342,9 +394,9 @@ class PluginHubPage(WebUIPage):
                     if not self._track:
                         self._watch_track(restored)
             elif track and action == "rename":
-                if not isinstance(name, str) or not 1 <= len(name.strip()) <= 48:
-                    return {"ok": False, "error": "请输入 1 到 48 个字。"}
-                alias = name.strip()
+                alias = name.strip() if isinstance(name, str) else ""
+                if len(alias) > 48:
+                    return {"ok": False, "error": "草稿名最多 48 个字。"}
                 track.session.remember({**{k: getattr(track, k) for k in track._fields}, "alias": alias})
                 track.alias = alias
             elif track and action == "delete":

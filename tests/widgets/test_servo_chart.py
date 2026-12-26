@@ -1311,13 +1311,25 @@ def test_streamed_chart_fences_keep_running_while_text_grows(qtbot):
            "if (e.target.matches?.('.drifox-widget iframe')) loads++ }, true)")
         for index, selector in enumerate(selectors):
             segment = segments[index]
+            closing = "```"
+            if index == 1:
+                closing += "`"
+                segment = segment.replace("```widget", closing + "widget", 1)
+                segment += "\n<!--\n```text\n\n    WIDGET_SOURCE_SENTINEL\n\n-->"
+
             split = segment.rindex("\n")
             card.append_text(segment[:split])
+            if index == 1:
+                qtbot.waitUntil(lambda: js("!!document.querySelector('.chart-skeleton')") is True, timeout=10000)
             qtbot.wait(130)
             assert not js(f"!!document.querySelector('{selector}')")
-            card.append_text(segment[split:] + "\n```\n\n")
+            if index == 1:
+                assert not js("document.body.innerText.includes('WIDGET_SOURCE_SENTINEL')")
+            card.append_text(segment[split:] + f"\n{closing}\n\n")
             qtbot.waitUntil(lambda: bool(js(f"!!document.querySelector('{selector}')")), timeout=10000)
             js(f"saved.push(document.querySelector('{selector}'))")
+        assert not js("document.body.innerText.includes('WIDGET_SOURCE_SENTINEL')")
+        assert not js("!!document.querySelector('.chart-skeleton')")
         qtbot.waitUntil(lambda: js("parseInt(saved[1].style.height)") == 260)
         assert bool(js("saved.every(el=>el.isConnected) && saved[0] === document.querySelector('.dfx-ring')"))
         for chunk in (segments[-1], "测试继续。", "流式末尾。"):

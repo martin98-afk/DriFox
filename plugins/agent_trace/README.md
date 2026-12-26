@@ -40,7 +40,7 @@
 | 原则 | 实现 |
 |---|---|
 | messages 唯一事实源 | `TraceCollector` 把 `session.messages` 1:1 投影成 records，实时信号**不再**另建记录 → 无重复、无错位 |
-| 实时信号只写 timing 表 | `tool_call_started/result` → `_timing[tool_call_id]`；`stream_started/finished` → `_streams[k]`；投影时按 id/序号回填精确起止 |
+| 实时信号写 timing + 补投影 | `tool_call_started/result` → `_timing[tool_call_id]` 并触发节流增量同步；`stream_started/first chunk` 同步 PreSend 已写入的 user/hook 并生成流式尾巴 |
 | 增量 diff 信号 | 尾部增量投影后比对变更字段，只发 `recordsReset` / `recordsAppended(start,count)` / `recordsUpdated(start,count)`；UI 不再无脑全量刷新 → 滚动/选中稳定 |
 
 时长语义（修 v1「持续时长一直增长」）：
@@ -64,7 +64,15 @@
 
 ## 数据范围
 
-仅当前会话。切换或新建会话会清空请求快照。页脚和面板共用每窗口一份采集器，流式预览只刷新列表，连续落盘事件按 100 ms 合并投影。
+仅当前会话。切换或新建会话会清空请求快照。页脚和面板共用进程级常驻采集器 hub（跨卡片重建/插件热重载不中断采集）。
+
+更新触发源（保证及时与不漏消息的多重冗余）：
+
+1. **流与落盘信号**：`messages_updated` / `_hook_messages_updated` / `stream_finished` / `tool_result_received` / `context_updated` 触发 100 ms 合并投影。
+2. **流起始与开头 chunk 主动补投影**：PreSend 写入的用户消息和前置 hook 不会自动触发 messages_updated，现在 `stream_started`、首次 `stream_chunk` 及 `tool_call_started` 都会触发增量同步（只重算尾部消息），肉眼可见「发出即入列」，不等第一轮工具跑完。
+3. **统一会话服务事件与 session_bound**：`ui_session_event` 里的 `run_stopped` 立即停掉 pending 尾巴并同步；`session_bound` 事件与 `session_changed` 信号即刻切换当前会话投影。
+4. **轻量版本兜底轮询（500ms）**：手动点「停止」把中断回复 merge 回 session、或撤销/截断走 `set_messages` 时后端不发消息信号，靠 O(1) 元组比较 `_messages_version` / 长度 / 尾指针检测差异后调度 100ms 合并同步；期间尾部临时行保留到被正式记录取代为止。
+5. **历史剥离字段懒读补齐**：轻量会话里 TOOL 的 `arguments` 与 ASSISTANT 的 `reasoning_content` 可能存放在 message_extras（`content` 不剥离、入参剥离），字段检查器通过 `session.read(session_id=...)` 的 extras 批量回填工具入参。
 
 ## 已知约束
 
