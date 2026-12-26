@@ -25,8 +25,8 @@ from typing import Any, Dict, Iterator, List, Optional
 import httpx
 
 from app.plugins.contracts.request_control import current_request
-from app.plugins.contracts.stream_sink import require_stream_finish
 from app.plugins.contracts.stream_sink import StreamEvent, StreamInterruptedError
+from app.plugins.contracts.stream_validation import require_stream_finish
 from app.plugins.sdk import (
     build_openai_client,
     messages_to_responses_input,

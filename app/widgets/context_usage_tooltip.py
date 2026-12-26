@@ -91,10 +91,10 @@ class _UsageRow(QWidget):
         self.swatch = QLabel(self)
         self.swatch.setFixedSize(8, 8)
         self.name = QLabel(self)
-        self.name.setTextFormat(Qt.PlainText)
+        self.name.setTextFormat(Qt.TextFormat.PlainText)
         self.value = QLabel(self)
         self.pct = QLabel(self)
-        self.pct.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.pct.setAlignment(Qt.Alignment(Qt.AlignmentFlag.AlignRight) | Qt.AlignmentFlag.AlignVCenter)
         layout.addWidget(self.swatch)
         layout.addWidget(self.name)
         layout.addStretch(1)
@@ -117,8 +117,8 @@ class ContextBreakdownTooltip(QWidget):
     """上下文占比浮动卡片"""
 
     def __init__(self, parent=None):
-        super().__init__(parent, Qt.ToolTip | Qt.FramelessWindowHint)
-        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        super().__init__(parent, Qt.WindowFlags(Qt.WindowType.ToolTip) | Qt.WindowType.FramelessWindowHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         # 定宽 300（内容更长或字号放大时允许撑宽，不裁字）
         self.setMinimumWidth(300)
         self._data: Dict = {}
@@ -153,13 +153,13 @@ class ContextBreakdownTooltip(QWidget):
         # 头部：第一行 标题 + 大号占比；第二行 用量单独成行（不与占比并排，避免撑宽）
         self._title = QLabel("上下文占用")
         self._pct = QLabel("")
-        self._pct.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self._pct.setAlignment(Qt.Alignment(Qt.AlignmentFlag.AlignRight) | Qt.AlignmentFlag.AlignVCenter)
         header = QHBoxLayout()
         header.setContentsMargins(0, 0, 0, 0)
         header.setSpacing(8)
-        header.addWidget(self._title, 0, Qt.AlignTop)
+        header.addWidget(self._title, 0, Qt.AlignmentFlag.AlignTop)
         header.addStretch(1)
-        header.addWidget(self._pct, 0, Qt.AlignTop)
+        header.addWidget(self._pct, 0, Qt.AlignmentFlag.AlignTop)
         self._layout.addLayout(header)
 
         self._usage = QLabel("")
@@ -197,12 +197,12 @@ class ContextBreakdownTooltip(QWidget):
 
         # 压缩块（外包裹带上边距，整块隐藏时不留空隙）
         self._compact_wrap = QWidget(self)
-        cw = QVBoxLayout(self._compact_wrap)
+        cw = self._compact_wrap_layout = QVBoxLayout(self._compact_wrap)
         cw.setContentsMargins(0, 12, 0, 0)
         cw.setSpacing(0)
         self._compact_panel = QFrame(self._compact_wrap)
         self._compact_panel.setObjectName("ctxCompactPanel")
-        cp = QVBoxLayout(self._compact_panel)
+        cp = self._compact_panel_layout = QVBoxLayout(self._compact_panel)
         cp.setContentsMargins(8, 9, 8, 8)
         cp.setSpacing(0)
         self._compact_title = QLabel("压缩")
@@ -263,15 +263,20 @@ class ContextBreakdownTooltip(QWidget):
         """把主题色回填到静态控件（每次显示前调用，跟随主题切换）。"""
         fam = get_font_family_css()
         style = (
-            fam, font_size_css(11), font_size_css(12), font_size_css(13),
-            self._text_primary, self._text_secondary, self._text_muted, self._soft_bg, self._divider,
+            fam,
+            font_size_css(11),
+            font_size_css(12),
+            font_size_css(13),
+            self._text_primary,
+            self._text_secondary,
+            self._text_muted,
+            self._soft_bg,
+            self._divider,
         )
         if getattr(self, "_style_key", None) == style:
             return
         self._style_key = style
-        self._title.setStyleSheet(
-            f"color: {self._text_primary}; font-weight: 600; {fam} {font_size_css(13)}"
-        )
+        self._title.setStyleSheet(f"color: {self._text_primary}; font-weight: 600; {fam} {font_size_css(13)}")
         self._usage.setStyleSheet(f"color: {self._text_secondary}; {fam} {font_size_css(12)}")
         self._legend_head_l.setStyleSheet(f"color: {self._text_muted}; {fam} {font_size_css(11)}")
         self._legend_head_r.setStyleSheet(f"color: {self._text_muted}; {fam} {font_size_css(11)}")
@@ -287,17 +292,15 @@ class ContextBreakdownTooltip(QWidget):
             (self._cache_key, self._cache_val),
         ):
             key_lb.setStyleSheet(f"color: {self._text_secondary}; {fam} {font_size_css(12)}")
-            val_lb.setStyleSheet(
-                f"color: {self._text_primary}; font-weight: 600; {fam} {font_size_css(12)}"
-            )
+            val_lb.setStyleSheet(f"color: {self._text_primary}; font-weight: 600; {fam} {font_size_css(12)}")
 
     # ---------- 数据更新 ----------
     def set_data(self, data: Dict, force: bool = False):
         self._data = data or {}
         self._refresh(force=force)
 
-    def showEvent(self, event):
-        super().showEvent(event)
+    def showEvent(self, a0):
+        super().showEvent(a0)
         # show 前已确定最终尺寸，只有隐藏时暂缓的更新需要补刷。
         if self._refresh_pending:
             self._refresh()
@@ -391,8 +394,8 @@ class ContextBreakdownTooltip(QWidget):
 
     def _set_pct_text(self, text: str, color: str):
         self._pct.setText(text)
-        set_style_sheet_if_changed(self._pct,
-            f"color: {color}; font-weight: 700; {get_font_family_css()} {font_size_css(21)}"
+        set_style_sheet_if_changed(
+            self._pct, f"color: {color}; font-weight: 700; {get_font_family_css()} {font_size_css(21)}"
         )
 
     def _update_rows(self, layout, rows):
@@ -441,8 +444,8 @@ class ContextBreakdownTooltip(QWidget):
                     (retained_color, "未压缩（保留）", normal_tokens, pcts[1]),
                 ],
             )
-            self._compact_panel.layout().activate()
-            self._compact_wrap.layout().activate()
+            self._compact_panel_layout.activate()
+            self._compact_wrap_layout.activate()
 
         summarized = int(compaction.get("summarized_count", 0) or 0)
         kept = int(compaction.get("kept_count", 0) or 0)
@@ -477,10 +480,10 @@ class ContextBreakdownTooltip(QWidget):
         self._stats_wrap.setVisible(has_pruned or has_cache)
 
     # ---------- 绘制卡片背景（圆角 + 边框） ----------
-    def paintEvent(self, event):
+    def paintEvent(self, a0):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
-        painter.setPen(Qt.NoPen)
+        painter.setPen(Qt.PenStyle.NoPen)
         bg = _parse_color(self._card_bg, "#212126")
         painter.setBrush(bg)
         r = 12
@@ -488,6 +491,6 @@ class ContextBreakdownTooltip(QWidget):
 
         # 边框
         painter.setPen(_parse_color(self._border, "#3d3d3d"))
-        painter.setBrush(Qt.NoBrush)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawRoundedRect(self.rect().adjusted(0, 0, -1, -1), r, r)
-        painter.setPen(Qt.NoPen)
+        painter.setPen(Qt.PenStyle.NoPen)

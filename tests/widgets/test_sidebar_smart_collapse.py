@@ -314,7 +314,9 @@ class _Win:
     def set_workbench_visible(self, visible, animate=True, persist=False):
         self._wb_visible_target = visible
 
-    _apply_workbench_visible = set_workbench_visible
+    def _apply_workbench_visible(self, visible, animate, *, preserve_sidebar=False):
+        self.set_workbench_visible(visible, animate)
+
     _left_card_anim = None
 
     def isVisible(self):

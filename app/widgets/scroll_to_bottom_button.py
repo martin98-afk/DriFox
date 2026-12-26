@@ -23,7 +23,7 @@ from typing import Optional
 import weakref
 from pathlib import Path
 
-from PyQt5.QtCore import QByteArray, QEvent, QFile, QPropertyAnimation, QRectF, QSize, Qt
+from PyQt5.QtCore import QByteArray, QEvent, QFile, QPropertyAnimation, QRectF, QSize, Qt, QTimer
 from PyQt5.QtGui import QIcon, QPainter, QPen, QPixmap
 from PyQt5.QtSvg import QSvgRenderer
 from PyQt5.QtWidgets import QGraphicsOpacityEffect, QPushButton
@@ -106,7 +106,7 @@ def _build_icon(color: str, size: int = _ICON_SIZE) -> QIcon:
     )
     renderer = QSvgRenderer(QByteArray(svg.encode("utf-8")))
     pixmap = QPixmap(size, size)
-    pixmap.fill(Qt.transparent)
+    pixmap.fill(Qt.GlobalColor.transparent)
     painter = QPainter(pixmap)
     try:
         renderer.render(painter)
@@ -166,8 +166,8 @@ class ScrollToBottomButton(QPushButton):
         self._fade_effect: Optional[QGraphicsOpacityEffect] = None
         self._fade_target = 0.0
 
-        self.setCursor(Qt.PointingHandCursor)
-        self.setFocusPolicy(Qt.NoFocus)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setObjectName("scrollToBottomButton")
         self.setToolTip("回到底部")
         self.setAccessibleName("回到底部")
@@ -220,8 +220,8 @@ class ScrollToBottomButton(QPushButton):
         # 图标走 icons/ + icons/light/ 两套资源，按主题选（内部还有两级回退）
         self.setIcon(_load_theme_icon(light))
 
-    def paintEvent(self, event):
-        super().paintEvent(event)
+    def paintEvent(self, a0):
+        super().paintEvent(a0)
         progress = self._hover.progress
         if progress <= 0 and not self.isDown():
             return
@@ -236,8 +236,8 @@ class ScrollToBottomButton(QPushButton):
         painter.end()
 
     # ── 定位 ──────────────────────────────────────────────────
-    def eventFilter(self, obj, event):
-        if not self.isHidden() and event.type() in (QEvent.Resize, QEvent.Move, QEvent.Show):
+    def eventFilter(self, a0, a1):
+        if not self.isHidden() and a1 is not None and a1.type() in (QEvent.Type.Resize, QEvent.Type.Move, QEvent.Type.Show):
             self._reposition()
         return False  # 不消费事件，宿主自身的 eventFilter 照常工作
 
@@ -256,14 +256,32 @@ class ScrollToBottomButton(QPushButton):
             pass
 
     # ── 显隐 ──────────────────────────────────────────────────
-    def showEvent(self, event):
+    def showEvent(self, a0):
         """浮出前按当前主题校准样式（第二道保险）
 
         按钮大部分时间是隐藏的（只在离底时浮出），主题切换事件虽然也会刷，
         但这里再补一道：签名未变时 `_apply_style` 直接 return，几乎零成本。
         """
         self._apply_style()
-        super().showEvent(event)
+        super().showEvent(a0)
+
+    def watch_scrollbar(self, refresh):
+        """手动滚动立即反馈。仅高度变化时，给贴底补偿留一帧再读最终位置。"""
+        if self._anchor is None:
+            return
+        bar = self._anchor.verticalScrollBar()
+        self._settle = QTimer(self)
+        self._settle.setSingleShot(True)
+        self._settle.setInterval(24)
+        self._settle.timeout.connect(refresh)
+        bar.valueChanged.connect(self._settle.stop)
+        bar.valueChanged.connect(refresh)
+        bar.rangeChanged.connect(self._queue_range_refresh)
+
+    def _queue_range_refresh(self):
+        # 连续上报不能反复重置期限，否则真正离底时按钮可能一直不出现。
+        if not self._settle.isActive():
+            self._settle.start()
 
     def set_visible_pref(self, visible: bool):
         """宿主调用：请求显示/隐藏

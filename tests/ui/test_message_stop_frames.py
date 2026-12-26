@@ -24,8 +24,11 @@ def _start_reply(flow, monkeypatch):
     return chat, card
 
 
-@pytest.mark.parametrize("kind", ["process", "tools", "text"])
+@pytest.mark.parametrize("kind", ["process", "tools", "text", "tools-missed-frame"])
 def test_stop_keeps_reply_tail_at_footer(flow, compact_output_plugin, monkeypatch, kind):
+    drop_frames = kind == "tools-missed-frame"
+    if drop_frames:
+        kind = "tools"
     qt = flow["qtbot"]
     if kind != "tools":
         settings = compact_output_plugin.get_settings_cards()[0].widget_class()
@@ -106,6 +109,20 @@ def test_stop_keeps_reply_tail_at_footer(flow, compact_output_plugin, monkeypatc
         )
         before = position()
         opened = viewer.height()
+        dropped = []
+        if drop_frames:
+            present = viewer._present_frame
+
+            def miss_first_batch(pixels, width, height, *args, **kwargs):
+                # 模拟合成器在标记有效期间丢掉新尺寸的帧，之后没有额外输入或滚动。
+                if viewer.__dict__.get("_await_stop_stamp") and height < round(opened * viewer.devicePixelRatioF()):
+                    dropped.append(height)
+                    viewer._send("presented")
+                    return
+                return present(pixels, width, height, *args, **kwargs)
+
+            monkeypatch.setattr(viewer, "_present_frame", miss_first_batch)
+
         viewer.installEventFilter(watch)
         card.installEventFilter(watch)
         qt.mouseClick(chat.input_area.send_btn, Qt.LeftButton)
@@ -121,6 +138,7 @@ def test_stop_keeps_reply_tail_at_footer(flow, compact_output_plugin, monkeypatc
             )
         )
         qt.wait(160)
+        assert bool(dropped) == drop_frames
         assert not viewer._finish_defer_timer.isActive()
         assert {height for _, height, _ in frames} <= {opened, viewer.height()}, frames
         assert all(

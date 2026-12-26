@@ -123,6 +123,29 @@ def test_delivery_gates_sound_and_banner(cfg, monkeypatch, enabled, skip, focuse
         assert not tray.mock_calls
 
 
+def test_focus_fallback_checks_application_state(monkeypatch, cfg):
+    from PyQt5.QtCore import Qt
+
+    chat = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
+    chat.cfg = cfg
+    host = Mock()
+    host.isVisible.return_value = True
+    host.isMinimized.return_value = False
+    chat.window = lambda: host
+    chat._is_window_in_foreground_native = lambda _: None
+    app = Mock()
+    app.activeWindow.return_value = host
+    monkeypatch.setattr(QApplication, "instance", lambda: app)
+    app.applicationState.return_value = Qt.ApplicationActive
+    assert not chat._should_show_inactive_notification()
+    # 切到其他应用后 Qt 可能仍返回旧的 activeWindow。
+    app.applicationState.return_value = Qt.ApplicationInactive
+    assert chat._should_show_inactive_notification()
+    host.isVisible.return_value = False
+    app.applicationState.return_value = Qt.ApplicationActive
+    assert chat._should_show_inactive_notification()
+
+
 def test_agent_question_without_reply_and_hook_exclusion(monkeypatch, cfg):
     cfg.llm_notify_skip_focused.value = False
     chat = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
@@ -186,6 +209,9 @@ def test_unsupported_options_and_cancel_are_not_saved(cfg, monkeypatch):
     assert not cfg.file.exists()
     request.side_effect = None
     card._write_common_value("auto_start", "true")
+    assert not cfg.auto_start.value  # helper 返回但注册表没有变化
+    monkeypatch.setattr(llm_settings_card, "get_registered_command", Mock(side_effect=[None, "drifox"]))
+    card._write_common_value("auto_start", "true")
     assert cfg.auto_start.value and json.loads(cfg.file.read_bytes())["General"]["AutoStart"]
 
 
@@ -236,7 +262,14 @@ def test_servo_common_settings_write_preview_and_reopen(qtbot, cfg, monkeypatch)
     assert js("return document.querySelectorAll('button.switch').length") == 8
     if sys.platform != "win32":
         assert js("return document.querySelectorAll('button.switch:disabled').length") == 2
-    for key in ("notify_skip_focused", "notify_enabled", "crash_notify", "single_instance", "message_identity", "qt_renderer"):
+    for key in (
+        "notify_skip_focused",
+        "notify_enabled",
+        "crash_notify",
+        "single_instance",
+        "message_identity",
+        "qt_renderer",
+    ):
         item = getattr(cfg, card._COMMON_ITEMS[key])
         before = item.value
         js(f"""document.querySelector('[data-key="{key}"]').click()""")
@@ -263,6 +296,93 @@ def test_servo_common_settings_write_preview_and_reopen(qtbot, cfg, monkeypatch)
     cfg.llm_notify_sound.value = "none"
     qtbot.waitUntil(lambda: js("""return document.querySelector('[data-action="preview_notify_sound"]').disabled"""))
     cfg.load()
-    qtbot.waitUntil(lambda: js("""return document.querySelector('[data-key="notify_sound"] .select').textContent""") == "木敲")
+    qtbot.waitUntil(
+        lambda: js("""return document.querySelector('[data-key="notify_sound"] .select').textContent""") == "木敲"
+    )
     card.hide()
     page._view.shutdownRenderer()
+
+
+def test_workspace_change_and_reset_use_effective_path(monkeypatch, cfg, tmp_path):
+    card = LLMSettingsCard.__new__(LLMSettingsCard)
+    card.cfg = cfg
+    card.window = lambda: None
+    chat = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
+    chat.cfg = cfg
+    select = Mock(return_value=str(tmp_path))
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory", select)
+    monkeypatch.setattr(InfoBar, "success", Mock())
+    monkeypatch.setenv("DRIFOX_DATA_DIR", str(tmp_path / "isolated"))
+    card._pick_workspaces_dir()
+    select.assert_not_called()
+    assert chat._default_workspaces_dir() == (tmp_path / "isolated" / "workspaces").resolve()
+
+    monkeypatch.delenv("DRIFOX_DATA_DIR")
+    monkeypatch.setattr("app.utils.app_state.set", Mock())
+    default = chat._default_workspaces_dir()
+    card._pick_workspaces_dir()
+    assert chat._default_workspaces_dir() == tmp_path
+    assert card._common_values()["workspaces_dir"] == str(tmp_path)
+    card._reset_workspaces_dir()
+    assert chat._default_workspaces_dir() == default
+    assert json.loads(cfg.file.read_bytes())["General"]["DefaultWorkspacesDir"] == ""
+
+
+def test_auto_start_sync_reads_device_state_without_elevation(cfg, monkeypatch):
+    from app.utils import startup_manager as startup
+
+    monkeypatch.setattr(Settings, "_config_loaded", True)
+    monkeypatch.setattr(startup, "_is_windows", lambda: True)
+    monkeypatch.setattr(startup, "build_startup_command", lambda: "drifox")
+    monkeypatch.setattr(startup, "get_registered_command", Mock(side_effect=["drifox", PermissionError(), None]))
+    monkeypatch.setattr(startup, "request_auto_start_update", Mock())
+    startup.sync_auto_start_from_config()
+    assert cfg.auto_start.value
+    startup.sync_auto_start_from_config()
+    assert cfg.auto_start.value
+    startup.sync_auto_start_from_config()
+    assert not cfg.auto_start.value
+    startup.request_auto_start_update.assert_not_called()
+
+
+def test_windows_power_failure_releases_partial_request_and_rolls_back(monkeypatch):
+    from app.core.system import lock_screen_remote as remote
+
+    mgr = remote.LockScreenRemoteManager()
+    monkeypatch.setattr(remote, "sys", SimpleNamespace(platform="win32"))
+    win = Mock(available=True, _power_handle=None)
+    mgr._win = win
+    win.create_request.return_value = True
+    win.set_request.side_effect = [True, False]
+    win.set_thread_execution.return_value = False
+    assert not mgr.enable()["enabled"]
+    assert mgr._reassert_timer is None
+    win.clear_request.assert_called_once_with(remote._POWER_REQUEST_SYSTEM_REQUIRED)
+    win.close_request.assert_called_once()
+    win.create_request.return_value = False
+    win.set_thread_execution.return_value = True
+    try:
+        assert mgr.enable(keep_display_on=False)["enabled"]
+        win.set_thread_execution.assert_called_with(remote._ES_CONTINUOUS | remote._ES_SYSTEM_REQUIRED)
+    finally:
+        mgr.disable()
+    win.set_thread_execution.assert_called_with(remote._ES_CONTINUOUS)
+
+
+def test_archive_scan_obeys_disabled_and_excludes_current_window(cfg, monkeypatch):
+    from app.core.infra import window_registry
+
+    chat = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
+    chat._is_destroyed = False
+    chat._current_session_id = "current"
+    chat._displayed_session_id = "displayed"
+    chat.history_manager = Mock()
+    chat.history_manager.auto_archive_scan.return_value = []
+    monkeypatch.setattr(window_registry, "alive_window_instances", lambda: [chat])
+    chat.trigger_auto_archive_check()
+    chat.history_manager.auto_archive_scan.assert_not_called()
+    cfg.session_auto_archive_days.value = "14"
+    chat.trigger_auto_archive_check()
+    scan = chat.history_manager.auto_archive_scan
+    assert scan.call_args.args == (14,)
+    assert scan.call_args.kwargs["exclude_ids"] == {"current", "displayed"}

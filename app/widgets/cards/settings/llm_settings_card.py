@@ -3413,7 +3413,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                                 "type": "switch",
                                 "key": "lock_screen_remote",
                                 "title": "锁屏远程",
-                                "desc": "运行期间保持系统唤醒、屏幕常亮" if windows else "保持系统唤醒、屏幕常亮，仅支持 Windows",
+                                "desc": "运行期间保持系统唤醒、屏幕常亮" if windows else "保持系统唤醒和屏幕常亮，仅支持 Windows",
                                 "disabled": not windows,
                             },
                             {
@@ -3450,7 +3450,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                                 "type": "select",
                                 "key": "busy_enter",
                                 "title": "繁忙时 Enter 键行为",
-                                "desc": "仅在智能体运行时生效；Ctrl+Enter 使用另一行为",
+                                "desc": "仅在智能体运行时生效，Ctrl+Enter 使用另一行为",
                                 "options": [
                                     {"value": "interject", "label": "插话发送"},
                                     {"value": "queue", "label": "排队发送"},
@@ -3471,7 +3471,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                                 "type": "switch",
                                 "key": "notify_skip_focused",
                                 "title": "窗口在焦点时不通知",
-                                "desc": "仅在 DriFox 位于后台或最小化时提醒，关闭后前台也会提醒",
+                                "desc": "开启后仅在窗口位于后台、隐藏或最小化时提醒",
                             },
                             {
                                 "type": "select",
@@ -3498,7 +3498,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                                 "type": "select",
                                 "key": "session_auto_archive_days",
                                 "title": "闲置会话自动归档",
-                                "desc": "超过所选天数没有新消息的会话会自动归档为压缩文件并从历史列表移除；归档内容不删除，可在归档页恢复",
+                                "desc": "超过所选天数没有新消息的会话将移至归档，可在归档页恢复",
                                 "options": [
                                     {"value": "off", "label": "关闭"},
                                     {"value": "7", "label": "7 天"},
@@ -6496,9 +6496,12 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             raise AutoStartCancelled()
         LLMSettingsCard._autostart_toggling = True
         try:
-            reg_cmd = get_registered_command()
-            if reg_cmd != (build_startup_command() if enabled else None):
-                request_auto_start_update(enabled)
+            expected = build_startup_command() if enabled else None
+            if get_registered_command() == expected:
+                return
+            request_auto_start_update(enabled)
+            if get_registered_command() != expected:
+                raise RuntimeError("未能确认开机自启状态，请检查系统启动项。")
         finally:
             LLMSettingsCard._autostart_toggling = False
 

@@ -106,6 +106,9 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
     opacity: 0; transform: translateY(1px) rotate(-45deg);
     transition: transform var(--hover-ms) ease-out, opacity var(--press-ms) ease-out;
 }
+/* 价格列保持右对齐，箭头不占用数字列的宽度。 */
+.model-head .model-price { position: relative; }
+.model-head .model-price::after { position: absolute; left: 3px; top: calc(50% - 3px); margin: 0; }
 .model-head .sortable:hover::after, .model-head .sortable:focus-visible::after { opacity: .55; }
 .model-head .sortable[data-order]::after { opacity: 1; }
 .model-head .sortable[data-order=desc]::after { transform: translateY(-2px) rotate(135deg); }
@@ -189,7 +192,8 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
 .model-row + .model-row { border-top: 1px solid var(--border); }
 .model-row:hover { background: var(--hover); }
 .model-row[data-selected="true"] { background: var(--selected); }
-.model-row[data-enabled="false"] .model-name { color: var(--text-muted); }
+.model-row[data-enabled="false"] .model-name { color: var(--text-secondary); }
+.model-row[data-selected="true"] .model-name { color: var(--text); }
 .model-check {
     position: relative;
     flex: 0 0 auto;
@@ -251,9 +255,12 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
     line-height: 1.6;
     white-space: nowrap;
 }
-.model-badge-think { background: rgba(243, 156, 18, .16); color: #d68910; }
-.model-badge-effort { background: rgba(155, 89, 182, .16); color: #8e44ad; }
-.model-badge-vision { background: rgba(0, 120, 212, .14); color: #0078d4; }
+.model-badge-think { background: rgba(243, 156, 18, .16); color: #844205; }
+.model-badge-effort { background: rgba(155, 89, 182, .16); color: #6b2889; }
+.model-badge-vision { background: rgba(0, 120, 212, .14); color: #034c8c; }
+[data-scheme=dark] .model-badge-think { color: #ffd285; }
+[data-scheme=dark] .model-badge-effort { color: #e4b7ff; }
+[data-scheme=dark] .model-badge-vision { color: #96d4ff; }
 .model-prices { flex: 0 0 auto; display: flex; }
 .model-price {
     width: 62px;
@@ -263,7 +270,7 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
 }
-.model-row[data-enabled="false"] .model-price { color: var(--text-muted); }
+[data-scheme=dark] .model-meta, [data-scheme=dark] .model-caps { color: var(--text-secondary); }
 @media (max-width: 620px) {
     .model-head .model-prices, .model-head-tail { display: none; }
     .model-row { align-items: flex-start; padding: 8px; }
@@ -290,7 +297,7 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
     }
     .model-row .model-price::before {
         content: attr(data-label) ' ';
-        color: var(--text-muted);
+        color: var(--text-secondary);
     }
 }
 .model-head .model-price { color: var(--text-secondary); font-size: .94em; }
@@ -900,6 +907,7 @@ function makeModels(row) {
                 const caps = el('button', 'model-caps', '✎');
                 caps.type = 'button';
                 caps.title = '编辑能力声明';
+                caps.setAttribute('aria-label', '编辑 ' + item.name + ' 的能力声明');
                 caps.addEventListener('click', (e) => {
                     e.stopPropagation();
                     bridge && bridge.invoke(item.caps_action);

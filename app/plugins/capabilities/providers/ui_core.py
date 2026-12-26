@@ -2603,6 +2603,7 @@ def _model_complete(host: Any):
         messages.append({"role": "user", "content": user_content})
         try:
             from app.core.modelmeta.provider_profile import resolve_extra_headers
+            from app.plugins.contracts.request_control import RequestControl
             from app.utils.http_client import build_openai_client, chat_completion_text
 
             client = build_openai_client(
@@ -2612,13 +2613,14 @@ def _model_complete(host: Any):
                 extra_headers=resolve_extra_headers(cfg, session_id),
             )
             try:
-                return chat_completion_text(
-                    client,
-                    model=model_name,
-                    messages=messages,
-                    temperature=temperature,
-                    max_tokens=max_tokens,
-                )
+                with RequestControl(lambda: False, timeout, attempts=1).activate():
+                    return chat_completion_text(
+                        client,
+                        model=model_name,
+                        messages=messages,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                    )
             finally:
                 # 每次代答都新建 client，不关就按调用次数泄连接池
                 try:

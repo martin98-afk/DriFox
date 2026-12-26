@@ -7,6 +7,7 @@
 - 状态迁移只更新同一行，不重复添加；
 - 用户点条上的会话 → 激活对应 session。
 """
+
 from __future__ import annotations
 
 from app.core.conversation.activity import ActivityRow, ActivityState
@@ -259,3 +260,48 @@ def test_apply_mutes_panel_events_during_projection():
     assert strip.muted is False
     strip.apply("s1", None)
     assert strip.muted is False
+
+
+def test_sync_batches_are_muted_and_metadata_only_updates_skip_render():
+    from dataclasses import replace
+    from unittest.mock import Mock
+
+    strip, panel, activated = _strip()
+    calls = []
+
+    def boundary(action):
+        def record():
+            assert strip.muted
+            calls.append(action)
+
+        return record
+
+    for name in ("begin_batch_add", "end_batch_add", "begin_batch_remove", "end_batch_remove"):
+        setattr(panel, name, boundary(name))
+    panel.update_tab_title = Mock(wraps=panel.update_tab_title)
+    rows = [_row(sid, ActivityState.RUNNING, title=sid) for sid in ("a", "b", "c")]
+    strip.sync(rows)
+    strip.sync([replace(row, seq=42, updated_at=12.3) for row in rows])
+    assert panel.update_tab_title.call_count == 3 and strip._rows["a"].seq == 42
+    strip.apply("b", None)
+    strip.sync([])
+    assert strip.is_unread("b") and strip.session_ids() == ["b"]
+    assert calls == ["begin_batch_add", "end_batch_add", "begin_batch_remove", "end_batch_remove"]
+    assert not strip.muted and not activated
+    strip.apply("b", replace(rows[1], state=ActivityState.WAITING_ANSWER, title="新任务"))
+    assert not strip.is_unread("b")
+    assert panel.tabs[0]["question"] and panel.tabs[0]["title"] == "新任务"
+
+
+def test_failed_add_can_retry_same_snapshot():
+    from unittest.mock import patch
+
+    import pytest
+
+    strip, panel, _ = _strip()
+    row = _row("a", ActivityState.RUNNING)
+    with patch.object(panel, "add_tab", side_effect=RuntimeError), pytest.raises(RuntimeError):
+        strip.apply("a", row)
+    assert not strip.muted
+    strip.sync([row])
+    assert strip.session_ids() == ["a"] and panel.tabs[0]["streaming"]

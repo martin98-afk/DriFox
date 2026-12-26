@@ -50,8 +50,11 @@ def reload_components(host: Any):
                     else None
                 )
                 result: dict = {k: (0 if k == "agents" else False) for k in KNOWN_COMPONENTS}
+                if getattr(pm, "_pending_gate_changes", None):
+                    svc._apply_gate_changes(pm, name)
                 svc._cleanup_removed_plugin_components(
-                    name, components, result, tuple(KNOWN_COMPONENTS), manifest=manifest
+                    name, components, result, tuple(KNOWN_COMPONENTS), manifest=manifest,
+                    plugin_dir=getattr(plugin, "path", None),
                 )
             # plugin_changed 后置：补载完成后才广播（hook + UI 一次到位），两分支统一
             svc.emit_plugin_changed(result, name, action="enabled" if enabled else "disabled")

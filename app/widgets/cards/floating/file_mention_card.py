@@ -501,7 +501,7 @@ class FileMentionItemWidget(CompletionRow):
 
         muted = item_type in ("section_title", "empty_hint")
         self._apply_path_style(section=muted)
-        cursor = Qt.ArrowCursor if muted else Qt.PointingHandCursor
+        cursor = Qt.CursorShape.ArrowCursor if muted else Qt.CursorShape.PointingHandCursor
         if self.cursor().shape() != cursor:
             self.setCursor(cursor)
         name = self._data.get("display_name") or self._data.get("name") or os.path.basename(rel)
@@ -598,6 +598,7 @@ class FileMentionCard(QWidget):
     browseChanged = pyqtSignal(str)
     # 后台扫描完成信号（跨线程发射，队列连接回主线程应用结果）
     _scanFinished = pyqtSignal(object)
+    _initialSessionsReady = pyqtSignal(object, object)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -655,8 +656,7 @@ class FileMentionCard(QWidget):
         # TTL 过期后台刷新状态：首键返回旧缓存即时响应，线程预取新数据下次生效
         self._session_refreshing = False
         self._session_refresh_thread: Optional[threading.Thread] = None
-        # 会话搜索的项目归属：show_card 由 main_widget 传入当前项目名，
-        # 非空时只列该项目的会话（SQL project 过滤 + 回落路径内存过滤）
+        # 历史会话跨项目搜索。项目名用于拒绝切换前的异步结果。
         self._session_project = ""
         self._breadcrumb_sig = None  # 面包屑当前段签名（避免每次按键重建控件）
         # 滚动后短窗内抑制 hover→选中同步：滚轮滚动时内容掠过静止鼠标，
@@ -694,6 +694,8 @@ class FileMentionCard(QWidget):
         self._setup_ui()
         # 后台扫描完成 → 回主线程应用结果（跨线程，Qt 自动使用队列连接）
         self._scanFinished.connect(self._on_scan_finished)
+        self._initial_session_key = None
+        self._initialSessionsReady.connect(self._on_initial_sessions_ready)
 
     def sizeHint(self):
         """返回卡片期望高度。
@@ -1729,7 +1731,7 @@ class FileMentionCard(QWidget):
             self.load_items(self._current_query)
             return
         self._browse_rel = rel_dir
-        if self._pending_refresh:
+        if self._pending_refresh or self._async_pending:
             self._pending_query = rel_dir + "/" if rel_dir else ""
         self._selected_index = 0
         self._last_selected_index = -1
@@ -1881,11 +1883,19 @@ class FileMentionCard(QWidget):
 
         project = self._session_project
         now = _time.monotonic()
-        if not self._cache_dirty and (now - self._session_cache_at) < self._SESSION_CACHE_TTL:
+        if self._cache_at and not self._session_cache_at:
+            # ensure_cache 可能已预热文件，首次显示时会话仍未读取。文件先显示，标题随后补入。
+            if not self._cache_dirty:
+                self._load_initial_sessions(project)
+            return []
+        if self._cache_at and (self._async_pending or self._pending_refresh):
+            # 文件过期重扫期间，后台线程已负责同步更新过期的标题，按键只读内存。
+            return self._session_items_cache
+        if not self._cache_dirty and self._session_cache_at and now - self._session_cache_at < self._SESSION_CACHE_TTL:
             return self._session_items_cache
         # 自然过期（cache_at > 0 且非 dirty）：旧数据仍可用，后台预取不阻塞按键。
         # 强制失效（show_card 置零 cache_at / dirty）走同步，保「切换项目立即重拉」语义。
-        if self._session_cache_at > 0 and not self._cache_dirty and self._session_items_cache:
+        if self._session_cache_at > 0 and not self._cache_dirty:
             if not self._session_refreshing:
                 self._start_session_refresh(project)
             return self._session_items_cache
@@ -1958,6 +1968,39 @@ class FileMentionCard(QWidget):
                 }
             )
         return items
+
+    def _load_initial_sessions(self, project: str):
+        key = self._scan_generation, project
+        if key == self._initial_session_key:
+            return
+        self._initial_session_key = key
+
+        def fetch():
+            try:
+                items = self._fetch_session_items(project)
+            except Exception as exc:
+                logger.debug(f"[FileMention] 历史标题预取失败: {exc}")
+                items = []
+            try:
+                self._initialSessionsReady.emit(key, items)
+            except RuntimeError:
+                pass  # 窗口已关闭。
+
+        threading.Thread(target=fetch, daemon=True, name="mention-session-load").start()
+
+    def _on_initial_sessions_ready(self, key, items):
+        if key != self._initial_session_key:
+            return
+        self._initial_session_key = None
+        if key != (self._scan_generation, self._session_project) or self._cache_dirty or self._session_cache_at:
+            return
+        self._session_items_cache = items
+        self._session_cache_at = time.monotonic()
+        # 分片搜索在合并结果时才取会话，进行中无需重启。
+        waiting = self._filtered_items and self._filtered_items[0].get("type") == "empty_hint"
+        if (items or waiting) and self._visible and self._filter_steps is None:
+            self.load_items(self._current_query)
+            QTimer.singleShot(0, self._deferred_container_expand)
 
     def _start_session_refresh(self, project: str) -> None:
         """后台线程预取会话列表（TTL 过期首键即时响应的配套）
@@ -2092,6 +2135,9 @@ class FileMentionCard(QWidget):
         # 否则用户困在空目录里连面包屑返回都点不到（无法退出）
         if not combined:
             hint = "此目录为空" if not query else "无匹配结果"
+            waiting = self._initial_session_key == (self._scan_generation, self._session_project)
+            if waiting and (query or not self._browse_rel):
+                hint = "正在查找会话…"
             combined.append(
                 {
                     "type": "empty_hint",
@@ -2126,12 +2172,10 @@ class FileMentionCard(QWidget):
             self._filter_timer.stop()
             QTimer.singleShot(0, self._deferred_container_expand)
         old = self._last_selected_index - self._window_start
-        # 同一目录的后台刷新不打断深处的选择。确认当前窗口仍对应同一批路径，
-        # 避免目录切换或排序变化后 Enter 指向另一个文件。
+        # 标题补入或目录刷新时，短列表和滚动窗口都应保留选择。
+        # 逐行核对当前路径，避免排序变化后 Enter 指向另一个文件。
         if (
-            self._windowed
-            and self._window_query == (self._root_dir, self._browse_rel, self._current_query)
-            and len(self._filtered_items) > INITIAL_RENDER_COUNT
+            self._window_query == (self._root_dir, self._browse_rel, self._current_query)
             and 0 <= self._selected_index < len(self._filtered_items)
             and self._filtered_items[self._selected_index].get("path") == self._selected_path
             and self._window_start + len(self._item_widgets) <= len(self._filtered_items)
@@ -2140,6 +2184,7 @@ class FileMentionCard(QWidget):
                 for i, row in enumerate(self._item_widgets, self._window_start)
             )
         ):
+            self._windowed = len(self._filtered_items) > INITIAL_RENDER_COUNT
             first = self._scroll_area.verticalScrollBar().value() // ITEM_HEIGHT
             self._bind_window(first, reset=True, preserve=True)
             return
@@ -2345,7 +2390,11 @@ class FileMentionCard(QWidget):
             # 设占位高度确保容器 _do_expand 不会读到 natural_h ≈ 0。
             # 已有可见内容（TTL 重扫的常态）时保持当前高度，否则每次重扫
             # 都会把卡片瞬间压成一行再弹回。
-            if not self._cache_at:
+            # 新建目录不在旧索引里时，扫描结束前不能把根目录当作用户的目标。
+            unknown_folder = requested.endswith("/") and bool(requested.strip("/")) and not self._browse_rel
+            if not self._cache_at or unknown_folder:
+                self._filtered_items = []
+                self._group_starts = []
                 self._show_scan_indicator(True)
             if not self._visible or not self._cache_at:
                 self.setFixedHeight(self._card_height(1))
@@ -2359,6 +2408,9 @@ class FileMentionCard(QWidget):
             elif not self._async_pending:
                 self._async_pending = True
                 QTimer.singleShot(0, self._async_scan_and_refresh)
+            if self._cache_at and not unknown_folder:
+                # 使用已有索引更新回车目标。扫描完成后再用最新清单复核同一次输入。
+                self._load_for_display(query)
             return
 
         # 缓存就绪，按清单大小决定同步完成还是分片继续。

@@ -11,13 +11,15 @@ from PyQt5.QtWidgets import QApplication
 from . import model
 from . import skills as host_skills
 from .api import Api
-from .store import Store, line, lines, next_due, now, uid
-from .turn import Turn, memory_for
+from .memory import memory_for, suggestion
+from .presets import fixed_steps
+from .store import Store, close_pending, line, lines, next_due, now, uid
+from .turn import Turn
 
 
 class Controller(QObject):
     changed = pyqtSignal()
-    progress = pyqtSignal(str)
+    progress = pyqtSignal(str, object)
     aside_progress = pyqtSignal(dict)
     error = pyqtSignal(str)
     action = pyqtSignal(dict)
@@ -73,8 +75,14 @@ class Controller(QObject):
     def select(self, target):
         self.current = target
         self.data["selected"] = target["id"]
-        target["unread"] = False
+        self.mark_read(target)
         self.refresh()
+
+    def mark_read(self, target):
+        target["unread"] = False
+        for job in self.data["jobs"]:
+            if job.get("targetId") == target["id"] and job.get("unread"):
+                job["unread"] = False
 
     def members(self, target):
         if "members" in target:
@@ -84,7 +92,7 @@ class Controller(QObject):
             group.extend(b for b in self.data["bots"] if b != target and not b.get("private"))
         return group
 
-    def start(self, target, text, files=None, refs=None, aside=False, task=None, client_message_id=""):
+    def start(self, target, text, files=None, refs=None, aside=False, task=None, client_message_id="", recovery=None):
         key = target["id"]
         busy = key in (self.sides if aside else self.active)
         if self.closed or self.fault or busy or not (text.strip() or files):
@@ -95,6 +103,10 @@ class Controller(QObject):
         if not members:
             self.error.emit("请先添加群成员")
             return False
+        if not aside and not recovery and "members" in target and text.split(maxsplit=1)[:1] == ["/team"]:
+            fixed_steps(target, members)
+            if len(text.split(maxsplit=1)) == 1 and not files:
+                raise ValueError("请在 /team 后补充任务内容。")
         if aside:
             members = [next((b for b in members if b["id"] == target.get("adminId")), members[0])]
         configs = {}
@@ -105,7 +117,7 @@ class Controller(QObject):
         for bot in members:
             profile = {k: v for k, v in bot.items() if k not in ("sessions", "chat")}
             profile["defaultWorkspace"] = workspace or str(self.store.workspace)
-            memory = memory_for(self.data, bot, target if "members" in target else None)
+            memory = memory_for(self.data, bot, target if "members" in target else None, text)
             assigned = dict.fromkeys(bot.get("capabilities") or [])
             for item in self.data["capabilities"]:
                 if item.get("kind") == "pack" and item.get("name") in assigned:
@@ -118,7 +130,7 @@ class Controller(QObject):
             folder = room_folder or bot.get("workDir") or profile["defaultWorkspace"]
             profile["skillFolders"] = {}
             skills.extend(host_skills.instructions(assigned, folder, skill_cache, profile["skillFolders"]))
-            profile["context"] = "\n".join(filter(None, [("长期记忆\n" + memory) if memory else "", *skills]))
+            profile["context"] = "\n".join(filter(None, [("长期记忆（以用户最新要求为准，不能替代操作授权）\n" + memory) if memory else "", *skills]))
             participants.append(deepcopy(profile))
             try:
                 configs[bot["id"]] = model.resolve(bot)
@@ -135,7 +147,8 @@ class Controller(QObject):
             user["id"] = client_message_id
         log = lines(target)
         snapshot = {k: v for k, v in target.items() if k not in ("chat", "log", "sessions")}
-        history = [m for m in log if not m.get("aside")]
+        context = recovery["context"] if recovery else log
+        history = [m for m in context if not m.get("aside")]
         history.append(user)
         if aside:
             card = dict(
@@ -170,14 +183,22 @@ class Controller(QObject):
             toolCalls=0,
             scheduleId=task["id"] if task else "",
         )
+        if recovery:
+            user["recoveryRootId"] = recovery["root"]
+            job.update(recoveryOf=recovery["id"], rootUserId=recovery["root"], task=recovery["task"])
+            recovery["job"]["dismissed"] = True
         self.data["jobs"].append(job)
         if task:
             task.update(lastRun=now(), status="running", jobId=job["id"])
         if not self.save():
             log.pop()
             self.data["jobs"].pop()
+            if recovery:
+                recovery["job"].pop("dismissed", None)
             return False
         turn = Turn(self.store.home, deepcopy(snapshot), deepcopy(history), participants, configs, job, aside)
+        if recovery:
+            turn.resume = deepcopy(recovery.get("plan"))
         self.active[key] = turn
         self.pending[key] = []
         return self.launch(turn)
@@ -259,18 +280,19 @@ class Controller(QObject):
             if self.active.get(key) is not turn:
                 continue
             log = lines(self.store.get(key))
-            dirty = False
+            changed_rows = set()
+            checkpoint = False
             for _ in range(1024):
                 try:
                     event, *args = turn.events.get_nowait()
                 except Empty:
                     break
-                dirty = True
                 if event == "finish":
                     self.finish(key, *args)
                     break
                 if event == "begin":
                     log.append(args[0])
+                    changed_rows.add(args[0]["id"])
                 elif event == "usage":
                     self.data["completions"].append(args[0])
                 elif event == "ask":
@@ -278,7 +300,12 @@ class Controller(QObject):
                 else:
                     rid, value = args
                     row = next(m for m in reversed(log) if m["id"] == rid)
-                    if event == "delta":
+                    changed_rows.add(rid)
+                    if event == "assignments":
+                        row.update(coordinator=True, assignments=value, assignedBotIds=[s["botId"] for s in value])
+                    elif event == "settled":
+                        row["durationMs"] = value
+                    elif event == "delta":
                         row["text"] += value
                     elif event == "replace":
                         row["text"] = value
@@ -295,13 +322,17 @@ class Controller(QObject):
                                 self.tool_previews.pop(next(iter(self.tool_previews)))
                         row["toolEvents"][-1].update(value)
                     elif event == "tool":
-                        row.setdefault("toolEvents", []).append(dict(name=value, status="running"))
+                        row.setdefault("toolEvents", []).append(dict(name=value, status="running", at=now()))
                         row.setdefault("tools", []).append(value)
                         turn.job["toolCalls"] += 1
-                if event in ("usage", "ask", "tool", "tool_end"):
+                if event in ("usage", "ask", "tool", "tool_end", "assignments", "settled"):
+                    checkpoint = True
+            if self.active.get(key) is turn:
+                # 同一批事件只写一次原子快照。finish 已经写入最终状态。
+                if checkpoint:
                     self.save()
-            if dirty and key in self.active:
-                self.progress.emit(key)
+                if changed_rows:
+                    self.progress.emit(key, changed_rows)
         if not self.active and not self.sides and not self.reviews:
             self.pump.stop()
 
@@ -318,13 +349,19 @@ class Controller(QObject):
             if "card" in request:
                 request["card"]["status"] = "dismissed"
         target = self.store.get(key)
-        turn.job.update(status=status, endedAt=now(), error=detail)
+        turn.job.update(status=status, endedAt=now(), error=detail, unread=self.current != target or not self.reading)
         for msg in reversed(lines(target)):
             if msg["id"] == turn.job["userId"]:
+                if status == "completed" and not turn.job.get("scheduleId") and not turn.job.get("recoveryOf"):
+                    if candidate := suggestion(self.data, target, msg):
+                        # 更新同一主题时，不再提示用户保存较早的说法。
+                        for old in lines(target):
+                            if old.get("suggestMemory") and (prior := suggestion(self.data, target, old)):
+                                if prior == candidate or (candidate["topic"] and prior["topic"] == candidate["topic"]):
+                                    old.pop("suggestMemory")
+                        msg["suggestMemory"] = True
                 break
-            for event in msg.get("toolEvents", []):
-                if event["status"] == "running":
-                    event["status"] = "cancelled" if status == "stopped" else "failed"
+            close_pending(msg, status)
         log = lines(target)
         log[:] = [m for m in log if m["text"] or m.get("attachments") or m.get("tools")]
         if detail:

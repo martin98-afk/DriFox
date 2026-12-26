@@ -26,7 +26,7 @@ SPEC: Dict[str, tuple] = {
     "dependencies": ((dict,), None),
     "config_schema": ((dict,), None),
     "module_prefixes": ((list,), None),
-    "capabilities": ((list,), None),  # 能力清单：类型不符按未声明处理（兼容期语义）
+    "capabilities": ((list,), None),  # 只有完全省略才适用旧插件兼容语义
     "ptc_parallel": ((bool,), None),  # 本插件 danger=safe 工具在脚本调用里默认允许并行（可工具级 ptc_parallel=False 关闭）
 }
 
@@ -54,6 +54,10 @@ def validate_manifest(
         if fallback_name:
             warnings.append(f"{tag}字段 name 缺失或为空，回退目录名: {fallback_name!r}")
             out["name"] = fallback_name
+
+    if "capabilities" in out and not isinstance(out["capabilities"], list):
+        warnings.append(f"{tag}字段 capabilities 类型应为 list，按空授权清单处理")
+        out["capabilities"] = []
 
     for key, (types, default) in SPEC.items():
         if key == "name":

@@ -24,6 +24,7 @@ class RecordViewport(QWidget):
         self._busy = False
         self._estimate = 96
         self._order = ()
+        self._window = None
         self._empty = QLabel(self)
         self._empty.setAlignment(Qt.AlignCenter)
         self._empty.setWordWrap(True)
@@ -55,62 +56,86 @@ class RecordViewport(QWidget):
             if row is not None and row._record == record:
                 records[index] = row._record
 
-    def set_records(self, records, empty_text="", *, position=0):
+    def reading_position(self):
+        """记住首条可见记录和行内偏移。滚动条显隐会改变换行，不能只存像素。"""
+        bar = self._scroll.verticalScrollBar()
+        if bar.maximum() > 0 and bar.value() == bar.maximum():
+            return (-1, 0)
+        first = max(0, bisect_right(self._offsets, bar.value()) - 1)
+        return first, bar.value() - self._offsets[first]
+
+    def set_records(self, records, empty_text="", *, position=None):
         self._records = list(records)
         self._empty.setText(empty_text)
         self._empty.setVisible(not records)
         self._index_rows()
-        self._layout_rows(position)
+        self._layout_rows(anchor=position or (0, -6))
 
     def refresh_style(self, theme):
+        for row in self._rows.values():
+            row.refresh_theme(theme)
         self._empty.setStyleSheet(
             f"color: {theme['tcs']}; background: transparent; padding: 20px;"
             f"font-family: '{theme['ff']}'; font-size: {theme['fs']}px;"
         )
+        anchor = self.reading_position()
         self._estimate = max(96, 68 + 2 * theme["fs"])
         self._sizes.clear()
         self._index_rows()
-        self._layout_rows()
+        self._layout_rows(anchor=anchor)
 
     def _index_rows(self):
         heights = (self._sizes.get(id(record), self._estimate) + self._GAP for record in self._records)
         self._offsets = list(accumulate(heights, initial=6))
+        self._window = None
 
-    def _layout_rows(self, position=None):
+    def _layout_rows(self, *_args, anchor=None):
         if self._busy:
             return
         self._busy = True
         try:
-            self._place(position)
+            self._place(anchor)
         finally:
             self._busy = False
 
-    def _place(self, position):
+    def _place(self, anchor):
         viewport = self._scroll.viewport()
         bar = self._scroll.verticalScrollBar()
         width, height = viewport.width(), viewport.height()
         if width <= 0 or height <= 0:
             return
+        first, offset = anchor if anchor is not None else self.reading_position()
         if width != self.width():
             self._sizes.clear()
             self._index_rows()
-        top = bar.value() if position is None else position
-        at_end = top > 0 and top == bar.maximum()
-        top = max(0, min(top, self._offsets[-1] + 4 - height))
+        end = max(0, self._offsets[-1] + 4 - height)
+        at_end = first == -1 or first >= len(self._records)
+        top = end if at_end else max(0, min(self._offsets[first] + offset, end))
         first = max(0, bisect_right(self._offsets, top) - 1)
         # 保留首条可见记录在视口里的偏移，补测上一行时正文不会跟着移动。
         offset = top - self._offsets[first]
         start = max(0, first - 2)
         stop = min(len(self._records), bisect_right(self._offsets, top + height) + 2)
+        window = (start, stop, width, height)
+        if anchor is None and self._window == window:
+            return  # 同一组可见行内，QScrollArea 自行滚动即可。
         row_width = max(1, width - 2 * self._INSET)
-        active = {}
+        records = self._records[start:stop]
+        # 先保留仍在显示范围内的控件。搜索、清空搜索时保留之前的页，便于返回。
+        active = {id(rec): self._rows.pop(id(rec), None) for rec in records}
+        reusable = list(self._rows) if anchor is None else []
         measured = False
-        for index in range(start, stop):
-            rec = self._records[index]
+        for rec in records:
             key = id(rec)
-            row = self._rows.pop(key, None)
+            row = active[key]
             if row is None:
-                row = self._make_row(rec, self)
+                for old_key in reusable:
+                    if self._rows[old_key].try_reuse(rec):
+                        row = self._rows.pop(old_key)
+                        reusable.remove(old_key)
+                        break
+                else:
+                    row = self._make_row(rec, self)
             active[key] = row
             if key not in self._sizes:
                 row.ensurePolished()
@@ -126,6 +151,7 @@ class RecordViewport(QWidget):
                 del self._rows[key]
                 row.deleteLater()
         self._rows.update(active)
+        self._window = window
 
         self.resize(width, max(height, self._offsets[-1] + 4))
         self._empty.setGeometry(self.rect())

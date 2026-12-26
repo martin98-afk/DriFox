@@ -154,7 +154,8 @@ window.connectDriFox = function ({app, shadow, icon, openRowMenu, sidebarSection
         structural = true;
         continue;
       }
-      if (!current.progress && row.progress ||
+      if (Boolean(current.progress) !== Boolean(row.progress) ||
+          JSON.stringify(current.assignments) !== JSON.stringify(row.assignments) ||
           Boolean(current.thinking) !== Boolean(row.thinking) ||
           JSON.stringify(current.toolEvents) !== JSON.stringify(row.toolEvents)) structural = true;
       if (row.progress && (current.text !== row.text || current.thinking !== row.thinking)) patches.push(row);

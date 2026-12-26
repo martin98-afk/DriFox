@@ -20,8 +20,14 @@ def test_history_filter_and_scroll(qapp, qtbot, monkeypatch):
     card.show()
     qapp.processEvents()
     records = [
-        dict(id=i, title=f"对话记录 {i:03d}", format="json", upload_url="https://example.test/record",
-             created_at="2026-12-26 10:00:00", extra_info={"project": "DriFox", "msg_count": 8})
+        dict(
+            id=i,
+            title=f"对话记录 {i:03d}",
+            format="json",
+            upload_url="https://example.test/record",
+            created_at="2026-12-26 10:00:00",
+            extra_info={"project": "DriFox", "msg_count": 8},
+        )
         for i in range(500)
     ]
 
@@ -51,3 +57,5 @@ def test_history_filter_and_scroll(qapp, qtbot, monkeypatch):
         reset.append(measure(card._search_input.clear))
     print(f"筛选中位 {median(search):.2f} ms  清空中位 {median(reset):.2f} ms")
     assert len(card._all_records) == 500
+    jumps = [measure(lambda: bar.setValue(round(bar.maximum() * fraction / 40))) for fraction in range(41)]
+    print(f"连续拖动 41 个位置，中位 {median(jumps):.2f} ms  P95 {sorted(jumps)[38]:.2f} ms  挂载 {mounted()} 行")

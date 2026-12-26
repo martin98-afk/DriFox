@@ -74,7 +74,9 @@ def test_write_timeouts_share_one_budget(protocols, monkeypatch, protocol, calle
         finally:
             worker._close_http_client()
     elif caller == "subagent":
-        agent = SubAgentExecutor(task_id="s", agent_name="build", task_description="test", llm_config=cfg, agent_manager=None)
+        agent = SubAgentExecutor(
+            task_id="s", agent_name="build", task_description="test", llm_config=cfg, agent_manager=None
+        )
         try:
             with pytest.raises((UploadTimeout, openai.APITimeoutError)):
                 agent._make_api_call(MESSAGES)
@@ -147,13 +149,19 @@ def test_no_replay_after_delivery_or_silent_truncation(protocols, monkeypatch, p
         worker._handle_error(caught.value)
         assert "连接中断" in ui[0] if stage == "eof" else "超时" in ui[0]
         assert len(sent) == 1
-        assert collect_summary(SummaryRequest(MESSAGES, 128), config(protocol), protocols.resolve(protocol), lambda: False) == ""
+        assert (
+            collect_summary(SummaryRequest(MESSAGES, 128), config(protocol), protocols.resolve(protocol), lambda: False)
+            == ""
+        )
         assert len(sent) == 2
     finally:
         worker._close_http_client()
 
 
-@pytest.mark.parametrize(("status", "label", "count"), [(401,"认证失败",1),(429,"速率限制",3),(503,"服务繁忙",3),(0,"代理连接失败",3)])
+@pytest.mark.parametrize(
+    ("status", "label", "count"),
+    [(401, "认证失败", 1), (429, "速率限制", 3), (503, "服务繁忙", 3), (0, "代理连接失败", 3)],
+)
 def test_anthropic_error_status_and_backoff(protocols, monkeypatch, status, label, count):
     worker = worker_for(config("anthropic_messages"))
     messages = []
@@ -298,3 +306,124 @@ def test_cancelled_before_cache_fallback_does_not_send_twice(protocols, monkeypa
         assert len(sent) == 1
     finally:
         worker._close_http_client()
+
+
+@pytest.mark.parametrize("failure", ("write", "503"))
+def test_cache_fallback_is_kept_on_transport_retry(protocols, monkeypatch, failure):
+    sent = []
+
+    def send(_transport, request):
+        sent.append(request.read())
+        if len(sent) == 1:
+            return httpx.Response(400, text="cache_control unsupported")
+        if len(sent) == 2:
+            if failure == "write":
+                raise httpx.WriteTimeout("timeout", request=request)
+            return httpx.Response(503, text="busy")
+        return httpx.Response(
+            200,
+            text=(
+                'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"ok"}}\n\n'
+                'data: {"type":"message_stop"}\n\n'
+            ),
+        )
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", send)
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    protocol = "anthropic_messages"
+    assert (
+        collect_summary(SummaryRequest(MESSAGES, 128), config(protocol), protocols.resolve(protocol), lambda: False)
+        == "ok"
+    )
+    assert [b"cache_control" in body for body in sent] == [True, False, False]
+
+
+@pytest.mark.parametrize("exc", [UploadTimeout("请求体 413.0 KiB"), httpx.WriteTimeout(""), httpx.ReadTimeout("")])
+def test_timeout_classification_ignores_request_size(exc):
+    from app.core.workers.error_handler.error_classifier import FailoverReason, get_error_classifier
+
+    result = get_error_classifier().classify(exc)
+    assert result.reason == FailoverReason.timeout
+    assert result.status_code is None
+    assert not result.should_compress
+
+
+def test_truncated_error_body_retains_status_and_delay(protocols, monkeypatch):
+    from app.core.workers.error_handler.error_classifier import FailoverReason, get_error_classifier
+    from app.core.workers.error_handler.retry_helper import get_retry_delay
+    from app.plugins.contracts.request_control import TransportHTTPError
+
+    class Truncated(httpx.SyncByteStream):
+        def __iter__(self):
+            yield b'{"error":'
+            raise httpx.ReadTimeout("timeout")
+
+    def send(_transport, request):
+        return httpx.Response(429, stream=Truncated(), headers={"retry-after": "9"})
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", send)
+    with pytest.raises(TransportHTTPError) as caught:
+        protocols.resolve("anthropic_messages").create_stream(config("anthropic_messages"), MESSAGES)
+    result = get_error_classifier().classify(caught.value)
+    assert result.reason == FailoverReason.rate_limit
+    assert get_retry_delay(caught.value, 0) == 9
+
+
+@pytest.mark.parametrize("finish", [None, "length", "content_filter", "stop"])
+@pytest.mark.parametrize("caller", ["approval", "plugin"])
+def test_background_text_must_finish_before_return(monkeypatch, caller, finish):
+    from types import SimpleNamespace
+    from app.core.workers.approval_review import ApprovalReviewTask
+    from app.plugins.capabilities.providers.ui_core import _model_complete
+
+    cfg = config("openai_chat")
+    decision = {"decision": "allow", "reason": "ok"}
+    content = json.dumps(decision)
+    sent = []
+
+    def send(_transport, request):
+        sent.append(request)
+        choice = {"index": 0, "delta": {"content": content}, "finish_reason": finish}
+        data = "data: " + json.dumps({"choices": [choice]}) + "\n\n"
+        if finish:
+            data += 'data: {"choices":[]}\n\ndata: [DONE]\n\n'
+        return httpx.Response(200, text=data, headers={"content-type": "text/event-stream"})
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", send)
+    if caller == "approval":
+        results = []
+        task = ApprovalReviewTask(
+            "read", {}, "", cfg, lambda result, error=None: results.append((result, error)), timeout=3
+        )
+        task.run()
+        assert len(results) == 1
+        result, error = results[0]
+        if finish == "stop":
+            assert result == decision and error is None
+        else:
+            assert result is None and error
+    else:
+        host = SimpleNamespace(_get_current_model_config=lambda: cfg)
+        value = _model_complete(host)("test", timeout=3)
+        assert value == (content if finish == "stop" else "")
+    assert len(sent) == 1
+    assert max(sent[0].extensions["timeout"].values()) <= 3.0
+
+
+def test_transport_reload_with_previous_sdk_exports(monkeypatch):
+    """运行中的宿主不会随传输插件一起重载 SDK 和事件契约。"""
+    import runpy
+    from pathlib import Path
+
+    from app.plugins import sdk
+    from app.plugins.contracts import stream_sink
+
+    monkeypatch.delitem(vars(sdk), "build_model_http_client", raising=False)
+    monkeypatch.delitem(sdk._SYMBOLS, "build_model_http_client", raising=False)
+    monkeypatch.delitem(vars(stream_sink), "require_stream_finish", raising=False)
+    registry = TransportRegistry()
+    directory = Path(__file__).resolve().parents[2] / "plugins" / "system-transports" / "transports"
+    for protocol in PROTOCOLS:
+        module = runpy.run_path(str(directory / (protocol + ".py")))
+        module["register"](registry)
+        assert registry.resolve(protocol).id == protocol

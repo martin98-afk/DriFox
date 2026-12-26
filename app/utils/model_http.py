@@ -115,5 +115,9 @@ def build_model_http_client() -> httpx.Client:
     bundle = os.environ.get("REQUESTS_CA_BUNDLE") or os.environ.get("CURL_CA_BUNDLE")
     verify: ssl.SSLContext | bool = True
     if bundle:
-        verify = ssl.create_default_context(capath=bundle) if os.path.isdir(bundle) else ssl.create_default_context(cafile=bundle)
+        verify = (
+            ssl.create_default_context(capath=bundle)
+            if os.path.isdir(bundle)
+            else ssl.create_default_context(cafile=bundle)
+        )
     return instrument_client(httpx.Client(verify=verify))

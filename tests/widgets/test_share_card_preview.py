@@ -1,0 +1,79 @@
+"""预览只取首段，完整导出保留格式。检查切换中间帧和关闭动效。"""
+
+import json
+
+import pytest
+
+from app.utils.design_tokens import Animations
+from app.widgets.cards.floating import share_card as ui
+
+
+@pytest.mark.parametrize("size", [0, 399, 400, 401, 5000])
+def test_preview_boundary(size):
+    text = "你" * size
+    assert ui._preview_prefix([text[:196], text[196:400], text[400:]]) == text[:400] + ("…" if size > 400 else "")
+
+
+def test_full_markdown_preserves_sections_and_metadata():
+    messages = [
+        {"role": "user", "content": "问题", "timestamp": "2026-12-10 09:00:00"},
+        {"role": "tool", "name": "search", "content": "结果"},
+    ]
+    text = ui._export_markdown(messages, {"title": "标题", "project": "DriFox", "message_count": 1})
+    assert text == (
+        "# 对话分享 — 标题\n\n> 项目：DriFox　共 1 轮\n\n"
+        "## 👤 User   — 12-10 09:00\n\n问题\n\n---\n\n## 🔧 Tool: search\n\n结果\n\n---"
+    )
+    assert ui._export_markdown(messages).startswith("# 对话分享 — 问题\n\n## 👤 User")
+
+
+@pytest.mark.parametrize("fmt", ["json", "markdown"])
+def test_preview_reads_only_what_it_displays(qtbot, fmt):
+    class Tail(dict):
+        def get(self, *args, **kwargs):
+            raise AssertionError("预览越过可见片段")
+
+        def items(self):
+            raise AssertionError("JSON 预览触及末条")
+
+    card = ui.ShareCardContent()
+    qtbot.addWidget(card)
+    messages = [{"role": "user", "content": "问题与答案" * 250}, Tail(role="tool", content="尾部")]
+    record = {"title": "摘要", "messages": messages}
+    card.set_messages(record)
+    card._select_format(fmt)
+    card._preview_toggle.click()
+    messages[1] = dict(messages[1])
+    full = card._get_export_text()
+    assert "尾部" in full and card._preview_content.text() == full[:400] + "…"
+    if fmt == "json":
+        assert json.loads(full) == record
+
+
+def test_format_switch_retargets_and_respects_motion(qapp, qtbot, monkeypatch):
+    card = ui.ShareCardContent()
+    qtbot.addWidget(card)
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    card.resize(460, 300)
+    buttons = card._format_btns
+    control = card._format_indicator
+    card._select_format("json")
+    card.show()
+    qapp.processEvents()
+    assert control.indicator.geometry() == buttons["json"].geometry()
+    buttons["html"].click()
+    assert control.running
+    control._anim.setCurrentTime(control._anim.duration() // 3)
+    middle = control.indicator.geometry()
+    assert buttons["json"].x() < middle.x() < buttons["html"].x()
+    buttons["markdown"].click()
+    assert control.indicator.geometry() == middle
+    card.hide()
+    assert not control.running
+    card.resize(530, 320)
+    card.show()
+    qtbot.waitUntil(lambda: control.indicator.geometry() == buttons["markdown"].geometry())
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
+    buttons["html"].click()
+    assert not control.running and control.indicator.geometry() == buttons["html"].geometry()
+    assert buttons["html"].isChecked() and card._upload_btn.isVisible()

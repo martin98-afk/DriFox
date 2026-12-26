@@ -272,9 +272,9 @@ class Pane(QWidget):
         if self.isVisible() and self.c.current["id"] == card["targetId"]:
             self.emit_web("aside", card)
 
-    def progress(self, key):
+    def progress(self, key, changed):
         if self.isVisible() and self.c.current["id"] == key and key in self.c.active:
-            rows = live_rows(self.c.current, self.c.active[key].job, self.c.pending.get(key, ()))
+            rows = live_rows(self.c.current, self.c.active[key].job, self.c.pending.get(key, ()), changed)
             for row in rows:
                 if row.pop("aside", False):
                     row["who"] = "侧问 · " + row["who"]
@@ -317,6 +317,8 @@ class Pane(QWidget):
         if pending:
             self.approval = Approval(self, key, pending[0], len(pending))
             self.layout_box.addWidget(self.approval)
+            # 已显示的父窗口动态加子控件时，布局可能推迟到下一次事件循环才显示。
+            self.approval.show()
 
 
 class Chat(Pane):

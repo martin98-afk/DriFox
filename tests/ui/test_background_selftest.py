@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 from PyQt5.QtCore import QTimer, Qt
-from PyQt5.QtGui import QInputMethodEvent
+from PyQt5.QtGui import QImage, QInputMethodEvent
 from PyQt5.QtWidgets import QApplication
 
 pytestmark = pytest.mark.ui
@@ -29,6 +29,25 @@ def test_settings_navigation(ui_app, qtbot, ui_capture):
     ui_capture(card, "settings")
 
 
+def _history_titles_visible(panel):
+    """Web 首帧可能只有底部「已归档」。在列表上半部检查多行文字的明暗变化。"""
+    rect = panel._history_host.geometry()
+    if rect.width() < 80 or rect.height() < 100:
+        return False
+    rect.adjust(12, 32, -40, 0)
+    rect.setHeight(min(100, rect.height()))
+    image = panel.grab(rect).toImage().convertToFormat(QImage.Format_Grayscale8)
+    if image.isNull():
+        return False
+    data = image.constBits().asstring(image.byteCount())
+    lines = 0
+    for start in range(0, len(data), image.bytesPerLine()):
+        row = data[start : start + image.width()]
+        if max(row) - min(row) > 45:
+            lines += 1
+    return lines >= 12 * image.devicePixelRatio()
+
+
 def test_history_search(ui_app, qtbot, ui_capture):
     from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
     from tests.ui.test_history_first_paint import _seed_history
@@ -39,6 +58,8 @@ def test_history_search(ui_app, qtbot, ui_capture):
     loaded = registry.is_loaded(plugin)
     sid = _seed_history(window, [{"role": "user", "content": "整理回归测试结果"}], "项目复盘")
     _seed_history(window, [{"role": "user", "content": "明天的工作安排"}], "日程")
+    if loaded:
+        window._notify_history_data_changed()
     assert registry.ensure_plugin_loaded(plugin, Path(__file__).resolve().parents[2] / "plugins" / plugin)
     panel = tm._tab_panel
     try:
@@ -48,6 +69,8 @@ def test_history_search(ui_app, qtbot, ui_capture):
         assert page is not None, "历史插件装载完成后没有挂载侧栏"
         qtbot.waitUntil(lambda: page._ready and page.isVisible() and page._frame_received, timeout=15000)
         assert page._rows_cache is not None and sid in page._rows_cache[1]
+        qtbot.waitUntil(lambda: _history_titles_visible(panel), timeout=5000)
+        ui_capture(panel, "history-startup", delay=0)
         picked = []
 
         def select_search():

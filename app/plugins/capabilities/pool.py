@@ -11,7 +11,7 @@
 from __future__ import annotations
 
 import inspect
-from typing import Any, Dict, Iterator, List, Mapping, Optional, Set
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Set
 
 from loguru import logger
 
@@ -82,6 +82,7 @@ class CapabilityPool(Mapping):
         self._ungated = set(ungated)
         self._legacy_providers = dict(legacy_providers or {})
         self._registry = registry
+        self._scope = registry.scope_for(self._plugin) if registry is not None and self._plugin else None
         # 优化点 S4：允许集合由 providers 键与 ungated 求并集，构造期只算一次，
         # 冻结成 frozenset 预算。_allowed() 原先每次都 set(providers)|ungated
         # 重分配两个临时集合；这些成员在构造后不再改写，可安全共享只读副本。
@@ -111,6 +112,20 @@ class CapabilityPool(Mapping):
         return self._values[cap_id]
 
     # ── 查询辅助 ──
+
+    def on_dispose(self, callback: Callable[[], object]) -> Callable[[], None]:
+        """将同步清理动作绑定到当前插件，返回可提前调用的幂等释放函数。"""
+        if self._scope is None:
+            raise RuntimeError("只有绑定插件的能力池能登记清理动作")
+        return self._scope.on_dispose(callback)
+
+    def require(self, *cap_ids: str) -> dict[str, Any]:
+        """先检查所有必需能力，再按需构建，避免缺权限时只初始化一部分。"""
+        allowed = self._allowed()
+        for cap_id in cap_ids:
+            if cap_id not in allowed:
+                raise CapabilityDenied(self._plugin, cap_id, self._declared)
+        return {cap_id: self[cap_id] for cap_id in cap_ids}
 
     def names(self) -> List[str]:
         """已放行的能力 ID（审核用）。"""

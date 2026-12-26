@@ -13,7 +13,7 @@
 - 回退方案：SetThreadExecutionState(
       ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED)。
 - LockWorkStation() 立即锁屏（可选）。
-- 后台定时器周期性重新声明请求，防止被电源策略短暂清除。
+- 使用回退方案时定期刷新空闲计时器，已有电源请求不重复计数。
 
 非 Windows 平台：记录警告并提供 no-op 占位（可后续接入 caffeinate / systemd-inhibit）。
 """

@@ -7,7 +7,17 @@ from uuid import uuid4
 from PyQt5 import sip
 from PyQt5.QtCore import QPointF, QSize, Qt, QThreadPool, QTimer, QVariantAnimation, pyqtSignal
 from PyQt5.QtGui import QPainter, QPen, QPolygonF
-from PyQt5.QtWidgets import QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QToolButton, QVBoxLayout, QWidget
+from PyQt5.QtWidgets import (
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QSizePolicy,
+    QToolButton,
+    QVBoxLayout,
+    QWidget,
+)
 
 from app.plugins.sdk import (
     Animations,
@@ -63,8 +73,12 @@ class _FileChevron(QWidget):
             self._slide.valueChanged.connect(self._move)
         target = float(active)
         if not retarget(
-            self._slide, self.progress, target, epsilon=0.01,
-            duration=Animations.HOVER_MS, curve=Animations.EASE_HOVER,
+            self._slide,
+            self.progress,
+            target,
+            epsilon=0.01,
+            duration=Animations.HOVER_MS,
+            curve=Animations.EASE_HOVER,
         ):
             self._move(target)
 
@@ -83,7 +97,7 @@ class _FileChevron(QWidget):
         painter.setRenderHint(QPainter.Antialiasing)
         color = qcolor_from_token(Colors.TEXT_ACCENT if self.progress else Colors.REALTIME_TEXT_SECONDARY)
         painter.setPen(QPen(color, 1.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-        if Animations.motion_enabled():
+        if self.progress and Animations.motion_enabled():
             painter.translate(2 * self.progress, 0)
         painter.drawPolyline(QPolygonF([QPointF(5, 4.5), QPointF(8.5, 8), QPointF(5, 11.5)]))
 
@@ -175,7 +189,9 @@ class _FileChangeRow(QFrame):
 
     def keyPressEvent(self, event):
         if event.key() in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space):
-            self.activated.emit(self._change)
+            if not event.isAutoRepeat():
+                self.activated.emit(self._change)
+            event.accept()
             return
         super().keyPressEvent(event)
 

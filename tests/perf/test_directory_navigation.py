@@ -2,7 +2,7 @@
 
 from itertools import cycle
 from statistics import median
-from time import perf_counter_ns
+from time import perf_counter_ns, sleep
 
 import pytest
 
@@ -24,6 +24,8 @@ def test_large_workspace_directory_navigation(qapp, qtbot, tmp_path, monkeypatch
     card = mention.FileMentionCard()
     qtbot.addWidget(card)
     card.resize(580, 320)
+    # 此处只测已就绪的清单。机器繁忙时旧版跨过 2 秒 TTL 会把重扫混进下一项。
+    monkeypatch.setattr(card, "_CACHE_TTL_S", 300)
     monkeypatch.setattr(card, "_collect_mention_items", lambda: [])
     monkeypatch.setattr(card, "_fetch_session_items", lambda project: [])
     card.show_card(str(tmp_path))
@@ -83,3 +85,36 @@ def test_large_workspace_directory_navigation(qapp, qtbot, tmp_path, monkeypatch
         landed.append((perf_counter_ns() - start) / 1e6)
     for label, samples in (("派发", dispatched), ("最长事件处理", peaks), ("到首帧", landed)):
         print(f"6 万文件输入{label} 中位 {median(samples[2:]):.3f} ms  最慢 {max(samples[2:]):.3f} ms")
+
+
+def test_warm_workspace_first_mention(qapp, qtbot, tmp_path, monkeypatch):
+    """单独模拟 50 ms 会话存储延迟，计文件首帧与历史标题到达时间。"""
+    card = mention.FileMentionCard()
+    qtbot.addWidget(card)
+    card.resize(580, 320)
+    (tmp_path / "demo.py").touch()
+    monkeypatch.setattr(card, "_collect_mention_items", lambda: [])
+
+    def fetch(project):
+        sleep(0.05)
+        return [dict(type="session", name="demo", path="session://demo", relative_path="demo")]
+
+    monkeypatch.setattr(card, "_fetch_session_items", fetch)
+    card.ensure_cache(str(tmp_path))
+    qtbot.waitUntil(lambda: not card._cache_dirty)
+    frames, complete = [], []
+    for i in range(10):
+        start = perf_counter_ns()
+        card.show_card(str(tmp_path), "demo", project=f"project-{i}")
+        card._flush_pending_filter()
+        assert card._filtered_items[1]["name"] == "demo.py" and not card.grab().isNull()
+        frames.append((perf_counter_ns() - start) / 1e6)
+        while card._filtered_items[-1]["type"] != "session":
+            qapp.processEvents()
+            qtbot.wait(1)
+            assert perf_counter_ns() - start < 3_000_000_000
+        card._flush_pending_filter()
+        assert not card.grab().isNull()
+        complete.append((perf_counter_ns() - start) / 1e6)
+        card.dismiss()
+    print(f"会话模拟延迟 50 ms  文件首帧中位 {median(frames[2:]):.3f} ms  会话齐备中位 {median(complete[2:]):.3f} ms")

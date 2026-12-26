@@ -46,10 +46,10 @@ def test_missing_name_falls_back_to_dirname():
     assert len(warnings2) == 1
 
 
-def test_capabilities_type_mismatch_falls_back():
-    """capabilities 非数组 → 类型不符 warning + 丢弃（按未声明=兼容期处理）。"""
+def test_capabilities_type_mismatch_denies_gated_access():
+    """显式声明的类型不对时，保留空清单，避免退回兼容期全授权。"""
     out, warnings = validate_manifest({"name": "plug-d", "capabilities": "model.config"})
-    assert "capabilities" not in out
+    assert out["capabilities"] == []
     assert any("capabilities" in w for w in warnings)
     # 合法数组保留且无 warning
     out2, warnings2 = validate_manifest(

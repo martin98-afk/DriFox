@@ -181,3 +181,26 @@ def test_small_scroll_uses_buffer_and_far_jumps_keep_limits(page):
         }
         return true;
     })()""")
+
+
+def test_picker_scroll_keeps_row_creation_close_to_distance(page):
+    _, js = page
+    burst = js("""(() => {
+        input.value = 'model-';
+        input.oninput();
+        const observer = new MutationObserver(() => {});
+        observer.observe(list,{childList:true,subtree:true});
+        const height = visible[0].node.getBoundingClientRect().height;
+        let most = 0;
+        for (let step=0; step<18; step++) {
+            list.scrollTop += height * 4;
+            list.onscroll();
+            const added = observer.takeRecords().reduce((n, m) =>
+                n + (m.target.className === 'rows' ? m.addedNodes.length : 0), 0);
+            most = Math.max(added, most);
+        }
+        observer.disconnect();
+        return most;
+    })()""")
+    # 允许非整数行高产生一行舍入差，不把两次滚动的建行工作挤到同一帧。
+    assert 0 < burst <= 5

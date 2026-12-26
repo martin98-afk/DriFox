@@ -536,6 +536,8 @@ class _CustomInputCard(_AnswerSurface):
             self._text_edit.setPlainText(text)
         finally:
             self._setting_content = False
+        # 未勾选的草稿也要按内容展示。复用上页的长输入框时及时收回多余高度。
+        self._measure_timer.start(0)
 
     def _apply_style(self):
         self._title_label.setFont(get_unified_font(11, True))
@@ -1237,11 +1239,7 @@ class QuestionFloatingWidget(QWidget):
         custom = self._custom_input_widget
         if custom and (not self._show_custom_input or custom._multiple != multiple):
             self._remove_custom_input()
-        if self._custom_input_widget:
-            self._custom_input_widget.set_active(False)
-            self._custom_input_widget.set_content("")
-            self._custom_input_widget._measure_timer.start(0)
-        elif self._show_custom_input:
+        if self._show_custom_input and not self._custom_input_widget:
             self._custom_input_widget = _CustomInputCard(multiple, self._options_container)
             if not multiple:
                 self._custom_input_widget.activated.connect(self._on_custom_input_activated)
@@ -1252,6 +1250,9 @@ class QuestionFloatingWidget(QWidget):
         saved = self._answers.get(self._current_index)
         if saved:
             self._restore_answer(saved)
+        elif self._custom_input_widget and self._custom_input_widget is custom:
+            custom.set_active(False)
+            custom.set_content("")
 
         self._update_footer(total)
         # 新一页重新起算：清掉上一页遗留的「用户焦点暂停」（翻页即重新计时）
@@ -1323,9 +1324,10 @@ class QuestionFloatingWidget(QWidget):
 
     def _save_current_answer(self):
         selected = self._selected_indices()
-        custom = self._get_custom_input_text()
-        # 草稿：无论激活与否都保留（切选项/翻页不丢字），但只有激活态才计入提交
-        draft = self._custom_input_widget.get_text() if self._custom_input_widget else ""
+        # 草稿无论激活与否都保留，只读一次全文，只有激活态才计入提交。
+        editor = self._custom_input_widget
+        draft = editor.get_text() if editor else ""
+        custom = draft if editor and editor._active else ""
         parts = [f"【{self._option_widgets[i]._label_text}】" for i in selected]
         if custom:
             parts.append(custom)

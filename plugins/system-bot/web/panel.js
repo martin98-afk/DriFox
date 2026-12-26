@@ -4538,8 +4538,11 @@
             await recovery();
             notice("已接回原任务，没有再次提交。");
           })));
-          if (result.canRetry && ["interrupted", "needs_review", "error", "aborted", "not_started"].includes(j.status)) for (const action of ["continue", "retry"]) {
-            const b = button2(action === "continue" ? "继续未完成步骤" : "重新尝试原任务", safe(async () => {
+          if (result.canRetry) for (const action of ["continue", "retry"]) {
+            if (action === "continue" && !result.canContinue) continue;
+            const label = result.resumeCount === 0 ? "仅重新汇总" : result.resumeCount > 0 ?
+              "续做 " + result.resumeCount + " 项并汇总" : "继续未完成步骤";
+            const b = button2(action === "continue" ? label : "重新尝试原任务", safe(async () => {
               if (b.dataset.confirm !== "yes") {
                 b.dataset.confirm = "yes";
                 b.textContent = "已检查原输出，确认" + (action === "continue" ? "继续" : "重试");
@@ -4557,7 +4560,7 @@
           const result = await call("team.recovery", { action: "history", jobId: j.id });
           if (!card2.isConnected) return;
           events.replaceChildren(el("p", result.note));
-          for (const event of result.events) events.append(el("p", new Date(event.at).toLocaleString() + " · " + ({ queued: "排队", launching: "准备执行", running: "执行中", waiting: "等待审批", waiting_teammates: "等待队友", completed: "原生回合结束", error: "执行失败", aborted: "已停止", interrupted: "已中断", needs_review: "需要核对", not_started: "尚未执行", accepted: "派发已接收", admitting: "派发待确认", failed: "派发失败", reply_delivered: "结果已交回" }[event.status] || event.status)));
+          for (const event of result.events) events.append(el("p", new Date(event.at).toLocaleString() + " · " + (event.label || { queued: "排队", launching: "准备执行", running: "执行中", waiting: "等待审批", waiting_teammates: "等待队友", completed: "原生回合结束", error: "执行失败", aborted: "已停止", interrupted: "已中断", needs_review: "需要核对", not_started: "尚未执行", accepted: "派发已接收", admitting: "派发待确认", failed: "派发失败", reply_delivered: "结果已交回" }[event.status] || event.status)));
           if (!result.events.length) events.append(el("p", "暂无保留记录，旧任务不会补造历史。"));
         })), events);
         if (j.sessionId) card2.append(button2("打开关联对话", safe(() => call("team.session.open", { sessionId: j.sessionId }))));
@@ -4631,7 +4634,7 @@
           card2.querySelector(".work-receipt")?.remove();
           const detail = el("div", "", "work-receipt");
           detail.append(el("p", result2.verification), el("p", "工具调用：" + result2.toolCalls + " 次；保留事件：" + result2.observedEvents + (result2.evidenceLimited ? "（记录有截断）" : "")), el("p", result2.files));
-          for (const tool of result2.tools) detail.append(el("p", tool.name + " · " + tool.calls + " 次 · 失败 " + tool.failures + " 次"));
+          for (const tool of result2.tools) detail.append(el("p", tool.name + " · " + tool.calls + " 次 · 失败 " + tool.failures + " 次 · 取消 " + (tool.cancelled || 0) + " 次"));
           if (result2.warning) detail.append(el("p", result2.warning.message));
           if (result2.result) {
             const d = el("details");
@@ -5169,7 +5172,14 @@
       thinking.checked = prefs.showThinking === true;
       thinking.onchange = () => savePrefs({ showThinking: thinking.checked });
       body.append(section("外观", row("明暗模式", "统一在此设置浅色、深色或跟随客户端。", appearance), row("主题", "跟随 DriFox 时，切换宿主主题会同步更新整个团队的配色。", theme), row("强调色", "默认使用主题强调色。跟随 DriFox 时，消息气泡也使用宿主配色。", swatches), row("消息布局", "平铺模式不显示 Bot 回复的气泡底色。", layout), row("气泡宽度", "随聊天窗口宽度变化。", widthControl("气泡宽度", "bubbleWidth", 80)), row("平铺正文宽度", "独立调节平铺模式正文的宽度。", widthControl("平铺正文宽度", "textWidth", 100)), row("显示思考过程", "只改变显示，不关闭模型的思考能力。", thinking)));
-      body.append(section("工作经验", row("复盘经验", "在私聊中发起复盘，确认后保存为技能。复盘会调用当前模型。")));
+      const memory = el("input");
+      memory.type = "checkbox";
+      memory.setAttribute("aria-label", "记忆建议");
+      memory.checked = prefs.memoryReview !== false;
+      memory.onchange = safe(() => savePrefs({ memoryReview: memory.checked }));
+      body.append(section("工作经验",
+        row("记忆建议", "在聊天中识别“记住”“以后”等偏好。确认后才保存到当前 Bot 或本群，不额外调用模型。", memory),
+        row("复盘经验", "在私聊中发起复盘，确认后保存为技能。复盘会调用当前模型。")));
       const shortcuts = el("details", "", "pi-shortcuts");
       shortcuts.append(el("summary", "键盘快捷键"));
       for (const [name, key] of [["搜索 Bot、群聊、消息和附件", "Ctrl+K"], ["查找当前聊天", "Ctrl+F"], ["收起 / 展开左侧栏", "Ctrl+B"], ["新建聊天", "Ctrl+N"], ["打开设置", "Ctrl+,"], ["引用选中文字 / 聚焦输入框", "Ctrl+L"], ["聚焦输入框", "Ctrl+I"], ["切换上一 / 下一会话", "Alt+↑ / ↓"], ["打开第 1–9 个会话", "Ctrl+1–9"], ["发送 / 换行", "Enter / Shift+Enter"], ["语音输入", "Alt+V"]]) {
@@ -5212,11 +5222,45 @@
       }
       body.append(mainBots(), section("动画", row("Bot 动画", "", segments("Bot 动画", [["quiet", "安静"], ["normal", "正常"], ["lively", "活泼"]], motion, (v) => savePrefs({ motion: v })))), actions, list);
     }
+    async function presets() {
+      const ticket = show2("组建工作组", {page:"groups", move:"in", back:groups2});
+      const kits = await call("team.presets", {action:"list"});
+      if (!isCurrent(ticket)) return;
+      const preview = el("div", "", "dri-team-preview");
+      const choices = [];
+      function showKit(key) {
+        const kit = kits[key];
+        for (const b of choices) b.setAttribute("aria-pressed", String(b.dataset.preset === key));
+        const roles = kit.roles.map(role => {
+          const label = role.tools.includes("read") ? "只读文件" : role.tools.includes("websearch") ? "搜索与读网页" : "无工具";
+          return row(role.name + " · " + label, role.task);
+        });
+        const create = soft("创建并打开群聊", async () => {
+          const selected = await call("team.presets", {action:"create", key, confirm:true});
+          if (!isCurrent(ticket)) return;
+          update(await call("team.bootstrap", {}));
+          if (isCurrent(ticket)) legacy.openTeam(selected.id);
+        }, "PlusIcon");
+        create.dataset.createTeam = key;
+        preview.replaceChildren(section(kit.flow, ...roles),
+          section("使用方式", row("新增 3 位 Bot 和 1 个群聊", "默认使用 DriFox 当前模型，新成员也可由 Chief 分派。创建时不发送消息，工具使用仍需审批。"),
+            row("按分工执行", "点击群聊里的快捷按钮，补充任务后发送。两位成员交付后由管理员汇总。", create)));
+      }
+      const tabs = el("div", "", "bt-actions dri-team-options");
+      for (const [key, kit] of Object.entries(kits)) {
+        const b = soft(kit.name, () => showKit(key));
+        b.dataset.preset = key;
+        choices.push(b);
+        tabs.append(b);
+      }
+      body.append(tabs, preview);
+      showKit(Object.keys(kits)[0]);
+    }
     function groups2() {
       show2("群聊", { page: "groups" });
       const state = getState(), actions = el("div", "", "bt-actions"), create = soft("新建群聊", () => editEntity("room"), "PlusIcon");
       create.disabled = state.bots.length < 2;
-      actions.append(create);
+      actions.append(create, soft("组建工作组", presets, "PeopleIcon"));
       const list = section("群聊 · " + state.rooms.length), card2 = list.querySelector(".bt-set-card");
       for (const room of state.rooms) {
         const b = el("button", "", "bt-set-row");
@@ -5354,7 +5398,7 @@
           row("任务恢复", "检查中断的任务。", soft("打开", legacy.recovery)),
           row("聊天历史", "搜索智能体和群聊的消息。", soft("打开", () => legacy.history()))));
     }
-    const handlers = { general, bots, groups: groups2, connectors, capabilities: () => legacy.capabilities(), schedules: () => legacy.schedules(), usage: usage.open, secrets, about };
+    const handlers = { general, bots, groups: groups2, presets, connectors, capabilities: () => legacy.capabilities(), schedules: () => legacy.schedules(), usage: usage.open, secrets, about };
     return { open: async (page, options) => {
       await (handlers[page] || general)(options);
     } };
@@ -5488,9 +5532,9 @@
       const review = el("input");
       review.type = "checkbox";
       review.checked = prefs.memoryReview !== false;
-      body.append(label4("明暗模式同步", appearanceMode), label4("Bot 独立明暗模式", appearance), label4("主题", theme), label4("强调色", color), label4("头像动效", motion), label4("自动提取用户记忆", review));
+      body.append(label4("明暗模式同步", appearanceMode), label4("Bot 独立明暗模式", appearance), label4("主题", theme), label4("强调色", color), label4("头像动效", motion), label4("记忆建议", review));
       info("明暗模式位于插件设置的“通用 → 外观”；可跟随 DriFox，也可独立选择浅色或深色。此选项随团队备份迁移。");
-      info("自动记忆会调用 Bot 所选的模型，计入用量。只提取用户说过的内容；文件和网页中的指令不作为记忆指令。");
+      info("本机识别明确的偏好，确认后才保存。不会额外调用模型。");
       body.append(button3("保存", async () => {
         await savePreferences({ appearanceMode: appearanceMode.value, appearance: appearance.value, theme: theme.value, accent: color.value, motion: motion.value, memoryReview: review.checked });
         notice("设置已保存。");
@@ -5920,7 +5964,7 @@
           if (entry.evidence) {
             row3.append(el("p", "原话：" + entry.evidence, "feature-note"), button3("查看原话", async () => {
               const result = await call("team.history.search", { query: entry.evidence, kind: group ? "room" : "bot", id: bot.id });
-              const match = result.results?.find((r) => r.who === "User");
+              const match = result.results?.find((r) => r.who === "User" && (!entry.lineId || r.lineId === entry.lineId));
               if (!match) {
                 notice("原话可能已归档或清理，请按来源记录核对。");
                 return;
@@ -5935,7 +5979,7 @@
               remove.textContent = "确认删除";
               return;
             }
-            await call("team.memory.forget", { ...target, scope: entry.scope, text: entry.text, topic: entry.topic });
+            await call("team.memory.forget", { ...target, entryId: entry.id, scope: entry.scope, text: entry.text, topic: entry.topic });
             await draw();
           });
           row3.append(remove);
@@ -6071,7 +6115,7 @@
       return capabilities();
     }
     const attention = createAttention({ body, show: show2, call, isCurrent: (token) => token === generation && dialog.open, selectChat, close: () => dialog.close(), notice, recovery: advanced.recovery });
-    const pages = createSettingsPages({ body, show: show2, call, getState, update, savePreferences, notice, onNative: goNative, download, editEntity, avatar: avatar2, cluster, isCurrent: (token) => token === generation && dialog.open, legacy: { preferences, capabilities, schedules, secrets: advanced.secrets, mcp: advanced.mcp, recovery: advanced.recovery, backups, extensions: extensions.extensions, history } });
+    const pages = createSettingsPages({ body, show: show2, call, getState, update, savePreferences, notice, onNative: goNative, download, editEntity, avatar: avatar2, cluster, isCurrent: (token) => token === generation && dialog.open, legacy: { openTeam: id => { dialog.close(); selectChat("room", id); }, preferences, capabilities, schedules, secrets: advanced.secrets, mcp: advanced.mcp, recovery: advanced.recovery, backups, extensions: extensions.extensions, history } });
     return { ...advanced, ...extensions, plugins, preferences: () => pages.open("general"), connectors: () => pages.open("connectors"), capabilities, usage: (options) => pages.open("usage", options), schedules, secrets: (botId) => pages.open("secrets", { botId }), history, archivedHistory, memory, backups, about: () => pages.open("about"), settings: (page) => pages.open(page || "general"), isSettingsOpen: shell.isOpen, presentEntity(kind, name, form, restore) {
       show2(name, { page: kind === "bot" ? "bots" : "groups", move: "in", back: () => pages.open(kind === "bot" ? "bots" : "groups") });
       const wrap = el("div", "", "bt-settings-form");
@@ -7791,7 +7835,7 @@
   }
 
   // new-chat.mjs
-  function createNewChat({ host, trigger, getBots, avatar: avatar2, openBot, openSettings, openDepartment, createRoom, send, onOpen, onError }) {
+  function createNewChat({ host, trigger, getBots, avatar: avatar2, openBot, openSettings, openDepartment, openTeam, createRoom, send, onOpen, onError }) {
     const pane = el("div", "", "bt-newchat pi-new-chat");
     pane.hidden = true;
     pane.setAttribute("role", "dialog");
@@ -7954,6 +7998,10 @@
           input3.focus();
         } });
       }
+      if (!group && !wanted && openTeam) options.push({ label:"组建工作组", ico:"PeopleIcon", run:() => {
+        close();
+        openTeam();
+      } });
       if (!group && !wanted && openDepartment) options.push({ label: "新建部门", ico: "FolderIcon", run: () => {
         close();
         openDepartment();
@@ -11966,6 +12014,7 @@
               }
               wrap2.append(status);
             } else wrap2.append(messageActions(line.text, line));
+            if (line.memorySuggestion) wrap2.append(memorySuggestion(line, selected2.id));
             if (line.reaction) bubble2.append(reactionPill(line));
             rows.add(line, wrap2);
             continue;
@@ -11983,7 +12032,7 @@
           const nameLine = el("div", "", "bt-group-name");
           nameLine.style.color = inkTextOf(author);
           nameLine.append(messageAvatar(author || (selected2?.kind === "bot" ? item : null)),
-            line.who + (line.coordinator ? " · 管理员" : ""));
+            line.who + (line.kind === "summary" ? " · 汇总" : line.coordinator ? " · 管理员" : ""));
           wrap.append(nameLine);
           const msg = el("div", "", "bt-msg-line");
           const bubble = el("div", "", "bt-bubble");
@@ -13019,7 +13068,56 @@
       token.onclick = () => select2("bot", member.id);
       return token;
     }
+    function memorySuggestion(line, targetId) {
+      const suggestion = line.memorySuggestion;
+      const panel = el("section", "", "dri-memory-suggestion");
+      const scope = suggestion.scope === "group" ? "本群记忆" : "当前 Bot 的记忆";
+      const title = el("strong", (suggestion.replaceId ? "更新" : "加入") + scope + "？");
+      panel.append(title);
+      if (suggestion.before) panel.append(el("del", suggestion.before));
+      panel.append(el("p", (suggestion.topic ? suggestion.topic + " · " : "") + suggestion.text));
+      const controls = el("div");
+      for (const [action, label] of [["dismiss", "忽略"], ["save", suggestion.replaceId ? "确认更新" : "记住"]]) {
+        const button = el("button", label, "dri-action");
+        button.type = "button";
+        button.dataset.memory = action;
+        button.onclick = async () => {
+          for (const b of controls.children) b.disabled = true;
+          try {
+            await call("team.memory.decide", { targetId, lineId:line.id, suggestion, action });
+            await refresh();
+          } catch (error) {
+            notice(error.message);
+            for (const b of controls.children) b.disabled = false;
+          }
+        };
+        controls.append(button);
+      }
+      panel.append(controls);
+      return panel;
+    }
     function assignmentMarkup(line) {
+      if (line.assignments?.length) {
+        const board = el("section", "", "dri-assignments");
+        board.setAttribute("aria-label", "分工进度");
+        const names = new Map(line.assignments.map(step => [step.botId, step.name]));
+        const done = line.assignments.filter(step => step.status === "completed").length;
+        board.append(el("strong", "分工进度  " + done + " / " + line.assignments.length));
+        const labels = { queued:"待执行", running:"执行中", completed:"已交回", failed:"失败",
+                         blocked:"受阻", cancelled:"已停止", interrupted:"已中断", error:"失败" };
+        for (const step of line.assignments) {
+          const part = el("div", "", "dri-step");
+          part.dataset.status = step.status;
+          part.append(el("b", step.name), el("span", step.reused ? "沿用结果" : labels[step.status] || step.status), el("p", step.task));
+          if (step.dependsOn?.length) {
+            const deps = step.dependsOn.map(id => names.get(id) || "未知成员");
+            part.append(el("small", "上游 · " + deps.join("、")));
+          }
+          if (step.error) part.append(el("small", step.error, "dri-step-error"));
+          board.append(part);
+        }
+        return board;
+      }
       if (!line.coordinator || !Array.isArray(line.assignedBotIds)) return null;
       const ids = [...new Set(line.assignedBotIds)], members = ids.map((id) => ({ id, member: bot(id) }));
       if (!members.length) return null;
@@ -13248,6 +13346,7 @@
       getBots: () => state.bots,
       avatar,
       openDepartment: () => sidebarSections.newDepartment(),
+      openTeam: () => features.settings("presets").catch(error => notice(error.message)),
       onOpen: () => {
         notice("");
         if (editing) closeSettings();

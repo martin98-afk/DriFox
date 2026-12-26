@@ -37,7 +37,9 @@ def searchable_message_text(message: dict[str, Any]) -> str:
 
 # 这些字符没有大小写，也不会由其他字符的 casefold 展开得到。
 # 不能用 query == query.lower() 判断，英文小写和德文 ß 等仍需折叠正文。
-_LITERAL_QUERY = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff0-9\x20-\x2f\x3a-\x40\x5b-\x60\x7b-\x7e，。！？、：；（）【】]+")
+_LITERAL_QUERY = re.compile(
+    r"[\u3400-\u4dbf\u4e00-\u9fff0-9\x20-\x2f\x3a-\x40\x5b-\x60\x7b-\x7e，。！？、：；（）【】]+"
+)
 
 
 def count_query_matches(text: str, query: str) -> int:
@@ -124,9 +126,10 @@ class _UserMatchWindow:
         window = cls(document, document.revision(), query, max(0, index - 128), [], fmt)
         offset = last = 0
         wide = document.characterCount() - 1 != len(text)
-        for i, match in enumerate(re.finditer(re.escape(query), text, re.IGNORECASE)):
+        matches = re.finditer(re.escape(query), text, re.IGNORECASE)
+        for i, match in enumerate(matches):
             window.total = i + 1
-            if not window.first <= i < window.first + 256:
+            if i < window.first:
                 continue
             if wide:
                 offset += len(text[last : match.start()].encode("utf-16-le")) // 2
@@ -141,6 +144,16 @@ class _UserMatchWindow:
             selection.cursor = cursor
             selection.format = fmt
             window.selections.append(selection)
+            if len(window.selections) == 256:
+                # 窗口之外只要总数。从本次匹配的末尾继续，保证相邻命中不重叠。
+                if _LITERAL_QUERY.fullmatch(query):
+                    window.total += text.count(query, match.end())
+                elif text.isascii() and query.isascii():
+                    window.total += text[match.end() :].lower().count(query.lower())
+                else:
+                    # 混合文字保留正则的忽略大小写规则和原文索引。
+                    window.total += sum(1 for _ in matches)
+                break
         return window
 
     def contains(self, document, query, index):

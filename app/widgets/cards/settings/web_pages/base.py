@@ -1042,10 +1042,17 @@ function estimateFit(entries) {
     if (!fitContext) return;
     let font;
     for (const e of entries) {
-        const style = getComputedStyle(e.node);
-        if (!style.font || style.whiteSpace !== 'nowrap' || !['normal','0px'].includes(style.letterSpacing)) continue;
-        if (font !== style.font) fitContext.font = font = style.font;
         const width = e.node.clientWidth;
+        if (!width) continue;
+        const original = e.node.textContent === e.shown;
+        if (original && e.node.scrollWidth <= width + 1) continue;
+        const style = getComputedStyle(e.node);
+        if (!style.font || style.whiteSpace !== 'nowrap' || !['normal','0px'].includes(style.letterSpacing) ||
+            !['normal','0px'].includes(style.wordSpacing) || style.textTransform !== 'none') continue;
+        if (font !== style.font) fitContext.font = font = style.font;
+        // 宽度变化时先在画布上试排，避免先把已省略的文字全部展开、再缩回原样。
+        if (!original && fitContext.measureText(e.shown.slice(0, 480)).width <= width + 1) continue;
+        e.chars = Array.from(e.shown.slice(0, 480)).slice(0, 240);
         let lo = 0, hi = e.chars.length;
         while (lo < hi) {
             const mid = Math.ceil((lo + hi) / 2);
@@ -1053,13 +1060,13 @@ function estimateFit(entries) {
             if (fitContext.measureText(text).width <= width) lo = mid;
             else hi = mid - 1;
         }
-        e.estimate = lo;
+        e.estimate = e.chars.slice(0, lo).join('').trimEnd() + '…';
     }
 }
 // 切换深浅色时复用布局和高亮。被筛掉的行在下次显示时再检查字体。
 function fitStyle(node) {
     const s = getComputedStyle(node);
-    return [s.font, s.fontVariantNumeric, s.fontFeatureSettings, s.fontVariationSettings,
+    return [s.font || [s.fontFamily,s.fontSize,s.fontStyle,s.fontWeight,s.fontStretch].join('/'), s.fontVariantNumeric, s.fontFeatureSettings, s.fontVariationSettings,
         s.letterSpacing, s.wordSpacing, s.textTransform, s.whiteSpace, s.paddingLeft, s.paddingRight].join('|');
 }
 let fitRevision = 0;
@@ -1090,36 +1097,35 @@ function fitAll(root, force = false) {
         entries.push({node, full, query, shown, start});
     }
     // 同一段省略文字只需更新匹配颜色。先读完所有宽度，再统一写入。
+    estimateFit(entries);
     for (const {node, previous, query} of highlights) {
         highlightInto(node, previous.text, query);
         previous.query = query;
     }
-    for (const {node, full, shown} of entries) {
+    for (const {node, full, shown, estimate} of entries) {
         if (!node.hasAttribute('data-full')) node.setAttribute('data-full', full);
-        if (node.childElementCount || node.textContent !== shown) node.textContent = shown;
+        const text = estimate ?? shown;
+        if (node.childElementCount || node.textContent !== text) node.textContent = text;
     }
     const overflowing = entries.filter(({node}) => node.clientWidth && node.scrollWidth > node.clientWidth + 1);
     // 按 Unicode 码点切，避免省略号前留下半个 emoji。
     for (const e of overflowing) {
-        e.chars = Array.from(e.shown.slice(0, 480)).slice(0, 240);
+        e.chars ??= Array.from(e.shown.slice(0, 480)).slice(0, 240);
         e.low = 0;
         e.high = e.chars.length;
     }
-    estimateFit(overflowing);
     let pending = overflowing;
     while (pending.length) {
         for (const e of pending) {
-            e.mid = e.estimate ?? Math.ceil((e.low + e.high) / 2);
+            e.mid = Math.ceil((e.low + e.high) / 2);
             e.node.textContent = e.chars.slice(0, e.mid).join('').trimEnd() + '…';
         }
         pending = pending.filter(e => {
             if (e.node.scrollWidth <= e.node.clientWidth + 1) {
                 e.low = e.mid;
-                if (e.estimate != null) return false;
             } else {
                 e.high = Math.max(0, e.mid - 1);
             }
-            e.estimate = null;
             return e.low < e.high;
         });
     }
@@ -1207,7 +1213,12 @@ window.placeMenuInVisibleSpace = function placeMenuInVisibleSpace(anchor, menu, 
             const right = Math.min(window.innerWidth - 8, Math.max(menu.offsetWidth + 8, rect.right));
             menu.style.right = Math.round(hostRect.right - right) + 'px';
         }
-        menu.style.maxHeight = Math.max(64, Math.min(limit, up ? above : below)) + 'px';
+        let height = Math.max(64, Math.min(limit, up ? above : below));
+        // 长列表按完整行打开，给两侧各留 5px 内边距和 1px 边框。
+        if (opts.itemHeight && height >= opts.itemHeight + 12) {
+            height = 12 + Math.floor((height - 12) / opts.itemHeight) * opts.itemHeight;
+        }
+        menu.style.maxHeight = height + 'px';
         if (up) {
             menu.style.top = 'auto';
             menu.style.bottom = Math.round((host ? hostRect.bottom : rect.top) - rect.top + gap) + 'px';
@@ -1341,8 +1352,10 @@ function makeSelect(row, value, labelId, actionButton = null) {
         const y = windowed ? idx * step : li.offsetTop - 5;
         const height = menu.clientHeight - 10;
         const bottom = y + (step || li.offsetHeight);
-        if (opening) menu.scrollTop = bottom <= height ? 0 : Math.round((y + bottom - height) / 2);
-        else if (y < menu.scrollTop) menu.scrollTop = y;
+        if (opening) {
+            const centered = bottom <= height ? 0 : (y + bottom - height) / 2;
+            menu.scrollTop = step ? Math.round(centered / step) * step : Math.round(centered);
+        } else if (y < menu.scrollTop) menu.scrollTop = y;
         else if (bottom > menu.scrollTop + height) menu.scrollTop = bottom - height;
         li.focus({preventScroll:true});
         mountVisible();
@@ -1372,7 +1385,7 @@ function makeSelect(row, value, labelId, actionButton = null) {
         }
         __activeDropdownCloser = close;
         if (windowed) {
-            const height = Math.max(32, Math.ceil(parseFloat(getComputedStyle(menu).fontSize) * 1.6) + 10);
+            const height = Math.max(32, Math.ceil((parseFloat(getComputedStyle(menu).fontSize) || 14) * 1.6) + 10);
             if (step !== height) {
                 step = height;
                 menu.style.setProperty('--option-h', step + 'px');
@@ -1383,7 +1396,7 @@ function makeSelect(row, value, labelId, actionButton = null) {
             for (let i = 0; i < options.length; i++) mount(i);
         }
         menu.hidden = false;
-        placement = placeMenuInVisibleSpace(btn, menu, { maxHeight: 280, alignToAnchor: true });
+        placement = placeMenuInVisibleSpace(btn, menu, { maxHeight: 280, alignToAnchor: true, itemHeight: step });
         btn.setAttribute('aria-expanded', 'true');
         focusItem(Math.max(0, selected), true);
         document.addEventListener('mousedown', onDocDown, true);
@@ -2021,7 +2034,11 @@ window.__applyTheme = function (css, scheme) {
     const changed = theme.textContent !== css;
     const modeChanged = scheme && document.documentElement.getAttribute('data-scheme') !== scheme;
     if (changed) theme.textContent = css;
-    if (modeChanged) document.documentElement.setAttribute('data-scheme', scheme);
+    if (modeChanged) {
+        // 当前文档也要更新原生下拉框和滚动条的外观，避免沿用首次加载时的配色。
+        document.documentElement.setAttribute('data-scheme', scheme);
+        document.documentElement.style.colorScheme = scheme;
+    }
     if (window.updatePersonal && state.values.profile) window.updatePersonal(state.values.profile);
     if (changed || modeChanged) fitRevision++;
     fitAll(document.getElementById('root'));

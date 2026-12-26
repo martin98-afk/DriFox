@@ -171,7 +171,11 @@ def test_enable_disable_routes_through_pm_delegate(monkeypatch):
 
     # 真类裸实例 + 内存假配置态，避免构造真实 PluginManager
     pm = PluginManager.__new__(PluginManager)
-    pm._plugins = {"demo": SimpleNamespace(name="demo")}
+    from pathlib import Path
+
+    from app.plugins.managers.plugin_manager import PluginInfo
+
+    pm._plugins = {"demo": PluginInfo("demo", {}, Path("demo"))}
     enabled: set = set()
     disabled: set = set()
 

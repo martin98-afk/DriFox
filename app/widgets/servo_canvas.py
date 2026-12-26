@@ -197,6 +197,7 @@ class CanvasVisibility(QObject):
                         self._scroll.sparse = True
                     if self._view().__dict__.get("_shared_script_thread"):
                         body._servo_history_frames = True
+                        body._session_replay = self._view().__dict__.get("_session_replay", False)
                         body._servo_paired_surface = self._view().__dict__.get("_paired_surface", False)
                         body._scene_replay = self._view().__dict__.get("_scene_replay", False)
                         body._frame_budget = self._view().__dict__.get("_frame_budget", False)

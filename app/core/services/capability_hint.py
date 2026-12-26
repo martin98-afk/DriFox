@@ -61,7 +61,9 @@ def discard(events):
 
 _LIVE = re.compile(r"现在|当前|实时|即时|此刻|\b(?:live|current|now)\b", re.I)
 _HISTORY = re.compile(r"历史|归档|昨天|昨日|上周|上月|过去|\b(?:past|history|historical|yesterday|archive)\b", re.I)
-_READ = re.compile(r"查询|查下|查查|查一下|获取|查看|看看|看一下|还有多少|读取|\b(?:get|read|fetch|check|query)\b", re.I)
+_READ = re.compile(
+    r"查询|查下|查查|查一下|获取|查看|看看|看一下|还有多少|读取|\b(?:get|read|fetch|check|query)\b", re.I
+)
 _CHANGE = re.compile(
     r"修改|更新|删除|写入|扣减|覆盖|创建|新增|发送|提交|\b(?:update|modify|delete|write|create|send|submit)\b", re.I
 )
@@ -176,12 +178,14 @@ def suggest(worker, events):
                 matched.extend(routes)
                 names.extend(routes)
         else:
-            for part in (parts if generic else [short]):
+            for part in parts if generic else [short]:
                 domain = _domain_candidates(local, reg, part, relevance, generic)
                 if len(domain) == 1 and action_request(part):
                     unique_steps.append(domain[0])
                 names.extend(domain)
-    sequence = 1 < len(parts) <= 3 and len(parts) == len(unique_steps) == len(set(unique_steps)) and names == unique_steps
+    sequence = (
+        1 < len(parts) <= 3 and len(parts) == len(unique_steps) == len(set(unique_steps)) and names == unique_steps
+    )
     if sequence:
         # 阶段中已有常驻项也要核对，但不为全常驻任务额外增加提示。
         if all(n in tools for n in names):
@@ -252,6 +256,9 @@ def suggest(worker, events):
     if sequence and not serial:
         # 有步骤不可见时，不能把剩下的一项误当成整个任务。
         return ""
+    if serial and getattr(events, "review", None):
+        # 热重载后同名工具的语义或风险可能已变化，旧任务不得凭原提示自动补步。
+        events.review.catalog_version = reg.version()
     advice = offer_hint(
         events,
         executor,
@@ -269,20 +276,28 @@ def suggest(worker, events):
         candidates = list(candidates)[:3]
     prefer = (
         "专用工具优先于终端。"
-        if generic and "bash" in tools and not re.search(r"终端|命令行|\b(?:bash|shell|python)\b", short, re.I) else ""
+        if generic and "bash" in tools and not re.search(r"终端|命令行|\b(?:bash|shell|python)\b", short, re.I)
+        else ""
     )
     if serial:
         deferred_names = [n for n in candidates if n not in tools]
         how = "常驻项直接用，其余" if len(deferred_names) < len(candidates) else ""
         return (
-            prefer + (advice.reflection if advice else "") + "依次核对 " + " → ".join(candidates)
-            + "。" + how + "一次用 tool_search 的 tool_names 查齐定义，按授权逐步调用，核验结果，勿重放。"
+            prefer
+            + (advice.reflection if advice else "")
+            + "依次核对 "
+            + " → ".join(candidates)
+            + "。"
+            + how
+            + "用 tool_search 的 tool_names 一次查齐定义，齐全勿重复搜索。按授权逐步调用，依赖上步的参数照录原值，核验末步。"
         )
     if len(candidates) == 1 and generic and not (advice and advice.reflection):
         name = next(iter(candidates))
         return prefer + f'只需一次 tool_search(tool_names=["{name}"])，核对后用 tool_execute。'
     return (
-        prefer + (advice.reflection if advice else "")
-        + "本轮专用工具候选：" + "、".join(candidates)
+        prefer
+        + (advice.reflection if advice else "")
+        + "本轮专用工具候选："
+        + "、".join(candidates)
         + "。先用 tool_search 的 tool_names 核对参数，再用 tool_execute 调用，按实际结果核验。"
     )

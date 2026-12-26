@@ -168,6 +168,28 @@ class ProcessRegistry:
         直接子进程）。幂等：无记录返回 0。"""
         with self._guard:
             records = self._records.pop(plugin, [])
+        return self._terminate_records(plugin, records)
+
+    def retire_plugin(self, plugin: str) -> None:
+        """先摘走这一代的记录，再异步等待退出，不能在旧任务里按名字查新进程。"""
+        with self._guard:
+            records = self._records.pop(plugin, [])
+        if not records:
+            return
+        if threading.current_thread() is threading.main_thread():
+            try:
+                threading.Thread(
+                    target=self._terminate_records,
+                    args=(plugin, records),
+                    name=f"plugin-proc-kill-{plugin}",
+                    daemon=True,
+                ).start()
+                return
+            except RuntimeError:
+                logger.warning(f"[process.start] 回收线程不可用，同步回收 {plugin}")
+        self._terminate_records(plugin, records)
+
+    def _terminate_records(self, plugin: str, records: list[ProcessRecord]) -> int:
         killed = 0
         for r in records:
             if self._terminate(r):

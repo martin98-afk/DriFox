@@ -10,6 +10,7 @@ from PyQt5.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListView,
     QListWidget,
     QProgressBar,
     QPushButton,
@@ -392,13 +393,13 @@ class ComboBox(_Field, QComboBox):
         ):
             self._set_open_progress(target)
 
-    def eventFilter(self, obj, event):
-        if event.type() in (QEvent.Show, QEvent.Hide) and obj is self.view():
-            self._popup_feedback(event.type() == QEvent.Show)
-        return super().eventFilter(obj, event)
+    def eventFilter(self, a0, a1):
+        if a1 is not None and a1.type() in (QEvent.Type.Show, QEvent.Type.Hide) and a0 is self.view():
+            self._popup_feedback(a1.type() == QEvent.Type.Show)
+        return super().eventFilter(a0, a1)
 
-    def hideEvent(self, event):
-        super().hideEvent(event)
+    def hideEvent(self, e):
+        super().hideEvent(e)
         if self._arrow_motion is not None:
             self._arrow_motion.stop()
         self._open_progress = 0.0
@@ -412,13 +413,17 @@ class ComboBox(_Field, QComboBox):
         # 原生菜单代理会绕过列表的行距、圆角和选中色。
         self.setItemDelegate(QStyledItemDelegate(self))
         # 原生等高单行列表只量一行。自定义 setView 的控件仍由自己的代理决定高度。
-        self.view().setUniformItemSizes(True)
-        self.view().setTextElideMode(Qt.ElideRight)
-        self.view().installEventFilter(self)
-        popup = self.view().window()
-        if popup.windowType() == Qt.Popup:
-            popup.setAttribute(Qt.WA_TranslucentBackground)
-        self.setCursor(Qt.PointingHandCursor)
+        view = self.view()
+        if view is None:
+            return
+        if isinstance(view, QListView):
+            view.setUniformItemSizes(True)
+        view.setTextElideMode(Qt.TextElideMode.ElideRight)
+        view.installEventFilter(self)
+        popup = view.window()
+        if popup is not None and popup.windowType() == Qt.WindowType.Popup:
+            popup.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
 
     def addItem(self, text, icon=None, userData=None):
         if icon is None:
@@ -432,11 +437,11 @@ class ComboBox(_Field, QComboBox):
         else:
             super().insertItem(index, as_icon(icon), text, userData)
 
-    def setItemData(self, index, value, role=Qt.UserRole):
+    def setItemData(self, index, value, role=Qt.ItemDataRole.UserRole):
         # 明确给行设置字体或尺寸时，不能再用末行的高度测量整张菜单。
-        if role in (Qt.SizeHintRole, Qt.FontRole) and 0 <= index < self.count():
+        if role in (Qt.ItemDataRole.SizeHintRole, Qt.ItemDataRole.FontRole) and 0 <= index < self.count():
             view = self.view()
-            if hasattr(view, "setUniformItemSizes"):
+            if isinstance(view, QListView):
                 view.setUniformItemSizes(False)
         super().setItemData(index, value, role)
 
@@ -486,8 +491,8 @@ class SwitchButton(QAbstractButton):
         self._on = text
         self._off = text
         self.setCheckable(True)
-        self.setFocusPolicy(Qt.StrongFocus)
-        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         self.label = QLabel(self)
         self.label.setAttribute(Qt.WA_TransparentForMouseEvents)
@@ -596,8 +601,10 @@ class SwitchButton(QAbstractButton):
             painter.setBrush(ink)
             painter.drawRoundedRect(thumb, radius, radius)
         if self.hasFocus() and self.isEnabled():
-            painter.setBrush(Qt.NoBrush)
-            painter.setPen(QPen(qcolor_from_token(Colors.TEXT_PRIMARY), 1, Qt.DotLine, Qt.RoundCap))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(
+                QPen(qcolor_from_token(Colors.TEXT_PRIMARY), 1, Qt.PenStyle.DotLine, Qt.PenCapStyle.RoundCap)
+            )
             painter.drawRoundedRect(track.adjusted(-1, -0.5, 1, 0.5), height / 2, height / 2)
 
 

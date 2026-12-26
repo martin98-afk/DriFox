@@ -14,6 +14,7 @@ TabPanel 的原生 tab 列表。
 
 本类不依赖 Qt（panel 为 duck-typed 的 TabPanel），可直接单测。
 """
+
 from __future__ import annotations
 
 from contextlib import contextmanager
@@ -67,11 +68,13 @@ class ActivityStrip:
                 self._on_removed(session_id)
                 return
             previous = self._rows.get(session_id)
-            self._rows[session_id] = row
             if previous is not None and (previous.state, previous.title, previous.project) == (
-                row.state, row.title, row.project
+                row.state,
+                row.title,
+                row.project,
             ):
                 # 不让请求序号和时间戳变化触发整行的图标和排版更新。
+                self._rows[session_id] = row
                 return
             self._unread.discard(session_id)
             idx = self.index_of(session_id)
@@ -80,6 +83,7 @@ class ActivityStrip:
                 idx = int(self._panel.add_tab(title=row.title or "对话", session_id=session_id))
                 self._ids.append(session_id)
             self._render(idx, row)
+            self._rows[session_id] = row
         finally:
             self._muted = prev_muted
 

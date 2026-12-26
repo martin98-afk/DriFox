@@ -90,6 +90,22 @@ def test_paging_reuses_input_without_inheriting_previous_answer(qtbot):
     assert panel.snapshot()["answers"] == {0: "【AB】", 1: "甲【说明】", 2: "【丁】"}
 
 
+def test_reused_input_shrinks_then_restores_unchecked_draft(qtbot):
+    panel = _show_panel(qtbot, [{"question": "第一页", "options": ["甲"]}, {"question": "第二页"}])
+    custom = panel._custom_input_widget
+    edit = custom._text_edit
+    height = edit.height()
+    edit.insertPlainText("多行草稿\n" * 24)
+    panel._select_option_by_digit(1)
+    qtbot.waitUntil(lambda: edit.height() == custom.MAX_INPUT_HEIGHT)
+    panel._on_next()
+    qtbot.waitUntil(lambda: edit.height() == height)
+    assert not edit.toPlainText() and not edit.verticalScrollBar().maximum()
+    panel._on_back()
+    qtbot.waitUntil(lambda: edit.height() == custom.MAX_INPUT_HEIGHT)
+    assert not custom._active and panel.snapshot()["answers"] == {0: "【甲】"}
+
+
 def test_edit_queue_while_reordering_and_receiving_updates(qtbot, qapp):
     card = QueueMessageCard()
     qtbot.addWidget(card)

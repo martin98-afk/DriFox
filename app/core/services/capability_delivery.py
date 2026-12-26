@@ -11,7 +11,7 @@ from app.tools.tool_loading import can_defer
 from app.tools.tool_name_mapper import ToolNameMapper
 
 _SKIP = re.compile(
-    r"不要|不用|禁止|别(?:动|连|调用|执行|操作)|无需|不允许|不必|(?<!能)不能|只(?:需)?(?:想|解释|分析|说明|讨论|给(?![^，。]{0,12}原值)|模拟)"
+    r"不要|不用|禁止|别(?:动|连|查|发|调用|执行|操作)|暂不(?:查|执行|调用|操作)|无需|不允许|不必|(?<!能)不能|只(?:需)?(?:想|解释|分析|说明|讨论|给(?![^，。]{0,12}原值)|模拟)"
     r"|怎么|如何|为什么|是什么|假设|例如|举例|示例|模拟|翻译|改写|润色|教程|\x60{3}"
     r"|(?:解释|介绍|说说|描述|讲解|分析).{0,32}(?:原理|含义|用法|机制|流程|区别|概念)"
     r"|\bwrite (?:me )?(?:a |an )?(?:poem|story|essay|draft|song|letter|paragraph|summary|function)\b"
@@ -30,15 +30,18 @@ _REQUEST = re.compile(
 # “能查吗”可能只是询问能力。“能帮我查一下吗”则有明确的委托对象。
 _QUESTION = re.compile(
     r"能否|能不能|可不可以|是否可以|(?:吗|么|可以不)[?？。!！\s]*$"
-    r"|\b(?:can|could|would) (?:you|it|this|the)\b|\bdo you support\b", re.I
+    r"|\b(?:can|could|would) (?:you|it|this|the)\b|\bdo you support\b",
+    re.I,
 )
 _DELEGATE = re.compile(
     r"帮(?:我|忙|我们)|替我|麻烦|请你|给我|查一下|查查"
-    r"|\b(?:could|would) you\b|\b(?:please|for me|for us)\b", re.I
+    r"|\b(?:could|would) you\b|\b(?:please|for me|for us)\b",
+    re.I,
 )
 _CAPABILITY = re.compile(
     r"(?:有无|是否有|有没有|具备|支持).{0,30}(?:能力|功能|工具|吗|么)|(?:会|要)(?:收费|花钱|影响|导致)"
-    r"|(?:我想|帮我)看看.{0,6}(?:能不能|能否|是否可以|支持)|\b(?:how to|ability to|able to)\b", re.I
+    r"|(?:我想|帮我)看看.{0,6}(?:能不能|能否|是否可以|支持)|\b(?:how to|ability to|able to)\b",
+    re.I,
 )
 _CLAIM = re.compile(
     r"已[\u3400-\u9fff]|成功|完成了|搞定|办好了|操作完毕|(?:^|任务|操作)完成[。！!.\s]*$"
@@ -54,14 +57,17 @@ _BLOCKED = re.compile(
 _NO_TOOL = re.compile(
     r"(?:没有|缺少|找不到|未找到|无法|不具备|未提供|无可用).{0,24}(?:工具|接口|能力|插件)"
     r"|(?:工具|接口|插件).{0,12}(?:不可用|不存在|不支持)|(?:环境|系统|平台|当前|暂).{0,8}不支持"
+    r"|(?:无法|不能|不支持)(?:直接|自行|为你|为您)?(?:访问|查询|获取|读取|调用)"
     r"|\b(?:no|lack|don't have|do not have|can't|cannot|unable|without)\b.{0,36}\b(?:tools?|api|access)\b"
-    r"|\btools?\b.{0,16}\b(?:unavailable|missing|not available)\b", re.I,
+    r"|\btools?\b.{0,16}\b(?:unavailable|missing|not available)\b",
+    re.I,
 )
 _HARD_BLOCK = re.compile(
     r"权限|拒绝|授权|批准|审批|密钥|登录|认证|禁用|禁止|取消|超时|未连接|断开|网络|离线|缺少凭据"
-    r"|请(?:先|提供|确认|指定|选择|补充)|需要(?:您|你|确认|提供)|[?？]\s*$"
+    r"|请(?:先|提供|确认|指定|选择|补充)|需要(?:您|你|确认|提供)|未配置|配置错误|连接失败|受限|未启用|[?？]\s*$"
     r"|\b(?:permission|denied|credentials?|forbidden|disabled|offline|authentication|cancelled|unauthorized"
-    r"|login|log in|please (?:provide|confirm|specify))\b", re.I,
+    r"|login|log in|please (?:provide|confirm|specify))\b",
+    re.I,
 )
 _RETRY = (
     "本轮没有实际执行结果。先核对用户要求和授权，必要时用 tool_search(mode=discover) 换关键词查找，"
@@ -73,6 +79,16 @@ _FIELD = re.compile(
     re.I | re.ASCII,
 )
 _UNVERIFIED = "本轮没有足够的工具执行证据，无法确认任务已完成。请以实际工具返回为准。"
+
+
+_RAW_WRAPPERS = (
+    ("**", "**"),
+    ("`", "`"),
+    ('"', '"'),
+    ("“", "”"),
+    ("```\n", "\n```"),
+    ("```text\n", "\n```"),
+)
 
 
 def non_action(text):
@@ -102,6 +118,7 @@ class DeliveryReview:
     observed: frozenset[str] = frozenset()
 
     # 仅在明确的多步任务提前结束后使用。记录目标和剩余次数，不保存调用参数或返回正文。
+    catalog_version: int | None = None
     resume: bool = False
     resume_searches: int = 0
     unsafe_retry: bool = False
@@ -174,18 +191,23 @@ class DeliveryReview:
 
         missing = self._missing()
         if (
-            self.corrected or self.unsafe_retry or self.failed or not self.observed or not missing
-            or self.expected[len(self.observed):] != missing
+            self.corrected
+            or self.unsafe_retry
+            or self.failed
+            or not self.observed
+            or not missing
+            or self.expected[len(self.observed) :] != missing
         ):
             return _UNVERIFIED
         registry = ToolRegistry.get_instance()
-        if not all(_resumable(registry.get(name)) for name in missing):
+        if self.catalog_version != registry.version() or not all(_resumable(registry.get(name)) for name in missing):
             return _UNVERIFIED
         self.resume = True
         self.resume_searches = len(missing) + 1
         return self._retry(
             events,
-            "前面的步骤已成功，不要重做。仅按顺序补齐 " + " → ".join(missing)
+            "前面的步骤已成功，不要重做。仅按顺序补齐 "
+            + " → ".join(missing)
             + "。先核对已有参数定义，缺少时用 tool_search 单查。逐步使用真实返回，受限时停止并说明。",
         )
 
@@ -193,11 +215,13 @@ class DeliveryReview:
         """补步时每轮最多一个调用，仅允许查定义或执行下一个安全目标。"""
         entry = registry.get(name)
         missing = self._missing()
-        if self.unsafe_retry or not missing or not entry:
+        if self.catalog_version != registry.version() or self.unsafe_retry or not missing or not entry:
             return False
         if (
-            name == "tool_search" and entry.source == "plugin:assistant_hub"
-            and entry.metadata.get("discovery_only") and self.resume_searches
+            name == "tool_search"
+            and entry.source == "plugin:assistant_hub"
+            and entry.metadata.get("discovery_only")
+            and self.resume_searches
         ):
             self.resume_searches -= 1
             return True
@@ -215,7 +239,9 @@ class DeliveryReview:
             if self.corrected:
                 return _UNVERIFIED
             if self.strong or self.expected:
-                return self._retry(events, "尚未检索。只用一次 tool_search 核对已提示的候选名或用途，匹配后按权限调用，受限则说明。")
+                return self._retry(
+                    events, "尚未检索。只用一次 tool_search 核对已提示的候选名或用途，匹配后按权限调用，受限则说明。"
+                )
         if _BLOCKED.search(text) or (_HARD_BLOCK.search(text) and not _CLAIM.search(text)):
             return answer
         if len(self.expected) > 1 and self.attempted and self._missing():
@@ -225,6 +251,13 @@ class DeliveryReview:
         run = getattr(events, "_quality_latest", None)
         values = run.answers if run and run.answers and len(run.completed) == len(run.vectors) else ()
         if self.value is not None:
+            # 仅清除完整包裹已核实原值的展示标记，不能从句子截取子串或替换模型给出的错值。
+            if (
+                self.raw
+                and isinstance(self.value, str)
+                and any(text == left + self.value + right for left, right in _RAW_WRAPPERS)
+            ):
+                answer = text = self.value
             values = (self.value,)
         if values:
             from app.core.services.capability_quality import _included
@@ -265,7 +298,8 @@ class DeliveryReview:
 
 def _resumable(entry):
     return bool(
-        entry and entry.danger == "safe"
+        entry
+        and entry.danger == "safe"
         and not entry.team_only
         and not any(entry.metadata.get(k) for k in ("interactive", "resolve_call", "nested_tools", "discovery_only"))
     )

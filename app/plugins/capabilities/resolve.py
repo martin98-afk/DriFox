@@ -23,6 +23,7 @@ host 相关能力若确实拿不到窗口，按其自身的空值语义返回（
 from __future__ import annotations
 
 import pathlib
+import weakref
 from typing import Any, FrozenSet, Optional
 
 from loguru import logger
@@ -31,6 +32,7 @@ from loguru import logger
 # 多窗口同一插件各开一张卡时记最后一个：卡片的 host 本就是"它显示所在窗口"，
 # 后台线程取的是最近一次交互过的窗口，与 window.current 的活跃窗口语义一致。
 _plugin_hosts: dict[str, Any] = {}
+_observed_hosts: weakref.WeakSet = weakref.WeakSet()
 
 # 调用方文件路径 → 解析结果缓存（文件名 / 插件名 / surface）。
 # ★ 不能用 inspect.stack()：它会为每一帧做 findsource → getmodule → realpath，
@@ -69,7 +71,9 @@ def _caller_info(skip: int) -> tuple[str, str]:
     surface = "ui"
     if "plugins" in parts:
         idx = parts.index("plugins") + 1
-        if idx < len(parts):
+        # 只有插件目录中的文件才是插件调用者。宿主 app/plugins 与测试根
+        # tests/plugins 下的直接模块不代表插件，显式传名仍用于宿主代办。
+        if idx + 1 < len(parts) and (idx < 2 or parts[idx - 2] not in ("app", "tests")):
             plugin = parts[idx]
             # plugins/<name>/tools/ 或 hooks/ → tool surface。
             # hook 跑在引擎事件上下文，无窗口，host 语义与 tool 池（host=None）
@@ -124,19 +128,31 @@ def note_host(plugin: str, host: Any) -> None:
     同插件多窗覆盖登记时，旧窗口销毁只清「仍是它」的登记，不误删新窗口。
     """
     if plugin and host is not None:
+        if _plugin_hosts.get(plugin) is host:
+            return
         _plugin_hosts[plugin] = host
         try:
-            host.destroyed.connect(lambda *_: forget_host(plugin, host))
+            # 一个窗口只连接一次。PyQt 的 Python 槽即使断连也可能留下内部
+            # destroyed 观察者，切插件或反复切会话时不能按回调次数重复连接。
+            if host in _observed_hosts:
+                return
+            ref = weakref.ref(host)
+
+            def on_destroyed(*_):
+                window = ref()
+                for name, bound in tuple(_plugin_hosts.items()):
+                    if bound is window:
+                        forget_host(name, window)
+
+            host.destroyed.connect(on_destroyed)
+            _observed_hosts.add(host)
         except (AttributeError, TypeError, RuntimeError):
             pass
 
 
 def forget_host(plugin: str, host: Any = None) -> None:
     """注销绑定。host 给出且与登记的不一致时不清（防误删别窗口的登记）。"""
-    if host is None:
-        _plugin_hosts.pop(plugin or "", None)
-        return
-    if _plugin_hosts.get(plugin or "") is host:
+    if host is None or _plugin_hosts.get(plugin or "") is host:
         _plugin_hosts.pop(plugin or "", None)
 
 
@@ -217,9 +233,19 @@ def _caller_target(plugin: str, surface: str) -> tuple[str, str]:
     3=真实调用方。**不能写 2**——那会拿到本模块自己的文件名，插件名恒为空，
     授权退化成「兼容期全量放行」（声明裁剪静默失效）。
     """
-    if plugin and surface:
-        return plugin, surface
     caller_plugin, caller_surface = _caller_info(3)
+    if caller_plugin and plugin and caller_plugin != plugin:
+        # 显式指定 surface 合法，但插件不能借另一份 manifest 取能力。
+        # 目录名和插件名可以不同，须由宿主确认该别名确实指向调用者。
+        import sys
+
+        from app.plugins.managers.plugin_manager import PluginManager
+
+        info = PluginManager.get_instance().get_plugin(plugin)
+        root = getattr(info, "path", None)
+        source = pathlib.Path(sys._getframe(2).f_code.co_filename)
+        if not root or not source.resolve().is_relative_to(pathlib.Path(root).resolve()):
+            raise PermissionError(f"插件 {caller_plugin} 无法使用 {plugin} 的能力清单")
     return plugin or caller_plugin, surface or caller_surface
 
 

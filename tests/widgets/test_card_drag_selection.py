@@ -136,6 +136,7 @@ def test_press_then_trackpad_scroll_keeps_original_anchor(reply, qtbot):
     point = view.mapTo(area.viewport(), QPoint(104, round(row_y) + 12))
     mouse(view, area, QEvent.MouseButtonPress, point)
     # 首次滚动直接起选，随后一次滚过多个绘制带，全程不移动鼠标。
+    initial = ""
     for delta in (-100, -900):
         local = QPointF(view.mapFrom(area.viewport(), point))
         screen = QPointF(area.viewport().mapToGlobal(point))
@@ -148,7 +149,7 @@ def test_press_then_trackpad_scroll_keeps_original_anchor(reply, qtbot):
             initial = view.page().selectedText()
     mouse(view, area, QEvent.MouseButtonRelease, point)
     qtbot.waitUntil(lambda: "Row 36 " in view.page().selectedText())
-    assert view.page().selectedText().startswith(initial)
+    assert initial and view.page().selectedText().startswith(initial)
     assert "Row 4 " in view.page().selectedText()
 
 

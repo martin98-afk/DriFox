@@ -78,15 +78,18 @@ def test_hover_does_not_move_shortcuts_or_reflow_description(qapp, qtbot, monkey
     row.resize(480, 36)
     row.show()
     qapp.processEvents()
-    qapp.sendEvent(row, QEvent(QEvent.Leave))
-    row.layout().activate()
+    qapp.sendEvent(row, QEvent(QEvent.Type.Leave))
+    layout = row.layout()
+    assert layout is not None
+    layout.activate()
     previous = row._desc_label.geometry(), row._shortcut_label.geometry(), row._enter.geometry()
-    qapp.sendEvent(row, QEvent(QEvent.Enter))
+    qapp.sendEvent(row, QEvent(QEvent.Type.Enter))
     row.set_selected(True)
-    row.layout().activate()
+    layout.activate()
     assert row._pin_btn.isVisible()
     assert (row._desc_label.geometry(), row._shortcut_label.geometry(), row._enter.geometry()) == previous
     animation = row._selection_anim
+    assert animation is not None
     animation.setCurrentTime(30)
     intermediate = row._enter.grab().toImage()
     animation.setCurrentTime(animation.duration())
@@ -99,9 +102,7 @@ def test_hover_does_not_move_shortcuts_or_reflow_description(qapp, qtbot, monkey
 def test_file_refine_only_repaints_changed_content(qtbot, monkeypatch):
     from app.widgets.cards.floating import file_mention_card
 
-    row = file_mention_card.FileMentionItemWidget(
-        dict(type="file", name="demo.py", relative_path="src/demo.py"), "dem"
-    )
+    row = file_mention_card.FileMentionItemWidget(dict(type="file", name="demo.py", relative_path="src/demo.py"), "dem")
     qtbot.addWidget(row)
     row.resize(480, 36)
     row.show()

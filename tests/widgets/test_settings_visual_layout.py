@@ -122,6 +122,10 @@ def test_long_dropdown_visible_rows_follow_keyboard_and_value(settings_dom):
     assert js("btn.title==='候选 876' && !menu.childElementCount")
     js("btn.click()")
     assert js("inMenu() && document.activeElement.dataset.value==='876'")
+    assert js("""(() => {
+        const height = document.activeElement.offsetHeight;
+        return menu.scrollTop % height === 0 && (menu.clientHeight - 10) % height === 0;
+    })()""")
     assert js("document.activeElement.getAttribute('aria-selected')==='true' && menu.children.length < 48")
     js("keys('PageDown')")
     assert js("inMenu() && Number(document.activeElement.dataset.value)>876")

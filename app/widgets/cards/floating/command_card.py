@@ -198,17 +198,17 @@ class _DescTooltipBubble(QLabel):
 class _CommandTag(QLabel):
     """以类型色区分来源。背景只占文字附近，不改变行高和点击范围。"""
 
-    def paintEvent(self, event):
+    def paintEvent(self, a0):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
         tint = self.palette().color(self.foregroundRole())
         tint.setAlpha(23)
         painter.setBrush(tint)
-        painter.setPen(Qt.NoPen)
+        painter.setPen(Qt.PenStyle.NoPen)
         height = min(self.height(), self.fontMetrics().height() + 4)
         painter.drawRoundedRect(0, (self.height() - height) // 2, self.width(), height, 6, 6)
         painter.end()
-        super().paintEvent(event)
+        super().paintEvent(a0)
 
 
 class CommandItemWidget(CompletionRow):
@@ -283,7 +283,7 @@ class CommandItemWidget(CompletionRow):
         # 类型标签（始终创建，根据 item 类型动态显示/隐藏）
         self._tag_label = _CommandTag()
         self._tag_label.setContentsMargins(6, 0, 6, 0)
-        self._tag_label.setAlignment(Qt.AlignCenter)
+        self._tag_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._tag_label.setObjectName("tagLabel")
         self._tag_label.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         self._tag_label.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Preferred)

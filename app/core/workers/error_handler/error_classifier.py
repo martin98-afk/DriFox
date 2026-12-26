@@ -242,18 +242,20 @@ TIMEOUT_PATTERNS = [
     "upstream timed out",
 ]
 
+# 超时异常可能没有错误文本，也可能含有与 HTTP 状态码相似的请求体大小。
+TIMEOUT_ERROR_TYPES = frozenset({
+    "ReadTimeout", "WriteTimeout", "ConnectTimeout", "PoolTimeout", "APITimeoutError", "TimeoutError",
+})
+
 # 传输错误类型
 TRANSPORT_ERROR_TYPES = frozenset({
-    "ReadTimeout",
-    "ConnectTimeout",
-    "PoolTimeout",
+    "ProxyError",
     "ConnectError",
     "RemoteProtocolError",
     "ConnectionError",
     "ConnectionResetError",
     "ConnectionAbortedError",
     "BrokenPipeError",
-    "TimeoutError",
     "ReadError",
     "ServerDisconnectedError",
     "SSLError",
@@ -263,7 +265,6 @@ TRANSPORT_ERROR_TYPES = frozenset({
     "SSLEOFError",
     "SSLSyscallError",
     "APIConnectionError",
-    "APITimeoutError",
 })
 
 # 服务器断开模式（无状态码，但可能表示上下文溢出）
@@ -399,8 +400,15 @@ class ErrorClassifier:
         self._stats["total"] += 1
 
         # 提取错误信息
-        status_code = self._extract_status_code(error)
         error_type = type(error).__name__
+        cause = error.__cause__
+        cause_type = type(cause).__name__ if cause else ""
+        is_timeout = (
+            isinstance(error, TimeoutError)
+            or error_type in TIMEOUT_ERROR_TYPES
+            or (error_type == "APIConnectionError" and cause_type in TIMEOUT_ERROR_TYPES)
+        )
+        status_code = None if is_timeout else self._extract_status_code(error)
         body = self._extract_error_body(error)
         error_code = self._extract_error_code(body)
 
@@ -443,6 +451,10 @@ class ErrorClassifier:
             reason_key = reason.value
             self._stats["by_reason"][reason_key] = \
                 self._stats["by_reason"].get(reason_key, 0) + 1
+
+        if is_timeout:
+            _update_stats(FailoverReason.timeout)
+            return _result(FailoverReason.timeout)
 
         # ========== 1. HTTP 状态码分类 ==========
         if status_code is not None:
@@ -510,10 +522,6 @@ class ErrorClassifier:
         # ========== 6. 传输错误类型 ==========
         # 包装型错误（APIConnectionError）的类型名不携带信息，改看 __cause__ 的类型：
         # openai SDK 把 SSL 失败/连接被拒/断流全部包成同一个类，只看外层会丢失区分度。
-        cause_type = ""
-        cause = getattr(error, "__cause__", None)
-        if cause is not None:
-            cause_type = type(cause).__name__
         if error_type in TRANSPORT_ERROR_TYPES or cause_type in TRANSPORT_ERROR_TYPES:
             is_timeout_error = any(p in error_msg for p in TIMEOUT_PATTERNS)
             result = _result(
@@ -570,10 +578,12 @@ class ErrorClassifier:
             response = getattr(error, "response", None)
             if hasattr(response, "body"):
                 body = getattr(response, "body", {})
-            elif hasattr(response, "text"):
+            else:
                 try:
-                    body = json.loads(response.text or "{}")
-                except (json.JSONDecodeError, TypeError):
+                    body = json.loads(getattr(response, "text", "") or "{}")
+                except (json.JSONDecodeError, TypeError, RuntimeError):
+                    # httpx 的错误响应若中途断流，访问 text 会抛 ResponseNotRead。
+                    # 此时仍应按已收到的 HTTP 状态和响应头分类。
                     pass
 
         # 尝试从 error body 获取

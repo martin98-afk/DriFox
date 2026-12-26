@@ -23,8 +23,7 @@ def test_menu_open_close(qtbot, qapp, kind, count):
     icon = get_icon("工具")
     items = [(icon, f"工具 {i} · 预览", i) for i in range(count)]
     pages = [
-        SimpleNamespace(tab_id=i, toolTip=lambda t=title: t, page_icon=icon, _closable=True)
-        for _, title, i in items
+        SimpleNamespace(tab_id=i, toolTip=lambda t=title: t, page_icon=icon, _closable=True) for _, title, i in items
     ]
     first, close = [], []
 

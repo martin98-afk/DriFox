@@ -106,16 +106,19 @@ function clearFoldStamp() {
     foldStamp?.remove();
     foldStamp = null;
 }
-function stampFoldHeight(height) {
-    if (window._dfxBandMarker || height > 4095) return clearFoldStamp();
+function stampFoldHeight(height, tailBand) {
+    // 原生长卡在新末带的左上角确认排版。完整高度由 Qt 校验，像素只携带低 12 位。
+    const top = tailBand ? Math.max(0, height - tailBand) : 0;
+    if (window._dfxBandMarker || (!top && height > 4095)) return clearFoldStamp();
     if (!foldStamp) {
         foldStamp = document.createElement('div');
         foldStamp.setAttribute('aria-hidden', 'true');
         foldStamp.style.cssText = 'position:fixed;left:0;top:0;width:1px;height:1px;pointer-events:none;z-index:2147483647';
         document.documentElement.appendChild(foldStamp);
     }
-    pendingFoldHeight = window.innerHeight < height ? height : 0;
-    paintFoldStamp(pendingFoldHeight ? 0 : height);
+    foldStamp.style.top = top + 'px';
+    pendingFoldHeight = !top && window.innerHeight < height ? height : 0;
+    paintFoldStamp(pendingFoldHeight ? 0 : (height & 4095));
     clearTimeout(stampTimeout);
     stampTimeout = setTimeout(clearFoldStamp, 180);
 }

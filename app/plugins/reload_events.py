@@ -1,0 +1,97 @@
+"""插件文件事件按最长目录前缀归属。只做路由和去重，不执行插件代码。"""
+
+from __future__ import annotations
+
+import os
+import time
+from pathlib import Path
+
+from app.plugins.kernel import KNOWN_COMPONENTS, ROOT_FILE_COMPONENTS
+
+
+def normalize_path(path) -> str:
+    if path is None or not str(path).strip():
+        return ""
+    raw = str(path).replace("\\", "/")
+    if not os.path.isabs(raw):
+        raw = str(Path(raw).resolve()).replace("\\", "/")
+    return raw.rstrip("/").lower()
+
+
+def partition(changes, prefixes):
+    """每条路径只归一一次。逐级查父目录，未知路径单列，避免混合批次丢新插件。"""
+    index = {normalize_path(path): name for path, name in prefixes.items()}
+    groups = {}
+    unknown = []
+    for kind, path in changes:
+        absolute = normalize_path(path)
+        root = absolute
+        while root and root not in index:
+            root = root.rpartition("/")[0]
+        if not root:
+            unknown.append((kind, path))
+            continue
+        relative = absolute[len(root) + 1 :]
+        head, _, rest = relative.partition("/")
+        component = head if head in KNOWN_COMPONENTS else ROOT_FILE_COMPONENTS.get(head)
+        if component == "__manifest__" and rest not in ("", "plugin.json"):
+            component = None
+        if not relative:
+            component = ""
+        group = groups.setdefault(index[root], {})
+        if component is not None:
+            group.setdefault(component, []).append((kind, path))
+    return groups, unknown
+
+
+def filter_tools(name, group, prefixes):
+    """最后一个入口被删除时仍要通知卸载。辅助目录每批最多做一次 AST 检查。"""
+    if "tools" not in group:
+        return
+    from app.plugins.managers.plugin_manager import PluginManager, _has_tool_register
+
+    pm = PluginManager.get_instance()
+    plugin = pm.get_plugin(name) if hasattr(pm, "get_plugin") else None
+    if plugin is not None and getattr(plugin, "components", {}).get("tools"):
+        return
+    root = plugin.path if plugin is not None else next((p for p, n in prefixes.items() if n == name), None)
+    if root is None or not _has_tool_register(Path(root) / "tools"):
+        group.pop("tools")
+
+
+def file_revision(events):
+    """仅在可以确认版本相同时消重，缺失文件不依据时间窗口推断。"""
+    files = {}
+    for _, path in events:
+        if path in files:
+            continue
+        try:
+            stat = os.stat(path)
+        except OSError:
+            return None
+        files[path] = (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+    return files
+
+
+class RecentChanges:
+    """按组件记录最近一次文件版本。安装器时间戳只覆盖加载开始前已落盘的文件。"""
+
+    def __init__(self):
+        self.revisions = {}
+
+    def duplicate(self, key, revision, installed_at):
+        if not revision:
+            self.revisions.pop(key, None)
+            return False
+        now = time.time()
+        previous = self.revisions.get(key)
+        if len(self.revisions) >= 1024:
+            self.revisions.clear()
+        self.revisions[key] = (now, revision)
+        if previous and now - previous[0] < 10 and previous[1] == revision:
+            return True
+        return bool(
+            installed_at
+            and 0 <= now - installed_at < 10
+            and all(max(val[2:]) < installed_at * 1_000_000_000 for val in revision.values())
+        )

@@ -98,6 +98,15 @@ def legacy(raw):
     return dict(bots=bots, rooms=rooms)
 
 
+def close_pending(row, status):
+    for event in row.get("toolEvents") or []:
+        if event.get("status") == "running":
+            event["status"] = "cancelled" if status in ("stopped", "interrupted") else "failed"
+    for step in row.get("assignments") or []:
+        if step.get("status") in ("queued", "running"):
+            step["status"] = "cancelled" if status == "stopped" else status
+
+
 def normalize(data):
     if not isinstance(data, dict) or not isinstance(data.get("bots"), list) or not isinstance(data.get("rooms"), list):
         raise ValueError("团队文件缺少智能体或群聊列表")
@@ -164,6 +173,7 @@ def normalize(data):
             if not isinstance(entry, dict) or not isinstance(entry.get("text"), str):
                 raise ValueError("无效的历史消息")
             entry.setdefault("id", uid())
+            close_pending(entry, "interrupted")
     for card in data["questions"] + data["views"]:
         if card.get("status") == "pending":
             card["status"] = "dismissed"

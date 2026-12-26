@@ -988,6 +988,9 @@ class ServoView(QWidget):
         if self._process.state() == QProcess.NotRunning:
             environment = QProcessEnvironment.systemEnvironment()
             _apply_servo_process_defaults(environment)
+            # 仅本地共享进程默认接收预塑形提示，保留显式关闭开关。
+            if chat_owner is not None and not remote and not environment.contains("DRIFOX_STREAM_PLAN"):
+                environment.insert("DRIFOX_STREAM_PLAN", "1")
             # Windows 系统代理通常只保存在 Internet Settings 注册表中，
             # 不会出现在子进程环境里；Servo 通过 HTTP(S)_PROXY 读取代理。
             for key, value in _servo_proxy_environment().items():

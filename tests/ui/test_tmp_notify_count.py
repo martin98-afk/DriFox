@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """会话通知回归：提问、授权、前后台完成各提醒一次，失败时不发完成通知。"""
+
 from __future__ import annotations
 
 import pytest
@@ -116,30 +117,13 @@ def test_focus_uses_visible_tab_host(ui_app, qtbot, monkeypatch):
     assert chat._should_show_inactive_notification()
 
 
-def test_notification_counts(ui_app, qtbot, monkeypatch):
-    from app.core.conversation import events as ev
-    from app.core.conversation.service import ConversationService
-
+@pytest.fixture
+def notification_sessions(ui_app, qtbot, monkeypatch):
+    """单独创建测试会话，保留 session 级窗口的原有引擎和订阅。"""
     mw = ui_app["chat_window"]
     qtbot.waitUntil(lambda: not mw._initialization_in_progress, timeout=30000)
     backend = mw.backend
-    svc = ConversationService.get_instance()
-
-    for sid in list(getattr(backend, "_session_runners", {})):
-        try:
-            svc.forget_session(sid)
-        except Exception:
-            pass
-    backend._session_runners.clear()
-    sub = getattr(backend, "_ui_subscription", None)
-    if sub is not None:
-        try:
-            sub.unsubscribe()
-        except Exception:
-            pass
-        backend._ui_subscription = None
-    backend._ui_session_id = ""
-    backend._chat_engine = None
+    previous = mw.session_manager.get_current_session()
     engines: dict[str, _FakeEngine] = {}
 
     def factory(session):
@@ -147,13 +131,31 @@ def test_notification_counts(ui_app, qtbot, monkeypatch):
         engines[session.session_id] = eng
         return eng
 
-    monkeypatch.setattr(backend, "_session_engine_factory", factory)
+    sa = backend.create_session(trigger_hook=False)
+    sb = backend.create_detached_session()
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(backend, "_session_engine_factory", factory)
+            yield mw, sa, sb, engines
+    finally:
+        backend.forget_session(sb.session_id)
+        backend.forget_session(sa.session_id)
+        if previous is not None:
+            backend.switch_session(mw.session_manager.get_all_sessions().index(previous))
+            mw._display_current_session()
 
+
+def test_notification_counts(notification_sessions, qtbot, monkeypatch):
+    from app.core.conversation import events as ev
+    from app.core.conversation.service import ConversationService
+
+    mw, sa, sb, engines = notification_sessions
+    backend = mw.backend
+    svc = ConversationService.get_instance()
     calls: list = []
     monkeypatch.setattr(mw, "_notify_if_inactive", lambda title, message, **kw: calls.append((title, message, kw)))
     monkeypatch.setattr(mw.cfg.llm_notify_enabled, "value", True)
 
-    sa = mw.session_manager.get_current_session()
     sid_a = sa.session_id
     sa.messages = [{"role": "user", "content": "问题 A"}, {"role": "assistant", "content": "回答 A"}]
     mw.history_manager.save_session(messages=sa.messages, title="探针A", session_id=sid_a, project="UI测试项目")
@@ -199,7 +201,6 @@ def test_notification_counts(ui_app, qtbot, monkeypatch):
 
     # 后台会话成功后应提醒一次，通知归属后台会话，不得读取当前会话的标题或正文。
     calls.clear()
-    sb = backend.create_detached_session()
     sb.set_topic_summary("后台会话")
     sid_b = sb.session_id
     assert backend.send_to_session(sid_b, "hi-background", session=sb)

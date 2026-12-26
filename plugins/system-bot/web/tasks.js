@@ -126,6 +126,23 @@ function installBotTasks({app, byId, icon, invoke, getSelection, chatSearch, not
   const attach = button("整理附件",()=>byId("attach").onclick(null,"请整理附件，列出关键结论、待办和未决问题，并注明依据。"),"FileIcon");
   const group = button("全员评审",()=>draft("@all 请各自指出一个最重要的风险，并给出改进建议。方案如下\n"),"PeopleIcon");
   group.title = "请全员分别提出风险和改进建议";
+  const runTeam = button("按分工执行", async () => {
+    const target = getSelection().id;
+    const input = byId("content");
+    try {
+      const kits = await invoke("team.presets", {action:"list"});
+      if (target !== getSelection()?.id || !runTeam.isConnected) return;
+      if (/^\/(?:btw|side)(?:\s|$)/i.test(input.value)) return notice("请先退出侧问。");
+      if (!/^\/team(?:\s|$)/.test(input.value)) {
+        input.value = "/team " + (input.value.trim() ? input.value : kits[runTeam.dataset.preset].example);
+        input.dispatchEvent(new Event("input",{bubbles:true}));
+      }
+      input.focus();
+      input.setSelectionRange(input.value.length,input.value.length);
+    } catch (error) { notice(error.message); }
+  }, "PeopleIcon");
+  runTeam.id = "dri-run-team";
+  runTeam.title = "插入 /team 分工指令，检查草稿后发送";
   attach.title = "选择资料，提炼结论和待办";
   actions.append(scan,attach,clock);
   byId("dri-aside").before(actions);
@@ -148,7 +165,10 @@ function installBotTasks({app, byId, icon, invoke, getSelection, chatSearch, not
     subtitle.toggleAttribute("data-busy",!!working);
   };
   window.driStart = (empty, item) => {
-    const first = empty && item?.members ? group : scan;
+    const preset = item?.preset && item.adminId === item.presetMembers?.[0] &&
+      JSON.stringify(item.members) === JSON.stringify(item.presetMembers);
+    const first = preset ? runTeam : empty && item?.members ? group : scan;
+    if (preset && runTeam.dataset.preset !== item.preset) runTeam.dataset.preset = item.preset;
     if (actions.firstChild !== first) actions.firstChild.replaceWith(first);
     if (attach.hidden !== !empty) attach.hidden = !empty;
   };

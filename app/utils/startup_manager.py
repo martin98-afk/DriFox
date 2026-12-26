@@ -109,8 +109,9 @@ def get_registered_command() -> str | None:
     except FileNotFoundError:
         return None
     except Exception:
+        # 未能读取与确实没有自启项含义不同，不能把读取失败回写成关闭。
         logger.exception("[AutoStart] 读取 HKLM 注册表失败")
-        return None
+        raise
 
 
 # ── 提权 helper 通道 ─────────────────────────────────────────

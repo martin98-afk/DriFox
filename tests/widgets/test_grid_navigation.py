@@ -138,26 +138,28 @@ def test_feedback_has_intermediate_frames_and_no_geometry_changes(anchor, qtbot,
     assert not motion.state()
 
 
-def test_scroll_rebind_loads_only_new_icons_and_cancels_pending_press(anchor,qtbot,monkeypatch):
+def test_scroll_rebind_loads_only_new_icons_and_cancels_pending_press(anchor, qtbot, monkeypatch):
     picked, contexts, loads = [], [], []
+
     def load_icon(index):
         loads.append(index)
         return get_icon("工具")
-    items = [(lambda n=i: load_icon(n),str(i),i) for i in range(121)]
-    menu = _PluginGridMenu(anchor, items,picked.append,lambda:None,max_height=240)
-    monkeypatch.setattr(menu,"_show_cell_context",lambda _,key,pos:contexts.append(key))
-    menu.popup(QPoint(10,10))
+
+    items = [(lambda n=i: load_icon(n), str(i), i) for i in range(121)]
+    menu = _PluginGridMenu(anchor, items, picked.append, lambda: None, max_height=240)
+    monkeypatch.setattr(menu, "_show_cell_context", lambda _, key, pos: contexts.append(key))
+    menu.popup(QPoint(10, 10))
     qtbot.waitExposed(menu)
     assert 0 < len(loads) < 30
     bar = menu._area.verticalScrollBar()
     for button in (Qt.LeftButton, Qt.RightButton):
         cell = menu._cells[0]
-        QTest.mousePress(cell,button)
+        QTest.mousePress(cell, button)
         bar.setValue(bar.maximum())
         QApplication.processEvents()
         assert 120 in loads and menu._cells[-1].isHidden()
         assert menu._cells[-1].property("pluginPayload") is None
-        QTest.mouseRelease(cell,button)
+        QTest.mouseRelease(cell, button)
         assert not contexts and not picked and menu.isVisible()
         bar.setValue(0)
     assert len(set(loads)) == len(loads) < 60
@@ -165,16 +167,53 @@ def test_scroll_rebind_loads_only_new_icons_and_cancels_pending_press(anchor,qtb
 
 
 @pytest.mark.parametrize("kind", ["page", "plugin"])
-def test_scrolling_background_keeps_the_panel_theme(anchor,qtbot,monkeypatch,kind):
+def test_scrolling_background_keeps_the_panel_theme(anchor, qtbot, monkeypatch, kind):
     from app.utils.design_tokens import Colors
-    monkeypatch.setattr(Colors,"CARD_BG","rgba(20, 20, 20, {alpha})")
+
+    monkeypatch.setattr(Colors, "CARD_BG", "rgba(20, 20, 20, {alpha})")
     if kind == "page":
-        menu = _PageGridMenu(anchor,_pages(60),0,lambda _:None,lambda _:None,host_width=352)
+        menu = _PageGridMenu(anchor, _pages(60), 0, lambda _: None, lambda _: None, host_width=352)
     else:
-        menu = _PluginGridMenu(anchor,_plugins(60),lambda _:None,lambda:None)
-    menu.popup(QPoint(10,10))
+        menu = _PluginGridMenu(anchor, _plugins(60), lambda _: None, lambda: None)
+    menu.popup(QPoint(10, 10))
     qtbot.waitExposed(menu)
     # 取两列之间的空隙，避免图标、文字、悬停态和当前页底色。
-    point = menu._cells[0].mapTo(menu,QPoint(menu._cells[0].width()+1,12))
+    point = menu._cells[0].mapTo(menu, QPoint(menu._cells[0].width() + 1, 12))
     assert menu.grab().toImage().pixelColor(point).name() == "#141414"
     menu.close()
+
+
+def test_repeated_close_at_bottom_of_narrow_menu(anchor, qtbot):
+    closed = []
+    menu = _PageGridMenu(
+        anchor, _pages(47), 46, lambda _: None, closed.append, lambda: 46 - len(closed), 200, max_height=165
+    )
+    menu.popup(QPoint(5, 5))
+    qtbot.waitExposed(menu)
+    assert menu._cols == 1
+    viewport = menu._area.viewport()
+    for i in range(46, 0, -1):
+        cell = next(c for c in menu._cells if c.property("tabId") == i)
+        assert cell.property("current")
+        assert viewport.rect().contains(cell.mapTo(viewport, cell.rect().center()))
+        QTest.mouseClick(cell.findChild(QPushButton, "pageGridClose"), Qt.LeftButton)
+        QApplication.processEvents()
+    assert closed == list(range(46, 0, -1))
+    assert len(menu._cells) == 1
+    assert menu._cells[0].property("current")
+    close = menu._cells[0].findChild(QPushButton, "pageGridClose")
+    assert close is None or not close.isVisible()
+    menu.close()
+
+
+def test_first_arrow_after_closing_current_page_follows_host_selection(anchor, qtbot):
+    picked, closed = [], []
+    menu = _PageGridMenu(anchor, _pages(7), 3, picked.append, closed.append, lambda: 0, 350)
+    menu.popup(QPoint(10, 10))
+    qtbot.waitExposed(menu)
+    assert menu.findChild(QScrollArea) is None
+    QTest.mouseClick(menu._cells[3].findChild(QPushButton, "pageGridClose"), Qt.LeftButton)
+    assert closed == [3] and menu._cells[0].property("current")
+    QTest.keyClick(menu, Qt.Key_Right)
+    QTest.keyClick(menu, Qt.Key_Return)
+    assert picked == [1]

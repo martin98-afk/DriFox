@@ -70,10 +70,10 @@ class ContextUsageRing(QWidget):
         percent: int,
         used_tokens: int,
         budget_tokens: int,
-        compaction: dict = None,
+        compaction: dict | None = None,
         normal_tokens: int = 0,
         compacted_tokens: int = 0,
-        breakdown: list = None,
+        breakdown: list | None = None,
         pruned_tokens: int = 0,
     ):
 
@@ -168,7 +168,7 @@ class ContextUsageRing(QWidget):
             self._position_tooltip()
 
     def _position_tooltip(self):
-        tip = self._tooltip_obj
+        tip = self._tooltip
         tip.prepare_for_show()
         position_usage_tip(self, tip)
 
@@ -234,24 +234,25 @@ class ContextUsageRing(QWidget):
         self._rebuild_tooltip()
         self.update()
 
-    def enterEvent(self, event):
+    def enterEvent(self, a0):
         self._tooltip_timer.start(300)
 
-    def leaveEvent(self, event):
+    def leaveEvent(self, a0):
         self._tooltip_timer.stop()
         if self._tooltip_obj is not None:
             self._tooltip_obj.hide()
 
-    def hideEvent(self, event):
+    def hideEvent(self, a0):
         self._tooltip_timer.stop()
         if self._tooltip_obj is not None:
             self._tooltip_obj.hide()
-        super().hideEvent(event)
+        super().hideEvent(a0)
 
-    def wheelEvent(self, event):
-        event.ignore()
+    def wheelEvent(self, a0):
+        if a0 is not None:
+            a0.ignore()
 
-    def paintEvent(self, event):
+    def paintEvent(self, a0):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
 
@@ -284,7 +285,7 @@ class ContextUsageRing(QWidget):
                 grad.setColorAt(0.0, QColor(248, 113, 113, 160))
                 grad.setColorAt(1.0, QColor(248, 113, 113, 60))
 
-            painter.setPen(Qt.NoPen)
+            painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(grad)
             painter.drawRect(
                 int(inner_rect.left()), int(inner_rect.bottom() - fill_h), int(inner_rect.width()), int(fill_h) + 1

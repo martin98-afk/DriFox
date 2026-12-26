@@ -796,11 +796,16 @@ class Animations:
                 return False
         if sys.platform == "darwin":
             try:
-                # macOS「减少动态效果」辅助功能偏好。AppKit（pyobjc）缺失
-                # 或查询失败按「开启动画」处理（与旧 Windows 失败分支同口径）。
-                from AppKit import NSWorkspace
+                # Qt 已载入原生 AppKit 时，直接取 NSWorkspace。首次动效无需初始化
+                # 整个 PyObjC AppKit 模块。未加载框架的工具进程沿用原来的查询方式。
+                try:
+                    import objc
 
-                return bool(NSWorkspace.sharedWorkspace().accessibilityDisplayShouldReduceMotion())
+                    workspace = objc.lookUpClass("NSWorkspace")
+                except Exception:  # 未注册时 PyObjC 抛 nosuchclass_error
+                    from AppKit import NSWorkspace as workspace
+
+                return bool(workspace.sharedWorkspace().accessibilityDisplayShouldReduceMotion())
             except Exception:
                 return False
         return False

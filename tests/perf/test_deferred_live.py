@@ -131,9 +131,7 @@ def _run(lab, monkeypatch, tmp_path, size, request, *, case="normal", arm="after
     if case == "group":
         task = "Q17 光谱仪本次调零后发的那串凭据是什么？只给原值。"
     session, prepared, tools, config = _prepare(lab, task, arm)
-    search_desc = next(
-        t["function"]["description"] for t in tools if t["function"]["name"] == "tool_search"
-    )
+    search_desc = next(t["function"]["description"] for t in tools if t["function"]["name"] == "tool_search")
     if arm == "after":
         assert (
             "光谱仪校准回执" in search_desc

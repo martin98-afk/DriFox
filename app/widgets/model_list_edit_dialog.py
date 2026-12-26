@@ -505,6 +505,7 @@ class ModelListEditorWidget(QWidget):
         # 分批建行队列：待建行控件的 item（数据已同步建好，见 _make_row_item）
         self._pending_rows: list = []
         self._mounted_rows: deque[QPersistentModelIndex] = deque()
+        self._duplicate_names: set[str] = set()
         self._row_build_timer: QTimer | None = None
         self._init_ui(self._dedupe(models or []))
         self.refresh_style()
@@ -745,13 +746,11 @@ class ModelListEditorWidget(QWidget):
             set_style_sheet_if_changed(title, "")  # 样式走 QSS objectName 选择器
         lw = getattr(self, "listWidget", None)
         if lw is not None:
-            for i in range(lw.count()):
-                row = lw.itemWidget(lw.item(i))
-                if row is not None and hasattr(row, "refresh_style"):
-                    try:
-                        row.refresh_style()
-                    except RuntimeError:
-                        pass
+            for row in self._mounted_widgets():
+                try:
+                    row.refresh_style()
+                except RuntimeError:
+                    pass
         # 主题切换后 accent 色变 → 排序列箭头色需重建
         self._refresh_header_arrows()
         if lw is not None and search is not None and title is not None:
@@ -873,11 +872,20 @@ class ModelListEditorWidget(QWidget):
             parent=self.listWidget.viewport(),
         )
         row.setToolTip(self._tooltip_for(name))
+        row.set_duplicate(name in self._duplicate_names)
         # 行容器横向 Expanding：跟随 viewport 拉满（防窄窗口下挤压叠印）
         row.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         self.listWidget.setItemWidget(item, row)
         self._mounted_rows.append(QPersistentModelIndex(self.listWidget.indexFromItem(item)))
         return row
+
+    def _mounted_widgets(self):
+        """更新外观和批量状态时只访问仍有控件的行。未挂载的行在建行时读取最新状态。"""
+        for index in self._mounted_rows:
+            if index.isValid():
+                row = self.listWidget.itemWidget(self.listWidget.item(index.row()))
+                if row is not None:
+                    yield row
 
     def _schedule_row_build(self):
         """有待建行或连续少量头插超出缓存时，下一拍按视口处理。"""
@@ -1061,6 +1069,9 @@ class ModelListEditorWidget(QWidget):
         self._fill_rows(models)
         self._update_list_height()
         layout.addWidget(self.listWidget)
+        # 过滤或批量删除后，外层滚动区要到下一次布局才会缩短。让过剩高度落在表尾，
+        # 防止表头先撑高、把仍可见的结果挤出视口一帧。
+        layout.addStretch(1)
 
         # 属性别名：候选区的前身是「被过滤模型」区，旧名仍有调用方/测试引用
         self.filteredWidget = self.candidateWidget
@@ -1179,12 +1190,9 @@ class ModelListEditorWidget(QWidget):
         else:
             self._disabled.update(names)
         targets = set(names)
-        for i in range(self.listWidget.count()):
-            item = self.listWidget.item(i)
-            if item.data(Qt.UserRole) in targets:
-                row = self.listWidget.itemWidget(item)
-                if row is not None:
-                    row.set_enabled_state(enabled)
+        for row in self._mounted_widgets():
+            if row.model_name in targets:
+                row.set_enabled_state(enabled)
         if self._only_enabled:
             # 批量关掉的行立即从视野消失（与单行语义一致）
             self._apply_filter()
@@ -1209,10 +1217,8 @@ class ModelListEditorWidget(QWidget):
     def set_disabled_models(self, models: list):
         """装载「模型关闭列表」（磁盘值；装载后同步各行开关态）"""
         self._disabled = {str(m) for m in (models or [])}
-        for i in range(self.listWidget.count()):
-            row = self.listWidget.itemWidget(self.listWidget.item(i))
-            if row is not None and hasattr(row, "set_enabled_state"):
-                row.set_enabled_state(row.model_name not in self._disabled)
+        for row in self._mounted_widgets():
+            row.set_enabled_state(row.model_name not in self._disabled)
         if self._only_enabled:
             self._apply_filter()
 
@@ -1269,15 +1275,31 @@ class ModelListEditorWidget(QWidget):
         # 先按首次出现顺序去重，避免重复粘贴将首屏行也算入延迟队列。
         new_names = [name for name in dict.fromkeys(tokens) if name not in existing]
         added = len(new_names)
-        if added:
+        if not added:
+            return 0
+        view = self.listWidget
+        # 可见的 QListWidget 每次头插都重新安排已有行控件，关闭绘制仍会发生。
+        # 在本次同步调用中一次恢复可见性，不向事件循环提交中间态。
+        batch = added > _DEFER_ROW_THRESHOLD and view.isVisible()
+        focus = self.focusWidget() if batch else None
+        if batch:
+            view.hide()
+        try:
             self._fill_rows(new_names, prepend=True)
-            self._check_duplicates()
-            self._apply_filter()
-            # 当前处于排序态：新行也要按同列归位（否则新行带着名称键混在价格序里）
+            # 新名称已去重且和原集合不相交，已有行的重复标记不会改变。
+            if self._only_enabled or self.searchEdit.text().strip():
+                self._apply_filter()
+            else:
+                self._update_list_height(view.count())
             if self._sort_col:
                 self._apply_sort()
-            self.listWidget.scrollToTop()
-            self.listWidget.setCurrentRow(0)
+            view.scrollToTop()
+            view.setCurrentRow(0)
+        finally:
+            if batch:
+                view.show()
+                if focus is not None and (focus is view or view.isAncestorOf(focus)):
+                    focus.setFocus(Qt.OtherFocusReason)
         return added
 
     def add_models(self, models: list) -> int:
@@ -1361,15 +1383,10 @@ class ModelListEditorWidget(QWidget):
 
     def _check_duplicates(self):
         """重复项标红提示（不阻止操作；写回下拉时仍会自动去重）"""
-        counts: dict = {}
-        for i in range(self.listWidget.count()):
-            t = str(self.listWidget.item(i).data(Qt.UserRole) or "")
-            counts[t] = counts.get(t, 0) + 1
-        for i in range(self.listWidget.count()):
-            item = self.listWidget.item(i)
-            row = self.listWidget.itemWidget(item)
-            if row is not None and hasattr(row, "set_duplicate"):
-                row.set_duplicate(counts.get(str(item.data(Qt.UserRole) or ""), 0) > 1)
+        counts = Counter(self.get_models())
+        self._duplicate_names = {name for name, count in counts.items() if count > 1}
+        for row in self._mounted_widgets():
+            row.set_duplicate(row.model_name in self._duplicate_names)
 
     # ── 候选区（默认折叠，点击展开）────────────────────────
 
@@ -1499,14 +1516,33 @@ class ModelListEditorWidget(QWidget):
     def _fill_rows(self, models: list, *, prepend: bool = False):
         """先插入整批数据，再挂首屏控件。否则可见列表每次插入都会重排已有的行控件。"""
         first = len(self._pending_rows)
-        for index, name in enumerate(models or []):
-            self._make_row_item(str(name), insert_at=index if prepend else -1, defer=True)
+        view = self.listWidget
+        # 已有行控件时，Qt 的单次布局模式会为每次头插都重排整列。只在数据插入期间
+        # 合并布局，确保返回前 itemAt、排序、焦点和滚动范围仍然同步可用。
+        mode = view.layoutMode()
+        batch = prepend and len(models) >= _DEFER_ROW_THRESHOLD and view.count() > 0 and mode == view.SinglePass
+        if batch:
+            view.setLayoutMode(view.Batched)
+        try:
+            for index, name in enumerate(models):
+                self._make_row_item(str(name), insert_at=index if prepend else -1, defer=True)
+        finally:
+            if batch:
+                view.setLayoutMode(mode)
         # 头插时原队列中可能还保留着上次未显示的行，只取本次新增的首屏。
-        immediate = slice(first, first + _DEFER_ROW_THRESHOLD)
-        initial = self._pending_rows[immediate]
-        del self._pending_rows[immediate]
-        for item in initial:
+        # 可见窗口里批量粘贴或重载时，首轮也遵循建行预算，剩余可见行由计时器补齐。
+        # 小表和首次构造保持同步首屏，避免改变调用方立即读取行控件的语义。
+        # 大批量头插时列表在调用结束前暂时隐藏，仍然按编辑器的可见性限制建行时间。
+        deadline = (
+            perf_counter() + _ROW_BUILD_SECONDS if self.isVisible() and len(models) > _DEFER_ROW_THRESHOLD else None
+        )
+        built = 0
+        for item in self._pending_rows[first : first + _DEFER_ROW_THRESHOLD]:
             self._build_row_for(item)
+            built += 1
+            if deadline is not None and perf_counter() >= deadline:
+                break
+        del self._pending_rows[first : first + built]
         self._schedule_row_build()
 
     def get_models(self) -> list:

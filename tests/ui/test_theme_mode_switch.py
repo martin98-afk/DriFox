@@ -52,6 +52,11 @@ def test_open_widgets_follow_mode_in_both_directions(ui_app, qtbot, monkeypatch)
     qtbot.addWidget(plugin)
     place_offscreen(plugin)
     original_mode = theme_mode.current_mode()
+    # 打开分享等工作台页会替换启动页，独立准备一个待观察的页面，避免依赖测试顺序。
+    panel = tm.workbench_panel
+    existing = panel.start_tab_id()
+    start_id = existing or panel.open_start_tab(activate=False)
+    start_page = panel._start_tabs[start_id]
     try:
         for mode in ("dark", "light", "dark"):
             epoch = ThemeRefreshCoordinator.get_appearance_epoch()
@@ -64,7 +69,7 @@ def test_open_widgets_follow_mode_in_both_directions(ui_app, qtbot, monkeypatch)
             assert Colors.CONTENT_BG in plugin.styleSheet()
             assert plugin._content.palette().window().color() == card_container_surface_color(246)
             assert theme_updates and f"--text: {Colors.TEXT_PRIMARY}" in theme_updates[-1]
-            start_page = next(iter(tm.workbench_panel._start_tabs.values()))
+            assert panel._start_tabs[start_id] is start_page
             assert theme_manager.get_current_colors()["text_primary"] in start_page._theme_css
             assert Colors.TEXT_PRIMARY in host._file_mention_card._crumb_labels[-1].styleSheet()
 
@@ -80,6 +85,8 @@ def test_open_widgets_follow_mode_in_both_directions(ui_app, qtbot, monkeypatch)
                 actual = widget.palette().color(widget.backgroundRole())
                 assert actual == expected, (mode, widget.objectName(), alpha, actual.getRgb(), expected.getRgb())
     finally:
+        if existing is None:
+            panel._close_start_tab(start_id, user=False)
         settings._on_close()
         epoch = ThemeRefreshCoordinator.get_appearance_epoch()
         theme_mode.set_mode(original_mode, save=False)

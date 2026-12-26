@@ -4,7 +4,8 @@ import json
 import re
 from copy import deepcopy
 
-from . import hosttools, model, skills
+from . import hosttools, memory, model, presets, skills
+from .recovery import ISSUES, receipt, resume_plan, segment
 from .services import Services
 from .store import line, lines, normalize, now, uid, write_json
 from .turn import Turn
@@ -14,11 +15,16 @@ def selection(target):
     return dict(kind="room" if "members" in target else "bot", id=target["id"])
 
 
-def live_rows(target, job, pending=()):
+def live_rows(target, job, pending=(), changed=None):
     result = []
     found = False
     for row in reversed(lines(target)):
-        live = dict(row, progress=row["who"] != "User")
+        if changed is not None and row["id"] not in changed:
+            if row["id"] == job["userId"]:
+                found = True
+                break
+            continue
+        live = dict(row, progress=row["who"] != "User" and "durationMs" not in row)
         events = row.get("toolEvents")
         if (
             events
@@ -49,6 +55,8 @@ class Api(Services):
                 if live:
                     lines(target)[-len(live) :] = live
             for row in lines(target):
+                if row.pop("suggestMemory", False):
+                    row["memorySuggestion"] = memory.suggestion(self.data, target, row)
                 for event in row.get("toolEvents") or []:
                     if event.get("previewId") not in self.c.tool_previews:
                         event.pop("previewId", None)
@@ -139,6 +147,22 @@ class Api(Services):
             if command[1](url) is None:
                 raise ValueError("浏览器标签页未能打开")
             return dict(opened=True)
+        if ch == "team.presets":
+            if p.get("action") == "list":
+                return presets.PRESETS
+            if p.get("action") != "create" or p.get("confirm") is not True or p.get("key") not in presets.PRESETS:
+                raise ValueError("请选择并确认工作组。")
+            room = presets.create_group(c.store, p["key"])
+            c.select(room)
+            if c.fault:
+                raise ValueError(c.fault)
+            return selection(room)
+        if ch == "team.memory.decide":
+            t = c.store.get(p["targetId"])
+            row = next(m for m in lines(t) if m["id"] == p["lineId"])
+            memory.decide(self.data, t, row, p)
+            self._save_locked()
+            return True
         if ch == "team.learning":
             return self.learning(p)
         if ch == "team.sidebar.sections":
@@ -384,32 +408,44 @@ class Api(Services):
         self.c.refresh()
 
     def reports(self):
+        targets = {t["id"]: t for t in self.c.store.targets}
         for j in reversed(self.data["jobs"]):
-            if j.get("dismissed") or not j.get("targetId"):
+            t = targets.get(j.get("targetId"))
+            if not t or j.get("dismissed"):
                 continue
-            t = self.c.store.get(j["targetId"])
             status = j["status"]
-            if status in ("interrupted", "error", "stopped", "failed"):
+            if status in ISSUES:
                 category = "issues"
             elif self.c.pending.get(t["id"]) and status == "running":
                 category = "needs"
-            elif status == "completed" and t.get("unread"):
+            elif status == "completed" and j.get("unread", False) and t.get("unread"):
                 category = "done"
             else:
                 continue
             yield category, t, j
 
     def attention(self, p):
+        if p.get("action") == "seen":
+            for category, _, job in self.reports():
+                if job["id"] == p["id"] and category != "needs" and p.get("version") == job.get("endedAt"):
+                    job["seen"] = True
+                    self._save_locked()
+                    return True
+            raise ValueError("任务状态已变化，请刷新后重试。")
         groups = {"needs": [], "issues": [], "done": []}
         for category, t, j in self.reports():
+            if j.get("seen"):
+                continue
             groups[category].append(
                 dict(
                     j,
+                    category=category,
+                    version=j.get("endedAt"),
                     title=t["name"],
                     sourceId=j["id"],
                     kind={"issues": "job", "done": "completed", "needs": "tool_loop"}[category],
                     active=category == "needs",
-                    detail=j.get("error") or ("等待确认" if category == "needs" else "已完成"),
+                    detail=j.get("error") or {"needs": "等待确认", "done": "已完成", "issues": "执行中断"}[category],
                 )
             )
         rows = groups[p.get("category", "needs")]
@@ -420,54 +456,54 @@ class Api(Services):
             total=len(rows),
             next=end if end < len(rows) else None,
             rows=rows[start:end],
-            note="工具请求请在原聊天里逐项确认。",
+            note="工具请求请在原聊天里逐项确认。已查看的异常仍可在任务恢复中心找到。",
         )
 
     def recovery(self, p):
-        if p.get("action") == "list":
+        action = p.get("action")
+        if action == "list":
             jobs = [
                 dict(j, botName=t["name"], status="aborted" if j["status"] == "stopped" else j["status"])
                 for category, t, j in self.reports()
                 if category == "issues"
             ]
-            return dict(jobs=jobs, note="请核对已执行的操作，再决定是否重新提交。")
+            return dict(jobs=jobs, note="恢复会使用当前模型、成员和工具权限，重新发送原附件。请先核对已执行的操作。")
         job = next(j for j in self.data["jobs"] if j["id"] == p["jobId"])
-        t = self.c.store.get(job["targetId"])
-        log = lines(t)
-        start = next(i for i, row in enumerate(log) if row["id"] == job["userId"])
-        user = log[start]
-        results = []
-        for row in log[start + 1 :]:
-            if row["who"] == "User":
-                break
-            if row["who"] != "System":
-                results.append(row["text"])
-        result = "\n".join(results)
-        if p["action"] in ("continue", "retry"):
-            if (
-                not p.get("confirm")
-                or job.get("dismissed")
-                or job["status"] not in ("interrupted", "error", "stopped", "failed")
-            ):
-                raise ValueError("无法重试该任务")
-            prompt = "继续未完成的任务，避免重复执行已完成的操作。" if p["action"] == "continue" else job["task"]
-            if not self.c.start(t, prompt, user.get("attachments"), user.get("references")):
-                raise ValueError("当前会话忙。")
-            job["dismissed"] = True
-            self.c.refresh()
-            return dict(accepted=True)
-        events = [dict(status="running", at=job["at"]), dict(status=job["status"], at=job.get("endedAt"))]
-        return dict(
-            events=events,
-            note="已读取本地会话。",
-            verification=job["status"],
-            tools=[],
-            toolCalls=job.get("toolCalls", 0),
-            files="",
-            observedEvents=len(events),
-            canRetry=True,
-            result=result[-12000:],
-        )
+        target = self.c.store.get(job["targetId"])
+        start, user, rows = segment(target, job)
+        report = receipt(job, rows, user)
+        if action in ("history", "receipt", "inspect"):
+            if action == "inspect" and report["canRetry"]:
+                try:
+                    plan = resume_plan(target, rows, self.c.members(target), job.get("rootUserId", user["id"]))
+                    if plan:
+                        count = len(plan["outputs"])
+                        report["note"] += f"。继续时复用 {count} 份结果，仅重做未交回的分工和汇总。"
+                        report["resumeCount"] = len(plan["steps"]) - count
+                    report["canContinue"] = True
+                except ValueError as exc:
+                    report.update(canContinue=False, note=report["note"] + "。" + str(exc))
+            return report
+        if action not in ("continue", "retry") or p.get("confirm") is not True or not report["canRetry"]:
+            raise ValueError("无法重试该任务")
+        root = job.get("rootUserId", user["id"])
+        log = lines(target)
+        origin = next((i for i, row in enumerate(log) if row["id"] == root and row["who"] == "User"), None)
+        if origin is None or origin > start:
+            raise ValueError("找不到原始任务，请手动核对。")
+        original = log[origin]
+        prompt = job["task"]
+        context = log[:origin]
+        resume = None
+        if action == "continue":
+            resume = resume_plan(target, rows, self.c.members(target), root)
+            if not resume:
+                context = [*context, original, *rows]
+            prompt = "继续以下原任务。先核对已有结果，避免重复执行已完成的操作。\n" + prompt
+        recovery = dict(id=job["id"], root=root, job=job, task=job["task"], context=context, plan=resume)
+        if not self.c.start(target, prompt, original.get("attachments"), original.get("references"), recovery=recovery):
+            raise ValueError("当前会话忙或不可用。")
+        return dict(accepted=True)
 
     def sections(self, p):
         sections = self.data["sidebarSections"]

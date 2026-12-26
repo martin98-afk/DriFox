@@ -67,3 +67,26 @@ def test_candidate_operations(qapp, qtbot, monkeypatch):
     _measure("4000 项候选收起后重开", toggle, qapp)
     _measure("4000 项候选逐条加回", lambda: editor._restore_candidate(editor.candidateList.item(0)), qapp)
     assert editor.candidateList.count() == 3982
+
+
+def test_restore_all_candidates(qtbot, qapp):
+    names = [f"candidate-{i}" for i in range(4000)]
+    samples = []
+    for _ in range(7):
+        area = QScrollArea()
+        qtbot.addWidget(area)
+        area.setWidgetResizable(True)
+        area.resize(780, 510)
+        editor = ModelListEditorWidget(["current"])
+        area.setWidget(editor)
+        editor.set_candidate_models(names)
+        area.show()
+        qapp.processEvents()
+        start = perf_counter()
+        editor.candidate_add_all.click()
+        area.grab()
+        samples.append(1000 * (perf_counter() - start))
+        assert editor.get_models() == [*names, "current"] and not editor.get_candidate_models()
+        area.close()
+        area.deleteLater()
+    print(f"4000 项全部加回含绘制 中位 {median(samples[1:]):.3f} ms  最慢 {max(samples[1:]):.3f} ms")

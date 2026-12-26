@@ -4188,7 +4188,8 @@ _SKELETON_CACHE_MAX = 48
 # v172：折叠分组与后续正文的间距在流式排版和最终排版中保持一致。
 # v173：绘制带样式与图表接收状态随页面复用清理。
 # v176：流式长表格保留滚动容器和稳定行。
-_SKELETON_CACHE_VERSION = 176
+# v177：单层列表追加时保留已显示的完整条目。
+_SKELETON_CACHE_VERSION = 177
 
 
 def _js_literal(value) -> str:

@@ -306,7 +306,11 @@ class TestCrossPluginBatchEmit:
         }
         entered = threading.Event()
 
+        ready = threading.Event()
+
         def _fake_watch(*paths, **kwargs):
+            # 先让主线程结束启动基线期，再投递正常批次，消除线程启动时序竞争。
+            assert ready.wait(5)
             yield batch
             entered.set()
             kwargs["stop_event"].wait(5.0)  # 挂住 watcher 线程，避免多轮 yield
@@ -323,6 +327,7 @@ class TestCrossPluginBatchEmit:
         # 启动基线期（15s 抑制窗口）会把首批变更标记 pending 而非 emit；测试批次
         # 需要落入正常 emit 分支，置零基线（时间戳已过 → 抑制不生效）
         svc._watcher_baseline_until = 0.0
+        ready.set()
         try:
             assert entered.wait(5.0), "watcher 线程未在超时内消费测试批次"
             qtbot.wait_until(lambda: len(received) >= 1, timeout=5000)

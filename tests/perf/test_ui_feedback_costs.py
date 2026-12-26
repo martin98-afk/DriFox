@@ -65,10 +65,7 @@ def test_context_updates(qapp, qtbot):
     ring.show()
 
     def update(i):
-        breakdown = [
-            {"label": f"类型 {j}", "tokens": 1000 + j + i, "color": "#3988dd"}
-            for j in range(8)
-        ]
+        breakdown = [{"label": f"类型 {j}", "tokens": 1000 + j + i, "color": "#3988dd"} for j in range(8)]
         used = sum(row["tokens"] for row in breakdown)
         ring.set_usage(40, used, 20000, {"active": True}, used - 123, 123, breakdown, 108)
         ring.set_cache_stats(hit_rate=0.35 + i / 1000)

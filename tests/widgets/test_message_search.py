@@ -517,3 +517,20 @@ def test_search_progress_retargets_without_moving_the_input(qtbot, monkeypatch):
     assert bar.input.width() == wide_count
     bar.reset_search()
     assert not label._slide.state() and label._progress == 0
+
+
+@pytest.mark.parametrize(
+    ("text", "query", "total"),
+    [("🐾 结论 " * 1200, "结论", 1200), ("AbA" * 1501, "aba", 1501), ("a" * 1025, "Aa", 512),
+     ("İ ı i I " * 300, "i", 1200)],
+)
+def test_user_search_counts_beyond_highlight_limit(qtbot, text, query, total):
+    from app.widgets.message_search import highlight_user_text
+
+    edit = QTextEdit()
+    qtbot.addWidget(edit)
+    edit.setPlainText(text)
+    for position in (0, 257, total - 1):
+        assert highlight_user_text(edit, query, position) == total
+        assert 0 < len(edit.extraSelections()) <= 256
+        assert edit._dfx_find_matches.active >= 0

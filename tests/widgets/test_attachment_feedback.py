@@ -44,6 +44,9 @@ def test_one_paste_one_draft_and_undo_step(qtbot, tmp_path):
     edit.insertFromMimeData(mime)
     assert drafts == ["请看🦊 [[表格.txt]] [[表格.txt]] [[备注.md]] "]
     assert host.saved == host.rendered == [files]
+    edit.insertPlainText("另外输入")
+    edit.undo()
+    assert edit.toPlainText() == drafts[0] and host._attachments == files
     edit.undo()
     assert edit.toPlainText() == "请看🦊 "
     assert host.saved == host.rendered == [files, []]

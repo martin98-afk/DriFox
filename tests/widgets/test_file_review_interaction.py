@@ -6,7 +6,7 @@ from threading import Event, get_ident
 from unittest.mock import Mock
 
 import pytest
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtWidgets import QWidget
 
 from app.widgets import file_undo_review, ui_helpers
@@ -63,6 +63,8 @@ def delayed(monkeypatch):
 @pytest.fixture
 def review(owner, changes, delayed, monkeypatch):
     class Preview(QWidget):
+        loadFinished = pyqtSignal(bool)
+
         def __init__(self, parent, root):
             super().__init__(parent)
             self.load_report = Mock()
@@ -80,7 +82,9 @@ def test_fast_switch_only_loads_latest_file(qtbot, review, delayed):
     release.set()
     qtbot.waitUntil(lambda: review._running_preview is None)
     review.preview.load_report.assert_called_once_with("working_2\n")
-    assert len(calls) == 2 and review.pages.currentWidget() is review.preview
+    assert len(calls) == 2 and review.pages.currentWidget() is review.notice
+    review.preview.loadFinished.emit(True)
+    assert review.pages.currentWidget() is review.preview
 
 
 def test_stale_warning_survives_late_result(qtbot, review, delayed, changes):
@@ -91,6 +95,7 @@ def test_stale_warning_survives_late_result(qtbot, review, delayed, changes):
     assert not review.closed and "已变化" in review.notice.text()
     release.set()
     qtbot.waitUntil(lambda: review._running_preview is None)
+    review.preview.loadFinished.emit(True)
     assert review.pages.currentWidget() is review.notice and "已变化" in review.notice.text()
     review.preview.load_report.assert_not_called()
 
@@ -175,6 +180,27 @@ def test_open_diff_in_order_once_and_only_in_original_session(qtbot, monkeypatch
         assert len(second.snapshots) == 3
     else:
         viewer.assert_not_called()
+
+
+def test_servo_undo_page_follows_selected_file(qtbot, owner, changes):
+    from app.widgets.servo_view import servo_host_path
+
+    if servo_host_path() is None:
+        pytest.skip("需要本地 Servo 宿主")
+    review = file_undo_review.FileUndoReview(owner, owner, [row["operations"][0] for row in changes])
+    review.open()
+    try:
+        for index in (0, 2, 1):
+            review.files.setCurrentRow(index)
+            assert review.pages.currentWidget() is review.notice
+            qtbot.waitUntil(lambda: review.pages.currentWidget() is review.preview, timeout=15000)
+            result = []
+            review.preview.runJavaScript("document.body.textContent", result.append)
+            qtbot.waitUntil(lambda: bool(result))
+            assert f"working_{index}" in result[0]
+            assert f"working_{(index + 1) % 3}" not in result[0]
+    finally:
+        review.close_review()
 
 
 def test_session_report_uses_disk_instead_of_after_snapshot(qtbot, monkeypatch, owner, changes):

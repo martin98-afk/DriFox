@@ -13,7 +13,9 @@ def _measure(qtbot, view, action):
     times = []
     for _ in range(14):
         result = []
-        view.runJavaScript("(()=>{const t=performance.now();" + action + ";return performance.now()-t})()", result.append)
+        view.runJavaScript(
+            "(()=>{const t=performance.now();" + action + ";return performance.now()-t})()", result.append
+        )
         qtbot.waitUntil(lambda: bool(result), timeout=10000)
         assert isinstance(result[0], (float, int))
         times.append(result[0])
@@ -53,20 +55,26 @@ def test_picker_roundtrip(qtbot):
     qtbot.waitUntil(lambda: picker._ready and picker._web_height > 0, timeout=10000)
     try:
         for name, action in (
-            ("逐键筛选再清空", """
+            (
+                "逐键筛选再清空",
+                """
                 for (const q of ['1','16','166','']) {
                     input.value = q;
                     input.oninput();
                     void list.offsetHeight;
                 }
                 if (visible.length !== 600) throw Error('未还原');
-            """),
-            ("首屏和末屏往返", """
+            """,
+            ),
+            (
+                "首屏和末屏往返",
+                """
                 for (const item of [visible[599],visible[0]]) {
                     point(item);
                     if (!item.node || !item.node.offsetHeight) throw Error('行未挂载');
                 }
-            """),
+            """,
+            ),
         ):
             print(name, _measure(qtbot, picker._view, action))
     finally:

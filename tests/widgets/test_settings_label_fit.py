@@ -109,3 +109,39 @@ def test_color_only_switch_retains_text_and_highlights(js):
         window.__applyTheme(css + '#root .model-name{color:rgb(8,78,75)}', 'light');
         return !!mark && mark===n.querySelector('mark') && getComputedStyle(n).color==='rgb(8, 78, 75)';
     """)
+
+
+def test_bulk_resize_does_not_replace_unchanged_fragments(js):
+    assert js("""
+        const root = document.getElementById('root');
+        const nodes = Array.from({length:12}, () => {
+            const n = document.createElement('div');
+            n.style.cssText='white-space:nowrap;overflow:hidden;width:132px';
+            n.setAttribute('data-fit','');
+            n.textContent='混合标题 test 🐾 '.repeat(7);
+            root.appendChild(n);
+            return n;
+        });
+        fitAll(root);
+        const first = nodes.map(n=>n.firstChild);
+        const before = nodes[0].textContent;
+        nodes.forEach(n=>n.style.width='133px');
+        fitAll(root);
+        const reused = nodes.every((n,i)=>n.textContent!==before || n.firstChild===first[i]);
+        nodes.forEach(n=>n.style.width='3000px');
+        fitAll(root);
+        return [reused, nodes.every(n=>n.textContent===n.dataset.full)];
+    """) == [True, True]
+
+
+def test_bulk_fit_without_canvas(js):
+    assert js("""
+        const root = document.getElementById('root');
+        fitContext = null;
+        window.__setModels(Array.from({length:12}, (_,i)=>({
+            name:'fallback-'+i+'-'+('原生测宽 test-').repeat(12), enabled:true
+        })));
+        const names = [...root.querySelectorAll('.model-name')];
+        return names.length===12 && names.every(n=>n.textContent.endsWith('…') &&
+            n.textContent.length>10 && n.scrollWidth<=n.clientWidth+1);
+    """)

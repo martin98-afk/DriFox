@@ -199,3 +199,100 @@ def test_large_workspace_change_rescans_off_thread_and_keeps_folder(qtbot, monke
     card.dismiss()
     card._do_incremental_update()
     assert card._cache_dirty and not card._scanning
+
+
+def test_warm_file_index_does_not_read_sessions_on_keystroke(qtbot, monkeypatch, tmp_path):
+    card = FileMentionCard()
+    qtbot.addWidget(card)
+    calls = []
+    release = threading.Event()
+
+    def fetch(project):
+        calls.append((project, threading.current_thread()))
+        if threading.current_thread() is not threading.main_thread():
+            release.wait(5)
+        return [_session(project)]
+
+    monkeypatch.setattr(card, "_fetch_session_items", fetch)
+    monkeypatch.setattr(card, "_collect_mention_items", lambda: [])
+    (tmp_path / "new.py").touch()
+    (tmp_path / "new2.py").touch()
+    card.ensure_cache(str(tmp_path))
+    qtbot.waitUntil(lambda: not card._cache_dirty)
+    try:
+        card.show_card(str(tmp_path), "old", project="old")
+        card.show_card(str(tmp_path), "ne", project="new")
+        card.show_card(str(tmp_path), "new", project="new")
+        card._flush_pending_filter()
+        assert [row["name"] for row in card._filtered_items if row["type"] == "file"] == ["new.py", "new2.py"]
+        assert card.select_next()
+        assert all(thread is not threading.main_thread() for _, thread in calls)
+    finally:
+        release.set()
+    qtbot.waitUntil(lambda: any(it["type"] == "session" for it in card._filtered_items))
+    card._flush_pending_filter()
+    assert card._filtered_items[card._selected_index]["name"] == "new2.py"
+    assert card._filtered_items[-1]["name"] == "new"
+    assert card._session_items_cache == [_session("new")]
+    assert len([p for p, _ in calls if p == "new"]) == 1
+
+
+def test_ttl_keeps_typing_and_confirming_the_current_query(qtbot, monkeypatch, tmp_path):
+    card = FileMentionCard()
+    qtbot.addWidget(card)
+    monkeypatch.setattr(card, "_fetch_session_items", lambda project: [])
+    monkeypatch.setattr(card, "_collect_mention_items", lambda: [])
+    for name in ("first", "last"):
+        (tmp_path / name).touch()
+    card.show_card(str(tmp_path), "first")
+    qtbot.waitUntil(lambda: not card._cache_dirty)
+    card._cache_at -= card._CACHE_TTL_S + 1
+    card.show_card(str(tmp_path), "la")
+    card.show_card(str(tmp_path), "last")
+    with qtbot.waitSignal(card.fileSelected) as chosen:
+        card.select_current()
+    assert chosen.args == [str(tmp_path / "last")]
+
+
+def test_new_directory_on_expired_index_does_not_confirm_root(qtbot, monkeypatch, tmp_path):
+    card = FileMentionCard()
+    qtbot.addWidget(card)
+    monkeypatch.setattr(card, "_fetch_session_items", lambda project: [])
+    monkeypatch.setattr(card, "_collect_mention_items", lambda: [])
+    (tmp_path / "other.py").touch()
+    card.show_card(str(tmp_path))
+    qtbot.waitUntil(lambda: not card._cache_dirty)
+    sub = tmp_path / "New"
+    sub.mkdir()
+    (sub / "target.py").touch()
+    card.invalidate_cache()
+    chosen = []
+    card.fileSelected.connect(chosen.append)
+    card.show_card(str(tmp_path), "new/")
+    card.select_current()
+    assert not chosen
+    qtbot.waitUntil(lambda: not card._cache_dirty)
+    card.select_current()
+    assert chosen == [str(sub / "target.py")]
+
+
+def test_warm_workspace_does_not_flash_no_match_before_session_results(qtbot, monkeypatch, tmp_path):
+    card = FileMentionCard()
+    qtbot.addWidget(card)
+    release = threading.Event()
+
+    def fetch(project):
+        release.wait(5)
+        return []
+
+    monkeypatch.setattr(card, "_fetch_session_items", fetch)
+    monkeypatch.setattr(card, "_collect_mention_items", lambda: [])
+    card.ensure_cache(str(tmp_path))
+    qtbot.waitUntil(lambda: not card._cache_dirty)
+    try:
+        card.show_card(str(tmp_path), "needle")
+        card._flush_pending_filter()
+        assert card._item_widgets[0].item_data["name"] == "正在查找会话…"
+    finally:
+        release.set()
+    qtbot.waitUntil(lambda: card._item_widgets[0].item_data["name"] == "无匹配结果")

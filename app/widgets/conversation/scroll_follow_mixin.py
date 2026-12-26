@@ -46,11 +46,17 @@ from app.widgets.conversation.constants import (
 def _schedule_bottom_recheck(host, delay_ms, retries=None):
     """只允许最近一次置底的补偿回调生效，旧会话的延迟检查不得重启跟随。"""
     token = host._bottom_recheck = object()
+    following = host.__dict__.get("_ensure_ab_active", False)
 
     def check():
-        if host.__dict__.get("_bottom_recheck") is token:
-            host._bottom_recheck = None
-            host._ensure_at_bottom(retries=retries)
+        if host.__dict__.get("_bottom_recheck") is not token:
+            return
+        host._bottom_recheck = None
+        # 排队后已停止跟随时，旧的高度补偿不能再把阅读位置拉到底部。
+        # 尚未开启跟随的首次校准仍需执行。
+        if following and not host.__dict__.get("_ensure_ab_active", False):
+            return
+        host._ensure_at_bottom(retries=retries)
 
     QTimer.singleShot(delay_ms, check)
 
@@ -531,7 +537,9 @@ class ScrollFollowMixin:
             return
         try:
             scroll_bar = self.chat_scroll_area.verticalScrollBar()
-            away = scroll_bar.maximum() - scroll_bar.value() > SCROLL_JUMP_SHOW_THRESHOLD
+            # 跟随逻辑按已经排版的内容底对齐。滚动条预留的下一帧高度尚不可读，
+            # 若按 maximum 判定，会在仍然贴底时交替触发淡入和淡出。
+            away = self._landed_bottom_value() - scroll_bar.value() > SCROLL_JUMP_SHOW_THRESHOLD
             btn.set_visible_pref(away)
         except RuntimeError:
             pass

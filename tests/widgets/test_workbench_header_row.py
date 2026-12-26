@@ -116,3 +116,41 @@ def test_double_click_title_bar_still_maximizes(tm_window, qtbot):
     QTest.mouseDClick(tb, Qt.LeftButton, Qt.NoModifier, QPoint(max(1, x), tb.height() // 2))
     qtbot.wait(30)
     assert w.isMaximized(), "标题栏其余区域双击仍应最大化窗口（仅 tab 区被替换）"
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS 顶行品牌")
+def test_brand_tracks_last_resize_without_waiting_for_hover_sync(tm_window, qtbot):
+    bar = tm_window.titleBar
+    tm_window._splitter.setSizes(tm_window._splitter_sizes_with_left(285))
+    qtbot.waitUntil(lambda: bar._tab_container.width() > 100)
+    limit = bar._titlebar_brand_min_width()
+    # 页签行先布局，标题栏最后才拿到终点宽度。此时已没有后续动画帧。
+    bar.resize(limit - 1, bar.height())
+    bar._fit_sidebar_pages()
+    assert not bar._titlebar_brand.isVisible()
+    bar.resize(limit, bar.height())
+    assert bar._titlebar_brand.isVisible()
+    bar.resize(limit - 1, bar.height())
+    assert not bar._titlebar_brand.isVisible()
+
+
+def test_restoring_workbench_keeps_user_sidebar_width(tm_window, qtbot):
+    """延迟复检时，能容下最小工作台但容不下记忆宽度，左栏不能再次被收起。"""
+    from app.widgets.tab_manager_window import _MIN_CHAT_WIDTH
+    from app.widgets.workbench_panel import PANEL_WIDTH_MIN
+
+    w = tm_window
+    w._collapse_workbench_by_squeeze()
+    w.resize(1100, 720)
+    w._splitter.setSizes(w._splitter_sizes_with_left(250))
+    w._saved_panel_frame_width = 250
+    w._wb_width_memory = 530
+    available = sum(w._splitter.sizes()) - 250 - _MIN_CHAT_WIDTH
+    assert PANEL_WIDTH_MIN + 14 <= available < 530 and not w._tab_panel._collapsed
+    w._post_expand_squeeze_check()
+    qtbot.waitUntil(lambda: w._wb_anim is None or w._wb_anim.state() != w._wb_anim.Running)
+    assert w.is_workbench_visible()
+    assert not w._tab_panel._collapsed
+    left, chat, workbench = w._splitter.sizes()
+    assert left == 250 and chat >= _MIN_CHAT_WIDTH and workbench <= available
+    assert w._workbench_preferred_width() == 530

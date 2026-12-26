@@ -33,8 +33,13 @@ import httpx
 
 from app.plugins.contracts.request_control import ResponseTimeout, TransportHTTPError, UploadTimeout, current_request
 from app.plugins.contracts.stream_sink import StreamEvent, StreamInterruptedError
-from app.plugins.sdk import build_model_http_client
 from app.plugins.sdk import normalize_reasoning_effort, resolve_model_capabilities
+
+try:
+    from app.plugins.sdk import build_model_http_client
+except ImportError:
+    # 已启动的宿主可能仍持有更新前的 SDK 导出表，系统插件热重载时复用同一实现。
+    from app.utils.model_http import build_model_http_client
 
 logger = logging.getLogger(__name__)
 

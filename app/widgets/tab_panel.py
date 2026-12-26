@@ -636,6 +636,9 @@ class _TabProjectIcon(QWidget):
 class _SidebarRow(QFrame):
     """插件、新建对话与会话行复用同一套圆角与悬停过渡。"""
 
+    _HOVER_ALPHA = 0.06
+    _SELECTED_ALPHA = 0.12
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self._selected = False
@@ -649,7 +652,7 @@ class _SidebarRow(QFrame):
             self.update()
 
     def _refresh_tint(self):
-        target = 0.12 if self._selected else 0.06 if self._hovered else 0.0
+        target = self._SELECTED_ALPHA if self._selected else self._HOVER_ALPHA if self._hovered else 0.0
         if not self.isVisible() or not Animations.motion_enabled():
             if self._tint_anim is not None:
                 self._tint_anim.stop()
@@ -663,8 +666,11 @@ class _SidebarRow(QFrame):
         if self._tint_anim is None:
             self._tint_anim = QVariantAnimation(self)
             self._tint_anim.valueChanged.connect(self._set_tint_alpha)
+        # 快速扫过多行时，未亮满的行按剩余色差回落，避免一串旧行同时拖尾。
+        distance = min(1.0, abs(target - self._tint_alpha) / self._HOVER_ALPHA)
+        duration = round(Animations.HOVER_MS * max(1 / 3, distance))
         if not retarget(
-            self._tint_anim, self._tint_alpha, target, duration=Animations.HOVER_MS,
+            self._tint_anim, self._tint_alpha, target, duration=duration,
             epsilon=0.002, curve=Animations.EASE_HOVER,
         ):
             self._set_tint_alpha(target)
@@ -673,7 +679,7 @@ class _SidebarRow(QFrame):
         if self._tint_anim is not None:
             self._tint_anim.stop()
         self._hovered = False
-        self._tint_alpha = 0.12 if self._selected else 0.0
+        self._tint_alpha = self._SELECTED_ALPHA if self._selected else 0.0
         super().hideEvent(event)
 
     def enterEvent(self, event):
@@ -694,7 +700,8 @@ class _SidebarRow(QFrame):
         painter.setRenderHint(QPainter.Antialiasing)
         painter.setPen(Qt.NoPen)
         # 0..6% 是中性悬停，6..12% 平滑过渡到主题色。标记和底色共用一条曲线。
-        progress = max(0.0, min(1.0, self._tint_alpha / 0.06 - 1.0))
+        progress = (self._tint_alpha - self._HOVER_ALPHA) / (self._SELECTED_ALPHA - self._HOVER_ALPHA)
+        progress = max(0.0, min(1.0, progress))
         tint = QColor.fromRgbF(
             *[a + (b - a) * progress for a, b in zip(_ROW_TINT.getRgbF()[:3], _ACCENT_TINT.getRgbF()[:3])],
             self._tint_alpha,
@@ -773,7 +780,7 @@ class _PluginGridMenu(GridMenu):
             # 剩下的给网格——窗口矮于屏幕时弹窗不出窗口
             limit = min(limit, int(max_height) - self.CHROME_H)
         entries = [GridEntry(icon, title, payload) for icon, title, payload in items]
-        scroll = self._setup_grid(panel, entries, stacked=True, limit=limit)
+        scroll = self._setup_grid(panel, entries, columns=cols, stacked=True, limit=limit)
         overflow = self._size_grid(cols, self.CELL_W)
 
         create = QPushButton(get_icon("新建"), "创建自己的插件", panel)
@@ -3022,6 +3029,8 @@ class TabPanel(QWidget):
             pm, (snapshot.get("replacements") or {}).get(_BUILTIN_ENTRY_CUSTOM_PLUGINS), sidebar_items
         )
 
+        # 历史插件隐藏了自己的入口，延迟注册、热重载和卸载都可能不改变按钮签名。
+        self._sync_history_list()
         icon_paths = tuple(self._plugin_icon_path(pm, e[3]) for e in self._plugin_infos)
         signature = (tuple(system_infos), tuple(custom_infos), tuple(sorted(pinned)), icon_paths)
         if (
@@ -4687,7 +4696,7 @@ class TabPanel(QWidget):
         except Exception:
             logger.exception("工作区模式提醒弹窗失败")
 
-    def _ensure_history_page(self):
+    def _ensure_history_page(self, *, allow_create: bool):
         """确保侧栏历史会话 Web 页已创建（history-manager 插件提供）。
 
         页面实例经插件的 HistoryService.create_page 创建（与浮动卡共用同一
@@ -4719,6 +4728,9 @@ class TabPanel(QWidget):
                 page.deleteLater()
             except RuntimeError:
                 pass
+        # 非历史模式只清理失效的旧页，等实际展开列表时再启动 WebView。
+        if not allow_create:
+            return None
         create_page = getattr(svc, "create_page", None)
         if not callable(create_page):
             return None
@@ -4733,6 +4745,20 @@ class TabPanel(QWidget):
         self._history_host.layout().addWidget(page)
         page.setVisible(True)
         return page
+
+    def _sync_history_list(self):
+        """跟随历史服务切换内嵌页与原生列表，不重建会话行或工作区树。"""
+        custom_list = self._active_titlebar_list_id is not None
+        tree_active = self._mode == PANEL_MODE_TREE and not self._collapsed
+        show_history = not (custom_list or tree_active or self._collapsed)
+        page = self._ensure_history_page(allow_create=show_history)
+        if custom_list:
+            return
+        history_active = show_history and page is not None
+        if not self._collapsed:
+            self._top_bar.layout().setContentsMargins(3, 6, 5, 0 if history_active else 8)
+        self._scroll_area.setVisible(not tree_active and not history_active)
+        self._history_host.setVisible(history_active)
 
     def _apply_plugin_bar_visibility(self):
         """独占列表只保留页签行。切回编码时按最新注册表恢复插件入口。"""
@@ -4771,24 +4797,12 @@ class TabPanel(QWidget):
             self._apply_titlebar_list_mode()
             return
         tree_active = self._mode == PANEL_MODE_TREE and not self._collapsed
-        self._ensure_history_page()
-        # 历史会话 Web 页替换原生 tab 列表；收起态（46px 窄条）放不下，回退列表渲染
-        history_active = (
-            self._history_page is not None and not tree_active and not self._collapsed
-        )
-        # 历史会话页展开态也保留「新建对话」行（不再随历史页隐藏）；收起态窄条沿用图标行
         self._top_bar.setVisible(True)
-        # 历史列表紧贴「新建对话」行：展开态去掉顶栏底部留白（树模式/原生列表保持原节奏）
-        if not self._collapsed:
-            self._top_bar.layout().setContentsMargins(3, 6, 5, 0 if history_active else 8)
+        self._sync_history_list()
         if self._tree_scroll is not None:
             self._tree_scroll.setVisible(tree_active)
         if self._tree_header is not None:
             self._tree_header.setVisible(tree_active)
-        if self._scroll_area is not None:
-            self._scroll_area.setVisible(not tree_active and not history_active)
-        if self._history_host is not None:
-            self._history_host.setVisible(history_active)
         if self._tree_widget is not None:
             self._tree_widget.set_compact(self._collapsed)
         # 顶栏改版后无独立模式标题（「新建对话」行替代），标题语义由列表自身承载。

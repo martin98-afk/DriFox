@@ -312,9 +312,7 @@ class ChatAreaModule(UIModule):
             host._scroll_to_bottom_button = ScrollToBottomButton(
                 host, anchor=host.chat_scroll_area, on_click=on_click
             )
-            bar = host.chat_scroll_area.verticalScrollBar()
-            bar.valueChanged.connect(lambda *_: update_button())
-            bar.rangeChanged.connect(lambda *_: update_button())
+            host._scroll_to_bottom_button.watch_scrollbar(update_button)
 
         # 视口尺寸/滚动变化 → 重算装饰件
         # 装饰件现在按滚动区 viewport 定位（不随内容高度跳动），但视口本身的

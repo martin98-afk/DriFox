@@ -53,6 +53,8 @@ class DiffReportQueue(QObject):
         # 只把路径快照传给后台，不能在工作线程读取会话、主题或活动标签。
         paths = tuple((op.get("file_path"), op.get("backup_path")) for op in operations)
         key = (owner, session_id, title, working_tree, paths)
+        if self._pending and next(iter(self._pending))[:2] != (owner, session_id):
+            self.clear()
         if key in self._pending:
             return
         build = partial(
@@ -77,13 +79,15 @@ class DiffReportQueue(QObject):
         del self._pending[key]
         owner, session_id, title, _, _ = key
         host = TabManagerWindow.get_instance()
-        if sip.isdeleted(owner) or (host is not None and host.get_current_window() is not owner):
+        if (
+            sip.isdeleted(owner)
+            or owner._current_session_id_for_extras() != session_id
+            or (host is not None and (sip.isdeleted(host) or host.get_current_window() is not owner))
+        ):
             self.clear()
             return
         if self._pending:
             next(iter(self._pending.values())).start()
-        if owner._current_session_id_for_extras() != session_id:
-            return
         if not error:
             try:
                 show_diff_viewer(owner, html, title=title)

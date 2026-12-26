@@ -34,14 +34,12 @@ def test_share_switching(qapp, qtbot):
     card.show()
     card._preview_toggle.click()
     for fmt in ("json", "markdown"):
-        def choose():
+
+        def run(fmt=fmt):
+            card._format_btns["html"].click()
             card._format_btns[fmt].click()
             assert len(card._preview_content.text()) == 401
             card.grab()
-
-        def run():
-            card._format_btns["html"].click()
-            choose()
 
         _measure(f"2400 条消息从 HTML 切回 {fmt} 并抓图", run, qapp)
 
@@ -67,3 +65,24 @@ def test_activity_sync(qapp, qtbot):
     _measure("侧栏挂载并清空 40 个活动会话", load_and_clear, qapp)
     strip.sync(rows)
     _measure("侧栏同内容同步", lambda: strip.sync(rows), qapp)
+
+
+@pytest.mark.parametrize(
+    ("body", "query"),
+    [("🐾 结论 ", "结论"), ("LOG INFO ", "log"), ("🐾 log ", "log")],
+)
+def test_dense_user_search(qapp, qtbot, body, query):
+    from PyQt5.QtWidgets import QTextEdit
+
+    from app.widgets.message_search import highlight_user_text
+
+    edit = QTextEdit()
+    qtbot.addWidget(edit)
+    edit.setPlainText(body * 50000)
+
+    def locate_first():
+        highlight_user_text(edit, "", -1)
+        assert highlight_user_text(edit, query, 0) == 50000
+        assert len(edit.extraSelections()) == 256
+
+    _measure(f"五万处 {body!r} 首次定位", locate_first, qapp)

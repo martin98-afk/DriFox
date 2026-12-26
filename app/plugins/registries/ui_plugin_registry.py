@@ -67,18 +67,10 @@ def _capabilities_for(plugin_name: str, win):
         return None
 
 
-def _services_for(plugin_name: str, win) -> dict:
-    """按插件声明裁过的 services（能力池不可用时回落到窗口级全量投影）。
-
-    用 ``pool.legacy(key, cap_id)`` 而非 ``pool[cap_id]``：一个能力可能对应多个
-    语义不同的旧键（如 agent.read → get_agent_manager / get_agent_prompt），
-    旧键可有专属实现；权限判定仍统一走 cap_id。
-    """
-    if win is None:
-        return {}
-    pool = _capabilities_for(plugin_name, win)
+def _services_for(plugin_name: str, pool) -> dict:
+    """与回调共用同一授权快照。建池失败时不向插件注入窗口的完整服务。"""
     if pool is None:
-        return win._build_ui_services() if hasattr(win, "_build_ui_services") else {}
+        return {}
     try:
         return project_services(pool)
     except Exception as e:
@@ -141,7 +133,9 @@ def callback_context(plugin_name: str, win, extra: dict) -> dict:
     pool = _capabilities_for(plugin_name, win)
     if pool is not None:
         ctx["capabilities"] = pool
-    ctx["services"] = _services_for(plugin_name, win)
+    else:
+        ctx.pop("capabilities", None)
+    ctx["services"] = _services_for(plugin_name, pool)
     return ctx
 
 
@@ -4736,46 +4730,10 @@ class UIPluginRegistry:
         # 集合在异常路径下可能与真实加载状态失配（实测「连续两次 Load 零 Unload」），
         # 漏卸载会让旧模块的 unload_ui 永不执行，插件 QTimer/线程/子进程永久泄漏。
         old_module = _sys_backup.modules.get(module_name)
-        # 丢弃本插件残留的过期恢复条目（上一轮 standalone unload / 回滚失败的残留），
-        # 仅保留其他插件的条目——避免跨插件泄漏导致已删除卡片的错误恢复。
-        self._pending_card_restore = [e for e in self._pending_card_restore if e[0] != plugin_name]
-        if old_module is not None or self.is_loaded(plugin_name):
-            self.unload_plugin(plugin_name)
-
+        # 先校验并编译同一份源码。编辑中间态不得触发卸载、断连、销毁窗口或执行旧字节码。
         try:
             import importlib.util
-            import sys
 
-            ui_path = str(plugin_path / "ui")
-
-            # 清理字节码缓存（__pycache__），确保修改后的 .py 文件被重新编译，
-            # 而不是使用旧的 .pyc 缓存（Python 的 mtime 检查在同一秒内可能失效）
-            # 注意：此操作会导致父目录（如 ui/）产生 Change.modified 事件，
-            # 加在 _watch_loop 中已通过过滤目录 modified 事件来防止误触发跨插件重载。
-            from pathlib import Path as _Path
-
-            ui_pycache = _Path(ui_path) / "__pycache__"
-            if ui_pycache.exists():
-                import shutil as _shutil
-
-                # Windows 上旧模块对象可能仍持有 .pyc 句柄（热重载循环中上一轮
-                # 实例未 GC），rmtree 会抛 WinError 32。降级：忽略删除失败，
-                # 依赖下方 importlib.invalidate_caches + 重新导入的 mtime 校验；
-                # 不能让 UI 加载因缓存清理失败而中断。
-                try:
-                    _shutil.rmtree(str(ui_pycache))
-                except OSError as e:
-                    logger.warning(f"[UIPluginRegistry] 清理 {ui_pycache} 失败，降级处理（不影响导入）: {e}")
-
-            # 通知 import 系统所有缓存已失效
-            importlib.invalidate_caches()
-
-            # 清理所有子模块缓存（如 ui_plugin_xxx.cards），确保热重载时
-            # cards.py 等被修改的文件能被重新导入，而不是命中 sys.modules 旧缓存
-            prefix = f"{module_name}."
-            for mod_name in list(sys.modules.keys()):
-                if mod_name == module_name or mod_name.startswith(prefix):
-                    del sys.modules[mod_name]
             spec = importlib.util.spec_from_file_location(module_name, ui_init)
             if spec is None or spec.loader is None:
                 logger.error(f"[UIPluginRegistry] Failed to load spec for {plugin_name}")
@@ -4807,13 +4765,42 @@ class UIPluginRegistry:
                     f"[UIPluginRegistry] 插件 {plugin_name} ui/__init__.py 未通过 AST 安全网，拒载: {ui_init}"
                 )
                 return False
+            entry_code = compile(ui_source, str(ui_init), "exec", dont_inherit=True)
+        except Exception as e:
+            logger.error(f"[UIPluginRegistry] 插件 {plugin_name} 入口预检失败，保留原注册: {e}")
+            return False
+
+        old_children = {
+            key: value for key, value in tuple(_sys_backup.modules.items()) if key.startswith(module_name + ".")
+        } if old_module is not None else {}
+        # 丢弃本插件残留的过期恢复条目（上一轮 standalone unload / 回滚失败的残留），
+        # 仅保留其他插件的条目——避免跨插件泄漏导致已删除卡片的错误恢复。
+        self._pending_card_restore = [e for e in self._pending_card_restore if e[0] != plugin_name]
+        if old_module is not None or self.is_loaded(plugin_name):
+            self.unload_plugin(plugin_name)
+
+        try:
+            import importlib.util
+            import sys
+
+            ui_path = str(plugin_path / "ui")
+
+            # 通知 import 系统所有缓存已失效
+            importlib.invalidate_caches()
+
+            # 清理所有子模块缓存（如 ui_plugin_xxx.cards），确保热重载时
+            # cards.py 等被修改的文件能被重新导入，而不是命中 sys.modules 旧缓存
+            prefix = f"{module_name}."
+            for mod_name in list(sys.modules.keys()):
+                if mod_name == module_name or mod_name.startswith(prefix):
+                    del sys.modules[mod_name]
             module = importlib.util.module_from_spec(spec)
             self._plugin_paths[plugin_name] = str(plugin_path)
             sys.modules[module_name] = module
             from app.plugins.loaders.webview_imports import bind_ui_webview_imports
 
             bind_ui_webview_imports(module, ui_init.parent)
-            spec.loader.exec_module(module)
+            exec(entry_code, module.__dict__)
             register_func = getattr(module, "register_ui", None)
             if register_func is None:
                 raise ValueError(f"Plugin {plugin_name} ui/__init__.py missing register_ui(registry) function")
@@ -4859,6 +4846,7 @@ class UIPluginRegistry:
                     import sys as _sys_rollback
 
                     _sys_rollback.modules[module_name] = old_module
+                    _sys_rollback.modules.update(old_children)
                     if old_path is not None:
                         self._plugin_paths[plugin_name] = old_path
                     reg = getattr(old_module, "register_ui", None)
@@ -5573,8 +5561,10 @@ class UIPluginRegistry:
             _pool = _capabilities_for(card_info.plugin_name, _host)
             if _pool is not None:
                 ctx["capabilities"] = _pool
-                if "services" in ctx:
-                    ctx["services"] = project_services(_pool)
+            else:
+                ctx.pop("capabilities", None)
+            if "services" in ctx:
+                ctx["services"] = _services_for(card_info.plugin_name, _pool)
 
         # 注入插件图标路径（供卡片在头部/标题等位置展示）
         try:

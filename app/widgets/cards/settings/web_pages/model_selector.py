@@ -316,7 +316,13 @@ const paths = {
   back:'M15 5l-7 7 7 7',
   image:'M5 3h14q2 0 2 2v14q0 2-2 2H5q-2 0-2-2V5q0-2 2-2M3 17l5-5 4 4 4-6 5 6M9 8a1 1 0 1 1-2 0 1 1 0 1 1 2 0'
 };
+const icons = new Map();
 function icon(node, key) {
+  const shapeNode = icons.get(key);
+  if (shapeNode) {
+    node.prepend(shapeNode.cloneNode(true));
+    return;
+  }
   // SVG 内 stroke 不跟随 CSS color（Servo 下会落成近黑，深色主题整个看不见），
   // 所以这里一个都不能留给 currentColor；浅深色共用一套中性灰，两边都能读
   const color = {
@@ -330,6 +336,7 @@ function icon(node, key) {
   const shape = [].concat(paths[key]).map(d => `<path d="${d}"/>`).join('');
   node.insertAdjacentHTML('afterbegin', `<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="${color}"
     stroke-width="${weight}" stroke-linecap="round" stroke-linejoin="round">${shape}</svg>`);
+  icons.set(key, node.firstElementChild.cloneNode(true));
 }
 icon(byId('add'),'plus'); icon(byId('params'),'sliders'); icon(input.parentNode,'search');
 icon(byId('clear'),'close'); icon(byId('close'),'close');
@@ -409,14 +416,14 @@ function mountRows() {
     const box = g.body.getBoundingClientRect();
     const step = box.height / g.matches.length;
     if (!step) continue;
-    // 上下各多留约半屏。缓冲还够两行时沿用原窗口，避免每滚一行就拆装节点。
+    // 各多留约半屏。位移不超过两行时保持挂载，连续滚动按步补齐，避免攒成大批。
     const first = Math.floor((area.top - box.top) / step);
     const last = Math.ceil((area.bottom - box.top) / step);
     const count = g.matches.length;
     const pad = Math.max(5, Math.ceil(area.height / (2 * step)));
     let start = Math.min(count, Math.max(0, first - pad));
     let end = Math.max(0, Math.min(count, last + pad));
-    if (g.range && g.range.start <= Math.max(0, first - 2) && g.range.end >= Math.min(count, last + 2)
+    if (g.range && g.range.start <= Math.max(0, first - pad + 2) && g.range.end >= Math.min(count, last + pad - 2)
         && end > start && g.range.end - g.range.start <= last - first + 2 * pad + 1) {
       ({start, end} = g.range);
     } else g.range = {start, end};
@@ -557,7 +564,8 @@ function buildRow(item) {
     return cached;
   }
   const m = item.model;
-  const row = item.node = add(item.group.body, 'button', 'model');
+  const row = item.node = document.createElement('button');
+  row.className = 'model';
   row.id = 'row-' + m.id;
   row.tabIndex = -1;
   row.setAttribute('aria-selected', String(m.selected));
@@ -586,6 +594,7 @@ function buildRow(item) {
     icon(help, 'info');
     help.dataset.tip = m.tip;
   }
+  item.group.body.appendChild(row);
   return row;
 }
 // 沿用当前目录和控件。旧目录中已摘下的行保留旧版本号，不能误选新列表里的同一序号。

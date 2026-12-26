@@ -174,3 +174,54 @@ def test_hover_leaving_never_restyles_an_idle_close_button(qapp, qtbot):
     assert item._close_btn.accessibleName() == "关闭会话"
     assert not item._confirming_close and not item._close_timer.isActive()
     assert item._close_btn.text() == "" and item._close_btn.width() == 20
+
+
+@pytest.mark.parametrize("kind", ["tab", "plugin"])
+def test_quick_hover_reversal_only_animates_remaining_distance(qtbot, monkeypatch, kind):
+    from PyQt5.QtCore import QEvent
+
+    from app.utils.design_tokens import Animations
+    from app.widgets.tab_panel import TabItem, UIPluginRow
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    row = TabItem("工作区") if kind == "tab" else UIPluginRow("插件扩展")
+    qtbot.addWidget(row)
+    row.show()
+    row.enterEvent(QEvent(QEvent.Enter))
+    anim = row._tint_anim
+    assert anim.duration() == Animations.HOVER_MS
+    anim.setCurrentTime(16)
+    partial = row._tint_alpha
+    assert 0 < partial < anim.endValue()
+    row.leaveEvent(QEvent(QEvent.Leave))
+    assert anim is row._tint_anim
+    assert row._tint_alpha == pytest.approx(partial)
+    assert 0 < anim.duration() < Animations.HOVER_MS
+    anim.setCurrentTime(anim.duration())
+    assert row._tint_alpha == 0
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
+    row.enterEvent(QEvent(QEvent.Enter))
+    assert anim.state() == anim.Stopped and row._tint_alpha > 0
+    row.leaveEvent(QEvent(QEvent.Leave))
+    assert row._tint_alpha == 0
+
+
+def test_delayed_scroll_check_cannot_restart_a_stopped_follow(monkeypatch):
+    from app.widgets.conversation import scroll_follow_mixin as follow
+    from tests.widgets.test_main_widget_scroll_anchor import _make_sticky_window
+
+    win = _make_sticky_window()
+    callbacks = []
+    monkeypatch.setattr(follow.QTimer, "singleShot", lambda delay, callback: callbacks.append(callback))
+    win._ensure_ab_active = True
+    follow._schedule_bottom_recheck(win, 150, retries=8)
+    win._ensure_ab_active = False
+    bar = win.chat_scroll_area.verticalScrollBar()
+    bar._max = 1456
+    callbacks.pop()()
+    assert bar.value() == 1000 and not win._ensure_ab_active
+    assert win._bottom_recheck is None
+    # 此后明确发起的置底操作仍能到达当前上界。
+    win._scroll_to_bottom()
+    win._do_scroll_to_bottom()
+    assert bar.value() == bar.maximum()

@@ -7,7 +7,13 @@ from PyQt5.QtCore import QRect, QRectF, QSize, Qt, QVariantAnimation
 from PyQt5.QtGui import QFont, QIcon, QPainter, QPen
 from PyQt5.QtWidgets import QFrame, QGridLayout, QPushButton, QScrollArea, QToolButton, QWidget
 
-from app.utils.design_tokens import Colors, ControlMetrics, get_unified_scrollbar_style, qcolor_from_token, scale_font_size
+from app.utils.design_tokens import (
+    Colors,
+    ControlMetrics,
+    get_unified_scrollbar_style,
+    qcolor_from_token,
+    scale_font_size,
+)
 from app.utils.motion import Animations, retarget
 from app.utils.scroll_tuning import install_fast_wheel
 from app.utils.utils import get_icon, get_unified_font
@@ -48,7 +54,12 @@ class _GridCell(QToolButton):
             self.installEventFilter(menu)
 
     def bind(self, entry, width, current, keyboard):
-        if self.entry is entry and self.width() == width and self.property("current") == current and self.keyboard == keyboard:
+        if (
+            self.entry is entry
+            and self.width() == width
+            and self.property("current") == current
+            and self.keyboard == keyboard
+        ):
             return
         self.keyboard = keyboard
         if self.entry is not entry:
@@ -83,10 +94,12 @@ class _GridCell(QToolButton):
         self.update()
 
     def _activate(self):
-        self._menu._pick(self.entry.key)
+        if self.entry is not None:
+            self._menu._pick(self.entry.key)
 
     def _close_page(self):
-        self._menu._close(self.entry.key)
+        if self.entry is not None and self.entry.closable:
+            self._menu._close(self.entry.key)
 
     def _frame(self, value):
         self._level = value
@@ -97,7 +110,12 @@ class _GridCell(QToolButton):
             self._motion = QVariantAnimation(self)
             self._motion.valueChanged.connect(self._frame)
         if self._motion is None or not retarget(
-            self._motion, self._level, target, duration=Animations.HOVER_MS, curve=Animations.EASE_HOVER, epsilon=1 / 255
+            self._motion,
+            self._level,
+            target,
+            duration=Animations.HOVER_MS,
+            curve=Animations.EASE_HOVER,
+            epsilon=1 / 255,
         ):
             self._frame(target)
 
@@ -118,6 +136,8 @@ class _GridCell(QToolButton):
         super().hideEvent(event)
 
     def paintEvent(self, event):
+        if self.entry is None:
+            return
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
         painter.setPen(Qt.NoPen)
@@ -163,7 +183,7 @@ class _GridCell(QToolButton):
 class GridMenu(RoundedMenu):
     """小网格保持整组按钮，大网格只在跨行时换绑可见区。"""
 
-    def _setup_grid(self, panel, entries, *, stacked, limit, current=None):
+    def _setup_grid(self, panel, entries, *, columns, stacked, limit, current=None):
         self._entries = entries
         self._current = current
         self._stacked = stacked
@@ -176,19 +196,26 @@ class GridMenu(RoundedMenu):
         self._close_icon = get_icon("关闭") if not stacked else None
         self._cell_font = get_unified_font()
         self._cell_font.setPixelSize(scale_font_size(12 if stacked else 11))
+        self._content = QWidget()
+        grid = self._grid = QGridLayout(self._content)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setSpacing(self.GAP)
+        grid.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+        self._step = self.CELL_H + self.GAP
+        self._visible_rows = (self._limit + self.GAP) // self._step
+        self._area = None
+        # 本次弹窗内只会减少条目。能完整显示时跳过滚动条、滚轮过滤器及其样式。
+        if len(entries) <= self._visible_rows * columns:
+            return self._content
         area = self._area = QScrollArea(panel)
         area.setFrameShape(QFrame.NoFrame)
         area.setWidgetResizable(True)
         area.setFocusPolicy(Qt.NoFocus)
         area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         area.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        install_fast_wheel(area)
+        install_fast_wheel(area, native_scrollbar=False)
+        area.verticalScrollBar().setAutoFillBackground(False)
         area.verticalScrollBar().setStyleSheet(get_unified_scrollbar_style(6))
-        self._content = QWidget()
-        grid = self._grid = QGridLayout(self._content)
-        grid.setContentsMargins(0, 0, 0, 0)
-        grid.setSpacing(self.GAP)
-        grid.setAlignment(Qt.AlignLeft | Qt.AlignTop)
         area.setWidget(self._content)
         # 透出外层圆角面板，避免系统的默认列表底色覆盖深色主题。
         area.viewport().setAutoFillBackground(False)
@@ -202,16 +229,19 @@ class GridMenu(RoundedMenu):
                 self._grid.addWidget(cell, slot // columns, slot % columns)
         self._cols = columns
         self._cell_width = width
-        self._step = self.CELL_H + self.GAP
         rows = (len(self._entries) + columns - 1) // columns
         height = max(0, rows * self._step - self.GAP)
         # 弹窗首帧只显示完整行，滚轮仍按像素平移。
-        visible = (self._limit + self.GAP) // self._step
+        visible = self._visible_rows
         count = len(self._entries)
-        self._capacity = count if count <= 36 else min(count, (visible + 3) * columns)
+        # 常用的小型插件菜单保留每个按钮的身份，滚动时无需换绑提示和右键目标。
+        self._capacity = count if self._stacked and count <= 24 else min(count, (visible + 3) * columns)
         self._content.setFixedHeight(height)
-        self._area.setFixedHeight(min(height, visible * self._step - self.GAP))
-        self._sync_grid(self._area.verticalScrollBar().value(), force=True)
+        offset = 0
+        if self._area is not None:
+            self._area.setFixedHeight(min(height, visible * self._step - self.GAP))
+            offset = self._area.verticalScrollBar().value()
+        self._sync_grid(offset, force=True)
         return height > self._limit
 
     def _sync_grid(self, offset, *, force=False):
@@ -238,7 +268,9 @@ class GridMenu(RoundedMenu):
                 cell.setProperty("pluginPayload" if self._stacked else "tabId", None)
                 continue
             entry = self._entries[start + slot]
-            cell.bind(entry, self._cell_width, entry.key == self._current, self._keyboard and self._index == start + slot)
+            cell.bind(
+                entry, self._cell_width, entry.key == self._current, self._keyboard and self._index == start + slot
+            )
             if cell.isHidden():
                 cell.show()
         if self.isVisible():
@@ -250,9 +282,10 @@ class GridMenu(RoundedMenu):
             self._reveal_index()
 
     def _reveal_index(self):
-        bar = self._area.verticalScrollBar()
-        top = self._index // self._cols * self._step
-        bar.setValue(min(top, max(bar.value(), top + self.CELL_H - self._area.viewport().height())))
+        if self._area is not None:
+            bar = self._area.verticalScrollBar()
+            top = self._index // self._cols * self._step
+            bar.setValue(min(top, max(bar.value(), top + self.CELL_H - self._area.viewport().height())))
         for slot, cell in enumerate(self._cells):
             selected = self._keyboard and self._start + slot == self._index
             if cell.keyboard != selected:
@@ -262,10 +295,14 @@ class GridMenu(RoundedMenu):
     def keyPressEvent(self, event):
         key = event.key()
         count = len(self._entries)
-        page = max(1, (self._area.height() + self.GAP) // self._step) * self._cols
+        page = self._visible_rows * self._cols
         moves = {
-            Qt.Key_Right: 1, Qt.Key_Left: -1, Qt.Key_Down: self._cols, Qt.Key_Up: -self._cols,
-            Qt.Key_PageDown: page, Qt.Key_PageUp: -page,
+            Qt.Key_Right: 1,
+            Qt.Key_Left: -1,
+            Qt.Key_Down: self._cols,
+            Qt.Key_Up: -self._cols,
+            Qt.Key_PageDown: page,
+            Qt.Key_PageUp: -page,
         }
         if count and key in (*moves, Qt.Key_Home, Qt.Key_End):
             if key == Qt.Key_Home:

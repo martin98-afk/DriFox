@@ -77,8 +77,8 @@ class CompletionKey(QLabel):
         super().__init__(row)
         self._row = row
         self.setFixedWidth(width)
-        self.setAttribute(Qt.WA_TransparentForMouseEvents)
-        self.setTextFormat(Qt.PlainText)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.setTextFormat(Qt.TextFormat.PlainText)
 
     def set_action(self, *, directory=False):
         text = ("Tab  ›" if directory else "↵") if self._row._selected else ""
@@ -87,7 +87,7 @@ class CompletionKey(QLabel):
         self.setText(text)
         self.setAccessibleName(("Tab 进入目录" if directory else "回车选择") if text else "")
 
-    def paintEvent(self, event):
+    def paintEvent(self, a0):
         if not self.text():
             return
         directory = self.text().startswith("Tab")
@@ -103,12 +103,15 @@ class CompletionKey(QLabel):
         accent.setAlpha(85)
         painter.setPen(QPen(accent, 1))
         painter.drawRoundedRect(QRectF(0.5, 0.5, width - 1, 19), 5, 5)
-        painter.setPen(QPen(qcolor_from_token(Colors.TEXT_PRIMARY), 1.4, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        pen = QPen(qcolor_from_token(Colors.TEXT_PRIMARY), 1.4)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
         if directory:
             font = self.font()
             font.setPixelSize(min(14, scale_font_size(11)))
             painter.setFont(font)
-            painter.drawText(QRectF(2, 0, 31, 20), Qt.AlignCenter, "Tab")
+            painter.drawText(QRectF(2, 0, 31, 20), Qt.AlignmentFlag.AlignCenter, "Tab")
             points = [(36, 7), (39, 10), (36, 13)]
         else:
             points = [(17, 6), (17, 11), (7, 11), (10, 8), (7, 11), (10, 14)]

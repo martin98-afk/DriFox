@@ -60,6 +60,11 @@ class WebViewImports:
 
 
 class _PluginSourceLoader(SourceFileLoader):
+    def get_code(self, fullname):
+        # 嵌套包也可能在同一秒内等长改写。仅编译真正导入的源码，不递归删除插件的缓存目录。
+        path = self.get_filename(fullname)
+        return self.source_to_code(self.get_data(path), path)
+
     def exec_module(self, module):
         root = sys.modules[module.__name__.split(".", 1)[0]]
         getattr(root, _POLICY).bind(module)

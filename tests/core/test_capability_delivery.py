@@ -50,12 +50,12 @@ def run(lab, monkeypatch, tmp_path, qapp):
                 worker._response_content_blocks.append({"type": "text", "text": item})
                 worker._emit_with_callback("content_received", worker.content_received, item)
                 return False, False
-            name, args = item
-            worker._current_tool_calls["0"] = {
-                "id": f"c{len(requests)}",
-                "type": "function",
-                "function": {"name": name, "arguments": json.dumps(args)},
-            }
+            for i, (name, args) in enumerate(item if isinstance(item, list) else [item]):
+                worker._current_tool_calls[str(i)] = {
+                    "id": f"c{len(requests)}_{i}",
+                    "type": "function",
+                    "function": {"name": name, "arguments": json.dumps(args)},
+                }
             return True, False
 
         monkeypatch.setattr(worker, "_make_api_call", model)
@@ -234,30 +234,61 @@ def test_repeated_loss_and_failure_in_same_batch():
     assert not review.needs_proof(events)
 
 
-@pytest.mark.parametrize("task", [
-    "能帮我查询辰砂仓的实时余量吗？", "麻烦查查辰砂仓余量可以吗", "能不能帮我查一下辰砂仓余量",
-    "我想看看辰砂仓现在还有多少余量", "把辰砂仓的库存情况给我看一下", "帮我看看辰砂仓的库存",
-    "Could you check the current balance of this vault for me?", "能否帮我导出这份报表？",
-])
+@pytest.mark.parametrize(
+    "task",
+    [
+        "能帮我查询辰砂仓的实时余量吗？",
+        "麻烦查查辰砂仓余量可以吗",
+        "能不能帮我查一下辰砂仓余量",
+        "我想看看辰砂仓现在还有多少余量",
+        "把辰砂仓的库存情况给我看一下",
+        "帮我看看辰砂仓的库存",
+        "Could you check the current balance of this vault for me?",
+        "能否帮我导出这份报表？",
+    ],
+)
 def test_polite_operation(task):
     assert action_request(task)
 
 
-@pytest.mark.parametrize("task", [
-    "具备查询库存的能力吗？", "你能查询库存吗", "是否可以查询库存？", "工具支持查询库存吗？",
-    "能帮我解释如何查询库存吗", "查询库存会收费吗", "请介绍查询库存的流程", "不用帮我查询库存了",
-    "能不能只说明如何删除文件？", "能帮我查询吗？先不要实际操作", "我想看看你能不能查询库存",
-    "Can you query inventory?", "Can you explain how to query inventory?", "Do you support sending email?",
-    "Can this tool read a file?", "Could you show me how to delete files?", "请不要连接服务器",
-])
+@pytest.mark.parametrize(
+    "task",
+    [
+        "具备查询库存的能力吗？",
+        "你能查询库存吗",
+        "是否可以查询库存？",
+        "工具支持查询库存吗？",
+        "能帮我解释如何查询库存吗",
+        "查询库存会收费吗",
+        "请介绍查询库存的流程",
+        "不用帮我查询库存了",
+        "能不能只说明如何删除文件？",
+        "能帮我查询吗？先不要实际操作",
+        "我想看看你能不能查询库存",
+        "Can you query inventory?",
+        "Can you explain how to query inventory?",
+        "Do you support sending email?",
+        "Can this tool read a file?",
+        "Could you show me how to delete files?",
+        "请不要连接服务器",
+    ],
+)
 def test_capability_questions_and_negatives(task):
     assert not action_request(task)
 
 
-@pytest.mark.parametrize("draft", [
-    "无法查询，我没有可用的工具。", "当前环境不支持查询辰砂仓。", "没有相应的接口，无法获取。",
-    "I cannot access the required tools.", "No tools are available.", "已成功查询。",
-])
+@pytest.mark.parametrize(
+    "draft",
+    [
+        "无法查询，我没有可用的工具。",
+        "当前环境不支持查询辰砂仓。",
+        "我无法直接查询实时库存。",
+        "没有相应的接口，无法获取。",
+        "I cannot access the required tools.",
+        "No tools are available.",
+        "已成功查询。",
+    ],
+)
 def test_refusal_before_any_call_gets_one_chance(lab, run, draft):
     result = run([draft, SEARCH, EXEC, "实际值"], "能帮我查询辰砂仓的实时余量吗？")
     assert TARGET in result.requests[0] and lab.calls == [TARGET]
@@ -266,11 +297,19 @@ def test_refusal_before_any_call_gets_one_chance(lab, run, draft):
     assert result.requests[-1].count("capability-delivery") == 1
 
 
-@pytest.mark.parametrize("draft", [
-    "无法查询，没有权限调用工具。", "无法查询，请提供舱号。", "工具不可用，需要登录。",
-    "工具被管理员禁用，无法查询。", "没有工具权限，请先授权。", "没有工具，是否提供连接信息？",
-    "I cannot access the tool without permission.", "The tool is unavailable. Please provide the key.",
-])
+@pytest.mark.parametrize(
+    "draft",
+    [
+        "无法查询，没有权限调用工具。",
+        "无法查询，请提供舱号。",
+        "工具不可用，需要登录。",
+        "工具被管理员禁用，无法查询。",
+        "没有工具权限，请先授权。",
+        "没有工具，是否提供连接信息？",
+        "I cannot access the tool without permission.",
+        "The tool is unavailable. Please provide the key.",
+    ],
+)
 def test_no_retry_for_real_blockers_or_clarification(run, draft):
     assert run([draft]).answer == draft
 
@@ -288,7 +327,7 @@ def _chain(lab):
     lab.add("vendor_alpha", "查询星沙履历")
     lab.add("vendor_beta", "生成松林报表")
     lab.add("vendor_gamma", "获取蓝雨签收码")
-    calls = [("tool_execute", {"tool_name": "vendor_" + name}) for name in ("alpha","beta","gamma")]
+    calls = [("tool_execute", {"tool_name": "vendor_" + name}) for name in ("alpha", "beta", "gamma")]
     return "查询星沙履历，然后生成松林报表，再获取蓝雨签收码，只返回签收码原值。", calls
 
 
@@ -304,10 +343,12 @@ def test_worker_recovers_only_unfinished_steps(lab, run):
 def test_worker_recovery_cannot_replay_or_switch_targets(lab, run, bad):
     task, (first, second, third) = _chain(lab)
     if bad == "revoked":
+
         def revoke():
             lab.calls.append("vendor_alpha")
             lab.denied.add("vendor_beta")
             return sdk.ToolResult(True, content="first")
+
         lab.reg.get("vendor_alpha").impl = revoke
     invalid = {"repeat": first, "unrelated": EXEC, "out_of_order": third, "revoked": second}[bad]
     result = run([first, "已全部完成", invalid, "任务完成"], task)
@@ -338,7 +379,9 @@ def test_specialized_tool_precedes_shell_and_excludes_history(lab):
         assert not lab.calls
 
 
-@pytest.mark.parametrize("task", ["帮我查一下库存", "能帮我查询一下库存吗？", "把现在的库存情况给我看一下", "我想看看现在还有多少库存"])
+@pytest.mark.parametrize(
+    "task", ["帮我查一下库存", "能帮我查询一下库存吗？", "把现在的库存情况给我看一下", "我想看看现在还有多少库存"]
+)
 def test_inventory_uses_specialist_even_across_languages(lab, task):
     lab.add("update_count", "更新库存")
     lab.add("lookup_count", "Check live inventory for one warehouse")
@@ -368,7 +411,10 @@ def test_interjection_updates_recommendation_and_discards_resume(lab):
     worker, events = _worker(lab, task)
     events.before_request(worker, [])
     events.review.resume = True
-    worker._live_session_messages = [*worker.session_messages, {"role":"user", "content":"帮我查一下彩石含量", "_turn_id":"next"}]
+    worker._live_session_messages = [
+        *worker.session_messages,
+        {"role": "user", "content": "帮我查一下彩石含量", "_turn_id": "next"},
+    ]
     notes = []
     events.before_request(worker, notes)
     assert "new_tool" in str(notes) and not events.review.resume
@@ -377,7 +423,12 @@ def test_interjection_updates_recommendation_and_discards_resume(lab):
 
 def test_no_hint_or_steering_for_capability_question(lab):
     lab.add("query_inventory", "查询库存")
-    for task in ("你能查询库存吗？", "你可以帮我解释如何查询库存吗？", "不要查询库存", "不允许执行，介绍一下查询库存的流程"):
+    for task in (
+        "你能查询库存吗？",
+        "你可以帮我解释如何查询库存吗？",
+        "不要查询库存",
+        "不允许执行，介绍一下查询库存的流程",
+    ):
         worker, events = _worker(lab, task)
         messages = []
         events.before_request(worker, messages)
@@ -391,7 +442,52 @@ def test_resume_search_budget_and_risk_recheck(lab):
     review = events.review
     review.observe([dict(name="vendor_alpha", tool_call_id="a", success=True)])
     assert review.check(events, "任务完成") is None
-    assert [review.allow_resume("tool_search", lab.reg) for _ in range(4)] == [True,True,True,False]
+    assert [review.allow_resume("tool_search", lab.reg) for _ in range(4)] == [True, True, True, False]
     assert review.allow_resume("vendor_beta", lab.reg)
     lab.reg.get("vendor_beta").danger = "dangerous"
     assert not review.allow_resume("vendor_beta", lab.reg)
+
+
+def test_followup_does_not_dispatch_parallel_replays(lab, run):
+    task, (first, second, third) = _chain(lab)
+    result = run([first, "已完成", [second, third], second], task)
+    assert lab.calls == ["vendor_alpha"]
+    assert "无法确认" in result.answer and len(result.requests) == 4
+
+
+def test_reloading_tool_invalidates_previous_recovery(lab):
+    task, _ = _chain(lab)
+    worker, events = _worker(lab, task)
+    events.before_request(worker, [])
+    review = events.review
+    review.observe([dict(name="vendor_alpha", tool_call_id="a", success=True)])
+    lab.reg.unregister("vendor_beta")
+    lab.add("vendor_beta", "查询其他数据")
+    assert "无法确认" in review.check(events, "任务完成")
+    assert not events.steering
+
+
+def test_complete_result_does_not_prompt_another_lookup(lab):
+    lab.add("specimen", "获取松林密度")
+    for args in ({"tool_names": ["specimen"]}, {"queries": ["松林密度"]}):
+        body = lab.call("tool_search", **args).content
+        assert "Parameters:" in body and "单查" not in body
+
+
+@pytest.mark.parametrize("wrapper", ["**{}**", "`{}`", '"{}"', "“{}”", "```text\n{}\n```"])
+def test_raw_receipt_formatting_requires_no_new_request(lab, run, wrapper):
+    result = run([EXEC, wrapper.format("sensitive-result")], TASK + "，只返回余量原值")
+    assert result.answer == "sensitive-result" and len(result.requests) == 2 and lab.calls == [TARGET]
+
+
+@pytest.mark.parametrize("draft", ["**142**", "-42", "42.0", "不是 **42**", "42 或者 43", "`42` 失败"])
+def test_raw_receipt_never_extracts_a_substring(draft):
+    review = DeliveryReview("t", raw=True, value="42", attempted=True, successful=True)
+    assert review.check(TurnEvents("s"), draft) != "42"
+
+
+def test_recovery_accepts_formatting_only_around_verified_final_value(lab, run):
+    task, (first, second, third) = _chain(lab)
+    result = run([first, "任务完成", second, third, "**sensitive-result**"], task)
+    assert lab.calls == ["vendor_alpha", "vendor_beta", "vendor_gamma"]
+    assert result.answer == "sensitive-result" and len(result.requests) == 5

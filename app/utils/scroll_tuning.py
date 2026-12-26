@@ -156,10 +156,10 @@ class _FastWheelFilter(QObject):
         self._frac_vertical = True
         self._frac_fine = False
 
-    def eventFilter(self, obj, event):  # noqa: N802 - Qt 回调
-        if event.type() != QEvent.Wheel:
+    def eventFilter(self, a0, a1):  # noqa: N802 - Qt 回调
+        if a1 is None or a1.type() != QEvent.Type.Wheel:
             return False
-        return self.handle_wheel(event)
+        return self.handle_wheel(a1)
 
     def handle_wheel(self, event) -> bool:
         """消费一个 wheel 事件；True = 已滚动并 accept，False = 放行。
@@ -193,7 +193,7 @@ class _FastWheelFilter(QObject):
             py, px = pixel.y(), pixel.x()
             bar = vbar if py else hbar
             move = -(py or px)
-            if move and _can_step(bar, move):
+            if move and bar is not None and _can_step(bar, move):
                 mark_scroll_activity()
                 bar.setValue(bar.value() + move)
                 event.accept()
@@ -214,7 +214,7 @@ class _FastWheelFilter(QObject):
             self._frac_vertical = bool(dy)
         if fine and self._anim_bar is not None:
             self._stop_animation()
-        if not _can_step(bar, -delta):
+        if bar is None or not _can_step(bar, -delta):
             self._frac = 0.0
             if self._anim_bar is not None:
                 self._stop_animation()
@@ -363,13 +363,15 @@ def install_fast_wheel(
         except Exception:  # noqa: BLE001 - 换条失败也不能让滚动不可用
             pass
     # ③ 装接管器（viewport hook：事件先到 viewport）
+    target = area.viewport() if hasattr(area, "viewport") else area
+    if target is None:
+        return False
     flt = _FastWheelFilter(area)
     flt._step_ratio = step_ratio
     flt._window_ms = accel_window_ms
     flt._stamp_cap = accel_stamp_cap
     flt._smooth_ms = smooth_ms
     flt._accel = accel
-    target = area.viewport() if hasattr(area, "viewport") else area
     target.installEventFilter(flt)
     setattr(area, _INSTALLED_ATTR, flt)  # 挂住引用，防 GC 后过滤器失效
     return True

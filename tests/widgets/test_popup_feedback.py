@@ -131,17 +131,88 @@ def test_model_edit_hint_follows_focus_and_reverses(qtbot, monkeypatch):
 
 def test_repeated_small_additions_also_release_old_model_rows(qtbot):
     from app.widgets.model_list_edit_dialog import ModelListEditorWidget, _ModelRowWidget
-    area=QScrollArea()
+
+    area = QScrollArea()
     qtbot.addWidget(area)
-    area.resize(920,475)
+    area.resize(920, 475)
     area.setWidgetResizable(True)
-    editor=ModelListEditorWidget([])
+    editor = ModelListEditorWidget([])
     area.setWidget(editor)
     area.show()
-    names=[f"新增模型 {i}" for i in range(70)]
-    for i in range(0,len(names),10):
-        editor.add_models(names[i:i+10])
-    qtbot.waitUntil(lambda: len(editor.findChildren(_ModelRowWidget))<=36 and not editor._row_build_timer.isActive())
-    assert len(editor.get_models())==len(names)
+    names = [f"新增模型 {i}" for i in range(70)]
+    for i in range(0, len(names), 10):
+        editor.add_models(names[i : i + 10])
+    qtbot.waitUntil(lambda: len(editor.findChildren(_ModelRowWidget)) <= 36 and not editor._row_build_timer.isActive())
+    assert len(editor.get_models()) == len(names)
     area.verticalScrollBar().setValue(area.verticalScrollBar().maximum())
     qtbot.waitUntil(lambda: editor._row_of(names[9]) is not None)
+
+
+def test_bulk_prepend_keeps_sort_focus_geometry_and_switches(qtbot):
+    from app.widgets.model_list_edit_dialog import ModelListEditorWidget
+
+    editor = ModelListEditorWidget(["原模型", "保留"])
+    qtbot.addWidget(editor)
+    editor.resize(820, 310)
+    editor.show()
+    editor.set_disabled_models(["原模型"])
+    old = editor._row_of("原模型")
+    view = editor.listWidget
+    editor.searchEdit.setFocus()
+    qtbot.waitUntil(editor.searchEdit.hasFocus)
+    extra = [f"model-{i:04}" for i in range(1000)]
+    assert editor.add_models(extra + ["原模型"]) == 1000
+    assert view.layoutMode() == view.SinglePass
+    assert editor.searchEdit.hasFocus()
+    assert view.currentItem() is view.item(0) is view.itemAt(10, 10)
+    assert editor._row_of("原模型") is old and not old.switch.isChecked()
+    assert view.visualItemRect(view.item(1000)).top() == 1000 * view.visualItemRect(view.item(0)).height()
+    editor._on_header_clicked("name")
+    editor.add_models(["a", "b"] + [f"z-{i}" for i in range(20)])
+    assert editor.get_models() == sorted(editor.get_models())
+    editor._batch_set_enabled([extra[999]], False)
+    editor.searchEdit.setText(extra[999])
+    qtbot.waitUntil(lambda: editor._row_of(extra[999]) is not None)
+    assert not editor._row_of(extra[999]).switch.isChecked()
+
+
+def test_slow_initial_rows_yield_and_finish_current_viewport(qtbot, monkeypatch):
+    from itertools import count
+    from app.widgets import model_list_edit_dialog as model_list
+
+    area = QScrollArea()
+    qtbot.addWidget(area)
+    area.resize(920, 475)
+    area.setWidgetResizable(True)
+    editor = model_list.ModelListEditorWidget(["原模型"])
+    area.setWidget(editor)
+    area.show()
+    qtbot.waitExposed(area)
+    names = [f"model-{i:04}" for i in range(1000)]
+    with monkeypatch.context() as patch:
+        patch.setattr(model_list, "perf_counter", count().__next__)
+        editor.set_models(names)
+        assert editor._row_of(names[0]) is not None
+        assert editor._row_of(names[1]) is None
+        assert editor.get_models() == names
+    qtbot.waitUntil(lambda: editor._row_of(names[4]) is not None and not editor._row_build_timer.isActive())
+    assert editor._row_of(names[100]) is None
+
+
+def test_filter_keeps_results_in_place_before_parent_relayout(qtbot):
+    from app.widgets.model_list_edit_dialog import ModelListEditorWidget
+
+    area = QScrollArea()
+    qtbot.addWidget(area)
+    area.setWidgetResizable(True)
+    area.resize(920, 475)
+    editor = ModelListEditorWidget([f"model-{i:04}" for i in range(1000)])
+    area.setWidget(editor)
+    area.show()
+    qtbot.waitExposed(area)
+    before = editor.listWidget.y()
+    editor.searchEdit.setText("model-000")
+    # 只处理内层布局，模拟外层还保留原高度的中间帧。
+    editor.layout().activate()
+    assert editor.listWidget.y() == before
+    assert not editor.listWidget.viewport().visibleRegion().isEmpty()

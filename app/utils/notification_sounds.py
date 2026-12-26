@@ -7,6 +7,7 @@ from loguru import logger
 # 顺序同时用于设置页与配置校验，保留旧版 beep / short / none 存储值。
 NOTIFICATION_SOUNDS = {
     "beep": "系统默认",
+    "none": "无",
     "short": "短提示音",
     "double": "双响",
     "glass": "玻璃铃",
@@ -15,7 +16,6 @@ NOTIFICATION_SOUNDS = {
     "wood": "木敲",
     "shutter": "快门",
     "bass": "低音",
-    "none": "无",
 }
 _SOUND_DIR = Path(__file__).resolve().parents[1] / "resources" / "sounds"
 _effect = None
@@ -45,7 +45,10 @@ def play_notification_sound(key: str) -> None:
 
     _pending = False
     if _effect is not None:
-        _effect.stop()
+        try:
+            _effect.stop()
+        except RuntimeError:  # 原 QApplication 已释放播放器
+            _effect = None
     if key == "none":
         return
     if key == "beep" or key not in NOTIFICATION_SOUNDS:

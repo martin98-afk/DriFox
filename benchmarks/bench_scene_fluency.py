@@ -24,6 +24,7 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import inspect
 import json
 import os
@@ -62,6 +63,8 @@ class JankMonitor:
         self._beat = time.perf_counter()
         self._main_ident = threading.main_thread().ident
         self._gaps: list[float] = []
+        self._gc_start = 0.0
+        self._full_gc_ms: list[float] = []
         self._blocks: dict[str, dict] = {}  # 指纹 -> {count, max_ms, stack}
         self._reported = False
         self._stop = False
@@ -78,19 +81,32 @@ class JankMonitor:
     def start(self) -> None:
         self._timer.start()
         self._thread.start()
+        gc.callbacks.append(self._record_gc)
 
     def stop(self) -> None:
         self._stop = True
         self._timer.stop()
+        gc.callbacks.remove(self._record_gc)
 
     def mark(self, scene: str) -> None:
         """切换场景：清空本场采样。"""
         self._pending_scene = scene
         self._gaps.clear()
+        self._full_gc_ms.clear()
         self._blocks.clear()
         self._reported = False
 
     # ── 采样 ──
+    def _record_gc(self, phase: str, info: dict) -> None:
+        # 全代回收也可能从后台线程发起，此时只有主线程栈无法判断停顿来源。
+        if info["generation"] != 2:
+            return
+        if phase == "start":
+            self._gc_start = time.perf_counter()
+        elif self._gc_start:
+            self._full_gc_ms.append(round((time.perf_counter() - self._gc_start) * 1000, 1))
+            self._gc_start = 0.0
+
     def _tick(self) -> None:
         now = time.perf_counter()
         gap_ms = (now - self._beat) * 1000.0
@@ -133,6 +149,7 @@ class JankMonitor:
         samples = gaps[1:] if len(gaps) > 2 else gaps
         out = {
             "samples": len(samples),
+            "full_gc_ms": self._full_gc_ms.copy(),
             "frame_p50_ms": _pct(samples, 0.50),
             "frame_p95_ms": _pct(samples, 0.95),
             "frame_max_ms": round(max(samples), 1) if samples else 0.0,
@@ -1048,6 +1065,7 @@ def main() -> int:
     ap.add_argument("--layout-iters", type=int, default=30, help="layout 场景采样拍数")
     ap.add_argument("--no-paged-render", action="store_true", help="实验：关掉首帧分片渲染（同步一次性建块）")
     ap.add_argument("--warmup", action="store_true", help="实验：预建代码块/正文标签，把冷启动从首帧挪到启动期")
+    ap.add_argument("--startup-idle", action="store_true", help="和桌面入口一样在建窗后调度启动空闲回收")
     ap.add_argument("--tag", default="")
     args = ap.parse_args()
 
@@ -1143,6 +1161,16 @@ def main() -> int:
     tm.add_window(win)
     _mark("add_window")
 
+    # startup_input 场景自己记录回收时刻，避免重复安装。
+    if args.startup_idle and "startup_input" not in {s.strip() for s in args.scenes.split(",")}:
+        from app.core.infra.memory_governor import freeze_startup_objects
+        from app.core.infra.startup_idle import StartupFreezeTimer
+
+        def collect_startup() -> None:
+            freeze_startup_objects()
+
+        StartupFreezeTimer(tm, collect_startup)
+
     monitor = JankMonitor()
     monitor.start()
     layout_stats = _install_layout_probes(args.stack_for) if args.instrument_layout else {}
@@ -1196,6 +1224,7 @@ def main() -> int:
             "live": args.live,
             "chunk_interval_ms": args.chunk_interval_ms,
             "session_rounds": args.session_rounds,
+            "startup_idle": args.startup_idle,
         },
         "scenes": {},
         "env": {"python": sys.version.split()[0], "platform": sys.platform},
@@ -1230,6 +1259,8 @@ def main() -> int:
                     f"blocked={res['blocked_total_ms']}ms mem={res['mem_private_mb'][0]}MB {err}",
                     flush=True,
                 )
+                if res["full_gc_ms"]:
+                    print(f"    全代回收耗时 ms {res['full_gc_ms']}", flush=True)
                 for src in res["block_sources"]:
                     print(f"    [{src['max_ms']}ms x{src['count']}] {src['stack'][:220]}", flush=True)
     finally:

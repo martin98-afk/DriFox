@@ -7,7 +7,8 @@ from PyQt5 import sip
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtWidgets import QHBoxLayout, QListWidgetItem, QStackedWidget, QVBoxLayout, QWidget
 
-from app.ui import BodyLabel, CheckBox, ListWidget, PrimaryPushButton, PushButton
+from app.ui import BodyLabel, CheckBox, ListWidget, PrimaryPushButton, PushButton, StrongBodyLabel, qconfig
+from app.utils.design_tokens import Colors, ControlMetrics, font_size_css, get_unified_scrollbar_style
 from app.utils.theme_manager import is_light_theme
 from app.widgets.diff_report_task import DiffReportTask
 from app.widgets.diff_review_tab import DiffReviewView
@@ -55,6 +56,7 @@ class FileUndoReview(QWidget):
         self.closed = False
         self._running_preview = None
         self._requested_preview = None
+        self._waiting_for_page = False
 
         layout = QVBoxLayout(self)
         self.select_all = CheckBox("全选", self)
@@ -84,10 +86,12 @@ class FileUndoReview(QWidget):
             item.setToolTip(path)
             self.files.addItem(item)
 
-        self.files.setFixedHeight(min(150, self.files.sizeHintForRow(0) * self.files.count() + 8))
-        self.preview_title = BodyLabel("当前内容 → 还原后", self)
+        self._refresh_list_style()
+        qconfig.themeChanged.connect(self._refresh_list_style)
+        self.preview_title = StrongBodyLabel("当前内容 → 还原后", self)
         layout.addWidget(self.preview_title)
         self.preview = DiffReviewView(self, root)
+        self.preview.loadFinished.connect(self._page_loaded)
         self.notice = BodyLabel(self)
         self.notice.setTextFormat(Qt.PlainText)
         self.notice.setWordWrap(True)
@@ -116,6 +120,23 @@ class FileUndoReview(QWidget):
         owner.destroyed.connect(self.close_review)
         if self.panel is not None:
             host.activeTabChanged.connect(self.sync_owner)
+
+    def _refresh_list_style(self):
+        radius = ControlMetrics.RADIUS
+        self.files.setStyleSheet(
+            f"""
+            QListWidget {{
+                background: {Colors.CONTENT_BG}; color: {Colors.TEXT_PRIMARY}; {font_size_css(13)}
+                border: 1px solid {Colors.BORDER}; border-radius: {radius}px; outline: none; padding: 3px;
+            }}
+            QListWidget:focus {{ border-color: {Colors.INPUT_FOCUS_BORDER}; }}
+            QListWidget::item {{ padding: 5px 8px; border-radius: {radius - 2}px; }}
+            QListWidget::item:hover {{ background: {Colors.HOVER_BG}; }}
+            QListWidget::item:selected {{ background: {Colors.SELECTED_BG}; color: {Colors.TEXT_PRIMARY}; }}
+            """
+            + get_unified_scrollbar_style(6)
+        )
+        self.files.setFixedHeight(min(150, self.files.sizeHintForRow(0) * self.files.count() + 10))
 
     def open(self):
         if self.panel is None:
@@ -187,11 +208,13 @@ class FileUndoReview(QWidget):
     def _show_notice(self, text):
         # 提交校验的警告优先，迟到的预览不能盖掉它。
         self._requested_preview = None
+        self._waiting_for_page = False
         self.notice.setText(text)
         self.pages.setCurrentWidget(self.notice)
 
     def _preview_file(self, item):
         self._requested_preview = None
+        self._waiting_for_page = False
         if self.closed or item is None:
             return
         path = item.data(Qt.UserRole)
@@ -235,8 +258,18 @@ class FileUndoReview(QWidget):
         if error or not html:
             self._show_notice(error or self.preview_title.text())
             return
+        # Servo 导航也需要时间。等新文档加载后再切页，避免在新文件名下展示上一份报告。
+        self._waiting_for_page = True
         self.preview.load_report(html)
-        self.pages.setCurrentWidget(self.preview)
+
+    def _page_loaded(self, ok):
+        if not self._waiting_for_page or self.closed or self.owner._current_session_id != self.session_id:
+            return
+        self._waiting_for_page = False
+        if ok:
+            self.pages.setCurrentWidget(self.preview)
+        else:
+            self._show_notice("无法加载差异预览，请重新选择文件。")
 
     def _submit(self, paths):
         if self.closed:
@@ -246,7 +279,7 @@ class FileUndoReview(QWidget):
             return
         try:
             stale = any(self._state(path) != self.states[path] for path in paths)
-        except (OSError, ValueError):
+        except OSError, ValueError:
             stale = True
         if stale:
             self._show_notice("所选文件或备份已变化，请从消息重新打开撤销更改。")

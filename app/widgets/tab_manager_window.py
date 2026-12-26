@@ -2642,7 +2642,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             return
         self._on_sidebar_toggled(False, animate=False, auto=True)
 
-    def _apply_workbench_visible(self, visible: bool, animate: bool) -> None:
+    def _apply_workbench_visible(self, visible: bool, animate: bool, *, preserve_sidebar: bool = False) -> None:
         """将显隐状态应用到共享窗格，布局调整仅调用此方法。"""
         self._dismiss_workbench_preview()
         frame = self._workbench_frame
@@ -2673,8 +2673,10 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         if visible:
             # 展开流程会重新分配宽度：旧撑满态先复位，避免按钮与几何不一致
             self._reset_workbench_fullscreen()
-            # codefox 语义：面板优先——主区会低于最小宽时先自动折侧栏
-            self._maybe_auto_collapse_sidebar_for_workbench()
+            # 显式打开仍优先工作台。空间恢复时已确认最小宽度能放下，
+            # 只按剩余空间展开，不因记忆宽度更大而再次折叠刚恢复的左栏。
+            if not preserve_sidebar:
+                self._maybe_auto_collapse_sidebar_for_workbench()
             try:
                 _sizes_after = self._splitter.sizes()
                 start_w = _sizes_after[2] if len(_sizes_after) >= 3 else 0
@@ -5078,7 +5080,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         if not self._workbench_fits():
             return  # 空间不足，保持折叠
         self._wb_collapsed_by_squeeze = False
-        self._apply_workbench_visible(True, animate=True)
+        self._apply_workbench_visible(True, animate=True, preserve_sidebar=True)
 
     def _restore_sidebar_collapsed(self):
         """启动时按配置恢复侧边栏折叠态 + 面板宽度（规则 4：记住用户选择）

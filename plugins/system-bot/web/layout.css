@@ -373,3 +373,28 @@
 [data-dri=chat] #transcript .bt-tools>.bt-react-strip[data-below]{bottom:auto;top:calc(100% + 4px)}
 [data-dri=chat] #transcript .bt-tools>.bt-menu[data-above]{top:auto;bottom:calc(100% + 4px)}
 [data-dri=chat][data-art] #transcript .bt-urow>.bt-tools{color:var(--bt-ink);background:var(--dri-glass)}
+
+/* 与管理员的答复一起保存，窄屏让任务正文独占一行。 */
+.dri-assignments{margin-top:10px;font-size:13px;line-height:1.55;overflow-wrap:anywhere;white-space:normal}
+.dri-assignments>strong{font-size:12px;color:var(--bt-ink-2);font-weight:500}
+.dri-step{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px 12px;border-top:1px solid var(--bt-line);padding:8px 0}
+.dri-step:last-child{padding-bottom:0}
+.dri-step>b{font-weight:600}
+.dri-step>span,.dri-step>small{font-size:12px;color:var(--bt-ink-2)}
+.dri-step>p,.dri-step>small{grid-column:1/-1;margin:0!important;line-height:1.55}
+.dri-step[data-status=running]>span,.dri-step[data-status=completed]>span{color:var(--dri-text)}
+.dri-step>.dri-step-error,.dri-step:is([data-status=failed],[data-status=blocked])>span{color:var(--bt-danger)}
+
+.dri-memory-suggestion{box-sizing:border-box;max-width:min(420px,96%);min-width:min(216px,96%);margin:2px 0 6px;
+  padding:10px 12px 6px;border:1px solid var(--bt-line);border-radius:12px;background:var(--bt-main);
+  color:var(--bt-ink);font-size:13px;line-height:1.55;overflow-wrap:anywhere;white-space:normal}
+.dri-memory-suggestion>strong{display:block;font-weight:550;font-size:12px;color:var(--dri-text)}
+.dri-memory-suggestion>del{display:block;margin-top:5px;color:var(--bt-ink-2)}
+.dri-memory-suggestion>p{margin:4px 0}
+.dri-memory-suggestion>div{display:flex;justify-content:flex-end;gap:6px}
+.dri-memory-suggestion button[data-memory=save]{background:var(--dri-tint);color:var(--dri-text);font-weight:550}
+
+.dri-team-options{display:flex;flex-wrap:wrap;gap:6px}
+.dri-team-options button[aria-pressed=true]{color:var(--dri-text);background:var(--dri-tint);border-color:var(--bt-accent)}
+.dri-team-preview .bt-set-section h3{line-height:1.55;white-space:normal}
+.dri-team-preview button[data-create-team]{background:var(--bt-accent);color:var(--bt-accent-ink)}

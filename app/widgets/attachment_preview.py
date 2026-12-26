@@ -1,8 +1,9 @@
 """输入栏图片预览。单路后台解码，悬停和胶囊复用一份缩小图。"""
 
 import os
+from typing import cast
 
-from PyQt5.QtCore import QObject, QRectF, Qt, QThreadPool, QVariantAnimation, pyqtSignal
+from PyQt5.QtCore import QObject, QRectF, Qt, QThreadPool, QVariantAnimation, pyqtBoundSignal, pyqtSignal, pyqtSlot
 from PyQt5.QtGui import QPainter, QPainterPath, QPixmap
 from PyQt5.QtWidgets import QLabel
 
@@ -44,7 +45,7 @@ class AttachmentPreview(QLabel):
     def __init__(self, path, size, radius, parent):
         super().__init__(parent)
         self.setFixedSize(size, size)
-        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self._path = path
         self._radius = radius
         self._stamp = None
@@ -68,9 +69,11 @@ class AttachmentPreview(QLabel):
             self._stamp = None
             return
         self._job = _PreviewRead(self._path)
-        self._job.ready.connect(self._received, Qt.QueuedConnection)
+        self._job.ready.connect(self._received)
         self._job.start()
 
+    # 工作线程发信号，Qt 将绑定到控件的槽投递到 GUI 线程。
+    @pyqtSlot(object, object)
     def _received(self, job, image):
         if job is not self._job:
             return
@@ -81,7 +84,7 @@ class AttachmentPreview(QLabel):
         self._opacity = 0.0
         if not retarget(self._fade, 0, 1, duration=Animations.HOVER_MS, curve=Animations.EASE_HOVER):
             self._set_opacity(1.0)
-        self.loaded.emit()
+        cast(pyqtBoundSignal, self.loaded).emit()
 
     def _set_opacity(self, value):
         self._opacity = value
@@ -95,15 +98,15 @@ class AttachmentPreview(QLabel):
         self._fade.stop()
         self._opacity = 1.0
 
-    def showEvent(self, event):
-        super().showEvent(event)
+    def showEvent(self, a0):
+        super().showEvent(a0)
         self.refresh()
 
-    def hideEvent(self, event):
+    def hideEvent(self, a0):
         self._cancel()
-        super().hideEvent(event)
+        super().hideEvent(a0)
 
-    def paintEvent(self, event):
+    def paintEvent(self, a0):
         painter = QPainter(self)
         pixmap = self.pixmap()
         if pixmap is None or self._opacity < 1:

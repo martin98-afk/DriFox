@@ -19,6 +19,7 @@ from typing import Any
 from loguru import logger
 
 from . import skills as host_skills
+from .memory import LIMIT
 from .store import next_due
 from .store import now as _now
 from .store import uid as _id
@@ -84,7 +85,11 @@ class Services:
                     "running": list(self.c.reviews),
                     "reviews": self.data["reviews"],
                 },
-                "memoryNews": {},
+                "memoryNews": {
+                    key.split(":", 1)[-1]: {"at": max(row.get("added") or "" for row in entries)}
+                    for key, entries in self.data["memories"].items()
+                    if entries
+                },
                 "permissionRequests": [],
                 "startupPreview": False,
                 "capabilities": {
@@ -98,7 +103,7 @@ class Services:
                     "midTurnSteering": False,
                     "botSecretVault": True,
                     "botMcpBridge": False,
-                    "taskRecovery": False,
+                    "taskRecovery": True,
                     "nativeCompaction": False,
                 },
                 "usageSummaries": {},
@@ -336,7 +341,10 @@ class Services:
                 if "hidden" in payload:
                     target["hidden"] = bool(payload["hidden"])
                 if "unread" in payload:
-                    target["unread"] = bool(payload["unread"])
+                    if payload["unread"]:
+                        target["unread"] = True
+                    else:
+                        self.c.mark_read(target)
                 self._save_locked()
                 return self._snapshot_locked()["state"]
             if channel == "team.prefs":
@@ -376,7 +384,7 @@ class Services:
                     "entries": entries,
                     "summary": {"text": "\n".join(str(row.get("topic") or row["text"][:96]) for row in entries[-8:])},
                     "sizes": {"own": own_size, "group": group_size, "team": team_size},
-                    "limits": {"main": 20000},
+                    "limits": {"main": LIMIT},
                     "summarizing": False,
                 }
             if channel == "team.memory.add":
@@ -656,7 +664,7 @@ class Services:
         if scope not in {"own", "team", "group"}:
             raise ValueError("记忆范围无效。")
         entries = self.data["memories"].setdefault(key, [])
-        if not any(row.get("text") == text for row in entries):
+        if not any(row.get("text") == text[:8000] and row.get("scope") == scope for row in entries):
             entries.append(
                 {
                     "id": _id(),
@@ -673,7 +681,12 @@ class Services:
         key = "room:" + str(payload.get("roomId")) if payload.get("roomId") else "bot:" + str(payload.get("botId"))
         entries = self.data["memories"].get(key, [])
         before = len(entries)
-        self.data["memories"][key] = [row for row in entries if row.get("text") != payload.get("text")]
+        self.data["memories"][key] = [
+            row for row in entries
+            if row.get("text") != payload.get("text")
+            or (payload.get("scope") and row.get("scope") != payload["scope"])
+            or (payload.get("entryId") and row.get("id") != payload["entryId"])
+        ]
         self._save_locked()
         return {"deleted": len(self.data["memories"][key]) < before, "entries": self.data["memories"][key]}
 

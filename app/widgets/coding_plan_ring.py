@@ -48,7 +48,7 @@ def _rate_color(base_color: QColor, percent: int) -> QColor:
     )
 
 
-def _format_reset_abs(reset_ts, now: float = None) -> str:
+def _format_reset_abs(reset_ts, now: float | None = None) -> str:
     """绝对重置时刻：当天 HH:MM / 明天 HH:MM / 更远 MM/DD HH:MM，统一带「重置」后缀。"""
     if not reset_ts:
         return ""
@@ -76,8 +76,8 @@ class CodingPlanTooltip(QWidget):
     """套餐用量浮动卡片 — 带 3 个进度条"""
 
     def __init__(self, parent=None):
-        super().__init__(parent, Qt.ToolTip | Qt.FramelessWindowHint)
-        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        super().__init__(parent, Qt.WindowFlags(Qt.WindowType.ToolTip) | Qt.WindowType.FramelessWindowHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self._theme_version = self._current_theme_version()
         self._load_theme_colors()
         self._build_ui()
@@ -156,7 +156,7 @@ class CodingPlanTooltip(QWidget):
             hrow.addWidget(reset_w)
             percent = QLabel(container)
             percent.setObjectName("planPercent")
-            percent.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            percent.setAlignment(Qt.Alignment(Qt.AlignmentFlag.AlignRight) | Qt.AlignmentFlag.AlignVCenter)
             hrow.addWidget(percent)
             self._percent_labels.append(percent)
             vlay.addLayout(hrow)
@@ -229,10 +229,10 @@ class CodingPlanTooltip(QWidget):
 
     # ---------- 绘制卡片背景 ----------
 
-    def paintEvent(self, event):
+    def paintEvent(self, a0):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
-        painter.setPen(Qt.NoPen)
+        painter.setPen(Qt.PenStyle.NoPen)
         bg = _parse_color(self._card_bg, "#212126")
         painter.setBrush(bg)
         r = 12
@@ -240,9 +240,9 @@ class CodingPlanTooltip(QWidget):
 
         # 边框
         painter.setPen(_parse_color(self._border, "#3d3d3d"))
-        painter.setBrush(Qt.NoBrush)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawRoundedRect(self.rect().adjusted(0, 0, -1, -1), r, r)
-        painter.setPen(Qt.NoPen)
+        painter.setPen(Qt.PenStyle.NoPen)
 
 
 # ─── 主控件 ──────────────────────────────────
@@ -262,7 +262,7 @@ class CodingPlanRing(QWidget):
         super().__init__(parent)
 
         # 三层数据
-        self._layers = {
+        self._layers: dict[str, dict] = {
             "rolling": {"percent": None, "reset_sec": None, "reset_at": None},
             "weekly": {"percent": None, "reset_sec": None, "reset_at": None},
             "monthly": {"percent": None, "reset_sec": None, "reset_at": None},
@@ -287,7 +287,9 @@ class CodingPlanRing(QWidget):
         # 初始隐藏
         self.setVisible(False)
 
-    def set_usage(self, rolling: dict = None, weekly: dict = None, monthly: dict = None) -> bool:
+    def set_usage(
+        self, rolling: dict | None = None, weekly: dict | None = None, monthly: dict | None = None
+    ) -> bool:
         """设置三层用量数据。
 
         Args:
@@ -314,10 +316,13 @@ class CodingPlanRing(QWidget):
         old = self._has_data
         self._has_data = has_any
 
-        self.setAccessibleDescription("，".join(
-            f"{cfg['label']} {self._layers[cfg['key']]['percent']}%"
-            for cfg in LAYER_CONFIG if self._layers[cfg['key']]['percent'] is not None
-        ))
+        self.setAccessibleDescription(
+            "，".join(
+                f"{cfg['label']} {self._layers[cfg['key']]['percent']}%"
+                for cfg in LAYER_CONFIG
+                if self._layers[cfg["key"]]["percent"] is not None
+            )
+        )
         if has_any:
             self._rebuild_tooltip()
             self.setVisible(True)
@@ -394,26 +399,27 @@ class CodingPlanRing(QWidget):
         if self._tooltip_obj is not None:
             self._tooltip_obj.hide()
 
-    def enterEvent(self, event):
+    def enterEvent(self, a0):
         self._hide_timer.stop()
         if self._tooltip_obj is None or not self._tooltip_obj.isVisible():
             self._tooltip_timer.start(300)
 
-    def leaveEvent(self, event):
+    def leaveEvent(self, a0):
         self._tooltip_timer.stop()
         if self._tooltip_obj is not None and self._tooltip_obj.isVisible():
             self._hide_timer.start(100)
 
-    def hideEvent(self, event):
+    def hideEvent(self, a0):
         self._hide_tooltip()
-        super().hideEvent(event)
+        super().hideEvent(a0)
 
-    def wheelEvent(self, event):
-        event.ignore()
+    def wheelEvent(self, a0):
+        if a0 is not None:
+            a0.ignore()
 
     # ── 绘制 ─────────────────────────────────────────
 
-    def paintEvent(self, event):
+    def paintEvent(self, a0):
         if not self._has_data:
             return
 
@@ -467,7 +473,7 @@ class CodingPlanRing(QWidget):
         inner_rect = QRectF(cx - ri, cy - ri, ri * 2, ri * 2)
 
         # 背景实心圆
-        painter.setPen(Qt.NoPen)
+        painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(self._track_color)
         painter.drawEllipse(inner_rect)
 

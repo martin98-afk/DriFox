@@ -6460,13 +6460,13 @@ class OpenAIChatWorker(QThread):
             message = f"[认证失败] 服务商拒绝访问（HTTP {status}），请检查凭据及模型权限。"
         elif status == 402:
             message = "[余额不足] 服务商要求付费（HTTP 402），请检查账户余额。"
+        elif isinstance(status, int) and 500 <= status < 600:
+            message = f"[服务繁忙] 模型服务暂时不可用（HTTP {status}），请稍后再试。"
         elif isinstance(error, TransportHTTPError):
             if status == 429:
                 message = "[速率限制] 服务商请求过于频繁（HTTP 429），请稍后再试。"
             elif status == 413:
                 message = "[请求体过大] 请求超出服务商大小限制（HTTP 413），请减少附件或缩短对话。"
-            elif status >= 500:
-                message = f"[服务繁忙] 模型服务暂时不可用（HTTP {status}），请稍后再试。"
             else:
                 message = f"[请求错误] {error_msg[:300]}"
         if message:

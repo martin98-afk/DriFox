@@ -11,9 +11,122 @@
 
 ## 一、实施台账（2026-11-19 性能批）
 
+### 2026-12-26 · 侧栏行、跨回复定位和选模键盘操作
+
+- 展开的会话列表和树行分别为行尾操作保留 26、52 px。按钮按需创建，标题、摘要和时间不随悬停跳动。快速掠过时从当前亮度反向，时长随剩余色差缩短。折叠时释放空间，隐藏行撤销关闭确认。
+- 常驻插件调整顺序时复用现有行。回调按当前注册项分发，图标或标题变化时替换对应行，装配失败的条目下次刷新重试。热重载同名插件后旧回调不再执行。
+- 同一查询跨回复往返时复用完整的高亮片段。改写正文、切换工具、清空搜索时作废。停止滚动跟随后，已排队的贴底检查不能重新启动跟随。选模支持 Page Up / Page Down，键盘短线和生效勾选分别表示待确认和当前选择，减少动效时直接显示。
+- 模型元数据采用紧凑 JSON，写完同目录临时文件再原子替换。4,000 个合成模型的缓存从 6,014,585 B 减到 5,122,541 B。
+
+macOS arm64、Python 3.14.6、Qt 离屏和本地 Servo。分进程按旧、新、新、旧顺序对照本轮相关代码段，表内为两轮各自的中位数，单位为 ms。悬停计时关闭动效。选模方向键本组多花 0.27 ms，未确认该操作提速。10,000 处匹配的单文本节点首次定位仍需约 77 ms。
+
+| 操作 | 修改前两轮 | 修改后两轮 |
+| --- | ---: | ---: |
+| 1,200 处匹配首次定位 | 48.50 / 48.98 | 41.95 / 44.66 |
+| 返回原回复并定位 | 56.74 / 51.94 | 0.82 / 0.87 |
+| 离开回复取消当前强调 | 56.89 / 53.29 | 0.60 / 0.65 |
+| 树行移入再移出 | 0.996 / 0.977 | 0.196 / 0.183 |
+| 列表行移入再移出 | 0.407 / 0.340 | 0.128 / 0.127 |
+| 20 个常驻入口，固定或取消固定 | 7.00 / 6.94 | 1.08 / 0.67 |
+| 模型缓存写入 | 45.10 / 45.11 | 12.48 / 12.58 |
+| 600 个模型，方向键 | 2.94 / 2.94 | 3.21 / 3.21 |
+
+```bash
+export QT_QPA_PLATFORM=offscreen DRIFOX_UI_VISIBLE=0
+.venv/bin/python -m pytest -q tests/widgets/test_{interaction_continuity,message_search,picker_window,main_widget_scroll_anchor,tab_panel_capsule_color,tab_panel_divider_theme}.py tests/plugins/test_sidebar_badge.py tests/core/test_model_cache_write.py
+.venv/bin/python -m pytest -qs tests/perf/test_interaction_reuse_costs.py
+.venv/bin/python -m pytest -qm ui tests/ui/test_{history_first_paint,scroll_stability,compact_group_scroll,message_search_flow,settings_first_use,sidebar_drag_live}.py
+```
+
+### 2026-12-26 · 批量附件、长草稿、消息排版与用量浮层
+
+- 输入框按一次粘贴合并文档编辑和草稿通知。紧接着键入的文字可以单独撤销。重做时只从恢复的文件胶囊读取路径。长草稿连续尾写复用展开结果，遇到中间编辑、对象或版本不一致时重新展开。
+- 图片标签先显示文件名和图标，单个后台线程读取缩略图，主线程转换为 QPixmap。20 px 图标槽和悬浮预览共用同一份图像。隐藏后取消待处理任务，旧回调不覆盖新图。缩略图淡入与用量条的分界线过渡共用 120 ms 动效配置，支持关闭动效。
+- 上下文和套餐浮层共用进度条与屏幕边界定位。数字独立右对齐，更新时复用明细行。固定扩展集下的 Markdown 纯文本节点跳过行内匹配，含语法的节点走完整解析。
+- 回到底部按钮按已排版的内容底判断离底。单独收到滚动上界变化时最多排队一次，24 ms 后复查。滚动值发生变化则立即刷新。一次 4.8 万字自动跟随探针中，淡入淡出调用从 370 次降至 0 次。另有整窗用例覆盖手动上滚、点击回底、开关动效和折叠。
+
+macOS Qt 离屏，使用修改前保存的相关模块和当前实现按旧、新、新、旧顺序分进程跑相同基准。同步调用取两轮 P50 的中位数，图片取每种实现 6 次的中位数，单位为毫秒。每次粘贴 80 个文件的草稿通知从 160 次降为 1 次。
+
+| 操作 | 修改前 | 修改后 |
+| --- | ---: | ---: |
+| 80 个本地文件粘贴到输入框 | 241.29 | 6.68 |
+| 12 张 4K PNG 从创建附件标签到首次抓图 | 221.35 | 6.70 |
+| 同一批图片全部缩略图就绪，未计淡入 | 221.35 | 222.15 |
+| 5000 行带附件草稿末尾输入 | 0.891 | 0.173 |
+| 悬停中刷新上下文用量和缓存 | 4.874 | 0.362 |
+| 1500 项普通 Markdown 列表转换 | 21.60 | 8.34 |
+| 9.6 万字符混排转换 | 38.59 | 24.12 |
+
+整窗 80 轮会话和 4.8 万字符流式回复，用 8 ms 定时器测事件循环。最后两次首屏、会话切换、滚动、流式、历史、调宽均无 ≥50 ms 间隔，流式最大间隔分别为 30.8 和 32.3 ms，历史为 39.5 和 32.8 ms。较早的中间版本曾测到 101.1 ms。两次流式结束时主进程 RSS 为 297.9 和 232.4 MiB，初测为 154.9 MiB。共享工作区有并行修改和垃圾回收时机差异，整窗指标不用于归因，未证明内存下降或桌面合成帧率。打字探针结束时调用窗口完整清理，连续三次正常退出。
+
+另用两个独立进程加载前后版本的相关 UI 模块，流式结束后各执行两轮延迟删除和垃圾回收。前后主进程 RSS 分别为 296.0 和 237.1 MiB，存活消息卡分别为 21 和 19 张，正文视图均为 10 个。卡片数量不同且未统计 Servo 子进程，保留原始读数供排查。分组回归通过 455 项控件与核心测试、151 项整窗测试和 36 项性能测试，整窗另有 7 项跳过、1 项未选中。
+
+```bash
+export QT_QPA_PLATFORM=offscreen DRIFOX_UI_VISIBLE=0
+.venv/bin/python -m pytest -qs tests/perf/test_ui_feedback_costs.py
+.venv/bin/python -m pytest -q tests/widgets/test_{attachment_feedback,usage_feedback,render_plain_nodes,main_widget_scroll_anchor}.py
+.venv/bin/python -m pytest -qm ui tests/ui/test_{attachment_feedback,screenshot_annotation,jump_button_frames,long_reply_finish}.py
+.venv/bin/python benchmarks/bench_scene_fluency.py --scenes first_paint,switch,scroll,stream,history,layout --session-rounds 80 --stream-chars 48000 --rounds 2
+.venv/bin/python benchmarks/bench_typing.py --chars 260 --with-mention
+```
+
+### 2026-12-26 · 页面与插件网格、模型列表和悬浮提示
+
+- 顶栏「更多页面」与侧栏「插件扩展」共用网格。当前页用主题色短线标示，键盘焦点另有描边。方向键、Home、End、PageUp、PageDown 移动，回车或空格确认，Esc 退出。悬停按当前进度反向，关闭动效时直接落定。长标题显示省略号，完整文字保留在悬浮提示和辅助名称中。
+- 一屏放得下的菜单跳过滚动容器。长菜单初次展开只露出完整行，选中页自动滚入视口。大网格按可见范围复用按钮，图标首次用到时才加载。关闭页面不关菜单，按住后滚动不会误触新条目。插件创建入口固定在顶部。悬浮提示直接放行无关的布局与绘制事件。
+- 原生模型列表同步写入完整数据，已有列表批量头插时合并布局。可见大表首批建行也使用约 5 ms 的时间预算。常规窗口保留 36 个行控件，超高窗口按视口扩大缓存，保护焦点和邻行。排序和多选仍依赖列表数据，重建时恢复开关与重复提示。过滤或批量删除后，父容器重排前的多余空间留在表尾，防止表头把结果挤出视口。
+
+macOS、Python 3.14.6、Qt offscreen。按旧、新、新、旧顺序启动独立进程，旧版从 `f6b08001d` 读取 `custom_title_bar.py`、`tab_panel.py`、`model_list_edit_dialog.py`，提示过滤器用增加事件筛选前的同机快照，其余依赖共用工作区。表中为两轮各自中位数的范围。菜单和模型批处理每轮各 14 次，去掉前两次，包含控件实际绘制。菜单用同一组预置图标，未计入扫描插件目录。模型首屏在 920 × 475 的外层滚动区内等待建行计时器停止，检查视口内控件就绪并抓图。机器负载和并行修改会影响耗时。
+
+| 操作 | 改前 ms | 改后 ms |
+| --- | ---: | ---: |
+| 打开 24 个插件 | 3.64–4.67 | 1.79–2.55 |
+| 打开 240 个插件 | 31.65–38.81 | 1.88–1.96 |
+| 打开 24 个页面 | 2.45–2.51 | 2.35–2.91 |
+| 24 个页面中关闭一页 | 1.31–1.43 | 1.06–1.26 |
+| 打开 120 个页面 | 6.85–8.14 | 3.59–4.00 |
+| 120 个页面中关闭一页 | 2.33–3.17 | 1.23–1.24 |
+| 重载 1000 个模型至首屏可用 | 47.95–48.23 | 11.93–14.53 |
+| 已有 1000 个模型，再加 1000 个至首屏可用 | 147.05–166.70 | 12.36–13.03 |
+| 48 次跨屏跳转，单次到控件可用 | 13.46–14.02 | 11.87–12.32 |
+| 提示过滤器收到 1000 次布局和绘制事件，仅计回调 | 3.887–3.894 | 0.140–0.154 |
+
+48 次跨屏跳转后，挂载模型行从 415 减至 36，编辑器子控件从 5421 减至 495。240 个插件的菜单在 370 px 限高下保留 18 个网格按钮。24 页菜单首开耗时有重叠，未观察到稳定提速。控件数量不能换算成整机内存节省，Qt 离屏测试也无法验证桌面合成、实体滚轮和输入法。
+
+整窗观察另计。180 轮会话和 96,000 字符的模拟输出，首屏、切换、滚动、生成、历史、布局各跑两遍。末次 12 段主线程心跳 P95 为 9.1–10.3 ms，最大间隔 45.9 ms 出现在滚动。首次采样的流式场景有两次 ≥50 ms，最长 62.6 ms，末次两轮流式最长 27.4、25.4 ms。共享工作区有并行修改，早先的停顿没有稳定复现，不能归因于特定改动。心跳间隔也不等同于显示器帧时间。
+
+500 字符加 `@app` 的打字探针有一次在写出结果后异常退出（139）。与整窗夹具对齐后，探针跳过联网更新、等待监测线程停止，在 QApplication 销毁前处理延迟删除。开启 faulthandler 后连续 5 次正常退出，普通输入单键 P95 为 1.44–1.82 ms，初测为 1.49 ms，未观察到稳定加速。原始异常没有足够的栈信息确认原因。调整仅作用于基准，不改变正式客户端的更新策略。
+
+```bash
+export QT_QPA_PLATFORM=offscreen DRIFOX_UI_VISIBLE=0
+.venv/bin/python -m pytest -q tests/widgets/test_{grid_navigation,popup_feedback,model_list_editor,model_list_editor_batch,simple_hover_tooltip,scroll_native_bar_policy}.py
+.venv/bin/python -m pytest -qs tests/perf/test_{grid_navigation,command_and_model_scroll,tooltip_costs}.py
+.venv/bin/python benchmarks/bench_scene_fluency.py --scenes first_paint,switch,scroll,stream,history,layout --session-rounds 180 --stream-chars 96000 --rounds 4 --repeat 2
+.venv/bin/python benchmarks/bench_typing.py --chars 500 --with-mention
+```
+
+### 2026-12-26 · 流式表格和列表、设置页操作反馈
+
+连续长表格、单层无序列表按已完成行复用 Markdown 结果。保留末行和表头用于补全，遇到跨行语法、协议标签或结构变化时退回完整转换。Servo 保留表格滚动容器和稳定行。列表还有逐字显示任务时从完整内容接续。宿主仍发送完整尾段 HTML。
+
+同一版本在 macOS Qt 离屏环境连续运行三次，取各项统计值的中位数，单位为毫秒。Python 每包 120 字符，只切换 Markdown 转换方式。Servo 在同一张真实消息卡上交错运行完整替换和行复用，从 100 行逐行追加到 110 行，关闭逐字动画并强制排版。
+
+| 操作 | 完整处理 | 复用已完成行 |
+| --- | ---: | ---: |
+| 420 行表格，Python 同步更新 P95 | 20.107 | 0.677 |
+| 390 项列表，Python 同步更新 P95 | 9.513 | 0.534 |
+| 表格，Servo 更新含排版中位数 | 42.62 | 5.06 |
+| 列表，Servo 更新含排版中位数 | 19.54 | 2.61 |
+
+两组测量分别覆盖主线程和网页端，均不含桌面合成。模型页勾选和清空在 360、490、790 逻辑像素宽度下行位移均为 0。批量操作只对悬停或聚焦的行创建过渡。按压、开关和排序箭头跟随宿主动效设置。切换深浅色时同步网页原生控件的配色并保留勾选行。
+
+```bash
+QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -qs tests/perf/test_streaming_row_costs.py tests/widgets/test_streaming_markdown_rows.py tests/widgets/test_model_list_feedback.py
+```
+
 ### 2026-12-26 · 强制停止时的回复位置
 
-助手卡片的 Servo 分块渲染在中断时直接提交最终分组和正文，高度回报切换到新的排版代次。Qt 在同一轮布局里更新卡片、列表对齐和滚动位置。新画面到达前，只将确实包含原末行的绘制带贴住页脚。正常完成和用户主动点击折叠框仍沿用原有过渡。
+助手卡片的 Servo 分块渲染在中断时直接提交最终分组和正文，高度回报切换到新的排版代次。Qt 在同一轮布局里更新卡片、列表对齐和滚动位置。新画面到达前，只将确实包含原末行的绘制带贴住页脚。若整卡的确认帧全部丢失，可见卡片在 400 ms 检查窗口结束时请求一次补绘。正常完成和用户主动点击折叠框仍沿用原有过渡。
 
 macOS Qt 离屏，使用 `tests/ui/test_message_stop_frames.py` 中的模拟引擎和真实停止按钮，在同一工作区仅切换本次修复，分别运行三次。计时从 `MessageCard.finish_streaming` 入口开始，到首次出现满足下列条件的正文绘制帧为止。正文控件高度已到最终值（误差不超过 2 个逻辑像素），绘制带已完成切换，且末行色带仍可见。下表报告中位数，不衡量模型取消、后台保存或桌面合成的耗时。回归用例检查中间帧与终态，不以机器耗时作为通过条件。
 
@@ -208,7 +321,7 @@ macOS，PyQt5 离屏，使用本地 Servo。保存各功能修改前的源码，
 本机仍默认启用第十五阶段。测试时用 `DRIFOX_SERVO_HOST` 指向单独构建的 `drifox-servor/target/stage16/drifox-servo-host`。设置 `DRIFOX_SERVO_SHARED_CANVAS=1`，按需分别启用 `DRIFOX_SESSION_SCENE=1` 和 `DRIFOX_STREAM_PLAN=1`，重启后生效。Windows、Linux 需要为本平台构建宿主。旧宿主没有 `ready.stream_plan` 时不会发送预塑形提示。
 
 - `app/widgets/session_scene.py` 在滚动中从会话内容区直接绘制符合条件的静态助手消息。正文与历史交接共用原尺寸压缩行带，外框另存，按会话估算 8 MiB 上限。搜索、跳转、选择、按键拖动、内容或几何失效时走原路径。离开滚动后按可见范围恢复控件。无历史帧、图表与工具卡继续交给网页。
-- `tests/ui/test_servo_canvas_session.py` 的 `DRIFOX_CANVAS_INK=all` 会把实际视口内的正文与原始帧逐像素比较，另记录首程与返程控件创建数，严格模式要求实际命中。新增 `tests/widgets/test_session_scene.py` 和 `tests/perf/test_servo_stream_plan.py` 分别覆盖资源计费、失效、滚轮以及正文几何和选区。设置 `DRIFOX_STREAM_TRACE=1` 可检查实际复用，只适用于诊断。配套数据和测试口径见 Servo 仓库的 `docs/components/rendering-stage16.md`。
+- `tests/ui/test_servo_canvas_session.py` 增加 `DRIFOX_CANVAS_ALTERNATE=1`，配合 `DRIFOX_CANVAS_WHEEL=640` 测量连续四次往返。设置 `DRIFOX_CANVAS_INK=all` 会把实际视口内的正文与原始帧逐像素比较，另记录首程与返程控件创建数，严格模式要求实际命中。新增 `tests/widgets/test_session_scene.py` 和 `tests/perf/test_servo_stream_plan.py` 分别覆盖资源计费、失效、滚轮以及正文几何和选区。设置 `DRIFOX_STREAM_TRACE=1` 可检查实际复用，只适用于诊断。配套数据和测试口径见 Servo 仓库的 `docs/components/rendering-stage16.md`。
 
 ### 2026-12-26 · 第十五阶段的稳定行、首帧和工具图片预览
 
@@ -2360,4 +2473,124 @@ DRIFOX_FOLD_CYCLES=60 .venv/bin/python -m pytest -q -m ui tests/ui/test_message_
 QT_SCALE_FACTOR=2 DRIFOX_CANVAS_INK=all DRIFOX_CANVAS_STRICT=1 DRIFOX_CANVAS_SESSION=1 DRIFOX_CANVAS_MIX=1 DRIFOX_CANVAS_WHEEL=640 .venv/bin/python -m pytest -qs -m ui tests/ui/test_servo_canvas_session.py
 .venv/bin/python benchmarks/bench_scene_fluency.py --scenes first_paint,switch,scroll,stream,history,layout --session-rounds 40 --stream-chars 48000 --rounds 2
 .venv/bin/python benchmarks/bench_typing.py --chars 260 --with-mention
+```
+
+## 2026-12-26 提问翻页、排队编辑和搜索提交
+
+macOS、Qt offscreen、本地 Servo。保留现有抽屉和键盘交互。提问选项即时切换，只有底色和描边随动效开关过渡。翻页复用同类控件，按选项位置恢复答案，自定义草稿与提交内容分开。排队消息仅刷新发生变化的行。下拉和补全默认按等高行度量，显式设置行高或字体时恢复逐行度量。非 Windows 头像预热使用系统界面字体。
+
+局部对照用修改前保存的模块与当时工作区交替加载，两组旧、新、新、旧。表中为各版本四轮进程中位数的中位数，单位毫秒。每次问答和队列操作包含一次事件处理，取预热后 20 次，下拉含填充、定位、抓取列表，取预热后 16 次。第二组机器负载较高，仍计入结果。
+
+| 操作 | 修改前 | 修改后 |
+|---|---:|---:|
+| 九项轮选中的一次切换 | 4.98 | 0.19 |
+| 前后翻页中的一次切换 | 11.97 | 2.04 |
+| 48 条长消息交换两行 | 16.96 | 0.28 |
+| 48 条长消息编辑后取消 | 68.20 | 4.85 |
+| 普通下拉 3000 行 | 53.95 | 3.24 |
+| 可编辑下拉 3000 行 | 52.52 | 5.20 |
+| 过滤并显示 3000 行补全 | 47.44 | 1.55 |
+
+快速提交查找时先定位目标，再给其他卡片加普通高亮。保持高亮脚本相同，独立一组旧、新、新、旧，去掉预热后每轮五次。一万处匹配，Shift+Enter 至末项位置回调的中位数依次为 106.79、76.85、73.83、96.89 毫秒。首次排版仍会超过 50 毫秒。高负载的一轮可编辑下拉 P95 达到 42.10 毫秒。
+
+测试期间共享分支有并行更新。长会话含 80 轮对话，切换场景共切换 3 次。两次整窗复测覆盖首绘、切换、滚动、流式、历史和布局，8 毫秒心跳 P95 落在 9.1–11.0 毫秒。第二次切换与滚动的 P95 高于初测。整窗值无法归因于单项改动，也不能换算为屏幕帧率。独立物理内存测试切换 48 次，Qt 与 Servo 合计 577.1 MiB，返回空会话 8 秒后 Servo 已退出，主进程保留 199.2 MiB，较初始多 44.8 MiB。
+
+```bash
+export QT_QPA_PLATFORM=offscreen DRIFOX_UI_VISIBLE=0
+.venv/bin/python -m pytest -q tests/widgets/test_{answer_feedback,control_press_feedback,search_submit_order,message_search,combo_popup_feedback}.py
+.venv/bin/python -m pytest -qs tests/perf/test_{question_interactions,queue_interactions,picker_popup_costs,search_submit}.py
+.venv/bin/python -m pytest -q -m ui tests/ui/test_{reply_panels,message_search_flow,composer_focus_frames,settings_first_use,theme_mode_switch}.py
+DRIFOX_MEMORY_SOAK=1 .venv/bin/python -m pytest -qs -m ui tests/ui/test_history_physical_memory.py
+```
+
+## 2026-12-26 文件回删、命令筛选和滚轮换向
+
+文件提及最多保留 24 行。结果变少时收起空闲行，回删时复用，名称和路径分别更新命中。命令索引按目录和置顶集合刷新，输入 `#ski` 后补成 `#skill` 或继续追加 `#agent` 都会重新匹配全部合规条目。两种菜单共用键帽动效，鼠标划过图钉时描述和快捷键位置固定。
+
+macOS、Qt 离屏，同一套依赖交替运行修改前后模块快照，顺序为旧、新、新、旧。表中是两轮各自的 P50，单位为毫秒。每次计时含筛选、重新绑定和抓图。共享工作区同期有目录检索和控件改动。
+
+| 操作 | 修改前 | 修改后 |
+| --- | ---: | ---: |
+| 2,000 个文件收窄至一项再退格 | 16.79 / 13.16 | 3.47 / 3.44 |
+| 3,000 条命令含描述，切换搜索条件 | 7.71 / 7.50 | 4.18 / 3.42 |
+
+单格 4.5 像素时，20 次正反滚动从偏离 20 像素变为回到起点，两格同向累计 9 像素。保留默认即时滚动和触控板像素直通。可选过渡按当前帧续滚，换向或外部拖动时取消旧目标。跨屏拖选以正文实际行位置起选，检查第二次滚动后首段选区仍在。硬件输入和桌面合成未测。
+
+```bash
+export QT_QPA_PLATFORM=offscreen
+.venv/bin/python -m pytest -q tests/utils/test_scroll_tuning.py tests/widgets/test_{card_drag_selection,completion_redraw,combo_popup_feedback}.py
+.venv/bin/python -m pytest -qs tests/perf/test_completion_redraw_costs.py
+```
+
+## 2026-12-26 大目录首帧与菜单检索
+
+项目、工作区、成员和分支菜单共用 SDK 的 `ChoiceSearch`。焦点描边支持中途反向和关闭动效，计数与清除按钮不改变编辑区宽度。批量装入项目名称，连续筛选只更新可见性变化的行。方向键及 Page Up、Page Down 保留输入焦点。
+
+文件扫描按父目录建立索引。实时大清单搜索每批至多 8192 个候选，输入变化取消旧批次，确认时补完当前查询。文件已预热时，历史标题在后台读取，返回后保留可见路径未变的键盘选择。过期重扫时按最后输入筛选，未知目录不能误选根目录文件。
+
+在 macOS 离屏环境交替运行六个进程。基线替换 `f6b08001d` 的 `choice_list.py`、`project_tray.py`、`file_mention_card.py`，其他依赖和脚本共用。下表取三轮各自中位数的中位数，单位毫秒。目录使用预建模拟清单，计时包含控件抓帧。桌面合成、物理输入和文件系统扫描耗时不在对照内。
+
+| 操作 | 基线 | 工作区 |
+| --- | ---: | ---: |
+| 打开 2000 个项目的菜单 | 7.26 | 2.42 |
+| 切入含 6 万个文件的单层目录 | 21.256 | 2.465 |
+| 6 万个文件实时模糊查询，每次输入中最长的事件处理 | 17.656 | 2.785 |
+| 同一查询从输入到首帧 | 19.677 | 17.583 |
+| 模拟读库延迟 50 毫秒，已预热的文件首帧 | 54.189 | 0.596 |
+| 同一模拟中，会话标题齐备 | 54.354 | 54.166 |
+
+复测用 `QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -qs tests/perf/test_directory_navigation.py tests/perf/test_navigation_latency.py::test_project_search`。回归覆盖目录粘贴、后台刷新、立即回车、切项目、关闭菜单、减少动效与中途换词，见 `tests/widgets/test_mention_cold_open.py`、`test_mention_search_reuse.py` 和 `test_navigation_feedback.py`。
+
+## 2026-12-26 启动后左侧历史会话列表
+
+侧栏先于历史插件创建。历史插件隐藏自己的按钮，注册服务后，按钮列表可能完全相同。侧栏现在在比较按钮前同步历史页。重复刷新保留已有页面，服务替换或卸载时移除旧页。收起侧栏、使用工作区树或标题栏专属列表时，等用户回到展开的会话列表再创建历史页。
+
+macOS Qt 离屏运行 `main.py`，使用独立数据目录、内置插件、9 个项目和 306 条合成会话。启动后不做界面操作。修复前开关启动动画各测一次，进入主程序 10 秒后历史页仍未创建。修复后每种状态各测三次，通过侧栏抓图观察会话标题出现，采样间隔约 32 毫秒，随事件循环负载波动。Web 页面首次报告画面时可能只显示「已归档」。
+
+| 启动动画 | 从主窗口显示到看到标题，三次采样 | 从进入主程序到看到标题，中位数 |
+| --- | --- | ---: |
+| 狐狸动画开启 | 159、166、169 ms | 6.22 s |
+| 关闭 | 1450、1639、1542 ms | 1.77 s |
+
+动画开启时，主窗口显示前已读到全部会话。关闭时，窗口先显示启动占位，再加载插件。测量不包含原生桌面合成或用户安装的插件。回归检查首屏像素、搜索后打开会话，以及无按钮变更时的延迟注册、热重载与卸载。
+
+```bash
+export QT_QPA_PLATFORM=offscreen
+.venv/bin/python -m pytest -q tests/plugins/test_sidebar_history.py
+.venv/bin/python -m pytest -q tests/ui/test_background_selftest.py::test_history_search
+```
+
+
+## 2026-12-26 设置下拉、提示与侧栏恢复
+
+macOS、Qt offscreen、本地 Servo。相同依赖下交替运行六个进程，每侧取三次中位数。246 种字体首次展开由 383.97 ms 降到 21.36 ms，首屏由 246 行减至 11 行。80 个长标题换色由 66.87 ms 降到 12.22 ms，宽度微调由 64.25 ms 降到 37.63 ms。160 个隐藏提示换肤由 26.755 ms 降到 0.018 ms。测量涵盖脚本及布局，未测桌面呈现。
+
+侧栏反向动画验证到最后一帧。工作台因挤压而自动恢复时保留用户左栏宽度，工作台记忆宽度不变。启动计时器只临时调整默认老年代阈值，在回收前或关窗时还原。100 轮会话对照中，第二次滚动的最长心跳间隔中位数由 44.1 ms 降至 34.8 ms。另一次六场景回放在流式阶段仍有 50.4 ms 间隔，同场记录 32.5 ms 全代回收。
+
+```bash
+export QT_QPA_PLATFORM=offscreen
+.venv/bin/python -m pytest -qs tests/perf/test_settings_options.py tests/perf/test_tooltip_costs.py
+.venv/bin/python -m pytest -q tests/core/test_startup_idle.py tests/widgets/test_workbench_header_row.py
+.venv/bin/python -m pytest -q -m ui tests/ui/test_sidebar_drag_live.py tests/ui/test_jump_button_frames.py
+.venv/bin/python benchmarks/bench_scene_fluency.py --startup-idle --scenes first_paint,switch,scroll,stream,history,layout --session-rounds 100 --stream-chars 48000 --rounds 3 --repeat 2
+```
+
+## 2026-12-26 长会话查找、模型候选和回复文件审阅
+
+macOS arm64、PyQt5、Qt offscreen。用户气泡跨卡复用一段最多 256 个选区，换词或改正文时失效。模型候选按需加载，折叠箭头和高度可从中途反向。文件列表复用相同路径的行，按批补齐大清单。文件对比在后台生成，撤销预览只接收当前选择的报告，迟到的结果不能覆盖文件变更警告。
+
+| 操作 | 基线 | 复测 |
+| --- | ---: | ---: |
+| 120 批混排历史搜索“结果”，中位耗时 | 6.298 ms | 1.704 ms |
+| 5 万处匹配，切出再返回同一用户气泡，中位耗时 | 9.432 ms | 0.025 ms |
+| 4000 个候选全部加回并抓图，交替对照中位耗时 | 166.78 ms | 14.55 ms |
+| 160 个文件展开后更新单行统计并抓图，中位耗时 | 45.724 ms | 0.956 ms |
+| 2.4 万行文件切换撤销预览，选择回调范围 | 16.62–35.78 ms | 0.07–0.09 ms |
+
+全部加回在同一进程交替测试，每组去掉首次后取 8 次。替换为 `6452fc49f` 的 `_fill_rows` 和 `_add_tokens` 得到基线，单独使用工作区当前 `_fill_rows` 为 30.24 ms，两者都使用工作区实现为 14.55 ms。其余数据为共享工作区前后采样。160 行首次展开的同步处理从 27.42 降至 3.45 ms，全部挂载并抓图从 50.12 增至 63.09 ms。后台报告到达渲染入口需 27.94–46.22 ms，含轮询，不含 Servo 绘制。真实 Servo 文档的选择一致性另测。以上测量不包含原生桌面合成。
+
+```bash
+export QT_QPA_PLATFORM=offscreen DRIFOX_UI_VISIBLE=0
+.venv/bin/python -m pytest -qs tests/perf/test_bulk_ui_actions.py tests/perf/test_file_changes_interaction.py tests/perf/test_picker_and_find_navigation.py
+.venv/bin/python -m pytest -q tests/widgets/test_search_and_candidates.py tests/widgets/test_file_review_interaction.py
 ```

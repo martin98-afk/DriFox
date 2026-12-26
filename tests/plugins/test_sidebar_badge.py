@@ -6,6 +6,7 @@
 - refresh_ui_plugins 把 metadata.sidebar_badge 渲染到行尾胶囊
 - 胶囊值变化只改文本，不重建行（签名短路不被徽标击穿）
 """
+
 from unittest.mock import patch
 
 import pytest

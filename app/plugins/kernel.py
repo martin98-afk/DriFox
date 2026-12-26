@@ -82,6 +82,7 @@ ROOT_FILE_COMPONENTS: Dict[str, str] = {
     # → 映射到 sentinel "__manifest__"，触发 backend 遍历该插件全部已声明 components 全量重载
     # （不在 KNOWN_COMPONENTS 内，registry 无对应 reloader — 特殊值由 _reload_single_plugin 拦截处理）
     ".drifox-plugin": "__manifest__",
+    ".claude-plugin": "__manifest__",
 }
 
 

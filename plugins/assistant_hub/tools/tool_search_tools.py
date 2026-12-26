@@ -782,8 +782,8 @@ def _search_impl(tool_ctx=None, **kw):
 
     # 已经精确查全的定义无需再提示单查，避免诱导模型重复检索。
     header = caution + "已列工具直接调用，其余用 tool_execute。"
-    if queries or candidates:
-        header += "用 tool_names 单查定义，大型定义按路径展开。"
+    if (queries and (len(results) > detail_count or more)) or candidates:
+        header += "仅缺参数时用 tool_names 单查定义。"
     sections = [header, hint] if hint else [header]
     used = len(header) + len(hint)
     deferred = []

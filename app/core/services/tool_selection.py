@@ -87,7 +87,8 @@ def _bounded_call(config, sid, messages, cancelled, deadline):
     if remaining <= 0 or cancelled() or not _SLOTS.acquire(blocking=False):
         return ""
 
-    if not _THREADS.acquire(blocking=False):
+    threads = _THREADS
+    if not threads.acquire(blocking=False):
         _SLOTS.release()
         return ""
 
@@ -103,14 +104,14 @@ def _bounded_call(config, sid, messages, cancelled, deadline):
         except Exception as exc:
             logger.debug(f"[ToolSelection] 模型不可用 {type(exc).__name__}")
         finally:
-            _THREADS.release()
+            threads.release()
             done.set()
 
     try:
         try:
             threading.Thread(target=run, daemon=True, name="ToolSelection").start()
         except Exception:
-            _THREADS.release()
+            threads.release()
             raise
         while not done.wait(min(0.05, max(0.0, deadline - time.monotonic()))):
             if expired():

@@ -62,7 +62,9 @@ def test_palette_switch_with_long_names(qtbot):
     page.show()
     qtbot.waitUntil(lambda: bool(page._view and page._committed_height), timeout=10000)
     try:
-        samples = _evaluate(page._view, """(() => {
+        samples = _evaluate(
+            page._view,
+            """(() => {
             const css = document.getElementById('theme').textContent;
             if (document.querySelectorAll('.model-name').length !== 80) return [];
             return Array.from({length:7},(_,i)=>{
@@ -71,9 +73,28 @@ def test_palette_switch_with_long_names(qtbot):
                 void document.body.offsetHeight;
                 return performance.now()-start;
             });
-        })()""")
+        })()""",
+        )
         assert len(samples) == 7
         print(f"80 行更换配色中位 {median(samples[1:]):.2f} ms")
+        widths = _evaluate(
+            page._view,
+            """(() => {
+            const root = document.getElementById('root');
+            const times = Array.from({length:7},(_,i)=>{
+                const start = performance.now();
+                root.style.width = (i%2 ? 629 : 630)+'px';
+                fitAll(root);
+                void document.body.offsetHeight;
+                return performance.now()-start;
+            });
+            const names = [...root.querySelectorAll('.model-name')];
+            if (names.some(n=>n.scrollWidth>n.clientWidth+1)) return [];
+            return times;
+        })()""",
+        )
+        assert len(widths) == 7
+        print(f"80 行宽度微调中位 {median(widths[1:]):.2f} ms")
     finally:
         page.hide()
         page._view.shutdownRenderer()

@@ -466,11 +466,11 @@ class SimpleHoverTooltip(QWidget):
 
 
 # 所有带提示的控件都会收到布局、绘制等高频事件。只对提示相关事件解引用目标。
-_TIP_ENTER = (QEvent.Enter, QEvent.HoverEnter)
-_TIP_LEAVE = (QEvent.Leave, QEvent.HoverLeave)
-_TIP_HIDE = (*_TIP_LEAVE, QEvent.Hide, QEvent.HideToParent)
-_TIP_PRESS = (QEvent.MouseButtonPress, QEvent.MouseButtonDblClick)
-_TIP_EVENTS = frozenset((QEvent.ToolTip, QEvent.ToolTipChange, *_TIP_ENTER, *_TIP_HIDE, *_TIP_PRESS))
+_TIP_ENTER = (QEvent.Type.Enter, QEvent.Type.HoverEnter)
+_TIP_LEAVE = (QEvent.Type.Leave, QEvent.Type.HoverLeave)
+_TIP_HIDE = (*_TIP_LEAVE, QEvent.Type.Hide, QEvent.Type.HideToParent)
+_TIP_PRESS = (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick)
+_TIP_EVENTS = frozenset((QEvent.Type.ToolTip, QEvent.Type.ToolTipChange, *_TIP_ENTER, *_TIP_HIDE, *_TIP_PRESS))
 
 
 class _HoverTooltipFilter(QObject):

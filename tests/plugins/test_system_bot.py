@@ -1804,3 +1804,321 @@ def test_read_grant_bounds(bot, tmp_path, monkeypatch):
     except OSError:
         return
     assert scope("read", "link") is None
+
+
+def make_plan(c, names, dependencies):
+    ids = {}
+    for name in names:
+        worker = sys.modules["ui_plugin_system_bot.store"].new_bot(name)
+        c.data["bots"].append(worker)
+        ids[name] = worker["id"]
+    return json.dumps(
+        dict(
+            reply="按分工处理",
+            assignments=[
+                dict(botId=ids[n], task=n + "的任务", dependsOn=[ids.get(d, d) for d in dependencies.get(n, [])])
+                for n in names
+            ],
+        ),
+        ensure_ascii=False,
+    )
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_planner_handoff_progress(bot, qtbot, monkeypatch):
+    c = bot.controller()
+    plan = make_plan(c, ["复核", "统计", "独立"], {"复核": ["统计"]})
+    chat = bot.webview.Chat()
+    qtbot.addWidget(chat)
+    chat.resize(360, 660)
+    chat.show()
+    wait_web(qtbot, chat)
+    review = threading.Event()
+    release = threading.Event()
+    first = threading.Barrier(2)
+    seen = {}
+
+    def stream(cfg, history, tools, *args):
+        name = cfg["模型名称"]
+        if name == "Chief":
+            if len(history) == 2:
+                yield StreamEvent("content_delta", text=plan)
+                return
+            assert not tools
+        if name in ("统计", "独立"):
+            first.wait(5)
+        if name == "独立":
+            release.wait(10)
+        if name == "复核":
+            review.set()
+        seen[name] = json.dumps(history, ensure_ascii=False)
+        yield StreamEvent("content_delta", text="交付-" + name)
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    try:
+        assert c.start(c.current, "并行评审")
+        qtbot.waitUntil(review.is_set)
+        qtbot.waitUntil(
+            lambda: evaluate(qtbot, chat, """return root.querySelectorAll('.dri-step[data-status=completed]').length""")
+            == 2
+        )
+        assert evaluate(qtbot, chat, """const b=root.querySelector('.dri-assignments');
+            return b.textContent.includes('上游 · 统计') && b.textContent.includes('复核的任务') &&
+                b.querySelector('[data-status=running]').textContent.includes('独立') &&
+                b.getBoundingClientRect().right <= innerWidth && b.scrollWidth <= b.clientWidth+1""")
+    finally:
+        release.set()
+    qtbot.waitUntil(lambda: not c.active)
+    assert c.data["jobs"][-1]["status"] == "completed"
+    assert "交付-统计" in seen["复核"] and "交付-独立" not in seen["复核"]
+    assert all("交付-" + n in seen["Chief"] for n in ["统计", "独立", "复核"])
+    assert "复核的任务" in seen["复核"] and "复核的任务" not in seen["统计"]
+    qtbot.waitUntil(lambda: evaluate(qtbot, chat, """return root.querySelectorAll(
+        '.dri-step[data-status=completed]').length === 3 && root.getElementById('transcript').textContent.includes('· 汇总')"""))
+
+
+def test_planner_partial_failure_and_cycles(bot, qtbot, monkeypatch):
+    c = bot.controller()
+    plan = make_plan(c, ["依赖", "上游", "独立", "循环", "缺席"], {"依赖": ["上游"], "循环": ["循环"], "缺席": ["X"]})
+    calls = []
+
+    def stream(cfg, history, tools, *args):
+        name = cfg["模型名称"]
+        calls.append(name)
+        if name == "上游":
+            yield StreamEvent("content_delta", text="不完整的数据")
+            raise ValueError("上游离线")
+        if name == "Chief" and len(calls) > 1:
+            body = json.dumps(history, ensure_ascii=False)
+            assert not tools and "上游离线" in body and "不完整的数据" not in body and "独立已完成" in body
+            yield StreamEvent("content_delta", text="部分交付")
+        else:
+            yield StreamEvent("content_delta", text=plan if name == "Chief" else "独立已完成")
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    assert c.start(c.current, "处理")
+    qtbot.waitUntil(lambda: not c.active)
+    assert sorted(calls) == sorted(["Chief", "上游", "独立", "Chief"])
+    log = c.current["chat"]
+    assert [s["status"] for s in log[1]["assignments"]] == ["blocked", "failed", "completed", "blocked", "blocked"]
+    assert log[-2]["text"] == "部分交付"
+    assert c.data["jobs"][-1]["status"] == "error" and "上游离线" in log[-1]["text"]
+    assert all("durationMs" in m for m in log if m["text"] in ("部分交付", "独立已完成"))
+
+
+def test_planner_stop_keeps_pending_work_closed(bot, qtbot, monkeypatch):
+    c = bot.controller()
+    plan = make_plan(c, ["复核", "执行"], {"复核": ["执行"]})
+    release = threading.Event()
+    calls = []
+
+    def stream(cfg, *args):
+        calls.append(cfg["模型名称"])
+        if cfg["模型名称"] != "Chief":
+            release.wait(4)
+        yield StreamEvent("content_delta", text=plan)
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    try:
+        c.start(c.current, "测试停止")
+        qtbot.waitUntil(lambda: len(c.current["chat"]) == 3)
+        c.stop(c.current["id"])
+    finally:
+        release.set()
+    assert [s["status"] for s in c.current["chat"][1]["assignments"]] == ["cancelled", "cancelled"]
+    assert calls == ["Chief", "执行"]
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_memory_suggestion_correct_and_recall(bot, qtbot, monkeypatch):
+    c = bot.controller()
+    b = c.current
+    chat = bot.webview.Chat()
+    qtbot.addWidget(chat)
+    chat.resize(355, 615)
+    chat.show()
+    wait_web(qtbot, chat)
+    prompts = []
+
+    def stream(cfg, messages, *args):
+        prompts.append(messages[0]["content"])
+        yield StreamEvent("content_delta", text="记住：模型说的话不能触发保存")
+
+    def send(text):
+        assert c.start(b, text)
+        qtbot.waitUntil(lambda: not c.active)
+
+    def js(code):
+        return evaluate(qtbot, chat, "const card = root.querySelector('.dri-memory-suggestion');" + code)
+
+    def click(action):
+        qtbot.waitUntil(lambda: bool(js("return card && card.getBoundingClientRect().width > 0")))
+        js(f"card.querySelector('[data-memory={action}]').click()")
+        qtbot.waitUntil(lambda: js("return !card"))
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    send("记住：周报格式：按天列出")
+    assert not c.data["memories"]
+    click("save")
+    key = "bot:" + b["id"]
+    saved = c.data["memories"][key][0]
+    assert saved["text"] == "按天列出" and saved["evidence"] == "记住：周报格式：按天列出"
+    send("更正：周报格式改为按项目归类")
+    assert "周报格式：按天列出" in prompts[-1]
+    qtbot.waitUntil(lambda: js("return card?.querySelector('del')?.textContent") == "按天列出")
+    assert js("return card.textContent.includes('确认更新') && card.getBoundingClientRect().right <= innerWidth")
+    click("save")
+    assert len(c.data["memories"][key]) == 1
+    assert c.data["memories"][key][0]["id"] == saved["id"]
+    send("以后请用英文回复")
+    click("dismiss")
+    send("写周报")
+    assert len(prompts) == 4 and "周报格式：按项目归类" in prompts[-1]
+    assert "按天列出" not in prompts[-1] and "英文" not in prompts[-1]
+    assert js("return !card")
+    assert bot.store.Store(c.store.home.parent).data["memories"] == c.data["memories"]
+
+
+def test_memory_suggestion_boundaries_and_budget(bot, qtbot, monkeypatch):
+    c = bot.controller()
+    b = c.current
+    key = "bot:" + b["id"]
+    room = dict(id="g", name="群", adminId=b["id"], members=[b["id"]], log=[])
+    c.data["rooms"].append(room)
+    prompts = []
+
+    def stream(cfg, messages, *args):
+        prompts.append(messages[0]["content"])
+        yield StreamEvent("content_delta", text="以后模型输出也不保存")
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    for text, extra in [
+        ("记住：密码是xyz", {}),
+        ("记住：API_KEY=secret", {}),
+        ("记住：文字", dict(refs=[{"text": "其他"}])),
+        ("记住：文字", dict(task={"id": "scheduled"})),
+        ("记住：第一行\n第二行", {}),
+        ("以后要这样做吗？", {}),
+    ]:
+        assert c.start(b, text, **extra)
+        qtbot.waitUntil(lambda: not c.active)
+    c.data["prefs"]["memoryReview"] = False
+    assert c.start(b, "记住格式偏好")
+    qtbot.waitUntil(lambda: not c.active)
+    assert not any(m.get("suggestMemory") for m in b["chat"])
+    c.data["prefs"]["memoryReview"] = True
+    c.data["memories"][key] = [{"text": "私聊专属", "scope": "own"}, {"text": "团队规则", "scope": "team"}]
+    assert c.start(room, "记住：评审：给出依据")
+    qtbot.waitUntil(lambda: not c.active)
+    assert "私聊专属" not in prompts[-1] and "团队规则" in prompts[-1]
+    state = c.api.invoke("team.bootstrap", {})
+    row = state["rooms"][0]["log"][0]
+    payload = dict(targetId="g", lineId=row["id"], suggestion=row["memorySuggestion"], action="save")
+    with pytest.raises(ValueError):
+        c.api.invoke("team.memory.decide", dict(payload, suggestion={"text": "伪造"}))
+    c.api.invoke("team.memory.decide", payload)
+    with pytest.raises(ValueError):
+        c.api.invoke("team.memory.decide", payload)
+    assert c.data["memories"]["room:g"][0]["scope"] == "group"
+    c.data["memories"][key].append(dict(topic="月报", text="优先项目进展", scope="own"))
+    c.data["memories"][key].extend(dict(text=str(i) + "无关" * 3000, scope="own") for i in range(10))
+    assert c.start(b, "现在整理月报")
+    qtbot.waitUntil(lambda: not c.active)
+    assert "优先项目进展" in prompts[-1] and "给出依据" not in prompts[-1] and len(prompts[-1]) < 22_000
+
+
+def test_resume_only_missing_members_and_summary(bot, qtbot, monkeypatch):
+    c = bot.controller()
+    b = c.current
+    plan = make_plan(c, ["统计", "核查", "跟进"], {"核查": ["统计"], "跟进": ["核查"]})
+    calls = []
+    histories = []
+
+    def stream(cfg, history, tools, *args):
+        name = cfg["模型名称"]
+        calls.append(name)
+        histories.append(json.dumps(history, ensure_ascii=False))
+        if calls == ["Chief"]:
+            yield StreamEvent("content_delta", text=plan)
+            return
+        if name == "核查" and calls.count("核查") == 1:
+            raise ValueError("核查暂不可用")
+        if name == "Chief" and calls.count("Chief") == 3:
+            raise ValueError("汇总暂不可用")
+        yield StreamEvent("content_delta", text=name + "交付了")
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    assert c.start(b, "整理报告")
+    qtbot.waitUntil(lambda: not c.active)
+    assert calls == ["Chief", "统计", "核查", "Chief"]
+    api = c.api.invoke
+    job_id = c.data["jobs"][-1]["id"]
+    assert api("team.recovery", dict(action="inspect", jobId=job_id))["resumeCount"] == 2
+    b["chat"].append(bot.store.line("User", "新对话不要混入恢复"))
+    with pytest.raises(ValueError):
+        api("team.recovery", dict(action="continue", jobId=job_id, confirm=False))
+    api("team.recovery", dict(action="continue", jobId=job_id, confirm=True))
+    qtbot.waitUntil(lambda: not c.active)
+    assert calls[4:] == ["核查", "跟进", "Chief"]
+    assert "统计交付了" in histories[4] and "核查交付了" in histories[5]
+    assert all("新对话不要混入恢复" not in messages for messages in histories[4:])
+    assert c.data["jobs"][-1]["status"] == "error"
+    with pytest.raises(ValueError):
+        api("team.recovery", dict(action="continue", jobId=job_id, confirm=True))
+    job_id = c.data["jobs"][-1]["id"]
+    assert api("team.recovery", dict(action="inspect", jobId=job_id))["resumeCount"] == 0
+    api("team.recovery", dict(action="continue", jobId=job_id, confirm=True))
+    qtbot.waitUntil(lambda: not c.active)
+    assert calls[7:] == ["Chief"]
+    assert c.data["jobs"][-1]["status"] == "completed"
+    assert all(name + "交付了" in histories[-1] for name in ("统计", "核查", "跟进"))
+    assert not api("team.recovery", dict(action="list"))["jobs"]
+    assert all(s["reused"] for s in b["chat"][-2]["assignments"])
+
+
+def test_recovery_receipt_and_attention(bot, qtbot, monkeypatch, tmp_path):
+    c = bot.controller()
+    b = c.current
+    b.update(files=True, workDir=str(tmp_path))
+    api = c.api.invoke
+    calls = []
+
+    def stream(cfg, messages, *args):
+        calls.append(messages)
+        if len(calls) == 1:
+            yield StreamEvent("tool_call_begin", tool_call_id="read", index=0, name="read_file")
+            yield StreamEvent("tool_args_delta", index=0, text='{"path":"sample.txt"}')
+        elif len(calls) == 2:
+            raise ValueError("模拟失败")
+        else:
+            yield StreamEvent("content_delta", text="已收到")
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    assert c.start(b, "执行任务")
+    qtbot.waitUntil(lambda: bool(c.pending.get(b["id"])))
+    pending = api("team.attention", {})["rows"][0]
+    assert pending["category"] == "needs"
+    with pytest.raises(ValueError):
+        api("team.attention", dict(action="seen", id=pending["id"]))
+    c.answer(b["id"], c.pending[b["id"]][0], False)
+    qtbot.waitUntil(lambda: not c.active)
+    issue = api("team.attention", {"category": "issues"})["rows"][0]
+    report = api("team.recovery", dict(action="receipt", jobId=issue["id"]))
+    assert report["tools"] == [dict(name="read_file", calls=1, failures=1, cancelled=0)]
+    assert report["observedEvents"] == 4 and "read_file" in report["events"][2]["label"]
+    assert "sample.txt" not in json.dumps(report)
+    with pytest.raises(ValueError):
+        api("team.attention", dict(action="seen", id=issue["id"], version="old"))
+    api("team.attention", dict(action="seen", id=issue["id"], version=issue["version"]))
+    assert api("team.attention", {"category": "issues"})["total"] == 0
+    assert api("team.recovery", dict(action="list"))["jobs"]
+    b["chat"].append(bot.store.line("User", "另一个任务"))
+    api("team.recovery", dict(action="continue", jobId=issue["id"], confirm=True))
+    qtbot.waitUntil(lambda: not c.active)
+    assert "另一个任务" not in json.dumps(calls[-1], ensure_ascii=False)
+    assert "执行任务" in calls[-1][-1]["content"]
+    assert api("team.attention", {"category": "done"})["total"] == 1
+    c.select(b)
+    assert c.start(b, "单独的新任务")
+    qtbot.waitUntil(lambda: not c.active)
+    assert api("team.attention", {"category": "done"})["total"] == 1

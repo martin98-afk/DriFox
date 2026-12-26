@@ -15,6 +15,7 @@ from loguru import logger
 
 from app.plugins.capabilities import catalog
 from app.plugins.capabilities.pool import CapabilityPool
+from app.plugins.capabilities.scope import PluginScope
 from app.plugins.contracts.capabilities import CapabilityProvider
 
 _UNSET = object()
@@ -39,6 +40,7 @@ class CapabilityRegistry:
     UNGATED: Tuple[str, ...] = ("state.kv", "plugin.log")
 
     def __init__(self) -> None:
+        self._scopes: dict[str, PluginScope] = {}
         self._entries: Dict[Tuple[str, str], _Entry] = {}
         # 旧键具名变体：(legacy_key, surface) -> 有该旧键专属实现的 provider。
         # 一个能力（授权单位）可对应多个语义不同的旧键（API 单位）：
@@ -129,7 +131,16 @@ class CapabilityRegistry:
         # S2：注册面变化递增版本戳（热重载卸载路径；幂等重复卸载只是多失效一次缓存，正确性无损）
         self._entries_version += 1
 
+    def scope_for(self, plugin: str) -> PluginScope:
+        """同一插件的所有池共享资源生存期；卸载后重建不会复用旧清理动作。"""
+        scope = self._scopes.get(plugin)
+        if scope is None:
+            scope = self._scopes.setdefault(plugin, PluginScope(plugin))
+        return scope
+
     def clear(self) -> None:
+        for plugin in set(self._scopes) | set(self._plugin_subs):
+            self.release_plugin(plugin)
         self._entries.clear()
         self._legacy_entries.clear()
         self._declared_cache.clear()
@@ -327,7 +338,10 @@ class CapabilityRegistry:
 
     def release_plugin(self, plugin: str) -> int:
         """断开该插件登记的全部订阅，返回成功断开数。卸载插件时调用。"""
+        scope = self._scopes.pop(plugin or "", None)
         pairs = self._plugin_subs.pop(plugin or "", [])
+        if scope is not None:
+            scope.close()
         n = 0
         for signal, slot in pairs:
             try:

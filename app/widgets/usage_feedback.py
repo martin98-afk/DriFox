@@ -40,8 +40,10 @@ class UsageBar(QWidget):
         self._start = self._shown
         targets = tuple(max(0.0, frac) for frac, _ in segments)
         self._target = targets
-        if same_series and self.isVisible() and any(
-            abs(a - b) * self.width() >= 1 for a, b in zip(self._start, targets)
+        if (
+            same_series
+            and self.isVisible()
+            and any(abs(a - b) * self.width() >= 1 for a, b in zip(self._start, targets))
         ):
             if retarget(self._motion, 0, 1, duration=Animations.HOVER_MS, curve=Animations.EASE_HOVER):
                 return
@@ -56,15 +58,15 @@ class UsageBar(QWidget):
             self._shown = tuple(a + (b - a) * progress for a, b in zip(self._start, self._target))
         self.update()
 
-    def hideEvent(self, event):
+    def hideEvent(self, a0):
         self._motion.stop()
         self._shown = self._target
-        super().hideEvent(event)
+        super().hideEvent(a0)
 
-    def paintEvent(self, event):
+    def paintEvent(self, a0):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
-        painter.setPen(Qt.NoPen)
+        painter.setPen(Qt.PenStyle.NoPen)
         mask = QPainterPath()
         radius = self.height() / 2
         mask.addRoundedRect(QRectF(self.rect()), radius, radius)
@@ -87,6 +89,8 @@ def position_usage_tip(anchor, tip):
     """优先向窗口内部展开，空间不足时翻转，避开触发圆环与任务栏。"""
     pos = anchor.mapToGlobal(QPoint())
     screen = anchor.screen() or QApplication.primaryScreen()
+    if screen is None:
+        return
     bounds = screen.availableGeometry().adjusted(5, 5, -5, -5)
     x = pos.x() + (anchor.width() - tip.width()) // 2
     above = pos.y() - tip.height() - 4

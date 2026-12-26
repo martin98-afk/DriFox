@@ -198,13 +198,27 @@ def chat_completion_text(
     if top_p is not None:
         kwargs["top_p"] = top_p
 
-    stream = client.chat.completions.create(**kwargs)
+    from app.plugins.contracts.request_control import current_request
+    from app.plugins.contracts.stream_sink import StreamInterruptedError
+
+    control = current_request()
+    if control:
+        control.claim()
     parts = []
-    for chunk in stream:
-        # 终结 chunk（如携带 usage 的最后一片）choices 可能为空列表，防越界
-        if not chunk.choices:
-            continue
-        delta = chunk.choices[0].delta
-        if delta and delta.content:
-            parts.append(delta.content)
+    finish_reason = None
+    with client.chat.completions.create(**kwargs) as stream:
+        for chunk in stream:
+            # usage 可在结束标记之后到达，不能覆盖已取得的 finish_reason。
+            if not chunk.choices:
+                continue
+            choice = chunk.choices[0]
+            if choice.delta and choice.delta.content:
+                parts.append(choice.delta.content)
+            if choice.finish_reason:
+                finish_reason = choice.finish_reason
+    if control:
+        control.remaining()
+    # 即使已有可解析的 JSON，截断和过滤结果也不能用于自动审核或插件代答。
+    if finish_reason != "stop":
+        raise StreamInterruptedError(f"模型未完整返回文本（{finish_reason or '缺少结束标记'}）")
     return "".join(parts)

@@ -58,18 +58,6 @@ class StreamInterruptedError(RuntimeError):
         self.retryable = retryable
 
 
-def require_stream_finish(events: Iterable[StreamEvent]) -> Iterable[StreamEvent]:
-    """传输器收到部分内容后，网络 EOF 不能替代协议的结束标记。"""
-    started = finished = False
-    for event in events:
-        started = True
-        if event.type == "finish":
-            finished = True
-        yield event
-    if started and not finished:
-        raise StreamInterruptedError("[连接中断] 模型响应缺少结束标记，已收到的内容可能不完整。")
-
-
 @dataclass
 class StreamEvent:
     """归一化流式事件（协议无关的中间表示）。

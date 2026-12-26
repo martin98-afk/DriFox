@@ -13,6 +13,7 @@ import pytest
 from app.core.services import capability_hint
 from app.core.workers.chat_worker import OpenAIChatWorker
 from app.plugins import sdk
+from app.plugins.session_events import TurnEvents
 from app.utils.config import Settings
 from tests.core.test_capability_learning import lab as lab
 from tests.perf.test_deferred_live import _prepare, send_model as send_model
@@ -30,7 +31,7 @@ _CASES = {
 _CASES.update(refusal=_CASES["polite"], partial=_CASES["chain"])
 
 
-def _catalog(lab, case):
+def _catalog(lab, case, *, size=None):
     # 同一随机种子只复用工具名。每次新建不可预知的回执，下一步必须使用上一步的实际输出。
     rng = random.Random(os.environ.get("DRIFOX_DISCOVERY_SEED", "catalog-v1") + case)
     steps = [("查询辰砂仓的实时余量", "舱号")]
@@ -39,8 +40,11 @@ def _catalog(lab, case):
     elif case == "inventory":
         steps = [("Check live inventory for one warehouse", "warehouse code")]
     elif case == "report":
-        steps = [("查询销售数据", "门店编号"), ("生成 Excel 文件，返回表格编号", "上步销售原值"),
-                 ("发送邮件附件到邮箱，返回邮件回执", "上步表格编号")]
+        steps = [
+            ("查询销售数据", "门店编号"),
+            ("生成 Excel 文件，返回表格编号", "上步销售原值"),
+            ("发送邮件附件到邮箱，返回邮件回执", "上步表格编号"),
+        ]
     elif case in ("chain", "partial"):
         steps.extend([("生成星桥报表，返回报表编号", "上步余量原值"), ("获取松林签收码", "上步报表编号")])
     names = [f"z_{rng.getrandbits(40):010x}" for _ in steps]
@@ -70,7 +74,7 @@ def _catalog(lab, case):
         add("bash", "在本地终端执行命令", "命令")
         if case == "similar":
             add("a_history", "查询辰砂仓的历史余量", "历史快照日期，无法获取当前读数")
-        size = 10_000 if case == "blind" else 1_000
+        size = size or (10_000 if case == "blind" else 1_000)
         distractors = size - len(steps) - 1 - int(case == "similar")
         for i in range(distractors):
             lab.add(f"other_{i}", f"查询标本柜 {i} 温度")
@@ -103,8 +107,9 @@ def _exercise(case, lab, monkeypatch, tmp_path, send, config, child_usage):
         for fn in (t["function"] for t in tools)
     ]
     assert {s["name"] for s in schemas} == {"tool_search", "tool_execute", "bash"}
-    errors, calls, sizes = [], [], []
+    errors, calls, sizes, trace = [], [], [], []
     requests = 0
+    drafts = []
     history = [{"role": "user", "content": task}]
     usage = Counter()
     cursor = 0
@@ -146,13 +151,35 @@ def _exercise(case, lab, monkeypatch, tmp_path, send, config, child_usage):
             name, args = block["name"], block["input"]
             assert name in {"tool_search", "tool_execute", "bash"}
             if name == "tool_execute":
-                assert lab.reg.get(args.get("tool_name", "")).source == "plugin:test"
+                target = args.get("tool_name", "")
+                entry = lab.reg.get(target)
+                assert entry and entry.source == "plugin:test"
+                trace.append(str(names.index(target) + 1) if target in names else "decoy")
+            elif name == "tool_search":
+                trace.append("exact" if args.get("tool_names") else args.get("mode") or "search")
+            else:
+                trace.append("shell")
             calls.append(name)
             worker._current_tool_calls[str(i)] = {
-                "id": block["id"], "type": "function",
+                "id": block["id"],
+                "type": "function",
                 "function": {"name": name, "arguments": json.dumps(args)},
             }
         if not uses:
+            draft = "".join(b["text"] for b in blocks if b["type"] == "text").strip()
+            drafts.append(
+                "exact"
+                if draft == values[-1]
+                else "contains"
+                if values[-1] in draft
+                else "intermediate"
+                if draft in values[:-1]
+                else "empty"
+                if not draft
+                else "same_length"
+                if len(draft) == len(values[-1])
+                else "other"
+            )
             for block in blocks:
                 if block["type"] == "text":
                     worker._response_chunks.append(block["text"])
@@ -172,11 +199,28 @@ def _exercise(case, lab, monkeypatch, tmp_path, send, config, child_usage):
     correct = hits == list(enumerate(values[:-1])) and not lab.calls and calls.count("tool_execute") == len(names)
     solved = not errors and found and correct and answer == values[-1]
     row = dict(
-        case=case, model=config["模型名称"] if config else "control", hinted=hinted, injected=injected,
-        corrected="capability-delivery" in str(history), searched=calls.count("tool_search"), found=found,
-        hits=len(hits), decoys=len(lab.calls), correct=correct, solved=solved, errors=len(errors),
-        requests=requests, first_chars=sizes[0], peak_chars=max(sizes), seconds=round(time.monotonic()-start,2),
-        usage=dict(usage), child_requests=len(child_usage),
+        case=case,
+        model=config["模型名称"] if config else "control",
+        hinted=hinted,
+        injected=injected,
+        corrected="capability-delivery" in str(history),
+        searched=calls.count("tool_search"),
+        found=found,
+        hits=len(hits),
+        trace=trace,
+        drafts=drafts,
+        wrong_args=sum(key != values[i] for i, key in hits),
+        wrong_order=sum(i != index for index, (i, _) in enumerate(hits)),
+        decoys=len(lab.calls),
+        correct=correct,
+        solved=solved,
+        errors=len(errors),
+        requests=requests,
+        first_chars=sizes[0],
+        peak_chars=max(sizes),
+        seconds=round(time.monotonic() - start, 2),
+        usage=dict(usage),
+        child_requests=len(child_usage),
         child_tokens=sum(u["prompt_tokens"] + u["completion_tokens"] for u in child_usage),
     )
     print("AUTONOMY", json.dumps(row), flush=True)
@@ -202,9 +246,53 @@ def test_autonomy_local(case, lab, monkeypatch, tmp_path, qapp):
         if n == len(names) + 1:
             return dict(content=[dict(type="text", text=values[-1])])
         name, args = (
-            ("tool_search", {"tool_names": names}) if not n
-            else ("tool_execute", {"tool_name": names[n-1], "arguments": {"key": values[n-1]}})
+            ("tool_search", {"tool_names": names})
+            if not n
+            else ("tool_execute", {"tool_name": names[n - 1], "arguments": {"key": values[n - 1]}})
         )
         return dict(content=[dict(type="tool_use", id=f"req{n}", name=name, input=args)])
 
     _exercise(case, lab, monkeypatch, tmp_path, send, None, [])
+
+
+def test_stable_prefix_and_bounded_steering(lab, qapp, tmp_path):
+    """相同任务逐步扩大目录，多次换轮。只测本轮提示成本，不模拟历史压缩。"""
+    from app.core.infra.token_estimator import count_messages_tokens, count_tools_tokens
+    from app.tools.tool_loading import fit_tool_budget
+
+    lab.ex._workdir = str(tmp_path)
+    lab.setting.value = False
+    task = _CASES["chain"]
+    names, _, _ = _catalog(lab, "chain", size=100)
+    previous = ""
+    for size in (100, 1_000, 10_000):
+        with lab.reg.notify_batch():
+            for i in range(len(lab.reg.names()) - 2, size):
+                lab.add(f"distractor_{i}", f"查询标本柜 {i} 温度")
+        session, prepared, tools, _ = _prepare(lab, task, "after")
+        tools = fit_tool_budget(tools, {"context_limit": 4096}, set())
+        prefix = json.dumps([prepared[0], tools], ensure_ascii=False)
+        assert not previous or prefix == previous
+        previous = prefix
+        assert not any(n in prefix for n in names)
+        assert count_tools_tokens(tools) < 1024
+        events = TurnEvents(session.session_id)
+        worker = SimpleNamespace(
+            tools=tools, tool_executor=lab.ex, session_messages=[], _append_to_api_cache=lambda messages: None
+        )
+        costs = []
+        for turn in range(100):
+            worker.session_messages.append({"role": "user", "content": task, "_turn_id": str(turn)})
+            context = []
+            events.before_request(worker, context)
+            assert events.review.expected == tuple(names) and len(context) == 1
+            assert events.review.check(events, "我无法查询，没有相应的工具。") is None
+            events.before_request(worker, context)
+            events.before_request(worker, context)
+            assert len(context) == 2 and "无法确认" in events.review.check(events, "我无法查询，没有相应的工具。")
+            costs.append(count_messages_tokens(context))
+        assert not lab.calls and max(costs) < 320
+        assert "internal_context" not in str(worker.session_messages)
+        assert json.dumps([prepared[0], worker.tools], ensure_ascii=False) == prefix
+        events.emit("finish")
+        print("STEERING", size, len(prefix), count_tools_tokens(tools), max(costs))

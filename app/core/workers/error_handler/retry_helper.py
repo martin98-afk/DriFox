@@ -323,7 +323,10 @@ def create_api_call_with_retry(
         if control:
             control.remaining()
         try:
-            return create_func()
+            result = create_func()
+            if control:
+                control.remaining()
+            return result
         except Exception as e:
             if cancel_check and cancel_check():
                 raise

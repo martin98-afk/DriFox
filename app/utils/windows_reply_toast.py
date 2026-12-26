@@ -23,9 +23,7 @@ class WindowsReplyToaster:
         self._activated = activated
         self._toaster.on_activated = self._on_activated
 
-    def show(
-        self, title: str, message: str, window_id: str, session_id: str, *, allow_reply: bool = True
-    ) -> None:
+    def show(self, title: str, message: str, window_id: str, session_id: str, *, allow_reply: bool = True) -> None:
         field = ToastInputTextBox("message", placeholder="回复 DriFox")
         toast = Toast(
             [title, message],

@@ -10771,13 +10771,20 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._sync_width_idx = 0
         self._process_sync_width_batch(epoch)
 
+    def _resize_batch_is_current(self, epoch: int | None) -> bool:
+        # singleShot 的闭包可能活得比窗口更久，两个分帧阶段都要在访问 Qt 控件前退出。
+        if self._is_destroyed or (epoch is not None and epoch != self._restore_epoch):
+            return False
+        scroll = self.chat_scroll_area
+        return not isinstance(scroll, QWidget) or self._qt_widget_alive(scroll)
+
     def _process_sync_width_batch(self, epoch: int | None = None):
         """第一阶段：分帧推进全量宽度同步；完成后进入第二阶段恢复链。
 
         Args:
             epoch: 链代次。与 self._restore_epoch 不符说明本轮 resize 已作废本链。
         """
-        if epoch is not None and epoch != self._restore_epoch:
+        if not self._resize_batch_is_current(epoch):
             return
         # [L2] 后台页挂起：切回激活时 on_activated 重跑 _sync_all_cards_width（新 epoch）。
         orchestrator = ResizeOrchestrator.get_instance()
@@ -10995,7 +11002,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             epoch: 恢复链代次。与 self._restore_epoch 不符说明本链已被新一轮
                 resize 作废，立即退出，避免多链并存互相清空队列。
         """
-        if epoch is not None and epoch != self._restore_epoch:
+        if not self._resize_batch_is_current(epoch):
             return
         # [L2] 链式恢复途中被切到后台：挂起剩余批次，激活时补跑。
         # 不挂起的话，后台页会继续以批间隔的节奏分配 GPU 缓冲，
@@ -15275,7 +15282,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         frame = HistoryFrame.capture(cards, self._message_batch[batch_idx])
         if frame is not None:
             frame.store(self._batch_placeholders[batch_idx])
-            if os.environ.get("DRIFOX_SESSION_SCENE") == "1":
+            if self.chat_container.__dict__.get("_session_replay"):
                 from app.widgets.session_scene import capture_card, remember_card
 
                 remember_card(self, batch_idx, capture_card(self, batch_idx, cards, frame))
@@ -15363,7 +15370,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
             frame = HistoryFrame.capture(alive_cards, self._message_batch[batch_idx])
         scene_item = None
-        if frame is not None and os.environ.get("DRIFOX_SESSION_SCENE") == "1":
+        if frame is not None and self.chat_container.__dict__.get("_session_replay"):
             from app.widgets.session_scene import capture_card, remember_card
 
             scene_item = capture_card(self, batch_idx, alive_cards, frame)

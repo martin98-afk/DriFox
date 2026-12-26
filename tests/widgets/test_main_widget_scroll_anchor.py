@@ -1465,3 +1465,51 @@ def test_wheel_brings_forward_pending_layout_but_preserves_earlier_deadline(qtbo
     win._on_scroll_changed(280)
     assert timer.interval() == 90
     timer.stop()
+
+
+def test_scroll_button_ignores_transient_gap_but_responds_to_user(qtbot):
+    from PyQt5.QtWidgets import QScrollArea, QWidget
+
+    from app.widgets.scroll_to_bottom_button import ScrollToBottomButton
+
+    host = QWidget()
+    qtbot.addWidget(host)
+    scroll = QScrollArea(host)
+    button = ScrollToBottomButton(host, anchor=scroll)
+    host.show()
+    bar = scroll.verticalScrollBar()
+    bar.setRange(0, 100)
+    bar.setValue(100)
+    button.watch_scrollbar(lambda: button.set_visible_pref(bar.maximum() - bar.value() > 40))
+
+    # 流式排版撑高，视口在下一步贴底，中间不应闪现按钮或创建动画。
+    for end in range(200, 2000, 100):
+        bar.setMaximum(end)
+        assert button.isHidden()
+        bar.setValue(end)
+    assert button.graphicsEffect() is None and not button._settle.isActive()
+    # 手动上滚、回底立即反馈，只有内容变高且没有跟随时才等待一次确认。
+    bar.setValue(100)
+    assert button._fade_target == 1
+    bar.setValue(bar.maximum())
+    assert button._fade_target == 0
+    bar.setMaximum(2400)
+    qtbot.waitUntil(lambda: button._fade_target == 1)
+    assert not button._settle.isActive()
+
+
+def test_scroll_button_uses_the_same_visible_bottom_as_follow():
+    button = MagicMock()
+    win = _make_window(_scroll_to_bottom_button=button)
+    area = win.chat_scroll_area
+    area.widget().height.side_effect = None
+    area.widget().height.return_value = 1200
+    area.viewport().height.return_value = 400
+    bar = area.verticalScrollBar()
+    bar.setRange(0, 1000)
+    bar.value.return_value = 800
+    win._update_scroll_to_bottom_button()
+    button.set_visible_pref.assert_called_once_with(False)
+    area.widget().height.return_value = 1400
+    win._update_scroll_to_bottom_button()
+    button.set_visible_pref.assert_called_with(True)

@@ -899,7 +899,8 @@ class _PageGridMenu(GridMenu):
             for page in pages
         ]
         limit = min(420, (max_height if max_height is not None else 640) - 2 * self.PAD)
-        area = self._setup_grid(panel, entries, stacked=False, limit=limit, current=current_id)
+        columns, _ = self._layout_for(len(entries), self._width)
+        area = self._setup_grid(panel, entries, columns=columns, stacked=False, limit=limit, current=current_id)
         layout.addWidget(area)
         self._fit_pages()
         panel.setFixedWidth(self._width)
@@ -939,7 +940,10 @@ class _PageGridMenu(GridMenu):
             return
         if self._current_provider is not None:
             self._current = self._current_provider()
-        if self._index > index:
+        # 尚未开始键盘导航时，首个方向键应从宿主切换后的当前页出发。
+        if not self._keyboard and self._current_provider is not None:
+            self._index = next((i for i, entry in enumerate(self._entries) if entry.key == self._current), -1)
+        elif self._index > index:
             self._index -= 1
         self._index = min(self._index, len(self._entries) - 1)
         self._fit_pages()
@@ -1741,8 +1745,11 @@ class CustomTitleBar(TitleBarBase):
 
     # ── 布局 ──
 
-    def resizeEvent(self, event) -> None:
-        super().resizeEvent(event)
+    def resizeEvent(self, a0) -> None:
+        super().resizeEvent(a0)
+        # 分隔条的最后一帧可能先改变页签行，再调整标题栏。不要等下一次 hover 才补品牌。
+        if self._is_mac and self.sidebar_pages and a0 is not None and a0.size().width() != a0.oldSize().width():
+            self._sync_titlebar_brand()
         self._sync_tab_centering()
         # 居中占位随宽度变化 → 整组 tab 平移，光标静止时 Qt 不补发 enter/leave
         self._schedule_tab_hover_sync()
@@ -2108,6 +2115,16 @@ class CustomTitleBar(TitleBarBase):
         self._apply_brand_style()
         return box
 
+    def _sync_titlebar_brand(self) -> None:
+        brand = getattr(self, "_titlebar_brand", None)
+        if brand is None:
+            return
+        visible = self.width() >= self._titlebar_brand_min_width()
+        if visible == brand.isHidden():
+            brand.setVisible(visible)
+            if (layout := self.layout()) is not None:
+                layout.activate()
+
     def _titlebar_brand_min_width(self) -> int:
         """顶行放得下品牌 + 折叠钮所需的最小标题栏宽度（含左右留白与间隙）。"""
         brand = getattr(self, "_titlebar_brand", None)
@@ -2242,9 +2259,7 @@ class CustomTitleBar(TitleBarBase):
         if self._is_mac:
             # 标题栏首行品牌：侧栏宽度放不下「品牌 + 折叠钮」时整块隐藏，
             # 只保留交通灯与折叠钮（阈值按实际 sizeHint 算，字号缩放后也成立）。
-            brand = getattr(self, "_titlebar_brand", None)
-            if brand is not None:
-                brand.setVisible((not compact) and self.width() >= self._titlebar_brand_min_width())
+            self._sync_titlebar_brand()
         # 非 mac：品牌行常驻可见，紧凑态由 _layout_brand_row 收成只留折叠钮；
         # 不能按宽度隐藏整行，折叠钮就在该行里。
         active._label.setVisible(not compact)

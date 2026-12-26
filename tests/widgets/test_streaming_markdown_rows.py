@@ -53,7 +53,12 @@ def test_growing_table_retains_visible_rows_and_replaces_partial_row(qtbot, stre
     qtbot.waitUntil(lambda: js("document.querySelector('tbody tr:last-child td:last-child')?.textContent") == "完整")
     assert js("document.querySelectorAll('.v2-live-text table').length") == 1
     card.finish_streaming()
-    qtbot.waitUntil(lambda: js("document.querySelectorAll('tbody tr').length === 52 && !document.querySelector('.v2-live-text')") is True)
+    qtbot.waitUntil(
+        lambda: (
+            js("document.querySelectorAll('tbody tr').length === 52 && !document.querySelector('.v2-live-text')")
+            is True
+        )
+    )
     assert js("document.querySelector('tbody tr:last-child td:last-child').textContent") == "完整"
     js("delete window.savedFirst")
 
@@ -73,8 +78,14 @@ def test_growing_list_preserves_rows_and_drains_new_text(qtbot, stream_card):  #
     card.append_text("束")
     qtbot.waitUntil(lambda: js("document.querySelector('.v2-live-text > ul > li:last-child')?.textContent") == "结束")
     assert js("document.querySelector('.v2-live-text li:nth-child(61)').textContent") == "仍在输入"
-    assert js("document.querySelector('.v2-live-text li:nth-child(62)').textContent") == "第二批" + "内容" * 140 + "已齐"
+    assert (
+        js("document.querySelector('.v2-live-text li:nth-child(62)').textContent") == "第二批" + "内容" * 140 + "已齐"
+    )
     assert not js("window._v2tw.buf.length")
     js("delete window.savedItem")
     card.finish_streaming()
-    qtbot.waitUntil(lambda: js("document.querySelectorAll('ul > li').length === 63 && !document.querySelector('.v2-live-text')") is True)
+    qtbot.waitUntil(
+        lambda: (
+            js("document.querySelectorAll('ul > li').length === 63 && !document.querySelector('.v2-live-text')") is True
+        )
+    )

@@ -161,3 +161,47 @@ def test_loading_keeps_query_and_does_not_block_close(qtbot, monkeypatch):
     qtbot.waitUntil(card._refresh_btn.isEnabled)
     assert card._search_input.text() == "012"
     assert [row._record["id"] for row in _visible(card)] == [12]
+
+
+def test_direct_scroll_reuses_buttons_with_new_action_target(history, monkeypatch, qapp):
+    seen = []
+    monkeypatch.setattr(ui._RecordItem, "_copy_link", lambda self, url: seen.append(url))
+    monkeypatch.setattr(ui._RecordItem, "_download_file", lambda self, url: seen.append(url))
+    first = set(_visible(history))
+    bar = history._scroll.verticalScrollBar()
+    bar.setValue(bar.maximum())
+    qapp.processEvents()
+    targets = first.intersection(_visible(history))
+    assert targets
+    for row in targets:
+        row._copy_btn.click()
+        row._download_btn.click()
+        index = row._record["id"]
+        assert seen[-2:] == [f"https://example.test/{index}.json"] * 2
+        assert f"{index:03}" in row._title_lb.text() and row._title_lb.text() in row._delete_btn.accessibleName()
+
+
+def test_search_returns_to_same_record_and_offset(history, qapp):
+    bar = history._scroll.verticalScrollBar()
+    bar.setValue(bar.maximum() // 3)
+    qapp.processEvents()
+    before = history._content.reading_position()
+    history._search_input.setText("310")
+    qapp.processEvents()
+    history._search_input.clear()
+    qapp.processEvents()
+    assert history._content.reading_position() == before
+
+
+def test_delete_filtered_record_keeps_scroll_position(history, monkeypatch, qapp):
+    monkeypatch.setattr(ui, "delete_record", lambda record_id: True)
+    monkeypatch.setattr(ui.InfoBar, "success", Mock())
+    history._search_input.setText("会话")
+    bar = history._scroll.verticalScrollBar()
+    bar.setValue(bar.maximum())
+    qapp.processEvents()
+    _visible(history)[-1].deleted.emit(499)
+    qapp.processEvents()
+    assert history._status_lb.text() == "499 / 499"
+    assert bar.value() == bar.maximum() > 0
+    assert _visible(history)[-1]._record["id"] == 498

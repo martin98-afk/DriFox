@@ -2624,6 +2624,12 @@ class SendableTextEdit(TextEdit):
                         # U+FFFC 与尾随空格分开插入，理由见 insert_file_mention
                         cursor.insertText(_OBJECT_REPLACEMENT, self._make_mention_format(fp))
                         cursor.insertText(" ")
+                    # 以普通空格的格式命令结束编辑块。否则 Qt 会把紧接着键入的
+                    # 正文并入最后一个 insertText，一次撤销会连附件也删掉。
+                    end = cursor.position()
+                    cursor.setPosition(end - 1, QTextCursor.KeepAnchor)
+                    cursor.setCharFormat(QTextCharFormat())
+                    cursor.setPosition(end)
                 finally:
                     cursor.endEditBlock()
                 self.setTextCursor(cursor)

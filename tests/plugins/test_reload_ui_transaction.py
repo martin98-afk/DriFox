@@ -1,0 +1,80 @@
+"""通过正式加载器验证更新失败时的 UI 注册、包缓存和下一次更新。"""
+
+import os
+import sys
+
+import pytest
+
+from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+from tools.eol_guard import write_text_keep_eol
+
+NAME = "transaction-view"
+MODULE = "ui_plugin_transaction_view"
+ENTRY = """
+from .nested.value import version
+def register_ui(registry):
+    registry.updates.append(version)
+def unload_ui(registry):
+    registry.updates.append("unloaded")
+"""
+
+
+@pytest.fixture
+def loaded(tmp_path, qapp):
+    ui = tmp_path / "ui"
+    (ui / "nested").mkdir(parents=True)
+    write_text_keep_eol(ui / "__init__.py", ENTRY)
+    write_text_keep_eol(ui / "nested/value.py", "version = 1")
+    registry = UIPluginRegistry()
+    registry.updates = []
+    try:
+        assert registry.load_plugin(NAME, tmp_path)
+        assert registry.updates == [1]
+        yield registry, tmp_path
+    finally:
+        registry.unload_plugin(NAME)
+
+
+@pytest.mark.parametrize("broken", ["def register_ui(", "value = 1", "return 1\ndef register_ui(registry): pass"])
+def test_failed_preflight_preserves_instance(loaded, broken):
+    registry, root = loaded
+    original = sys.modules[MODULE]
+    write_text_keep_eol(root / "ui/__init__.py", broken)
+    assert registry.reload_plugin(NAME, root) is False
+    assert sys.modules[MODULE] is original
+    assert registry.is_loaded(NAME) and registry.updates == [1]
+
+
+def test_nested_same_size_edit_and_rollback(loaded):
+    registry, root = loaded
+    original = sys.modules[MODULE]
+    child = sys.modules[MODULE + ".nested.value"]
+    source = root / "ui/nested/value.py"
+    stamp = source.stat()
+    write_text_keep_eol(source, "version = 2")
+    os.utime(source, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    write_text_keep_eol(root / "ui/__init__.py", ENTRY + "\nraise RuntimeError('broken')")
+    assert registry.reload_plugin(NAME, root) is False
+    assert sys.modules[MODULE] is original
+    assert sys.modules[MODULE + ".nested.value"] is child
+    assert registry.updates[-1] == 1
+    write_text_keep_eol(root / "ui/__init__.py", ENTRY)
+    assert registry.reload_plugin(NAME, root)
+    assert registry.updates[-1] == 2
+    assert sys.modules[MODULE + ".nested.value"].version == 2
+
+
+def test_checked_source_is_the_executed_source(loaded, monkeypatch):
+    from app.plugins.loaders import _ast_guard
+
+    registry, root = loaded
+    guard = _ast_guard.guard_plugin_module
+
+    def change_during_check(*args, **kwargs):
+        valid = guard(*args, **kwargs)
+        write_text_keep_eol(root / "ui/__init__.py", ENTRY.replace("append(version)", "append(99)"))
+        return valid
+
+    monkeypatch.setattr(_ast_guard, "guard_plugin_module", change_during_check)
+    assert registry.reload_plugin(NAME, root)
+    assert registry.updates[-1] == 1

@@ -96,3 +96,40 @@ def test_reduced_motion_and_keyboard_restore_preserve_other_items(editor, qtbot,
     qtbot.keyClick(editor.candidate_add_all, Qt.Key_Return)
     assert not editor.get_candidate_models() and editor.candidateWidget.isHidden()
     assert editor.get_models() == ["one", "three", "four", "two", "current"]
+
+
+def test_restore_large_batch_keeps_focus_state_and_existing_widgets(editor, qtbot):
+    view = editor.listWidget
+    original = view.itemWidget(view.item(0))
+    editor.set_disabled_models(["current"])
+    view.setFocus()
+    qtbot.waitUntil(view.hasFocus)
+    names = [f"model-{i:03d}" for i in range(500)]
+    assert editor.add_models([*names, "current", names[0]]) == len(names)
+    assert editor.get_models() == [*names, "current"]
+    assert view.hasFocus() and view.isVisible() and view.currentRow() == 0
+    assert view.itemWidget(view.item(len(names))) is original
+    assert editor.get_disabled_models() == ["current"] and not original.switch.isChecked()
+    assert len(editor._mounted_rows) < 30
+    editor._on_header_clicked("name")
+    editor.searchEdit.setText("extra-1")
+    editor.set_candidate_models([f"extra-{i}" for i in range(50)])
+    editor.candidate_add_all.click()
+    assert editor.get_models() == sorted(editor.get_models())
+    assert sum(not view.item(i).isHidden() for i in range(view.count())) == 11
+    assert not editor.get_candidate_models() and editor.candidateWidget.isHidden()
+
+
+def test_motion_preference_uses_native_workspace_when_loaded(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    workspace = SimpleNamespace(accessibilityDisplayShouldReduceMotion=lambda: True)
+    ns_class = SimpleNamespace(sharedWorkspace=lambda: workspace)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setitem(sys.modules, "objc", SimpleNamespace(lookUpClass=lambda name: ns_class))
+    monkeypatch.setitem(sys.modules, "AppKit", None)
+    assert Animations._detect_reduce_motion() is True
+    monkeypatch.setitem(sys.modules, "objc", None)
+    monkeypatch.setitem(sys.modules, "AppKit", SimpleNamespace(NSWorkspace=ns_class))
+    assert Animations._detect_reduce_motion() is True

@@ -1646,6 +1646,10 @@ class CodeWebViewer(ServoView):
             self._incremental_canvas = bool(event.get("incremental_canvas") and self._sparse_canvas)
             self._settled_canvas = bool(event.get("settled_canvas") and self._incremental_canvas)
             self._stream_plan = bool(event.get("stream_plan") and self._settled_canvas)
+            self._live_tail = bool(event.get("live_tail") and self._stream_plan)
+            self._session_replay = (
+                self._settled_canvas and os.getenv("DRIFOX_SESSION_SCENE", "1" if "stream_plan" in event else "0") == "1"
+            )
             if self._frame_budget:
                 cover = self.page().__dict__.get("_history_cover")
                 if cover is not None and cover.__dict__.get("_reserve_rows"):
@@ -1868,6 +1872,11 @@ class CodeWebViewer(ServoView):
             # 合成线程偶尔会把新 DOM 画进上一拍的短画布，末行已被裁掉。
             # 已收到开合高度时保留完整旧帧，等新尺寸到达再替换。
             target = self.__dict__.get("_confirmed_toggle_height")
+            if target and (band := self.__dict__.get("_stop_band_height")) and self._paint_y + band > target:
+                # 尚未发出切带请求，旧位置的在途帧不能盖住已对齐页脚的完整末带。
+                self._image_generation = -1
+                self._send("presented")
+                return
             probe = self.__dict__.get("_fold_probe_timer")
             tag = corner if probe is not None and probe.isActive() else b""
             stamped = len(tag) == 4 and tag[0] == 213 and tag[1] >= 192 and tag[2] >= 192 and tag[3] == 255
@@ -1927,7 +1936,22 @@ class CodeWebViewer(ServoView):
             if self.__dict__.get("_received_band") != marker:
                 self._send("presented")
                 return
-            self._commit_band(pixels, width, height, generation, surface, False)
+            # 原生 token 只确认合成偏移。停止时若贴着长卡底部，还要确认同一次
+            # DOM 排版，否则新偏移可能先截到还未收起的正文，末行会闪空一帧。
+            band = self.__dict__.get("_stop_band_height")
+            target = self.__dict__.get("_confirmed_toggle_height")
+            verify_tail = bool(
+                band and target and target > band and self._band_target + band == target == self.height()
+                and height == round(band * self.devicePixelRatioF())
+            )
+            if verify_tail:
+                expected = bytes((213, 192 + ((target >> 6) & 63), 192 + (target & 63), 255))
+                if corner != expected:
+                    self._image_generation = -1
+                    self._send("presented")
+                    return
+                self.__dict__.pop("_stop_band_height", None)
+            self._commit_band(pixels, width, height, generation, surface, verify_tail)
             return
         # 共享映射始终保留完整像素，pipe 回退也提供完整帧。
         # ⚠️ 只有 `first == 0`（脏行从帧顶开始）时 pixels[:4] 才是左上角像素。
@@ -2271,7 +2295,7 @@ class CodeWebViewer(ServoView):
         self._band_retries = 0
         if (probe := self.__dict__.get("_fold_probe_timer")) is not None and probe.isActive():
             probe.stop()
-            self._end_fold_probe()
+            self._end_fold_probe(recycling=True)
         self._band_has_svg = False
         self.__dict__.pop("_chart_prefix", None)
         self.__dict__.pop("_chart_free_text", None)
@@ -2526,13 +2550,20 @@ class CodeWebViewer(ServoView):
             self._send("surface_probe", enabled=True)
         timer.start(400)
 
-    def _end_fold_probe(self):
-        self.__dict__.pop("_await_stop_stamp", None)
+    def _end_fold_probe(self, *, recycling=False):
+        self.__dict__.pop("_stop_band_height", None)
+        stop_epoch = self.__dict__.pop("_await_stop_stamp", None)
         self.__dict__.pop("_confirmed_toggle_height", None)
         if self._surface_receiver is not None and self._band_pending is None:
             self._send("surface_probe", enabled=False)
         if self.__dict__.pop("_fold_masked", False) and self._surface_widget is not None:
             self._surface_widget.clearMask()
+        # 若标记帧全部丢失，静止的页面不会再送新画面。只补绘一次，不重新设置等待标记。
+        if (
+            stop_epoch is not None and not recycling and stop_epoch == self._geometry_epoch
+            and self.isVisible() and not self._frames_paused and self._band_pending is None
+        ):
+            self.page().runJavaScript(f"if(window._dfxGeometryEpoch==={stop_epoch})reportHeight(true,true);")
 
     def _on_group_height_reported(self, h):
         self._begin_fold_probe()
@@ -3282,6 +3313,8 @@ class CodeWebViewer(ServoView):
                 flags += "window._dfxSparse=true;"
             if self.__dict__.get("_stream_plan"):
                 flags += "window._dfxStreamPlan=true;"
+                if self.__dict__.get("_live_tail"):
+                    flags += "window._dfxLiveTail=true;"
             self.page().runJavaScript("window._dfxFrameBudget=true;" + motion + flags)
         if self._canvas_visibility is not None:
             self._canvas_visibility.schedule()
@@ -7220,6 +7253,11 @@ class CodeWebViewer(ServoView):
                     // 只提示已到达的普通正文。揭示时钟和真实文本节点均沿用原路径。
                     const last = live.lastChild;
                     const shown = (last?.length || 0) + text.length;
+                    if (window._dfxLiveTail && !live._dfxLiveTail) {{
+                        // 只注册一次。小包不必在每一拍重写全文样式。
+                        live.style.setProperty('--dfx-live-tail', '1');
+                        live._dfxLiveTail = true;
+                    }}
                     if (!future.length || live.childNodes.length > 1 || (last && last.nodeType !== 3)
                         || shown + future.length > 4096) {{
                         clearStreamPlan(live);
@@ -7517,16 +7555,15 @@ class CodeWebViewer(ServoView):
                     }}
                     return shown;
                 }}
-                // 保留表头、水平滚动容器和已经完成的行。只对 Python 确认的独立表格启用。
-                function updateLiveTable(live, html) {{
-                    const table = live.querySelector('.table-scroll-wrapper > table');
-                    const prefix = table?._stableRows;
-                    const body = table?.querySelector('tbody');
-                    if (!prefix || !body?.lastElementChild || !html.startsWith(prefix)
-                        || live.childNodes.length !== 1 || !html.startsWith('<tr>', prefix.length)) return false;
+                // 只复用独立表格或单层列表中已显示完整的行。半行和后续内容一起替换。
+                function updateLiveRows(live, html, body, table) {{
+                    const prefix = body?._stableRows;
+                    if (!prefix || !body.lastElementChild || !html.startsWith(prefix)
+                        || live.childNodes.length !== 1 || !html.startsWith(table ? '<tr>' : '<li>', prefix.length))
+                        return false;
                     const next = document.createElement('div');
-                    next.innerHTML = '<table><tbody>' + html.slice(prefix.length);
-                    const tail = next.querySelector('tbody');
+                    next.innerHTML = (table ? '<table><tbody>' : '<ul>') + html.slice(prefix.length);
+                    const tail = next.querySelector(table ? 'tbody' : 'ul');
                     if (!tail?.firstElementChild) return false;
                     // 缩进换行也是文本节点，一并替换，防止逐包累积空行。
                     const last = body.lastElementChild;
@@ -7535,7 +7572,7 @@ class CodeWebViewer(ServoView):
                     while (tail.firstChild) body.appendChild(tail.firstChild);
                     return true;
                 }}
-                window._v2LiveTailHtml = function (containerId, key, html, reveal, simpleTable) {{
+                window._v2LiveTailHtml = function (containerId, key, html, reveal, rows) {{
                     var node = window._v2LiveNode(containerId, key);
                     if (!node) return false;
                     var live = node.querySelector(':scope > .v2-live-text');
@@ -7546,15 +7583,21 @@ class CodeWebViewer(ServoView):
                         if (cnt) node.insertBefore(live, cnt); else node.appendChild(live);
                     }}
                     clearStreamPlan(live);
+                    if (live._dfxLiveTail) {{
+                        live.style.removeProperty('--dfx-live-tail');
+                        live._dfxLiveTail = false;
+                    }}
+                    // beginTailReveal 会收回未显示的文字。仍在逐帧写入的列表必须从完整 HTML 恢复。
+                    const table = rows === 'table';
+                    const selector = table ? '.table-scroll-wrapper > table > tbody' : ':scope > ul';
+                    let body = rows && (table || !window._v2tw.buf.length) && live.querySelector(selector);
                     const shown = beginTailReveal(containerId, key, live);
-                    if (!simpleTable || !updateLiveTable(live, html)) {{
+                    if (!body || !updateLiveRows(live, html, body, table)) {{
                         window._replaceLiveTailHtml(live, html);
-                        if (simpleTable) window._wrapTablesIn([live]);
+                        if (table) window._wrapTablesIn([live]);
+                        body = rows && live.querySelector(selector);
                     }}
-                    if (simpleTable) {{
-                        const table = live.querySelector('.table-scroll-wrapper > table');
-                        if (table) table._stableRows = html.slice(0, html.lastIndexOf('<tr>'));
-                    }}
+                    if (body) body._stableRows = html.slice(0, html.lastIndexOf(table ? '<tr>' : '<li>'));
                     live.classList.add('v2-live-html');
                     window._v2tw.node = node;
                     // 🐛 2026-12-11 流式期间首个 widget 永不初始化：_render_inline_tail
@@ -8086,7 +8129,7 @@ class CodeWebViewer(ServoView):
                         root._dfxSummary = summary;
                     }}
                 }}
-                function reportHeight(explicitToggle, interrupted) {{
+                function reportHeight(explicitToggle, interrupted, tailBand) {{
                     // 拼图期间 body 临时受限于视口高度，撤下样式时会重新测量。
                     if (document.getElementById('dfx-export-style')) return;
                     // 正文「实体内容」选择器：本身承载信息但没有可见文本的节点。
@@ -8193,7 +8236,7 @@ class CodeWebViewer(ServoView):
                     const h = fullCard ? _b.offsetHeight : _b.scrollHeight;
                     if (fullCard && window._dfxSparse) window._dfxObservedEpoch = window._dfxGeometryEpoch;
                     if (fullCard && explicitToggle === true && (foldFrames.size || foldStamp || interrupted)) {{
-                        stampFoldHeight(h + 2);
+                        stampFoldHeight(h + 2, tailBand);
                     }}
                     const _vw = Math.round(window.innerWidth || _b.clientWidth || 0);
                     console.log(prefix + h + '|' + (_b.scrollTop|0) + '|' + (_b.clientHeight|0) +
@@ -11263,15 +11306,23 @@ class CodeWebViewer(ServoView):
         if not html or page is None:
             return
         # 尾部 HTML 覆盖同一尾部的队列，保留已经显示的文字进度。
-        page.runJavaScript(
-            "if(typeof window._v2LiveTailHtml==='function')window._v2LiveTailHtml('content-placeholder',"
-            + json.dumps(self._v2_live_key).decode("utf-8")
-            + ","
-            + json.dumps(html).decode("utf-8")
-            + ",true);"
-        )
+        page.runJavaScript(self._v2_live_tail_script(key, html, reveal=True))
         self._v2_live_tail_done_len = len(tail)
         self._v2_live_tail_done_ts = time.monotonic()
+
+    def _v2_live_tail_script(self, key: str, html: str, reveal: bool) -> str:
+        rows = self.__dict__.get("_live_rows")
+        kind = ""
+        if rows:
+            kind = ",'table'" if rows.header else ",'list'"
+        return (
+            "if(typeof window._v2LiveTailHtml==='function')window._v2LiveTailHtml('content-placeholder',"
+            + json.dumps(key).decode("utf-8")
+            + ","
+            + json.dumps(html).decode("utf-8")
+            + (",true" if reveal else ",false")
+            + kind + ");"
+        )
 
     def _v2_active_block_finalized(self, blocks, active: int, requested: bool = False) -> bool:
         """活动块是否已定型（不会再增长）。
@@ -11595,7 +11646,10 @@ class CodeWebViewer(ServoView):
                     or (len(_tail_text) < self._TAIL_INLINE_MIN_DELTA and self._has_prose_markup(live_delta))
                 )
                 # 表格不能按普通正文续写，半行增量应落在原单元格中。
-                if live_delta and _tail_text.startswith("|") and "\n" in _tail_text:
+                if live_delta and _tail_text.startswith("|") and (
+                    self.__dict__.get("_live_rows")
+                    or (before_delta < self._TAIL_INLINE_MIN_DELTA and "\n" in _tail_text)
+                ):
                     layout_changed = True
                 _tail_html = self._v2_live_tail_refresh(_tail_text, layout_changed=layout_changed)
                 if _tail_html is not None:
@@ -11805,14 +11859,7 @@ class CodeWebViewer(ServoView):
         if _pending_tail is not None:
             self._v2_live_tail_html_pending = None
             # Servo 把已经显示的进度映射到新尾段，其余文字继续按帧追加。
-            js.append(
-                "if(typeof window._v2LiveTailHtml==='function')window._v2LiveTailHtml('content-placeholder',"
-                + json.dumps(live_key_now).decode("utf-8")
-                + ","
-                + json.dumps(_pending_tail).decode("utf-8")
-                + (",true" if reveal_tail else ",false")
-                + (",true);" if self.__dict__.get("_live_rows") and self._live_rows.header else ");")
-            )
+            js.append(self._v2_live_tail_script(live_key_now, _pending_tail, reveal_tail))
         if force_full and not fresh_slot:
             js.append("if(typeof window._v2FinishWidgetCarry==='function')window._v2FinishWidgetCarry();")
             # 清空后：先回填折叠态/body（插入时即终态），再还原滚动位置。
@@ -11842,11 +11889,18 @@ class CodeWebViewer(ServoView):
             # 与手动折叠共用确认高度通道。纯文字的段落间距也会随 Markdown 落定而变化。
             # 在途的流式测高仍携带旧代次，不能把卡片再拉回旧排版。
             self._geometry_epoch += 1
-            if self._full_card_height and not self._paint_y and self._band_pending is None:
-                self._begin_fold_probe()
-                self._await_stop_stamp = True
+            tail_band = 0
+            if self._full_card_height and self._band_pending is None:
+                if not self._paint_y:
+                    self._begin_fold_probe()
+                    self._await_stop_stamp = self._geometry_epoch
+                elif self.__dict__.get("_plane_active") and self._zoom == 1:
+                    band = self._surface_height()
+                    if self._image_y + band == self.height():
+                        self._begin_fold_probe()
+                        self._stop_band_height = tail_band = band
             js.insert(0, f"window._dfxGeometryEpoch={self._geometry_epoch};")
-            js.append("reportHeight(true,true);")
+            js.append(f"reportHeight(true,true,{tail_band});" if tail_band else "reportHeight(true,true);")
         if (finishing_key or fresh_prose) and target:
             final_key = json.dumps(target.key).decode("utf-8")
             js.append(

@@ -107,6 +107,20 @@ def test_model_selection_does_not_move_rows(qtbot, width):
     view.close()
 
 
+def test_theme_switch_updates_controls_without_replacing_rows(model_list):  # noqa: F811
+    js = model_list
+    js("""
+        beta.click();
+        window.rootEl = document.documentElement;
+        window.schemeCss = document.getElementById('theme').textContent;
+    """)
+    for mode in ("light", "dark", "light"):
+        js(f"window.__applyTheme(schemeCss, '{mode}')")
+        assert js("rootEl.dataset.scheme") == mode
+        assert js("getComputedStyle(rootEl).colorScheme") == mode
+        assert js("rows()[0]===beta && beta.dataset.selected==='true'")
+
+
 def test_settings_respect_native_motion_switch(monkeypatch):
     monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
     assert "transition-duration: 0s !important" in _theme_css()

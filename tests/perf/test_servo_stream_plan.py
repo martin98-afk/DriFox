@@ -7,7 +7,7 @@ import pytest
 
 from tests.perf.test_servo_stream_cadence import stream_card  # noqa: F401
 
-pytestmark = [pytest.mark.perf, pytest.mark.skipif(os.getenv("DRIFOX_STREAM_PLAN") != "1", reason="需预塑形原型")]
+pytestmark = [pytest.mark.perf, pytest.mark.skipif(os.getenv("DRIFOX_STREAM_PLAN") == "0", reason="已关闭预塑形")]
 
 
 def _hits(view):
@@ -18,6 +18,8 @@ def _hits(view):
 def test_plan_geometry(stream_card, qtbot):
     card, js = stream_card
     view = card.viewer
+    if not view.__dict__.get("_stream_plan") and not os.getenv("DRIFOX_STREAM_PLAN"):
+        pytest.skip("当前宿主没有启用预塑形")
     assert js("!!window._dfxStreamPlan")
     qtbot.waitUntil(lambda: not view._image.isNull(), timeout=10000)
     js("""
@@ -33,7 +35,8 @@ def test_plan_geometry(stream_card, qtbot):
             const body = '山川日月天地玄黄'.repeat(200) + suffix;
             const from = performance.now();
             try {
-                if (prepared) box.style.setProperty('--dfx-stream-plan', body);
+                if (prepared === 1) box.style.setProperty('--dfx-stream-plan', body);
+                if (prepared === 2) box.style.setProperty('--dfx-live-tail', '1');
                 for (let n = 0; n < 400; n++) {
                     node.appendData(body.slice(n * 4, n * 4 + 4));
                     range.setStart(node, node.length - 1);
@@ -49,9 +52,11 @@ def test_plan_geometry(stream_card, qtbot):
             } finally { box.remove(); }
         }
     """)
-    times = [[], []]
+    live = bool(view.__dict__.get("_live_tail"))
+    times = [[], [], []]
     for i, suffix in enumerate("甲乙丙"):
-        for prepared in (i % 2, 1 - i % 2):
+        order = (i, (i + 1) % 3, (i + 2) % 3) if live else (i % 2, 1 - i % 2)
+        for prepared in order:
             elapsed, records = json.loads(js(f"planMeasure({prepared}, '{suffix}')", timeout_ms=30000))
             if not any(times):
                 reference = records
@@ -59,7 +64,7 @@ def test_plan_geometry(stream_card, qtbot):
             assert records == reference
             times[prepared].append(elapsed)
     qtbot.wait(60)
-    print("PLAN_RESULT", json.dumps(dict(normal=times[0], prepared=times[1], trace_hits=_hits(view))), flush=True)
+    print("PLAN_RESULT", json.dumps(dict(normal=times[0], prepared=times[1], tail=times[2], trace_hits=_hits(view))), flush=True)
     if os.getenv("DRIFOX_STREAM_TRACE") == "1":
         assert _hits(view)
 
@@ -68,6 +73,8 @@ def test_plan_reveal(stream_card, qtbot):
     card, js = stream_card
     if js("matchMedia('(prefers-reduced-motion: reduce)').matches"):
         pytest.skip("系统关闭动效")
+    if not card.viewer.__dict__.get("_stream_plan") and not os.getenv("DRIFOX_STREAM_PLAN"):
+        pytest.skip("当前宿主没有启用预塑形")
     assert js("!!window._dfxStreamPlan")
     js("""
         window.cadenceSamples = [];

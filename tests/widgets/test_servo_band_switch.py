@@ -444,3 +444,37 @@ def test_repeated_band_checks_skip_unchanged_mapping_but_recover_missing_pixels(
         assert view._frame_capacity > 0
     finally:
         view._release_frame_mapping()
+
+
+@pytest.mark.parametrize("target", [3208, 9760])
+def test_interrupt_keeps_last_complete_tail_until_compositor_has_new_layout(qapp, target, monkeypatch):
+    from app.widgets.servo_view import ServoView
+
+    sent, commits = [], []
+    monkeypatch.setattr(ServoView, "_present_frame", lambda *args, **kwargs: commits.append("stale"))
+    view = _viewer_stub(
+        _full_card_height=True,
+        _stop_band_height=1600,
+        _confirmed_toggle_height=target,
+        _band_pending=19,
+        _received_band=19,
+        _band_target=target - 1600,
+        _paint_y=target + 128,
+        _image_y=target - 1600,
+        height=lambda: target,
+        devicePixelRatioF=lambda: 1,
+        _send=sent.append,
+        _commit_band=lambda *args: commits.append(args[-1]),
+    )
+    # Qt 已把旧图贴底，下一带请求还没发出时，旧位置可能又回一张空白尾帧。
+    view._band_pending = None
+    view._present_frame(bytes(4), 708, 1600, generation=3)
+    assert sent == ["presented"] and view._image_y == target - 1600
+    # 合成偏移已生效，同一 token 的第一张图仍可能来自停止前的长文。
+    view._band_pending = 19
+    view._present_frame(bytes(4), 708, 1600, generation=3)
+    assert not commits and sent == ["presented", "presented"] and view._band_pending == 19
+    assert view._image_generation == -1
+    tag = bytes((213, 192 + ((target >> 6) & 63), 192 + (target & 63), 255))
+    view._present_frame(tag, 708, 1600, generation=3)
+    assert commits == [True] and not view.__dict__.get("_stop_band_height")

@@ -11,7 +11,20 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
-def _fresh():
+def _fresh(monkeypatch):
+    # 桌面隔离仍会创建 QApplication，专门模拟无 GUI 的首启确认分支，避免离屏弹窗阻塞。
+    from PyQt5.QtWidgets import QApplication
+
+    from app.plugins.capabilities.providers import process_core
+
+    confirm = process_core._confirm_dialog
+
+    def headless_confirm(*args):
+        with monkeypatch.context() as ctx:
+            ctx.setattr(QApplication, "instance", staticmethod(lambda: None))
+            return confirm(*args)
+
+    monkeypatch.setattr(process_core, "_confirm_dialog", headless_confirm)
     from app.plugins.capabilities import bootstrap
     from app.plugins.capabilities.process_registry import ProcessRegistry
     from app.plugins.capabilities.registry import CapabilityRegistry
@@ -310,7 +323,12 @@ def test_disable_plugin_kills_registered_processes(monkeypatch):
     assert _pid_alive(info["pid"])
 
     pm = PluginManager.__new__(PluginManager)
-    monkeypatch.setattr(pm, "_plugins", {"demo": SimpleNamespace(name="demo")}, raising=False)
+    from pathlib import Path
+
+    from app.plugins.managers.plugin_manager import PluginInfo
+
+    monkeypatch.setattr(pm, "_plugins", {"demo": PluginInfo("demo", {}, Path("demo"))}, raising=False)
+    monkeypatch.setattr(pm, "_unload_plugin_components", lambda name: None)
     monkeypatch.setattr(pm, "_NON_DISABLEABLE", set(), raising=False)
     monkeypatch.setattr(pm, "_get_enabled_set", lambda: {"demo"})
     monkeypatch.setattr(pm, "_get_disabled_set", lambda: set())
