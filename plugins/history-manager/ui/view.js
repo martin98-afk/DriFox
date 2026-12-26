@@ -43,6 +43,11 @@ let visualRevision = 0;
 let scrollTimer = null;
 let stateRowById = new Map();
 let stateMemberById = new Map();
+let selectedRow = null;
+const memberOwners = new Map();
+const projected = {history:new Map(), member:new Map(), project:new Map()};
+const limitedProjects = new Map();
+let projectCounts = new Map();
 // 状态补丁先到、对应行还没进 state.rows（新会话 / 切 tab 瞬间）时暂存，
 // 下一次 apply(data) 重建索引后重放，避免 patch 静默丢失。
 const pendingState = {rows:{}, members:{}, unreadRows:{}, unreadMembers:{}};
@@ -220,6 +225,7 @@ async function searchContent(seq, requestId) {
 
 const list = kit.list(host, {
     key: rowKey,
+    recycleKey: chatRecycleKey,
     render: renderRow,
     equal: sameTreeItem,
     revision: () => visualRevision,
@@ -344,32 +350,29 @@ function stateKind(state) {
 // 项目行状态摘要：按项目聚合其下会话的运行状态计数（state.rows 原始数据）。
 // 团队行按成员各自状态计（成员是独立会话窗口），无成员时退回团队行自身状态；
 // 置顶会话也算入所属项目，正在归档的（archiving）不计。
+function addRowCounts(bucket, row, delta) {
+    // 团队成员优先，全部空闲时才采用团队自身状态，避免重复计数。
+    let counted = false;
+    if (row.team) {
+        for (const member of row.members || []) {
+            const kind = stateKind(member.state);
+            if (kind) { bucket[kind] += delta; counted = true; }
+        }
+    }
+    const kind = !counted && stateKind(row.state);
+    if (kind) bucket[kind] += delta;
+}
+
 function projectStateCounts() {
     const out = new Map();
     for (const row of state.rows || []) {
-        if (row.temp) continue; // 临时会话不属于任何项目
-        if (archiving.has(row.id)) continue;
+        if (row.temp || archiving.has(row.id)) continue;
         let bucket = out.get(row.project);
         if (!bucket) {
             bucket = {running:0, waiting:0, error:0};
             out.set(row.project, bucket);
         }
-        const members = row.team && row.members && row.members.length ? row.members : null;
-        if (members) {
-            let counted = 0;
-            for (const member of members) {
-                const kind = stateKind(member.state);
-                if (kind) { bucket[kind] += 1; counted += 1; }
-            }
-            // 成员状态都为空但团队行自身有状态（如成员列表不含 leader）时按行状态计一次
-            if (!counted) {
-                const kind = stateKind(row.state);
-                if (kind) bucket[kind] += 1;
-            }
-        } else {
-            const kind = stateKind(row.state);
-            if (kind) bucket[kind] += 1;
-        }
+        addRowCounts(bucket, row, 1);
     }
     return out;
 }
@@ -425,7 +428,7 @@ function sameTreeItem(a, b) {
 
 async function act(method, args = {}, hideRowId = null) {
     try {
-        const result = await drifox.rpc(method, args);
+        const result = await drifox.rpc(method, method === 'select' ? {...args, rev:state.rev ?? -1} : args);
         if (!result.ok) throw new Error('操作未生效，请刷新后重试');
         if (method === 'select' && state.embedded && head.style.display !== 'none') closeSearch();
         const section = method === 'new_pinned' ? 'pins' : method === 'new_in_section' ? args.section : null;
@@ -436,7 +439,10 @@ async function act(method, args = {}, hideRowId = null) {
             archivingTimer = window.setTimeout(() => { archiving.clear(); draw(); }, 4000);
             draw();
         }
-        if (method !== 'close') apply(await drifox.rpc('data'));
+        if (method === 'select') {
+            if (result.data) apply(result.data);
+            if (result.delta) applyDelta(result.delta);
+        } else if (method !== 'close' && method !== 'mark_read') apply(await drifox.rpc('data'));
         if (section) revealSection(section);
     } catch (e) { report(e); }
 }
@@ -453,20 +459,24 @@ async function copyProjectPath(project) {
     } catch (e) { report(e); }
 }
 
+function resetListContext(embedded) {
+    cancelDrag();
+    clearSelection();
+    resetSearch();
+    statusFilter = '';
+    searchTop = null;
+    if (embedded) head.style.display = 'none';
+    host.scrollTop = 0;
+    callbacks = [];
+}
+
 function apply(data) {
     // Python 侧按 rev 标记可见数据变化；同一文档生命周期内 rev 单调递增。
     // 同 rev（重复刷新/回显）与更旧 rev（rpc 直接返回与 bridge 事件乱序时迟到）
     // 都整轮跳过——旧快照会把列表顺序/选中态冲回去（新建会话时偶发跳回旧序）。
     if (data && data.rev != null && state.rev != null && data.rev <= state.rev && state.rows) return;
     if (state.tab !== data.tab || state.windowId !== data.windowId || state.filter !== data.filter) {
-        cancelDrag();
-        clearSelection();
-        resetSearch();
-        statusFilter = '';
-        searchTop = null;
-        if (data.embedded) head.style.display = 'none';
-        host.scrollTop = 0;
-        callbacks = [];
+        resetListContext(data.embedded);
     }
     Object.assign(state, data);
     host.classList.toggle('motion', !!state.motion);
@@ -479,9 +489,15 @@ function apply(data) {
     }
     stateRowById = new Map();
     stateMemberById = new Map();
+    selectedRow = null;
+    memberOwners.clear();
     for (const row of state.rows || []) {
         stateRowById.set(row.id, row);
-        for (const member of row.members || []) stateMemberById.set(member.id, member);
+        if (row.selected) selectedRow = row;
+        for (const member of row.members || []) {
+            stateMemberById.set(member.id, member);
+            memberOwners.set(member.id, row);
+        }
     }
     readPreferences();
     const embedded = !!state.embedded;
@@ -618,14 +634,17 @@ function searchRows() {
     return results;
 }
 
-function pushChatRows(result, rows) {
+function pushChatRows(result, rows, flat = false, zone = '') {
     for (const row of rows) {
         const opened = !!row.team && teams.has(teamKey(row));
-        result.push({...row, kind:'history', unread:!!row.unread, opened, selected:row.selected && !opened});
+        const item = {...row, kind:'history', unread:!!row.unread, opened, selected:row.selected && !opened};
+        if (flat) item.flat = true;
+        if (zone) item.zone = zone;
+        result.push(item);
         if (!opened) continue;
         for (const member of row.members) {
             result.push({...member, kind:'member', project:row.project, desc:member.title, title:member.name,
-                state:member.state || '', unread:!!member.unread, zone:row.zone || ''});
+                state:member.state || '', unread:!!member.unread, zone});
         }
     }
 }
@@ -648,7 +667,7 @@ function recentChatRows(rows) {
     const total = rows.length;
     const limit = Math.max(RECENT_LIMIT, recentLimit);
     const visible = rows.slice(0, limit);
-    pushChatRows(out, visible.map(row => ({...row, flat:true, zone:'recent'})));
+    pushChatRows(out, visible, true, 'recent');
     if (total > RECENT_LIMIT) {
         out.push({id:'recent', zone:'recent', kind:'more', full: visible.length >= total, remaining:total-visible.length,
                   count: visible.length, step: RECENT_STEP});
@@ -696,6 +715,7 @@ function treeRows() {
     orderedKeys(projects, prefs.order, Infinity);
     const groups = new Map(projects.map(name => [name, []]));
     const countsByProject = projectStateCounts();
+    projectCounts = countsByProject;
     placements.clear();
     containerKeys.clear();
     for (const section of prefs.sections) {
@@ -740,7 +760,10 @@ function treeRows() {
     function addSection(id, title, rows, extra) {
         result.push(sectionLabel(id, title, folded(id), extra));
         const visible = folded(id) && !folds.has('section:' + id) ? [] : rows;
-        for (const row of visible) result.push({...row, sectionId:id});
+        for (const row of visible) {
+            row.sectionId = id;
+            result.push(row);
+        }
     }
     function addProject(rows, key) {
         const project = key.slice(8);
@@ -759,7 +782,7 @@ function treeRows() {
             }
             if (merged) {
                 const remaining = continuing ? rest.filter(row => !recentIds.has(row.id)) : rest;
-                pushChatRows(rows, remaining.map(row => ({...row, flat:true})));
+                pushChatRows(rows, remaining, true);
                 if (continuing && !remaining.length && recentRows.length) {
                     rows.push({id:'end', kind:'empty', title:'没有更早的会话'});
                 }
@@ -777,7 +800,7 @@ function treeRows() {
             containerKeys.set(id, keys);
             for (const key of keys) {
                 if (isProjectKey(key)) addProject(rows, key);
-                else pushChatRows(rows, [{...stateRowById.get(key), flat:true, zone:id}]);
+                else pushChatRows(rows, [stateRowById.get(key)], true, id);
             }
             if (!rows.length) {
                 if (pins) continue;
@@ -805,6 +828,7 @@ function pushProjectRows(result, project, rows, counts) {
     const limit = Math.max(4, expanded.get(project) || 4);
     const full = limit >= rows.length;
     const visible = rows.slice(0, limit);
+    if (!full) limitedProjects.set(project, new Set(visible.map(r => r.id)));
     const current = rows.find(r => r.selected);
     if (current && !visible.includes(current)) visible[visible.length - 1] = current;
     pushChatRows(result, visible);
@@ -867,6 +891,7 @@ function draw() {
     searchInfo.hidden = !searching;
     if (!searching) filterButton.classList.remove('filtered');
     const activeIndex = searching && activeKey ? list.items.findIndex(item => rowKey(item) === activeKey) : -1;
+    limitedProjects.clear();
     const rows = searching ? searchRows() : archive
         ? state.rows.filter(r => !filtered || r.project === state.filter)
             .map(r => ({...r, kind:'archived'}))
@@ -876,14 +901,15 @@ function draw() {
         if (rows.length === 1) rows.push({id:'none', kind:'empty', title:'暂无归档会话'});
     }
     const height = rowHeight();
-    // 投影对象复用：与上一轮同 key 且内容深相等的行直接沿用旧对象，让 kit.list 的
-    // equal 走引用快路径（a===b），省掉每轮全量深比较与对象分配。
+    // 虚拟列表只比较已挂载节点，交给 kit.list 即可。折叠动效需要完整旧键集合。
     const prevByKey = new Map();
-    for (const it of list.items) prevByKey.set(rowKey(it), it);
-    const reused = rows.map(item => {
+    if (!list.isVirtual() || expandMotion) {
+        for (const it of list.items) prevByKey.set(rowKey(it), it);
+    }
+    const reused = prevByKey.size ? rows.map(item => {
         const prev = prevByKey.get(rowKey(item));
         return prev && sameTreeItem(prev, item) ? prev : item;
-    });
+    }) : rows;
     // 高度展开只给用户折叠/展开动作（expandMotion）；新增会话行不做透明度淡入：
     // Servo 下 CSS 透明度进入动画逐帧整幅重绘，且停在起始帧时新行标题会持续发灰。
     const context = [state.tab, searching, query, statusFilter, state.filter, prefs.layout].join('\u0001');
@@ -894,6 +920,16 @@ function draw() {
     const shown = animateEnter && expanding
         ? reused.map(item => (folds.size || prevByKey.has(rowKey(item)) ? item : {...item, expanding: true}))
         : reused;
+    // 同一会话可同时出现在最近、项目或分区。按稳定 ID 记录所有投影位置。
+    for (const lookup of Object.values(projected)) lookup.clear();
+    shown.forEach((item, index) => {
+        const lookup = projected[item.kind];
+        if (!lookup) return;
+        const positions = lookup.get(item.id);
+        if (positions === undefined) lookup.set(item.id, index);
+        else if (typeof positions === 'number') lookup.set(item.id, [positions, index]);
+        else positions.push(index);
+    });
     list.update(shown, height);
     if (folds.size || movingRows.length) syncFoldRows();
     if (searching) {
@@ -1193,8 +1229,18 @@ function updateRow(node, item) {
     return true;
 }
 
+function chatRecycleKey(item, node) {
+    if (!item || item.kind !== 'history' || item.pinned || item.team || item.temp || item.zone === 'search'
+        || item.expanding || isFoldingRow(item) || drag || marked.size || query) return '';
+    if (node && (node._slide || node === pointerHoverRow || node.contains(document.activeElement)
+        || node.matches(':hover, :active, .marked, .drop-inside, .drag-source'))) return '';
+    return item.flat ? 'flat' : 'indent';
+}
+
 function renderRow(node, item) {
     const prev = node._item;
+    // 仅滚动回收会让同一节点换 ID，按钮回调始终取节点当前绑定的会话。
+    if (prev && prev.id !== item.id && node._parts && updateRow(node, item)) return;
     // 折叠只改按钮状态，保留键盘焦点、拖拽命中和箭头的过渡起点。
     if (prev && (item.section || item.kind === 'project') && prev.folded !== item.folded &&
         sameTreeItem({...prev, folded:item.folded}, item)) {
@@ -1412,7 +1458,7 @@ function toggleSectionFold(section) {
     toggleFold('collapsed', section, 'section:' + section);
 }
 
-function chatActions(item) {
+function chatActions(item, current) {
     const box = el('div', 'chat-actions');
     const add = (label, glyph, action, extra) => {
         const btn = el('button', 'row-action' + (extra ? ' ' + extra : ''));
@@ -1436,9 +1482,12 @@ function chatActions(item) {
         add('归档团队', 'archive', () => act('team', {action:'archive', run_id:item.team}, item.id), 'archive-action');
     } else {
         add(item.pinned ? '取消置顶' : '置顶', 'pin',
-            () => togglePin(item));
+            () => togglePin(current()));
         // 运行中（chat-side.has-state）只保留置顶按钮，归档按钮隐藏
-        add('归档', 'archive', () => act('archive', {session_id:item.id}, item.id), 'archive-action');
+        add('归档', 'archive', () => {
+            const id = current().id;
+            act('archive', {session_id:id}, id);
+        }, 'archive-action');
     }
     return box;
 }
@@ -1493,7 +1542,7 @@ function renderChat(node,item) {
         if (item.state === 'error') side.classList.add('state-error');
     }
     side.append(time);
-    if (!member) side.append(chatActions(item));
+    if (!member) side.append(chatActions(item, current));
     node.append(b, side);
     node._parts = {kind:'chat', b, caption, captionText, detail, side, stateBadge: runState, state: item.state,
         time, title: item.title, selected: !!item.selected, memberCount, unread: false, unreadDot: null};
@@ -2104,6 +2153,56 @@ function chatMenu(anchor,item) {
     }
 }
 
+// 键不变时只触碰受影响的位置。项目分组会把选中项提到分页末尾，此时需要重新投影。
+function patchProjected(kind, id, fields) {
+    const indexes = projected[kind].get(id);
+    if (indexes === undefined) return;
+    for (const i of typeof indexes === 'number' ? [indexes] : indexes) {
+        const item = list.items[i];
+        if (Object.keys(fields).every(k => fields[k] === item[k])) continue;
+        list.patch(i, {...item, ...fields});
+    }
+}
+
+function applyDelta(delta) {
+    if (state.tab !== 'history' || (state.rev != null && delta.rev <= state.rev)) return;
+    if (state.rev == null || delta.base > state.rev) {
+        // 文档重建或桥接消息有缺口，先恢复完整模型。
+        drifox.rpc('data').then(apply).catch(report);
+        return;
+    }
+    let regroup = false;
+    for (const [id, fields] of Object.entries(delta.edits || {})) {
+        const row = stateRowById.get(id);
+        if (!row) continue;
+        if (searchTop !== null || (prefs.sort === 'title' && 'title' in fields)) regroup = true;
+        Object.assign(row, fields);
+        if (!regroup) patchProjected('history', id, fields);
+    }
+    const previous = selectedRow;
+    selectedRow = stateRowById.get(delta.id) || null;
+    if (previous) previous.selected = false;
+    if (selectedRow) selectedRow.selected = true;
+    state.rev = delta.rev;
+    if (state.windowId !== delta.windowId) {
+        // 与切换窗口的完整快照保持相同的搜索、拖拽和滚动语义。
+        resetListContext(state.embedded);
+        state.windowId = delta.windowId;
+        draw();
+        return;
+    }
+    if (regroup) { draw(); return; }
+    if (previous === selectedRow) return;
+    const outside = row => row && limitedProjects.get(row.project)?.has(row.id) === false;
+    if (outside(previous) || outside(selectedRow)) {
+        draw();
+        return;
+    }
+    if (previous) patchProjected('history', previous.id, {selected:false});
+    if (selectedRow) patchProjected('history', selectedRow.id,
+        {selected:!selectedRow.team || !teams.has(teamKey(selectedRow))});
+}
+drifox.on('delta', applyDelta);
 drifox.on('data',apply);
 function hasPendingState() {
     return Object.keys(pendingState.rows).length > 0 || Object.keys(pendingState.members).length > 0
@@ -2124,17 +2223,31 @@ function applyStatePatch(payload) {
     const memberStates = payload.members || {};
     const unreadRows = payload.unreadRows || {};
     const unreadMembers = payload.unreadMembers || {};
+    const affected = new Set();
+    function beforeChange(row) {
+        if (!row || row.temp || archiving.has(row.id) || affected.has(row) || searchTop !== null) return;
+        const bucket = projectCounts.get(row.project);
+        if (!bucket) return;
+        affected.add(row);
+        addRowCounts(bucket, row, -1);
+    }
     for (const id in rowStates) {
         const row = stateRowById.get(id);
         if (!row) { pendingState.rows[id] = rowStates[id]; continue; }
         delete pendingState.rows[id];
-        if (row.state !== rowStates[id]) row.state = rowStates[id];
+        if (row.state !== rowStates[id]) {
+            beforeChange(row);
+            row.state = rowStates[id];
+        }
     }
     for (const id in memberStates) {
         const member = stateMemberById.get(id);
         if (!member) { pendingState.members[id] = memberStates[id]; continue; }
         delete pendingState.members[id];
-        if (member.state !== memberStates[id]) member.state = memberStates[id];
+        if (member.state !== memberStates[id]) {
+            beforeChange(memberOwners.get(id));
+            member.state = memberStates[id];
+        }
     }
     for (const id in unreadRows) {
         const row = stateRowById.get(id);
@@ -2153,41 +2266,23 @@ function applyStatePatch(payload) {
         draw();
         return;
     }
-    const stateChanged = Object.keys(rowStates).length > 0 || Object.keys(memberStates).length > 0;
-    const countsByProject = stateChanged ? projectStateCounts() : null;
-    const items = list.items;
-    let changed = false;
-    const next = items.map(item => {
-        if (item.kind === 'project') {
-            if (!countsByProject) return item;
-            const counts = countsByProject.get(item.id);
-            const runCount = counts ? counts.running : 0;
-            const waitCount = counts ? counts.waiting : 0;
-            const errCount = counts ? counts.error : 0;
-            if (runCount === item.runCount && waitCount === item.waitCount && errCount === item.errCount) {
-                return item;
-            }
-            changed = true;
-            return {...item, runCount, waitCount, errCount};
-        }
-        if (item.kind === 'label' || item.kind === 'more' || item.kind === 'empty') {
-            return item;
-        }
-        if (item.kind === 'member') {
-            const stateValue = Object.hasOwn(memberStates, item.id) ? memberStates[item.id] : item.state;
-            const unread = Object.hasOwn(unreadMembers, item.id) ? !!unreadMembers[item.id] : !!item.unread;
-            if (stateValue === item.state && unread === !!item.unread) return item;
-            changed = true;
-            return {...item, state: stateValue, unread};
-        }
-        const stateValue = Object.hasOwn(rowStates, item.id) ? rowStates[item.id] : item.state;
-        const unread = Object.hasOwn(unreadRows, item.id) ? !!unreadRows[item.id] : !!item.unread;
-        if (stateValue === item.state && unread === !!item.unread) return item;
-        changed = true;
-        return {...item, state: stateValue, unread};
-    });
-    if (!changed) return;
-    list.update(next, rowHeight());
+    const projects = new Set();
+    for (const row of affected) {
+        addRowCounts(projectCounts.get(row.project), row, 1);
+        projects.add(row.project);
+    }
+    for (const name of projects) {
+        const counts = projectCounts.get(name);
+        patchProjected('project', name, {runCount:counts.running, waitCount:counts.waiting, errCount:counts.error});
+    }
+    for (const id of new Set([...Object.keys(rowStates), ...Object.keys(unreadRows)])) {
+        const row = stateRowById.get(id);
+        if (row) patchProjected('history', id, {state:row.state, unread:!!row.unread});
+    }
+    for (const id of new Set([...Object.keys(memberStates), ...Object.keys(unreadMembers)])) {
+        const member = stateMemberById.get(id);
+        if (member) patchProjected('member', id, {state:member.state, unread:!!member.unread});
+    }
     if (folds.size || movingRows.length) syncFoldRows();
 }
 drifox.on('state', applyStatePatch);
@@ -2237,7 +2332,8 @@ window.__applyTheme = css => {
     theme(css);
     visualRevision += 1;
     // rev 去重会让 apply 短路；换肤/字号变化必须清掉 rev 强制整表重算行高与图标
+    const data = {...state};
     state.rev = undefined;
-    apply(state);
+    apply(data);
     refreshChromeIcons();
 };

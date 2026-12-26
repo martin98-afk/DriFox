@@ -336,6 +336,7 @@ class SettingsWebPage(QWidget):
         index_providers: dict[str, Callable[[], Any]] | None = None,
         detail_providers: dict[str, Callable[[str], Any]] | None = None,
         file_providers: dict[str, Callable[[str, str], Any]] | None = None,
+        defer_load: bool = False,
         parent: QWidget | None = None,
     ):
         super().__init__(parent)
@@ -393,8 +394,20 @@ class SettingsWebPage(QWidget):
         self._layout = layout
 
         self.setAttribute(Qt.WA_TranslucentBackground, True)
-        self._create_view()
-        self.load()
+        if defer_load:
+            # 复用切页挂起后的恢复路径，首显前更新的 schema 只加载一次。
+            self._suspended = True
+            self._view = self._wheel_forwarder = None
+            self._waiting_for_content = False
+        else:
+            self._create_view()
+            self.load()
+
+    def prepare_view(self) -> None:
+        """隐藏期预热，未真正显示的页面同样遵循保留时限。"""
+        if not self.isVisible():
+            self._resume_view()
+            self._suspend_timer.start()
 
     def _create_view(self) -> None:
         """建 Servo view + 通道（首次构造与 resume 共用）"""

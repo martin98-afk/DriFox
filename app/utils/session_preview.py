@@ -129,7 +129,16 @@ def format_relative_time(time_str: str) -> str:
     if not time_str or time_str == "未知":
         return "更早"
     try:
-        session_time = datetime.datetime.strptime(time_str, "%Y-%m-%d %H:%M:%S")
+        # 历史列表批量解析固定宽度的本地时间，旧记录的非补零格式仍走原解析器。
+        if (
+            len(time_str) == 19
+            and time_str[10] == " "
+            and time_str[4] == time_str[7] == "-"
+            and time_str[13] == time_str[16] == ":"
+        ):
+            session_time = datetime.datetime.fromisoformat(time_str)
+        else:
+            session_time = datetime.datetime.strptime(time_str, "%Y-%m-%d %H:%M:%S")
         now = datetime.datetime.now()
         diff = now - session_time
 

@@ -169,6 +169,10 @@ class _PickerBridge(QObject):
     @pyqtSlot()
     def ready(self):
         if self is self.card._bridge:
+            # 预热完成和点击同拍时，首个 renderPicker 也必须拿到本次的目录。
+            if self.card._catalog_timer.isActive():
+                self.card._catalog_timer.stop()
+                self.card.providersRequested.emit()
             self.card._ready = True
             if not self.card.isVisible():
                 # 仅悬停预热或加载途中已收起，显示时由 ServoView 自动恢复。
@@ -230,6 +234,7 @@ def _same_catalog(previous, current):
 
 
 class ModelSelectorCardContent(QWidget):
+    providersRequested = pyqtSignal()
     modelSelected = pyqtSignal(str, str)
     editRequested = pyqtSignal(str)
     addRequested = pyqtSignal()
@@ -253,13 +258,26 @@ class ModelSelectorCardContent(QWidget):
         self._web_height = 0
         self._groups = []
         self._empty_provider = ""
+        self._loading = False
         self._choices = []
         self._icons = []
         self._idle = QTimer(self)
         self._idle.setSingleShot(True)
         self._idle.timeout.connect(self._release)
+        self._catalog_timer = QTimer(self)
+        self._catalog_timer.setSingleShot(True)
+        self._catalog_timer.timeout.connect(self.providersRequested)
 
-    def set_providers_data(self, provider_models, current_provider, current_model, display_to_provider_name=None):
+    def request_providers(self):
+        if self._ready:
+            self.providersRequested.emit()
+        else:
+            self._catalog_timer.start(0)
+
+    def set_providers_data(
+        self, provider_models, current_provider, current_model, display_to_provider_name=None, *, loading=False
+    ):
+        self._catalog_timer.stop()
         names = display_to_provider_name or {}
         current_key = current_model.strip().casefold() if current_model else ""
         groups, choices, icons = [], [], []
@@ -283,9 +301,11 @@ class ModelSelectorCardContent(QWidget):
         self._icons = icons
         if groups:
             empty_provider = ""
-        if groups != self._groups or empty_provider != self._empty_provider:
+        state_changed = loading != self._loading or empty_provider != self._empty_provider
+        if groups != self._groups or state_changed:
             self._revision += 1
-            if empty_provider != self._empty_provider or not _same_catalog(self._groups, groups):
+            self._loading = loading
+            if state_changed or not _same_catalog(self._groups, groups):
                 self._catalog_revision = self._revision
             self._empty_provider = empty_provider
             self._groups, self._choices = groups, choices
@@ -306,7 +326,7 @@ class ModelSelectorCardContent(QWidget):
         provider = json.dumps(self._empty_provider)
         self._view.runJavaScript(
             f"window.renderPicker({self._revision},{payload},{json.dumps(reset)},"
-            f"{provider},{self._show_epoch},{selection})"
+            f"{provider},{self._show_epoch},{selection},{json.dumps(self._loading)})"
         )
         self._sent = self._revision
 
@@ -326,7 +346,8 @@ class ModelSelectorCardContent(QWidget):
         view.setHtml(model_selector.document())
         self._transport.bind_document(view.url())
         if not self.isVisible():
-            self._idle.start(300000)
+            # 仅悬停未打开时，短暂保留即可。
+            self._idle.start(15000)
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -338,6 +359,7 @@ class ModelSelectorCardContent(QWidget):
         self._push(reset=True)
 
     def hideEvent(self, event):
+        self._catalog_timer.stop()
         # 浮层常驻时也要结束二级页，避免重开时焦点在被遮住的搜索框。
         if self._params_open:
             self._params_open = False
@@ -479,8 +501,6 @@ class ModelSelectorPopup(QWidget):
         self.content = content
         content.heightChanged.connect(self.set_content_height)
         self._surface_layout.addWidget(content)
-        if self._anchor is not None:
-            self._anchor.installEventFilter(self)
 
     def refresh_style(self):
         from app.utils.design_tokens import Colors
@@ -492,6 +512,12 @@ class ModelSelectorPopup(QWidget):
         )
         if self.content is not None:
             self.content.refresh_style()
+
+    def prepare_view(self):
+        if not self.isVisible() and self.content is not None and self.content._view is None:
+            self._sync_geometry()
+            self._surface_layout.activate()
+            self.content.prepare_view()
 
     def set_content_height(self, height):
         """展开前直接采用列表实测高度，展开后的搜索、折叠和翻页仍去抖 60ms。"""
@@ -671,10 +697,6 @@ class ModelSelectorPopup(QWidget):
     def eventFilter(self, watched, event):
         kind = event.type()
         if not self.isVisible():
-            if kind == QEvent.Enter and watched is self._anchor and self.content._view is None:
-                self._sync_geometry()
-                self._surface_layout.activate()
-                self.content.prepare_view()
             return super().eventFilter(watched, event)
         if kind == QEvent.MouseButtonPress:
             if not self.frameGeometry().contains(event.globalPos()):

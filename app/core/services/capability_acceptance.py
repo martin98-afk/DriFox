@@ -159,15 +159,19 @@ def simple_test(command: str) -> bool:
 
 
 def is_test_command(command: str) -> bool:
+    return _command_runner(command) in _TEST_RUNNERS
+
+
+def _command_runner(command: str) -> str:
     """只解析首个程序的启动参数。脚本参数、解释器代码和日志中的模块名不能冒充测试。"""
     if not command or len(command) > 16384:
-        return False
+        return ""
     tokens = shlex.shlex(command, posix=True, punctuation_chars=";&|<>")
     tokens.whitespace_split = True
     tokens.escape = ""  # Windows 路径分隔符
     tokens.commenters = ""
 
-    return _test_runner(tokens) in _TEST_RUNNERS
+    return _test_runner(tokens)
 
 
 def _test_runner(tokens):
@@ -233,6 +237,20 @@ def pytest_scope(command: str):
             # 未知选项、筛选、目录及动态展开都不能证明具体用例被重新执行。
             return None
     return (launch + options, targets) if targets else None
+
+
+def retest_scope(command: str, data: dict, *, passed: bool):
+    """学习和交付共用。None 仅按相同命令关联，空目标集禁止核销原失败。"""
+    scope = pytest_scope(command)
+    if not passed:
+        return scope
+    count = data.get("pytest_clean_passes")
+    if count is None:
+        return None
+    if type(count) is not int or count < (len(scope[1]) if scope else 1):
+        if scope or _command_runner(command) in ("pytest", "py.test"):
+            return [], set()
+    return scope
 
 
 def infer(target, key, args, source, workdir):

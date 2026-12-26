@@ -21,9 +21,14 @@ def render_activity(item: object) -> str:
     if not event:
         return ""
     kind = event["kind"]
-    warning = kind in ("fallback", "interrupted")
+    warning = kind in ("fallback", "interrupted", "verification")
     icon = "!" if warning else {"handoff": "↪", "running": "…"}.get(kind, "✓")
-    detail = _DETAILS[kind]
+    if kind == "verification":
+        from app.core.services.delivery_evidence import DELIVERY_REASONS
+
+        detail = escape("".join(DELIVERY_REASONS[s] + "。" for s in event["reasons"]))
+    else:
+        detail = _DETAILS[kind]
     body_class = ""
     if kind in ("handoff", "model") and event.get("content"):
         detail = escape(event["content"])

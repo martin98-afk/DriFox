@@ -3360,6 +3360,8 @@ class OpenAIChatWorker(QThread):
                             # 不把被拒草稿拼入 API 缓存、会话或 Stop hook。下轮仍走正常预算和审批。
                             self._continuation_count = getattr(self, "_continuation_count", 0) + 1
                             continue
+                        if evidence and evidence.activity:
+                            self._publish_context_activity(evidence.activity)
                         if answer != draft:
                             self._response_chunks.clear()
                             self._response_chunks.append(answer)

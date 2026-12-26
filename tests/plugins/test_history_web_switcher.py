@@ -221,3 +221,87 @@ def test_section_drag_and_project_drop(qtbot, monkeypatch):
     drag("project:Itera", "label:projects")
     assert saved["order"] == ["Itera", "DriFox"]
     assert saved["pinOrder"] == ["c"]
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要本地 Servo 宿主")
+def test_sidebar_click_keeps_list_and_updates_all_projections(qtbot, monkeypatch):
+    web = import_module("plugins.history-manager.ui.history_web_page")
+    records = [{"session_id": f"s{i}", "project": "示例", "title": f"会话 {i}"} for i in range(500)]
+    current = {"session_id": "s0", "window_id": "w"}
+    fetches = []
+
+    def select(sid, **kwargs):
+        current["session_id"] = sid
+        page.refresh()  # 宿主切换时也会主动广播
+        return True
+
+    apis = {"session.history": {"list": lambda *a: list(records)}, "session.manage": {"select": select}}
+    monkeypatch.setattr(web, "_api", apis.get)
+    monkeypatch.setattr(web.HistoryPage, "_snapshot", staticmethod(lambda: current.copy()))
+    monkeypatch.setattr(web.HistoryPage, "_load_preferences", staticmethod(dict))
+    page = web.HistoryPage(context={"embedded": True})
+    qtbot.addWidget(page)
+    page.resize(300, 640)
+    page.show()
+    js = _reader(page, qtbot)
+    qtbot.waitUntil(lambda: page._ready and js("!!document.querySelector('.history')"), timeout=10000)
+    original = page.rpc_data
+    monkeypatch.setattr(page, "rpc_data", lambda: fetches.append(1) or original())
+    js("""(()=>{window.originalHistory=state.rows;
+        host.querySelector('[data-key="history:recent:s1"] .pick').click();return true})()""")
+    qtbot.waitUntil(lambda: js('stateRowById.get("s1").selected'))
+    assert js("Array.from(host.querySelectorAll('.history.current'), n => n._item.id)") == ["s1", "s1"]
+    assert not fetches
+    records[1] = dict(records[1], title="改过的标题", preview="摘要")
+    page.refresh()
+    current["session_id"] = "s2"
+    page.refresh()
+    qtbot.waitUntil(lambda: js("host.querySelectorAll('.pick[aria-label=改过的标题]').length") == 2)
+    assert js("state.rows === window.originalHistory")
+    assert js("stateRowById.get('s2').selected")
+    page.run_js("act('mark_read',{session_ids:['s1'],read:false})")
+    qtbot.waitUntil(lambda: js("stateRowById.get('s1').unread"))
+    assert not fetches
+    assert js("list.items.filter(r=>r.id==='s1' && r.unread).length") == 2
+    # 旧的点击回包不能覆盖新标题或选中项。
+    js("applyDelta({rev:state.rev-1,id:'s1',edits:{s1:{title:'旧标题'}}})")
+    assert js("stateRowById.get('s2').selected && stateRowById.get('s1').title === '改过的标题'")
+    # 选中项目中尚未展开的项必须顶替末行，再切回来要恢复原来的第四条。
+    for sid, last in (("s499", "s499"), ("s2", "s3")):
+        current["session_id"] = sid
+        page.refresh()
+        qtbot.waitUntil(lambda: js("list.items.filter(r=>r.kind==='history'&&!r.zone).pop()?.id") == last)
+    assert js("state.rows === window.originalHistory")
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要本地 Servo 宿主")
+def test_virtual_scroll_rebinds_actions_and_selection(qtbot, monkeypatch):
+    web = import_module("plugins.history-manager.ui.history_web_page")
+    records = [{"session_id": f"s{i}", "project": "示例", "title": f"会话 {i}"} for i in range(500)]
+    monkeypatch.setattr(web, "_api", {"session.history": {"list": lambda *a: list(records)}}.get)
+    monkeypatch.setattr(web.HistoryPage, "_snapshot", staticmethod(lambda: {"session_id": "s209"}))
+    monkeypatch.setattr(web.HistoryPage, "_load_preferences", staticmethod(lambda: {"layout": "merged"}))
+    page = web.HistoryPage(context={"embedded": True})
+    qtbot.addWidget(page)
+    page.resize(300, 640)
+    page.show()
+    js = _reader(page, qtbot)
+    qtbot.waitUntil(lambda: page._ready and js("!!document.querySelector('.history')"), timeout=10000)
+    js("host.scrollTop = 90 * rowHeight()")
+    qtbot.waitUntil(lambda: js("!!host.querySelector('[data-key=\"history:s96\"]')"))
+    js("""(()=>{ window.firstNodes=new Set(host.querySelectorAll('.pick'));
+        window.actions=[];
+        act=(method,args)=>actions.push([method,args.session_id]);
+        togglePin=item=>actions.push(['pin',item.id]);
+        host.scrollTop=205*rowHeight(); return true })()""")
+    qtbot.waitUntil(lambda: js("!!host.querySelector('[data-key=\"history:s209\"]')"))
+    assert js("""(()=>{
+        const row=host.querySelector('.history.current');
+        if(!row || row._item.id!=='s209')return false;
+        const pick=row.querySelector('.pick');
+        pick.click();
+        for (const button of row.querySelectorAll('.row-action')) button.click();
+        return firstNodes.has(pick) && pick.getAttribute('aria-label')==='会话 209';
+    })()""")
+    assert js("actions") == [["select", "s209"], ["pin", "s209"], ["archive", "s209"]]
+    assert js("host.querySelectorAll('.list-item').length") < 42

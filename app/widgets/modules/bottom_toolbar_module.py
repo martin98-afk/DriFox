@@ -42,6 +42,7 @@ class BottomToolbarModule(UIModule):
         from app.utils.design_tokens import Colors
         from app.utils.utils import get_icon
         from app.widgets.bottom_input_area import InputGlowUnderlay
+        from app.widgets.button_warmup import ButtonWarmup
         from app.widgets.simple_hover_tooltip import batch_install_hover_tooltips
         from app.widgets.composer_buttons import ComposerButton, EffortButton
         from app.widgets.composer_surface import ComposerSurface
@@ -120,6 +121,8 @@ class BottomToolbarModule(UIModule):
         host.current_model_btn = ComposerButton(host._model_btn_container, model=True)
         host.current_model_btn.setAccessibleName("选择模型")
         host.current_model_btn.clicked.connect(lambda: host._toggle_model_selector_card())
+        if hasattr(host, "_prepare_model_selector"):
+            ButtonWarmup(host.current_model_btn, host._prepare_model_selector)
         btn_layout = QHBoxLayout(host.current_model_btn)
         btn_layout.setContentsMargins(9, 0, 24, 0)
         btn_layout.setSpacing(6)

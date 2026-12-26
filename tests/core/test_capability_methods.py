@@ -505,7 +505,9 @@ def test_compact_hint_opens_one_detail_and_new_failure_revokes_it(direct, monkey
     direct.start("返回 JSON 字段 total 的原值")
     note = direct.notes[0]["content"]
     assert "correct" not in note
-    token = re.search(r'experience_id="([0-9a-f]{16})"', note)[1]
+    match = re.search(r'experience_id="([0-9a-f]{16})"', note)
+    assert match
+    token = match[1]
     assert "correct" in recall(direct, experience_id=token)
     direct.invoke("correct")
     direct.deliver("错了")
@@ -531,3 +533,144 @@ def test_lookup_also_supports_tool_only_history_without_claiming_login(direct):
     card = records('{"view":"results"}')["rows"][0]
     records(json.dumps({"view": "results", "lesson": card["id"], "mode": "pause"}))
     assert "ssh_list_connections" not in recall(direct, experience_id=token)
+
+
+@SHELL
+def test_learn_regression_with_new_test_wider_retest_and_later_checks(direct, tmp_path):
+    """先加回归用例，失败后仅改产品，同一目标在中途扩大复测中通过。"""
+    (tmp_path / "scroll.py").write_bytes(b"value = -100\n")
+    (tmp_path / "test_other.py").write_bytes(b"def test_other(): pass\n")
+    direct.start(TASK)
+    for _ in range(14):
+        direct.invoke("read", path="scroll.py")
+    assert direct.invoke(
+        "write",
+        path="test_scroll.py",
+        content="from scroll import value\ndef test_scroll(): assert value == 42\n",
+        description="补回归",
+    ).success
+    assert not direct.invoke("bash", command=COMMAND, description="复现").success
+    assert not direct.invoke(
+        "edit", path="scroll.py", oldString="value = 1", newString="value = 42", description="未命中"
+    ).success
+    assert direct.invoke(
+        "edit", path="scroll.py", oldString="value = -100", newString="value = 42", description="修复"
+    ).success
+    assert direct.invoke("bash", command=COMMAND + " test_other.py", description="复测").success
+    assert direct.invoke("bash", command=COMMAND.replace("test_scroll", "test_other"), description="额外检查").success
+    assert direct.invoke("bash", command="echo final", description="收尾").success
+    direct.session.messages.append(dict(role="tool", name="memory_write", tool_call_id="remember"))
+    sample = direct.deliver()
+    assert sample["method"]["proof"] == "regression"
+    assert not sample.get("complete")
+    (card,) = page(stage="已验证")["rows"]
+    assert "仅验证" in card["effect"] and card["tools"] == ["bash", "edit", "bash"]
+    assert b"test_scroll.py" not in direct.path.read_bytes() and b"test_other.py" not in direct.path.read_bytes()
+    direct.start(TASK)
+    assert "已验证方法" in str(direct.notes)
+
+
+@SHELL
+@pytest.mark.parametrize(
+    "case",
+    [
+        "wider",
+        "unrelated",
+        "changed_launch",
+        "skipped",
+        "later_write",
+        "later_failure",
+        "other_failure",
+        "missing",
+        "changed_test",
+        "same_skip",
+        "implicit_skip",
+        "missing_middle",
+    ],
+)
+def test_regression_requires_clean_coverage_of_every_failure(direct, tmp_path, case):
+    (tmp_path / "test_scroll.py").write_bytes(
+        b"import pathlib,pytest\ndef test_scroll():\n"
+        b"    if pathlib.Path('skip').exists(): pytest.skip()\n"
+        b"    assert pathlib.Path('fixed').exists()\ndef test_other(): pass\n"
+    )
+    (tmp_path / "test_more.py").write_bytes(b"def test_more(): pass\n")
+    if case in ("other_failure", "later_failure"):
+        (tmp_path / "test_broken.py").write_bytes(b"def test_broken(): assert False\n")
+    direct.start(TASK)
+    broken = COMMAND.replace("test_scroll.py", "test_broken.py")
+    if case == "other_failure":
+        assert not direct.invoke("bash", command=broken, description="另一个失败").success
+    baseline = COMMAND.removesuffix(" test_scroll.py") if case == "implicit_skip" else COMMAND
+    assert not direct.invoke("bash", command=baseline, description="复现").success
+    if case == "missing_middle":
+        direct.session.messages.append(dict(role="tool", name="edit", tool_call_id="unobserved"))
+    if case == "changed_test":
+        assert direct.invoke(
+            "write", path="test_scroll.py", content="def test_ok(): pass\n", description="替换测试"
+        ).success
+    path = "skip" if case in ("skipped", "same_skip", "implicit_skip") else "fixed"
+    assert direct.invoke("write", path=path, content="ok", description="写入").success
+    retest = COMMAND + " test_more.py"
+    if case == "unrelated":
+        retest = COMMAND.replace("test_scroll.py", "test_more.py")
+    if case == "changed_launch":
+        retest = retest.replace(" -m pytest", " -B -m pytest")
+    if case in ("same_skip", "implicit_skip"):
+        retest = baseline
+    assert direct.invoke("bash", command=retest, description="复测").success
+    if case == "later_write":
+        direct.invoke("write", path="another", content="ok", description="又改了文件")
+    if case == "later_failure":
+        assert not direct.invoke("bash", command=broken, description="后续失败").success
+    if case == "missing":
+        direct.session.messages.append(dict(role="tool", name="edit", tool_call_id="unobserved"))
+        direct.session.messages.append(dict(role="tool", name="memory_write", tool_call_id="remember"))
+    direct.deliver()
+    assert page(stage="已验证")["total"] == int(case == "wider")
+
+
+@SHELL
+def test_restricted_prompt_can_record_regression_without_proactive_advice(direct, tmp_path):
+    prepare(tmp_path)
+    direct.start(TASK + "，复测后不要再调用工具")
+    assert not direct.invoke("bash", command=COMMAND, description="复现").success
+    correct(direct)
+    assert page(stage="已验证")["total"] == 1
+    direct.start(TASK + "，复测后不要再调用工具")
+    assert not direct.notes
+
+
+def test_restricted_prompt_does_not_teach_a_forbidden_target(direct):
+    direct.start("不要新建 proof.txt 内容为“ok”")
+    direct.invoke("read", path="proof.txt")
+    direct.invoke("write", path="proof.txt", content="ok", description="操作")
+    direct.deliver()
+    assert page()["total"] == 0
+
+
+@SHELL
+def test_passes_with_skips_do_not_verify_the_test_goal(direct, tmp_path):
+    (tmp_path / "test_scroll.py").write_bytes(
+        b"import pytest\ndef test_first(): pass\ndef test_second(): pytest.skip()\n"
+    )
+    direct.start("运行单元测试")
+    result = direct.invoke("bash", command=COMMAND, description="复测")
+    assert result.success and result.data["pytest_clean_passes"] == 0
+    sample = direct.deliver()
+    assert sample["check"] == "observed" and not sample.get("complete")
+    assert not sample.get("automatic_proof")
+
+
+@SHELL
+def test_explicit_pytest_file_cannot_be_its_own_fix(direct, tmp_path):
+    (tmp_path / "checks.py").write_bytes(b"def test_behavior(): assert False\n")
+    cmd = COMMAND.replace("test_scroll.py", "checks.py::test_behavior")
+    direct.start(TASK)
+    assert not direct.invoke("bash", command=cmd, description="复现").success
+    assert direct.invoke(
+        "write", path="checks.py", content="def test_behavior(): pass\n", description="换掉断言"
+    ).success
+    assert direct.invoke("bash", command=cmd, description="复测").success
+    direct.deliver()
+    assert page(stage="已验证")["total"] == 0

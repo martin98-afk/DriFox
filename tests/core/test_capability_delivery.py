@@ -63,6 +63,8 @@ def run(lab, monkeypatch, tmp_path, qapp):
         monkeypatch.setattr(worker, "_make_api_call", model)
         monkeypatch.setattr(worker, "_serialize_for_api", lambda msgs: SimpleNamespace(messages=list(msgs)))
         monkeypatch.setattr(worker, "_trigger_worker_hook", lambda *a, **kw: None)
+        activity = []
+        worker.context_activity.connect(activity.append)
         worker.finished_with_messages.connect(session.set_messages)
         worker.finished_with_content.connect(final.append)
         worker.content_received.connect(streamed.append)
@@ -73,7 +75,13 @@ def run(lab, monkeypatch, tmp_path, qapp):
         assert "capability-delivery" not in str(session.messages)
         assert before == json.dumps(worker.tools)
         saved = [m.get("content") for m in session.messages if m.get("role") == "assistant"]
-        return SimpleNamespace(requests=requests, answer=final[0], saved=str(saved))
+        return SimpleNamespace(
+            requests=requests,
+            answer=final[0],
+            saved=str(saved),
+            activity=activity,
+            stored_activity=session.messages[-1].get("_context_activity", []),
+        )
 
     return execute
 

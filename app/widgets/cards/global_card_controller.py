@@ -227,6 +227,13 @@ class GlobalCardController:
     # 懒构建：系统设置大卡
     # ───────────────────────────────────────────────────────────
 
+    def prepare_settings(self):
+        """只准备首次可见的页面。悬停后未点击也要回收网页。"""
+        self.ensure_settings_popup()
+        card = self._settings_popup
+        if card is not None and card.isHidden() and card._current_tab == "personal":
+            card.personalInfoPage.prepare_view()
+
     def ensure_settings_popup(self):
         """性能优化：懒构建设置弹窗（重型，隐藏构件），仅构建一次
 
@@ -315,12 +322,18 @@ class GlobalCardController:
         """切换设置卡片的显示"""
         if self._defer_settings_request(self.toggle_settings):
             return
-        self.ensure_settings_popup()
-        # Phase D：每次打开重建插件分区（插件增删/热重载后内容最新）
-        try:
-            self._settings_popup.rebuild_plugin_cards()
-        except Exception as e:
-            logger.warning(f"[GlobalCard] 插件设置分区重建失败: {e}")
+        host = getattr(self._tab_manager, "_settings_fullwindow_host", None)
+        if host is not None and host.isVisible() and self._card_manager.is_card_visible("settings", GLOBAL_WINDOW_ID):
+            host.animate(opening=host.closing)
+            return
+        # 首建已同步插件导航，关闭也不需要刷新列表。
+        if self._settings_popup is None:
+            self.ensure_settings_popup()
+        elif self._settings_popup.isHidden():
+            try:
+                self._settings_popup.rebuild_plugin_cards()
+            except Exception as e:
+                logger.warning(f"[GlobalCard] 插件设置分区重建失败: {e}")
         self._card_manager.toggle_card("settings", GLOBAL_WINDOW_ID)
 
     def open_settings(self, initial_tab: "str | None" = None):
@@ -337,6 +350,9 @@ class GlobalCardController:
         # 会在「设置卡已打开」时把跳转点击吞成关闭，用户被迫点两次）
         if initial_tab:
             self._settings_popup._set_active_page(initial_tab)
+        host = getattr(self._tab_manager, "_settings_fullwindow_host", None)
+        if host is not None and host.closing:
+            host.animate(True)
         self._card_manager.show_card("settings", GLOBAL_WINDOW_ID)
         if self._card_manager.is_card_visible("settings", GLOBAL_WINDOW_ID):
             tm = self._tab_manager

@@ -141,6 +141,7 @@ class Task:
     method_id: str = ""
     subject: str = ""
     write_steps: int = 0
+    regression_only: bool = False
 
     def inherit(self, messages):
         """同一会话分支上能逐条匹配的历史证据才允许参与跨轮归纳。"""
@@ -265,6 +266,40 @@ def _legacy(scope, rows):
     )
 
 
+def _regression(events, writes):
+    """单独验证失败、产品修改及复测，不用最后一次不相关的检查替代复测。"""
+    if not writes:
+        return
+    edit = writes[-1]
+    failures = [i for i, e in enumerate(events) if e["check"] == "tests_failed"]
+    if not failures or failures[-1] >= edit:
+        return
+    # 允许在第一次复现前添加测试，之后不能再修改基线。未解决的写入错误也不能跳过。
+    test_files = {path for i in failures for path in events[i].get("test_files", ())}
+    recovered = set()
+    for e in reversed(events[failures[0] :]):
+        if e.get("test_edit") or (e["criterion"] == "write" and e.get("artifact") in test_files):
+            return
+        if e["criterion"] == "write" and e.get("artifact") and e["check"] in ("observed", "verified"):
+            recovered.add(e["artifact"])
+        elif quality.negative(e) and e["check"] != "tests_failed":
+            if e["criterion"] != "write" or e.get("artifact") not in recovered:
+                return
+
+    def covers(passed, failed):
+        if not failed.get("suite") or failed["revision"] != passed["revision"]:
+            return False
+        if failed["suite"] == passed["suite"]:
+            return True
+        targets = failed.get("test_targets")
+        return bool(targets) and set(targets).issubset(passed.get("test_targets", ()))
+
+    for passed in reversed(events[edit + 1 :]):
+        if passed.get("suite") and passed["check"] in ("observed", "verified"):
+            if all(covers(passed, events[i]) for i in failures):
+                return events[failures[-1]], passed
+
+
 def _distill(task, rows):
     events = _route(rows)
     if not events:
@@ -279,11 +314,6 @@ def _distill(task, rows):
             return
     if not task.method_id and not task.write_steps and len({tuple(e["key"]) for e in events}) < 2:
         return
-    for _, tail in reversed(rows):
-        if tail is events[-1]:
-            break
-        if quality.negative(tail):
-            return
     last = events[-1]
     issue = quality.negative(last)
     proof = quality.evidence(last) == "verified" and last.get("automatic_proof")
@@ -302,17 +332,15 @@ def _distill(task, rows):
     if task.write_steps:
         proof = batch
     suite = last.get("suite")
-    regression = False
-    if suite and last["check"] in ("observed", "verified") and writes:
-        # 出错后必须修改并回读，复测必须是同一条简单的测试命令。换测试、吞错误不算修复。
-        regression = bool(
-            failed
-            and failed.get("suite") == suite
-            and failed["check"] == "tests_failed"
-            and any(e is failed for e in events[: writes[-1]])
-            and not any(e.get("test_edit") for e in events)
-            and not any(e["check"] == "tests_failed" and e.get("suite") != suite for e in events)
-        )
+    regression = _regression(events, writes) if not task.write_steps else None
+    if task.regression_only and not regression:
+        return
+    for _, tail in reversed(rows):
+        if tail is last:
+            break
+        # 普通辅助命令不能证明整体验收，也不撤销已经独立核对的回归场景。
+        if quality.negative(tail) and not (regression and tail.get("auxiliary") and tail["criterion"] == "exit"):
+            return
     if task.kind in ("repair", "change") or (suite and failed and not regression):
         proof = False
     if not regression and not proof and failed and failed is not last and failed["key"] == last["key"]:
@@ -323,6 +351,7 @@ def _distill(task, rows):
     if not issue and not regression and not proof and failed:
         issue = quality.negative(failed)
     fragment = None
+    action = ""
     if not (issue or regression or proof):
         if task.kind in ("task", "change", "repair") and not task.write_steps:
             fragment = _fragment(events)
@@ -342,7 +371,8 @@ def _distill(task, rows):
             selected.append(last)
     elif batch:
         selected = [events[i] for i in writes]
-    elif regression and failed is not None:
+    elif regression:
+        failed, retest = regression
         edit = events[writes[-1]]
         selected = [failed]
         for prior in reversed(events[: writes[-1]]):
@@ -356,7 +386,7 @@ def _distill(task, rows):
             ):
                 selected.append(prior)
                 break
-        selected.extend((edit, last))
+        selected.extend((edit, retest))
     else:
         selected = []
         for e in reversed(events):
@@ -373,7 +403,7 @@ def _distill(task, rows):
     reason = quality.negative(failed) if failed else ""
     return dict(
         kind=task.kind,
-        action=action if fragment else "",
+        action=action,
         subject=task.subject,
         method_id=task.method_id or learning._digest((task.scope, "method", task.kind, task.vector)),
         features=task.vector,
@@ -388,6 +418,30 @@ def _distill(task, rows):
         traces=list(dict.fromkeys(e["trace"] for e in events)),
         continued=task.continued,
     )
+
+
+def _linked_regression(rows, messages, admin):
+    """复现后若丢失了可能改变结果的调用，不能单凭剩余采样推断修复。"""
+    from app.tools.registry import ToolRegistry
+
+    first = next(e["link"] for _, e in rows if e["check"] == "tests_failed")
+    tracked = {e["link"] for _, e in rows}
+    turn = None
+    started = False
+    for msg in messages[-512:]:
+        if msg.get("_hook_injected") or msg.get("_hook_event"):
+            continue
+        if current := user_turn_id(msg):
+            turn = current
+        elif turn and msg.get("role") == "tool":
+            link = learning._digest((turn, msg.get("tool_call_id")))
+            started |= link == first
+            if not started or link in tracked or msg.get("name") in (*admin, "memory_write"):
+                continue
+            entry = ToolRegistry.get_instance().get(msg.get("name") or "")
+            if not entry or entry.source != "plugin:system-core" or entry.danger != "safe":
+                return False
+    return started
 
 
 def seal(events, messages):
@@ -442,8 +496,12 @@ def seal(events, messages):
         if len(rows) != len(ids) or rows[-1][0] != rowid or rows[-1][1].get("method"):
             return
         method = _distill(task, rows)
-        # 未采样的尾部步骤不能支撑整体验收，仅保留已独立核对的文件操作。
-        if method and (not trailing or method.get("action") in ("patch", "locate")):
+        if method and method["proof"] == "regression":
+            if not _linked_regression(rows, messages, admin):
+                return
+        elif trailing and method and method.get("action") not in ("patch", "locate"):
+            return
+        if method:
             sample = rows[-1][1]
             sample["method"] = method
             db.execute("UPDATE observations SET sample=? WHERE id=?", (orjson.dumps(sample), rowid))
@@ -492,7 +550,9 @@ def rule(item):
     if item["proof"] == "regression":
         read = "读取要修改的文件，" if len(item["route"]) == 4 else ""
         change = {"edit": "定点替换", "multi_edit": "批量替换"}.get(item["route"][-2][0][1], "修改")
-        return hint + f"先用原测试复现失败，{read}{change}后回读文件，再用相同参数复测，核对退出码和测试摘要。"
+        return (
+            hint + f"先用原测试复现失败，{read}{change}后回读文件，再用相同参数复测全部原目标，核对退出码和测试摘要。"
+        )
     if item["switched"]:
         return "原工具未满足条件，改用另一工具后通过核验。" + _ACTIONS.get(item["route"][-1][2], "复核结果") + "。"
     steps = list(dict.fromkeys(_ACTIONS.get(kind, "核对返回结果") for _, _, kind in item["route"]))

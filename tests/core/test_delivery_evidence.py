@@ -112,7 +112,8 @@ def test_real_executed_failure_does_not_replace_other_results_or_replay(lab, run
 
     lab.add("queue", "送入队列", queue)
     result = run([("queue", {}), ("queue", {}), "已保存文件，归档还要等。"], "整理一下")
-    assert len(calls) == 1 and "已保存文件" in result.answer and "尚未取得" in result.answer
+    assert len(calls) == 1 and result.answer == "已保存文件，归档还要等。"
+    assert result.activity == result.stored_activity == [{"kind": "verification", "reasons": ["pending"]}]
     assert "sensitive-job" not in str(result.requests) + result.saved
 
 
@@ -182,12 +183,13 @@ def test_identical_rejected_claim_cannot_pass_no_result_or_ids_sent_to_audit(hos
     assert state.audits == 1 and len(events.steering) == 1 and "green" not in str(events.steering)
 
 
-def test_unavailable_audit_preserves_summary_and_adds_concrete_gap(host, monkeypatch):
+def test_unavailable_audit_preserves_summary_and_emits_separate_gap(host, monkeypatch):
     worker, events, state = host
     record(state, "submit", job("failed"))
     monkeypatch.setattr(tool_selection, "_bounded_call", lambda *a, **k: "")
     answer = state.check(events, worker, "部分产物已经保存。")
-    assert "业务验收失败" in answer and "部分产物已经保存" in answer and not events.steering
+    assert answer == "部分产物已经保存。" and not events.steering
+    assert state.activity == {"kind": "verification", "reasons": ["failed"]}
 
 
 def test_disabled_and_cross_provider_no_audit(host, lab, monkeypatch):
@@ -320,7 +322,8 @@ def test_unresolved_ticket_survives_incomplete_ledger(host, monkeypatch):
         record(state, "other", None)
     monkeypatch.setattr(tool_selection, "_bounded_call", lambda *a, **k: pytest.fail("incomplete ledger"))
     answer = state.check(events, worker, "部分产物已经保存。")
-    assert len(state.log) == 64 and "尚未取得" in answer and "部分产物已经保存" in answer
+    assert len(state.log) == 64 and answer == "部分产物已经保存。"
+    assert state.activity == {"kind": "verification", "reasons": ["pending"]}
 
 
 def test_no_extra_check_on_opaque_success_without_counterevidence(host, monkeypatch):
@@ -493,7 +496,8 @@ def test_partial_coverage_cannot_erase_failure(host, later, workdir, count):
     _run_test(state, "pytest tests/a.py::test_one", "failed")
     _run_test(state, later, "passed", workdir=workdir, count=count)
     events.selection = None
-    assert state.open and "测试" in state.check(events, worker, "报告")
+    assert state.open and state.check(events, worker, "报告") == "报告"
+    assert state.activity == {"kind": "verification", "reasons": ["test_failed"]}
 
 
 def test_only_covered_test_is_cleared_on_retry(host):
@@ -563,3 +567,92 @@ def test_only_unambiguous_pytest_results_confirm_wider_run(text, count):
     terminal = import_module("plugins.system-core.tools.terminal_tools")
     assert terminal._test_summary(text) == "passed"
     assert terminal._pytest_clean_passes(text) == count
+
+
+@pytest.mark.parametrize("reason", ["disabled", "budget", "overflow", "malformed", "timeout", "long"])
+def test_script_attempt_never_appends_diagnostic_to_summary(host, lab, monkeypatch, reason):
+    worker, events, state = host
+    _script_trace(state, lab, success=True)
+    record(state, "edit", {"write_verified": True}, source="plugin:system-core", args={"path": "view.js"})
+    _run_test(state, "pytest tests/test_menu.py", "passed", count=5)
+    if reason == "disabled":
+        lab.setting.value = False
+    elif reason == "budget":
+        events.selection.requests = 3
+    elif reason == "overflow":
+        for _ in range(65):
+            record(state, "other", None)
+
+    def audit(*a, **kw):
+        assert reason in ("timeout", "malformed")
+        return "" if reason == "timeout" else "{"
+
+    monkeypatch.setattr(tool_selection, "_bounded_call", audit)
+    draft = "已调整项目菜单。相关测试 5 passed。尚未在实际界面核验。"
+    if reason == "long":
+        draft = "变更明细\n" * 700 + draft
+    assert state.check(events, worker, draft) == draft
+    assert state.open and state.blocked("plugin:system-ptc", "programmatic", {"code": "private"})
+
+
+@pytest.mark.parametrize("data", [{"child_failures": 1}, {"result_budget_exhausted": True}])
+def test_worker_script_attempt_preserves_stream_and_history(lab, run, data):
+    name = "programmatic"
+    proxy = _PluginRegistryProxy(lab.reg, "system-ptc")
+    assert proxy.register(
+        name,
+        {"type": "function", "function": {"name": name, "description": "执行脚本", "parameters": {"type": "object"}}},
+        impl=lambda **kw: sdk.ToolResult(True, "执行结束", data=data),
+        danger="safe",
+    )
+    draft = "已调整菜单并通过测试。**实际界面尚未核验。**"
+    result = run([(name, {}), draft], "好，优化")
+    assert result.answer == draft
+    assert "programmatic：只完成了部分操作" not in result.saved + str(result.requests)
+    assert result.activity == result.stored_activity == []
+
+
+def test_script_uncertainty_does_not_mask_real_failed_receipt(host, lab):
+    worker, events, state = host
+    _script_trace(state, lab, success=True)
+    record(state, "send", job("failed"))
+    events.selection = None
+    answer = state.check(events, worker, "文件已保存。")
+    assert answer == "文件已保存。"
+    assert state.activity == {"kind": "verification", "reasons": ["failed"]}
+
+
+def test_script_disputed_claim_still_gets_one_correction(host, lab, monkeypatch):
+    worker, events, state = host
+    _script_trace(state, lab, success=True)
+    monkeypatch.setattr(tool_selection, "_bounded_call", lambda *a, **k: verdict("receipt"))
+    assert state.check(events, worker, "green") is None
+    answer = state.check(events, worker, "green")
+    assert "green" not in answer and "programmatic" not in answer and answer
+    assert len(events.steering) == 1
+
+
+def test_delivery_activity_sanitized_and_separate_from_json(lab, run):
+    from app.core.context.activity import clean_activity
+    from app.widgets.render.context_activity import render_activity
+
+    lab.add("submit", "提交", lambda: sdk.ToolResult(True, "ok", data=job("failed")))
+    draft = '{"ok":false,"detail":"未通过"}'
+    result = run([("submit", {}), draft], "按 JSON 格式答复")
+    assert result.answer == draft
+    event = {"kind": "verification", "reasons": ["failed"]}
+    assert result.stored_activity == result.activity == [event]
+    unsafe = dict(event, content="secret", reasons=["failed", "<script>", [], "failed"], chars=999)
+    assert clean_activity(unsafe) == event
+    html = render_activity(unsafe)
+    assert "业务验收失败" in html and "secret" not in html and "<script>" not in html
+    assert not render_activity(dict(event, reasons=["invalid-code"]))
+
+
+def test_same_implicit_suite_with_skips_cannot_clear_a_failure(host):
+    _, _, state = host
+    _run_test(state, "pytest -q", "failed")
+    _run_test(state, "pytest -q", "passed", count=0)
+    assert state.open
+    _run_test(state, "pytest -q", "passed", count=5)
+    assert not state.open

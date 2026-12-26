@@ -449,3 +449,121 @@ def test_settings_request_during_drag_opens_last_requested_page(tm_with_settings
     assert controller._settings_popup._current_tab == "appearance"
     assert not controller._settings_request_timer.isActive()
     assert tm._settings_fullwindow_host.layout().count() == 1
+
+
+def test_settings_reveal_from_bottom_left_and_reverse(tm_with_settings, qtbot, qapp, monkeypatch):
+    from PyQt5.QtCore import QPoint
+
+    from app.utils.motion import Animations
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    tm, manager, card, _ = tm_with_settings
+    host = tm._settings_fullwindow_host
+    manager.show_card("settings", GLOBAL_WINDOW_ID)
+    qapp.processEvents()
+    anim = host._reveal
+    assert card.graphicsEffect() is None
+    assert anim.state() == anim.Running
+    anim.setCurrentTime(anim.duration() // 3)
+    visible = card.mask().boundingRect()
+    assert visible.bottomLeft() == card.rect().bottomLeft()
+    assert 0 < visible.width() < card.width() and 0 < visible.height() < card.height()
+    assert tm._content_area.isVisible() and not tm._content_stack.slide_in_progress()
+    assert tm.childAt(QPoint(host.width() - 10, 70)) is host  # 未展开区不能点穿
+    qtbot.waitUntil(lambda: anim.state() == anim.Stopped)
+    assert card.mask().isEmpty() and not tm._content_area.isVisible()
+
+    card._nav_back_btn.click()
+    assert anim.state() == anim.Running and tm._content_area.isVisible()
+    anim.setCurrentTime(anim.duration() // 2)
+    visible = card.mask().boundingRect()
+    assert visible.bottomLeft() == card.rect().bottomLeft()
+    assert 0 < visible.width() < card.width() and 0 < visible.height() < card.height()
+    qtbot.waitUntil(lambda: host.isHidden())
+    assert card.mask().isEmpty()
+    assert not tm._content_stack.slide_in_progress() and tm._content_stack.currentIndex() == 0
+
+
+def test_settings_reverse_during_open_and_interrupt_with_other_card(tm_with_settings, qapp, monkeypatch):
+    from app.utils.motion import Animations
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    tm, manager, card, other = tm_with_settings
+    manager.show_card("settings", GLOBAL_WINDOW_ID)
+    qapp.processEvents()
+    anim = tm._settings_fullwindow_host._reveal
+    anim.setCurrentTime(anim.duration() // 3)
+    before = card.mask()
+    card._nav_back_btn.click()
+    assert card.mask() == before and anim.endValue() == 0
+    manager.show_card("provider_edit", GLOBAL_WINDOW_ID)
+    qapp.processEvents()
+    assert anim.state() == anim.Stopped and card.mask().isEmpty()
+    assert other.isVisible() and not tm._content_area.isVisible()
+    assert tm._content_stack.currentIndex() == 1
+
+
+def test_settings_no_motion_and_lazy_provider(tm_with_settings, qapp, monkeypatch):
+    from app.utils.motion import Animations
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
+    tm, manager, card, _ = tm_with_settings
+    manager.show_card("settings", GLOBAL_WINDOW_ID)
+    qapp.processEvents()
+    assert card.providerWebSection._view is None
+    assert card.mask().isEmpty() and not tm._content_area.isVisible()
+    card._set_active_page("provider")
+    assert card.providerWebSection._view is not None
+    card._nav_back_btn.click()
+    qapp.processEvents()
+    assert tm._settings_fullwindow_host.isHidden() and tm._content_area.isVisible()
+
+
+def test_settings_workbench_edge_tracks_actual_frame_and_leaves_handle(tm_with_settings, qtbot, qapp, monkeypatch):
+    from PyQt5.QtCore import QPoint
+
+    from app.utils.motion import Animations
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    tm, manager, card, _ = tm_with_settings
+    tm.resize(1240, 800)
+    manager.show_card("settings", GLOBAL_WINDOW_ID)
+    qapp.processEvents()
+    host = tm._settings_fullwindow_host
+    for opening in (True, False, True):
+        tm.set_workbench_visible(opening, animate=True, persist=False, auto=False)
+        anim = tm._wb_anim
+        for part in (1, 2, 3):
+            anim.setCurrentTime(anim.duration() * part // 4)
+            qapp.processEvents()
+            left = _workbench_left(tm)
+            edge = host.mask().boundingRect().width() if not host.mask().isEmpty() else host.width()
+            assert 0 <= left - edge <= tm._splitter.handleWidth()
+        qtbot.waitUntil(lambda: anim.state() == anim.Stopped)
+        assert host.width() == (_workbench_left(tm) if opening else tm.width())
+    handle = tm._splitter_right_handle
+    assert tm.childAt(handle.mapTo(tm, QPoint(handle.width() // 2, 120))) is handle
+
+
+def test_toggle_settings_while_returning_keeps_current_progress(tm_with_settings, qtbot, qapp, monkeypatch):
+    from app.utils.motion import Animations
+    from app.widgets.cards.global_card_controller import GlobalCardController
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    tm, manager, card, _ = tm_with_settings
+    controller = GlobalCardController(tm, tm._global_top_container)
+    controller._settings_popup = card
+    manager.show_card("settings", GLOBAL_WINDOW_ID)
+    qapp.processEvents()
+    host = tm._settings_fullwindow_host
+    anim = host._reveal
+    qtbot.waitUntil(lambda: anim.state() == anim.Stopped)
+    controller.toggle_settings()
+    assert host.closing
+    anim.setCurrentTime(anim.duration() // 3)
+    before = card.mask()
+    controller.toggle_settings()
+    assert not host.closing and card.mask() == before
+    qtbot.waitUntil(lambda: anim.state() == anim.Stopped)
+    assert tm._settings_fullwindow_active and card.isVisible()
+    assert card.mask().isEmpty() and not tm._content_area.isVisible()

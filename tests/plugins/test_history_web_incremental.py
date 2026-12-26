@@ -260,6 +260,28 @@ def test_relative_time_cached_per_minute(monkeypatch):
     assert len(calls) == 1
 
 
+def test_minute_rollover_only_updates_changed_labels(monkeypatch):
+    web = _web()
+    records = _records()
+    page = _make_page(web)
+    page.context = {}
+    page._project_names = lambda: []
+    page._data = lambda: web.HistoryPage._data(page)
+    page.refresh = lambda: web.HistoryPage.refresh(page)
+    monkeypatch.setattr(web, "_api", _api_for(records))
+    minute = [3]
+    monkeypatch.setattr(web.time, "time", lambda: minute[0] * 60)
+    page._relative_time = lambda t: f"{minute[0]}分钟前" if t == records[0]["last_time"] else "昨天"
+    page.refresh()
+    minute[0] += 1
+    page.refresh()
+    delta = page.emitted[-1][1]
+    assert set(delta["edits"]) == {"s0"}
+    assert delta["edits"]["s0"] == {"meta": "4分钟前"}
+    page.refresh()
+    assert len(page.emitted) == 2
+
+
 def test_unread_marked_for_finished_background_session_and_cleared_when_viewed(monkeypatch):
     """后台会话从运行态结束→标未读；它成为当前会话后（展开/点击）自动清除。"""
     web = _web()
@@ -553,3 +575,96 @@ def test_view_pending_state_and_projection_reuse_contract():
     assert "pendingState.unreadRows[id]" in js
     assert "const prevByKey = new Map();" in js
     assert "sameTreeItem(prev, item) ? prev : item" in js
+
+
+def test_select_refresh_only_sends_selected_id_and_keeps_structure(monkeypatch):
+    web = _web()
+    records = _records() + [{"session_id": "s2", "title": "C"}]
+    current = {"session_id": "s0", "window_id": "w0"}
+    page = _make_page(web)
+    page.context = {}
+    page._snapshot = lambda: current
+    page._project_names = lambda: []
+    page._data = lambda: web.HistoryPage._data(page)
+    page.refresh = lambda: web.HistoryPage.refresh(page)
+    calls = []
+    page._relative_time = lambda t: calls.append(t) or t
+    monkeypatch.setattr(web.time, "time", lambda: 60)
+    monkeypatch.setattr(web, "_api", _api_for(records))
+    page.refresh()
+    version = page.emitted[0][1]["rev"]
+    untouched = page._rows_cache[0][2]
+    calls.clear()
+    current.update(session_id="s1", window_id="w1")
+    page.refresh()
+    page.refresh()
+    assert not calls
+    assert page._rows_cache[0][2] is untouched
+    assert [event for event, _ in page.emitted] == ["data", "delta"]
+    delta = page.emitted[-1][1]
+    assert delta["id"] == "s1" and delta["windowId"] == "w1" and delta["rev"] > version
+    assert "rows" not in delta
+    records[0] = dict(records[0], title="新标题", preview="新摘要")
+    page.refresh()
+    assert page.emitted[-1][0] == "delta"
+    assert page.emitted[-1][1]["edits"]["s0"]["title"] == "新标题"
+    assert page.emitted[-1][1]["edits"]["s0"]["desc"] == "新摘要"
+    records.reverse()
+    page.refresh()
+    assert page.emitted[-1][0] == "data"
+    assert page.emitted[-1][1]["rows"][-1]["title"] == "新标题"
+
+
+def test_state_change_does_not_visit_unrelated_sessions(monkeypatch):
+    web = _web()
+    records = _records() + [dict(session_id="s2", team_run_id="t", members=[{"session_id": "m"}])]
+    page = _make_page(web)
+    monkeypatch.setattr(web, "_api", _api_for(records))
+    rows = page._history_rows()
+    web._mark_pushed_state(page)
+
+    class Unrelated(dict):
+        def __getitem__(self, key):
+            pytest.fail(f"后台成员的状态变化不应读取无关会话 {key}")
+
+    rows[0] = Unrelated(rows[0])
+    page._runtime_states = lambda: {"m": "streaming"}
+    page._emit_state_refresh()
+    assert rows[-1]["state"] == "streaming"
+    assert page.emitted[-1][1]["members"] == {"m": "streaming"}
+    page._runtime_states = lambda: {}
+    page._emit_state_refresh()
+    assert rows[-1]["unread"] and rows[-1]["members"][0]["unread"]
+    assert page.emitted[-1][1]["unreadRows"] == {"t:默认项目": True}
+
+
+def test_bridge_keeps_text_edits_across_rapid_selection():
+    bridge_type = import_module("plugins.history-manager.ui.webui.bridge").WebUIBridge
+    bridge = SimpleNamespace(_ready=False, _queue={})
+    bridge_type.emit(bridge, "delta", {"rev": 4, "id": "a", "edits": {"a": {"title": "标题"}}})
+    bridge_type.emit(bridge, "delta", {"rev": 5, "id": "b", "edits": {"b": {"title": "新标题"}}})
+    bridge_type.emit(bridge, "delta", {"rev": 6, "id": "c", "edits": {"a": {"meta": "刚刚"}}})
+    assert bridge._queue["delta"] == {
+        "rev": 6,
+        "id": "c",
+        "edits": {"a": {"title": "标题", "meta": "刚刚"}, "b": {"title": "新标题"}},
+    }
+    bridge_type.emit(bridge, "data", {"rev": 7, "rows": []})
+    assert "delta" not in bridge._queue
+
+
+def test_select_with_stale_document_gets_full_snapshot(monkeypatch):
+    web = _web()
+    records = _records()
+    page = _make_page(web)
+    page.context = {}
+    page._project_names = lambda: []
+    page._data = lambda: web.HistoryPage._data(page)
+    page._select = lambda *_: {"ok": True}
+    monkeypatch.setattr(web, "_api", _api_for(records))
+    version = web.HistoryPage.rpc_data(page)["rev"]
+    records.reverse()
+    web.HistoryPage.refresh(page)
+    current = web.HistoryPage.rpc_select(page, "s0", rev=version)
+    assert [r["id"] for r in current["data"]["rows"]] == ["s1", "s0"]
+    assert current["data"]["rev"] > version

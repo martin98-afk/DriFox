@@ -27,6 +27,7 @@ from app.utils import theme_mode
 from app.utils.config import Settings
 from app.utils.design_tokens import Colors, font_size_css, scale_font_size, system_font_family
 from app.utils.utils import get_font_family_css, get_icon, get_unified_font
+from app.widgets.button_warmup import ButtonWarmup
 from app.widgets.cards.settings.theme_mode_card import ThemeModeSelector
 from app.widgets.elided_label import _ElidedLabel
 
@@ -440,6 +441,7 @@ class PersonalAccountRow(QFrame):
         # 设置按钮（齿轮图标，点击打开完整设置卡片）
         self._settings_btn = _make_icon_btn(_FIF.SETTING, "设置")
         self._settings_btn.clicked.connect(self._toggle_settings_card)
+        ButtonWarmup(self._settings_btn, self._prepare_settings)
         layout.addWidget(self._settings_btn)
 
         # 整块区域点击触发 Personal 管理弹窗（头像/名称）
@@ -691,6 +693,13 @@ class PersonalAccountRow(QFrame):
         popup.move(x, y)
         popup.show()
         self._popup = popup
+
+    def _prepare_settings(self):
+        from app.widgets.cards.global_card_controller import get_global_card_controller
+
+        controller = get_global_card_controller()
+        if controller is not None and controller._tab_manager is self.window():
+            controller.prepare_settings()
 
     def _toggle_settings_card(self):
         """打开完整设置卡片"""

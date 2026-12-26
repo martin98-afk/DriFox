@@ -68,6 +68,18 @@ class WebUIBridge(QObject):
         state（增量补丁）例外：按子字典（rows/members/unreadRows/…）合并，
         同轮多条 patch 不会互相覆盖丢更新。
         """
+        # 同一拍的切换只取最后一次选中，但先到的不同会话标题、时间也要保留。
+        if event == "data":
+            self._queue.pop("delta", None)
+        elif event == "delta":
+            previous = self._queue.get("delta", {})
+            if previous.get("edits"):
+                merged = dict(previous["edits"])
+                for sid, fields in payload.get("edits", {}).items():
+                    merged[sid] = {**merged.get(sid, {}), **fields}
+                payload = {**payload, "edits": merged}
+                if "base" in previous:
+                    payload["base"] = previous["base"]
         if event == "state" and isinstance(payload, dict):
             prev = self._queue.get("state")
             if isinstance(prev, dict):

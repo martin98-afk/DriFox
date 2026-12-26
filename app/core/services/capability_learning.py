@@ -32,6 +32,10 @@ def _digest(value):
     return hashlib.blake2b(orjson.dumps(value, option=orjson.OPT_SORT_KEYS), digest_size=16).hexdigest()
 
 
+def _artifact(scope, root, path):
+    return _digest((scope, os.path.normcase(os.path.normpath(os.path.join(root, path)))))
+
+
 def _vector(query, scope):
     features = task_features(query)
     # 字段名相同也可能来自不同数据源。只在同一交付目标内部迁移历史权重、组合和方法。
@@ -364,10 +368,26 @@ class Attempt:
     start: float
     automatic: acceptance.Condition | None = None
     auxiliary: bool = False
-    suite: str = ""
+    test_command: str = field(default="", repr=False)
     test_edit: bool = False
     artifact: str = ""
     search_root: str = ""
+
+    def _test_evidence(self, data, failed):
+        """仅存项目内摘要，不持久化环境变量、路径、用例名或命令。"""
+        scope = self.discovery.scope
+        coverage = acceptance.retest_scope(self.test_command, data, passed=not failed)
+        if coverage and not coverage[1]:
+            return {}
+        evidence: dict = {"suite": _digest((scope, self.test_command))}
+        if coverage:
+            launch, targets = coverage
+            evidence["test_targets"] = [_digest((scope, launch, target)) for target in sorted(targets)]
+            if failed:
+                root = get_active_tool_context()["workdir"]
+                files = {target.partition("::")[0] for target in targets}
+                evidence["test_files"] = [_artifact(scope, root, path) for path in sorted(files)]
+        return evidence
 
     def finish(self, result, events, call_id):
         from app.core.services import capability_quality as quality
@@ -399,6 +419,13 @@ class Attempt:
             # 受理号即使满足内容检查，也不能成为通过验收的范例。
             check = "partial" if delivery[1] == "partial" else "no_evidence"
             answers.clear()
+        test_evidence = {}
+        if self.test_command and check in ("tests_failed", "observed", "verified"):
+            data = result.data if isinstance(getattr(result, "data", None), dict) else {}
+            test_evidence = self._test_evidence(data, check == "tests_failed")
+            if not test_evidence and check == "verified":
+                # 有跳过或筛除的成功摘要只能证明跑过部分用例。
+                check = "observed"
         features = _vector(self.key[1], run.scope) if self.auxiliary else run.vectors[self.step]
         criterion = self.automatic.kind if self.automatic else (declared[0] if declared else "")
         item = {
@@ -432,7 +459,7 @@ class Attempt:
                 refs = data.get("refs") if isinstance(data, dict) else None
                 if isinstance(refs, dict):
                     event["hits"] = [
-                        _digest((run.scope, os.path.normcase(os.path.normpath(os.path.join(self.search_root, path)))))
+                        _artifact(run.scope, self.search_root, path)
                         for path in list(refs)[:16]
                         if isinstance(path, str)
                     ]
@@ -445,8 +472,7 @@ class Attempt:
 
                 if category := cause(result):
                     event["cause"] = category
-            if self.suite:
-                event["suite"] = self.suite
+            event.update(test_evidence)
             if self.automatic and not declared and check == "verified":
                 event["automatic_proof"] = True
         # 探活失败后，连续执行本地诊断时提醒一次。只跟踪同一轮，不重试或启动程序。
@@ -669,11 +695,14 @@ def bind_task(events, worker):
         return
     visible = {ToolNameMapper.to_native(s["function"]["name"]) for s in worker.tools}
     events._direct_task = (steps, visible, time.monotonic())
-    if len(text) > 512 or re.search(
-        r"\x60{3}|不要|禁止|不用|无需|只解释|别执行|\b(?:avoid|without|don't|do not|explain)\b", text, re.I
-    ):
+    if len(text) > 512 or "\x60\x60\x60" in text:
         return
     methods.bind(events, worker.tool_executor, message, source, text, steps, active)
+    if re.search(r"不要|禁止|不用|无需|只解释|别执行|\b(?:avoid|without|don't|do not|explain)\b", text, re.I):
+        # 不主动推荐，也不把带否定的要求当成已验收目标。仍允许核对独立复现的回归。
+        if events._task_path:
+            events._task_path.regression_only = True
+        return
     if not events.steering and _db_path().is_file():
         return _prior_advice(events, worker.tool_executor, steps, visible)
 
@@ -857,13 +886,14 @@ def _direct_attempt(context, events, key, entry, args):
     if run.attempts >= 16:
         if name == "read" and auxiliary and args.get("path") and method and run.attempts < 22:
             # 后段最多再记录六次新文件读取，给真实修改和测试保留空间。
-            path = os.path.normcase(os.path.normpath(os.path.join(context["workdir"], str(args["path"]))))
-            artifact = _digest((run.scope, path))
+            artifact = _artifact(run.scope, context["workdir"], str(args["path"]))
             if any(e.get("artifact") == artifact for _, e in method.rows):
                 return None
         elif name == "bash" and (auxiliary or run.goals[index].tests):
             if not acceptance.is_test_command(str(args.get("command") or "")):
-                return None
+                # 已复测后仍需关联收尾检查，避免把末尾未采样命令误作交付。仍受 28 次上限约束。
+                if not method or not any(e.get("suite") and e["ok"] for _, e in method.rows):
+                    return None
         elif auxiliary and name not in ("write", "edit", "multi_edit") and key[0] != "mcp":
             return None
     run.offered[key] = (index, revision)
@@ -920,8 +950,7 @@ def begin(tool, args, *, entry=None):
                     if attempt.automatic.kind == "page" and tool == "grep":
                         attempt.search_root = context["workdir"]
                     if attempt.automatic.kind in ("write", "read") and args.get("path"):
-                        path = os.path.normcase(os.path.normpath(os.path.join(context["workdir"], str(args["path"]))))
-                        attempt.artifact = _digest((plan.scope, path))
+                        attempt.artifact = _artifact(plan.scope, context["workdir"], str(args["path"]))
                     if attempt.automatic.kind == "write":
                         context["verification"] = "verify_write"
                         attempt.test_edit = bool(
@@ -935,7 +964,7 @@ def begin(tool, args, *, entry=None):
                         context["verification"] = "verify_tests"
                         command = str(args.get("command") or "").strip()
                         if acceptance.simple_test(command):
-                            attempt.suite = _digest((plan.scope, command))
+                            attempt.test_command = command
                 return events, attempt
     except Exception as exc:
         logger.debug(f"[能力检索] 无法关联执行 {type(exc).__name__}")

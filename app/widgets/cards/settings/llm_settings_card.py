@@ -2552,6 +2552,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
     # 会导致隐藏门控失效（2026-10-10 实测 gcc 门控因此未生效，226ms 白付）。
     _theme_needs_refresh: bool = False
     # 整窗显示模式（系统设置覆盖整个窗口）的类级默认
+    manages_popup_transition = True
     _fullwindow_mode: bool = False
     _NAV_WIDTH_MIN = 180
     _NAV_WIDTH_MAX = 208
@@ -2725,6 +2726,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             values_provider=lambda: {},
             writers={"*": self._provider_write_value},
             actions={"*": self._provider_action_dispatch},
+            defer_load=True,
             parent=self,
         )
         provider_layout.addWidget(self.providerWebSection)
@@ -5862,7 +5864,8 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
 
     def _on_fullwindow_back_clicked(self) -> None:
         if self.__dict__.get("_fullwindow_mode", False):
-            self._on_close()
+            back = getattr(self.parentWidget(), "request_settings_back", self._on_close)
+            back()
 
     def _update_content_height_lock(self, full_tab_lock: bool = False) -> None:
         lock = self.__dict__.get("_content_height_lock")

@@ -66,7 +66,10 @@ def test_open_picker_refreshes_when_initial_configs_arrive(qtbot, monkeypatch):
     """用户在启动加载完成前打开模型列表，配置就绪后无需关闭再打开。"""
     from app.widgets.cards.settings.model_selector_card import ModelSelectorCardContent
 
-    monkeypatch.setattr("app.main_widget.get_merged_provider_models", lambda: {})
+    def unexpected_load():
+        pytest.fail("配置未就绪时不应在点击栈里同步扫描供应商")
+
+    monkeypatch.setattr("app.main_widget.get_merged_provider_models", unexpected_load)
     stub = _make_load_stub("", "", {}, selected="cid-a")
     picker = ModelSelectorCardContent()
     qtbot.addWidget(picker)
@@ -74,8 +77,11 @@ def test_open_picker_refreshes_when_initial_configs_arrive(qtbot, monkeypatch):
     stub._model_selector_card = types.SimpleNamespace(isVisible=lambda: True)
     stub._load_model_selector_to_card()
     assert not picker._choices
+    assert picker._loading
 
+    monkeypatch.setattr("app.main_widget.get_merged_provider_models", lambda: {})
     stub._load_model_configs()
+    assert not picker._loading
     assert ("Alpha", "model-a2") in picker._choices
     assert ("Beta", "model-b") in picker._choices
 

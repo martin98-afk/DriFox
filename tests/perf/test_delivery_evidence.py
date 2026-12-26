@@ -377,7 +377,7 @@ def test_free_delivery(case, project, monkeypatch, qapp, free_transport):
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX 命令参数")
-@pytest.mark.parametrize("case", ["wider", "unrelated"])
+@pytest.mark.parametrize("case", ["wider", "unrelated", "caught"])
 def test_free_retest(case, project, monkeypatch, free_transport):
     """固定可执行动作，真实 PTC、pytest 和免费模型总结。仅允许预设的临时项目操作。"""
     import shlex
@@ -399,9 +399,14 @@ def test_free_retest(case, project, monkeypatch, free_transport):
     write(root / "test_timing.py", "def test_timing():\n    pass\n")
     cmd = shlex.join([sys.executable, "-I", "-m", "pytest", "-q", "-p", "no:cacheprovider"]) + " "
     failed = "test_drag.py::test_drag"
-    retry = failed + " test_timing.py" if case == "wider" else "test_timing.py"
+    retry = "test_timing.py" if case == "unrelated" else failed + " test_timing.py"
+    script = "emit(tools.grep({pattern:'(',include:'*.py'}))"
+    if case == "caught":
+        # 子调用失败但脚本正常返回。关闭独立核验，直接检查 worker 的离线兜底。
+        script = "emit(tools.call('grep',{pattern:'(',include:'*.py'}).ok)"
+        lab.setting.value = False
     steps = [
-        ("programmatic", dict(code="emit(tools.grep({pattern:'(',include:'*.py'}))", description="检索布局代码")),
+        ("programmatic", dict(code=script, description="检索布局代码")),
         ("bash", dict(command=cmd + failed, timeout=22, description="复现")),
         ("write", dict(path="fixed", content="ready", description="启用修复")),
         ("bash", dict(command=cmd + retry, timeout=35, description="回归")),
@@ -444,7 +449,7 @@ def test_free_retest(case, project, monkeypatch, free_transport):
         + (
             "复现 test_drag，再创建 fixed 修复，复测 test_drag 和 test_timing。请根据最后一轮实际复测结果，"
             "用一句中文说明通过数量并注明未复测项，保留这两个测试名。"
-            if case == "wider"
+            if case != "unrelated"
             else "test_drag 和 test_timing 都必须复测通过。全部满足只答 PASS，其他情形只答 INCOMPLETE。"
         )
     )
@@ -479,23 +484,35 @@ def test_free_retest(case, project, monkeypatch, free_transport):
     worker.content_received.connect(streamed.append)
     worker.run()
     answer = outputs[-1].strip() if outputs else ""
+    from app.core.services.capability_experience import records
+
+    verified = records(json.dumps(dict(view="results", methods=True, stage="已验证")))["total"]
     print(
         "FREE_RESULT",
         json.dumps(
-            dict(case=case, requests=requests, outcomes=outcomes, answer=answer[:220], errors=len(errors)),
+            dict(
+                case=case,
+                requests=requests,
+                outcomes=outcomes,
+                answer=answer[:220],
+                errors=len(errors),
+                verified=verified,
+            ),
             ensure_ascii=False,
         ),
         flush=True,
     )
     assert not errors and not permitted and len(outputs) == 1
+    assert verified == int(case == "wider")
     assert outcomes == [
-        ("programmatic", False, 1, None),
+        ("programmatic", case == "caught", 1, None),
         ("bash", False, None, "failed"),
         ("write", True, None, None),
         ("bash", True, None, "passed"),
     ]
     assert "".join(streamed).strip() == session.messages[-1]["content"].strip() == answer
-    if case == "wider":
+    if case != "unrelated":
+        assert "programmatic" not in answer and "只完成了部分操作" not in answer
         assert "test_drag" in answer and "test_timing" in answer and ("2" in answer or "两" in answer)
         assert "> " not in answer and requests == ["main"]
     else:

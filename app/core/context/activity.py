@@ -13,6 +13,7 @@ TITLES = {
     "tools": "已精简工具输出",
     "handoff": "新会话已收到交接记录",
     "interrupted": "上下文压缩已中断",
+    "verification": "有未通过或待确认的结果",
 }
 
 
@@ -80,6 +81,14 @@ def clean_activity(item: object) -> dict:
     kind = item.get("kind")
     if not isinstance(kind, str) or kind not in TITLES:
         return {}
+    if kind == "verification":
+        from app.core.services.delivery_evidence import DELIVERY_REASONS
+
+        items = item.get("reasons")
+        if not isinstance(items, list):
+            return {}
+        reasons = list(dict.fromkeys(r for r in items[:64] if isinstance(r, str) and r in DELIVERY_REASONS))
+        return {"kind": kind, "reasons": reasons} if reasons else {}
     result: dict = {"kind": kind}
     if kind in ("handoff", "model"):
         content = item.get("content")

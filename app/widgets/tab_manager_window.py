@@ -1030,33 +1030,118 @@ class _SettingsFullWindowHost(QWidget):
     设置页与工作台并列可见，不必先关闭设置页再展开工作台。
     """
 
-    def __init__(self, parent: Optional[QWidget] = None):
+    def __init__(self, parent: "TabManagerWindow"):
         super().__init__(parent)
+        self._edge = QPainterPath()
+        self._reveal = QVariantAnimation(self)
+        self._reveal.valueChanged.connect(self._clip)
+        self._progress = 0.0
+        self.closing = False
         self._owner = parent
         self.setObjectName("settingsFullWindowHost")
         self._layout = QVBoxLayout(self)
         self._layout.setContentsMargins(0, 0, 0, 0)
         self._layout.setSpacing(0)
         self.setVisible(False)
-        if parent is not None:
-            parent.installEventFilter(self)
+        parent.installEventFilter(self)
 
     def sync_geometry(self) -> None:
-        owner = self.__dict__.get("_owner")
-        rect = None
-        getter = getattr(owner, "_settings_host_rect", None)
-        if callable(getter):
-            try:
-                rect = getter()
-            except RuntimeError:
-                rect = None
-        if rect is None:
-            parent = self.parentWidget()
-            if parent is None:
-                return
-            rect = parent.rect()
-        if self.geometry() != rect:
-            self.setGeometry(rect)
+        owner = self._owner
+        rect = owner._settings_host_rect()
+        # 动画中用全宽画布，只裁到工作台实际左边缘。静止后再让网页按最终宽度排版。
+        anim = owner._wb_anim
+        moving = anim is not None and anim.state() == QVariantAnimation.Running
+        canvas = owner.rect() if moving else rect
+        if self.geometry() != canvas:
+            self.setGeometry(canvas)
+        inset = owner._splitter.handleWidth() if rect.width() < owner.width() else 0
+        if not moving and self._layout.contentsMargins().right() != inset:
+            self._layout.setContentsMargins(0, 0, inset, 0)
+        edge = rect.width() - inset
+        if 0 < edge < self.width():
+            self.setMask(QRegion(0, 0, edge, self.height()))
+        elif not self.mask().isEmpty():
+            self.clearMask()
+
+    def animate(self, opening: bool) -> None:
+        """只裁剪卡片，宿主仍接收未展开区域的点击，底下保留真实对话画面。"""
+        self.closing = not opening
+        target = float(opening)
+        duration = Animations.ENTER_MS if opening else Animations.EXIT_MS
+        if self.isVisible() and retarget(
+            self._reveal,
+            self._progress,
+            target,
+            duration=round(duration * abs(target - self._progress)),
+            curve=Animations.EASE_ENTER if opening else Animations.EASE_EXIT,
+            epsilon=0.001,
+            on_finished=self._settle,
+        ):
+            self._owner._set_settings_backdrop(True)
+            self._clip(self._progress)
+        else:
+            self._settle()
+
+    def _clip(self, progress: float) -> None:
+        self._progress = progress
+        card = self._owner._settings_fullwindow_card
+        if card is None or _sip.isdeleted(card):
+            return
+        if progress >= 1:
+            self._edge = QPainterPath()
+            card.clearMask()
+            return
+        # 左下角固定，只给向外运动的右上角留圆角，收尾时贴合窗口边缘。
+        width = round(32 + (card.width() - 32) * progress)
+        height = round(32 + (card.height() - 32) * progress)
+        radius = min(22, round((1 - progress) * 100))
+        path = QPainterPath()
+        path.addRoundedRect(-radius, card.height() - height, width + radius, height + radius, radius, radius)
+        # 避免反向收回时在原边界留下阴影，只补绘新旧边缘的窄带。
+        for edge in (self._edge, path):
+            if not edge.isEmpty():
+                bounds = edge.boundingRect().toAlignedRect()
+                self.update(0, bounds.top() - 8, bounds.right() + 9, 32)
+                self.update(bounds.right() - 23, bounds.top(), 32, bounds.height())
+        self._edge = path
+        card.setMask(QRegion(path.toFillPolygon().toPolygon()).intersected(card.rect()))
+
+    def paintEvent(self, event):
+        if self._edge.isEmpty():
+            return
+        from PyQt5.QtGui import QColor, QPainter, QPen
+
+        # 白底设置页经过白底对话时，沿裁剪边界给一条轻阴影，无需整页离屏合成。
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        for width, alpha in ((14, 5), (8, 8), (3, 14), (1, 25)):
+            painter.setPen(QPen(QColor(12, 21, 41, alpha), width))
+            painter.drawPath(self._edge)
+
+    def _settle(self) -> None:
+        if self.closing:
+            card = self._owner._settings_fullwindow_card
+            if card is not None and not _sip.isdeleted(card):
+                card._on_close()
+            self._owner._sync_settings_fullwindow_visibility()
+        else:
+            self._clip(1.0)
+            self._owner._set_settings_backdrop(False)
+
+    def cancel(self) -> None:
+        self._reveal.stop()
+        self._clip(1.0)
+        self._progress = 0.0
+        self.closing = False
+
+    def request_settings_back(self) -> None:
+        if not self.closing:
+            self.animate(False)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self._reveal.state() == QVariantAnimation.Running:
+            self._clip(self._progress)
 
     def eventFilter(self, obj, event):
         if obj is self.parentWidget() and event.type() in (QEvent.Resize, QEvent.Show):
@@ -1156,7 +1241,7 @@ class _ContentStack(QWidget):
     def currentWidget(self) -> Optional[QWidget]:
         return self.widget(self._current)
 
-    def setCurrentIndex(self, i: int, direction: int = 0) -> None:
+    def setCurrentIndex(self, i: int, direction: int = 0, *, defer_cover: bool = False) -> None:
         """切换当前页（长条模型：页面按 tab 顺序左右平铺，切换 = 视口在长条上滑动）。
 
         direction：+1 视口右移（新页从右侧进入、旧页向左退出，如点对话右侧的
@@ -1190,7 +1275,8 @@ class _ContentStack(QWidget):
                 new.setGeometry(self.rect())
                 new.show()
                 new.raise_()
-            else:
+            elif not defer_cover:
+                # 整窗设置展开期间仅切换逻辑索引，等宿主完全盖住对话后再隐藏。
                 # 去覆盖层：覆盖层 raise 到顶；对话页 hide（实测 ~11ms，
                 # 省布局 + 杜绝焦点穿透到被遮的对话区）
                 new.setGeometry(self.rect())
@@ -2310,6 +2396,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             wb = max(0, min(int(round(w)), frame.maximumWidth()))
             chat = max(0, total - left - wb)
             self._set_animated_splitter_sizes([left, chat, wb])
+            if self._wb_anim is not None and self._wb_anim.state() == QVariantAnimation.Running:
+                self._sync_settings_host_geometry()
         except Exception:
             pass
 
@@ -2413,6 +2501,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             anim.setCurrentTime(0)
         self._apply_wb_width(float(start_w))
         anim.start()
+        self._sync_settings_host_geometry()
 
     def _on_wb_anim_finished(self) -> None:
         """动画结束：执行收尾回调 + 恢复卡片 resize 预览能力
@@ -2736,9 +2825,6 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             # 动画期间放开最小宽度约束，QSplitter 才允许窗格拉到中间值
             frame.setMinimumWidth(0)
             target_w = self._workbench_target_width()
-            # 整窗设置宿主先一次性让位到目标宽度：动画期间不逐帧改宿主几何，
-            # 避免设置页（含 Servo 页面）逐帧重排。
-            self._sync_settings_host_for_wb_width(target_w)
             if animate:
                 # ★ 动画期冻结工作台内容渲染：新暴露区域显示背景色（空面板展开），
                 # 内部页（历史列表/树等大量子控件）不再逐帧重绘重排 —— 开关卡顿主因。
@@ -5272,50 +5358,16 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         return False
 
     def _settings_host_rect(self) -> QRect:
-        """整窗设置宿主几何：右侧工作台展开时让出工作台窗格，其余铺满窗口。
-
-        动画在途不逐帧跟随：展开按目标宽度一次性让位（避免逐帧重排设置页），
-        收起保持让位不动（否则宿主瞬间铺满会盖住收起动画），静止时取
-        工作台 frame 实际左边界。
-        """
+        """可见区域跟随分隔条的真实位置，悬停预览始终悬浮，不占用设置页宽度。"""
         rect = self.rect()
         if not self.__dict__.get("_settings_fullwindow_active", False):
             return rect
-        frame = getattr(self, "_workbench_frame", None)
-        if frame is None:
-            return rect
-        try:
-            if _sip.isdeleted(frame):
-                return rect
-        except Exception:
-            return rect
-        anim = getattr(self, "_wb_anim", None)
-        animating = anim is not None and anim.state() == QVariantAnimation.Running
-        if animating:
-            try:
-                end_w = max(0, int(round(float(anim.endValue()))))
-            except Exception:
-                end_w = 0
-            if end_w <= 0:
-                # 收起动画在途：保持让位不动，等 _on_wb_anim_finished 收尾后恢复全宽
-                host = getattr(self, "_settings_fullwindow_host", None)
-                return host.geometry() if host is not None else rect
-            try:
-                total = int(getattr(self, "_wb_anim_total", 0) or 0) or sum(self._splitter.sizes())
-                origin = self._splitter.mapTo(self, QPoint(0, 0)).x()
-                left = origin + total - end_w
-            except Exception:
-                return rect
-        else:
-            if not self.is_workbench_visible():
-                return rect
-            try:
-                left = frame.mapTo(self, QPoint(0, 0)).x()
-            except Exception:
-                return rect
-        if left <= 0 or left >= rect.width():
-            return rect
-        return QRect(rect.left(), rect.top(), left, rect.height())
+        frame = self._workbench_frame
+        if frame.parentWidget() is self._splitter and not frame.isHidden():
+            left = frame.mapTo(self, QPoint()).x()
+            if 0 < left < rect.width():
+                rect.setWidth(left)
+        return rect
 
     def _sync_settings_host_geometry(self) -> None:
         """按当前工作台占位同步整窗设置宿主几何（非整窗态 no-op）。
@@ -5341,26 +5393,17 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             host.show()
             host.raise_()
 
-    def _sync_settings_host_for_wb_width(self, wb_w: int) -> None:
-        """工作台展开前一次性让位到目标宽度（动画期间不再逐帧重排设置页）。"""
-        if not self.__dict__.get("_settings_fullwindow_active", False):
+    def _set_settings_backdrop(self, visible: bool) -> None:
+        """展开或返回时露出对话，整窗覆盖后恢复原有隐藏与焦点约束。"""
+        if self._content_stack.currentIndex() != 1:
             return
-        host = getattr(self, "_settings_fullwindow_host", None)
-        if host is None:
-            return
-        try:
-            if _sip.isdeleted(host):
-                return
-            total = sum(self._splitter.sizes())
-            origin = self._splitter.mapTo(self, QPoint(0, 0)).x()
-        except Exception:
-            return
-        if total <= 0:
-            return
-        width = max(0, origin + total - max(0, int(wb_w)))
-        rect = QRect(0, 0, width if width > 0 else self.width(), self.height())
-        if host.geometry() != rect:
-            host.setGeometry(rect)
+        if visible:
+            self._content_area.setGeometry(self._content_stack.rect())
+            self._content_area.show()
+            self._content_area.raise_()
+        else:
+            self._global_overlay.raise_()
+            self._content_area.hide()
 
     def _schedule_settings_fullwindow_sync(self) -> None:
         if self.__dict__.get("_settings_fullwindow_sync_pending", False):
@@ -5368,15 +5411,21 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         self._settings_fullwindow_sync_pending = True
         QTimer.singleShot(0, self._sync_settings_fullwindow_visibility)
 
-    def _sync_settings_fullwindow_visibility(self) -> None:
+    def _sync_settings_fullwindow_visibility(self) -> bool:
+        """返回本次是否已经处理了覆盖层切页，避免重复排版。"""
         self._settings_fullwindow_sync_pending = False
         want = self._settings_card_is_visible()
         if want and not self.__dict__.get("_settings_fullwindow_active", False):
             self._enter_settings_fullwindow()
             self._apply_overlay_state(True)
-        elif not want and self.__dict__.get("_settings_fullwindow_active", False):
+            return True
+        if not want and self.__dict__.get("_settings_fullwindow_active", False):
             self._exit_settings_fullwindow()
-            self._apply_overlay_state(self._any_top_card_visible())
+            self._apply_overlay_state(self._any_top_card_visible(), direct=True)
+            return True
+        if want:
+            self._sync_settings_host_geometry()
+        return False
 
     def _enter_settings_fullwindow(self) -> None:
         host = getattr(self, "_settings_fullwindow_host", None)
@@ -5424,6 +5473,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                     tb_setter(True)
                 except Exception:
                     pass
+        host.animate(True)
         self._clear_focus_outside_settings(card)
         self._sync_window_controls_geometry()
         if tb is not None:
@@ -5449,9 +5499,12 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         host = getattr(self, "_settings_fullwindow_host", None)
         card = self.__dict__.get("_settings_fullwindow_card")
         container = getattr(self, "_global_top_container", None)
-        self._settings_fullwindow_card = None
         if host is not None:
+            host.cancel()
             host.hide()
+        self._settings_fullwindow_card = None
+        if self._any_top_card_visible():
+            self._set_settings_backdrop(False)
         if card is not None:
             try:
                 deleted = _sip.isdeleted(card)
@@ -5484,10 +5537,10 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
 
     def _on_overlay_state_changed(self, has_visible: bool):
         """系统卡片覆盖层显隐切换：同步整窗设置后走覆盖层页面 0←→1。"""
-        self._sync_settings_fullwindow_visibility()
-        self._apply_overlay_state(has_visible)
+        if not self._sync_settings_fullwindow_visibility():
+            self._apply_overlay_state(has_visible)
 
-    def _apply_overlay_state(self, has_visible: bool):
+    def _apply_overlay_state(self, has_visible: bool, *, direct: bool = False):
         """系统卡片覆盖层显隐切换：QStackedWidget 页面 0←→1
 
         当 _global_top_container 报告有可见卡片时，切换到覆盖层页面（index 1），
@@ -5522,10 +5575,15 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                     # 整窗设置宿主铺满对话区，覆盖层滑动动画被完全遮住：
                     # 直切省掉 300ms 双页逐帧位移的无谓重排。
                     direction = 0
-                self._content_stack.setCurrentIndex(1, direction=direction)
+                revealing = (
+                    self._settings_fullwindow_active
+                    and self._settings_fullwindow_host._reveal.state() == QVariantAnimation.Running
+                )
+                self._content_stack.setCurrentIndex(1, direction=direction, defer_cover=revealing)
         else:
             if self._content_stack.currentIndex() != 0:
-                self._content_stack.setCurrentIndex(0, direction=self._consume_slide_direction(fallback=-1))
+                direction = self._consume_slide_direction(fallback=-1)
+                self._content_stack.setCurrentIndex(0, direction=0 if direct else direction)
             # 卡片关闭 → 布局恢复：延迟到下一事件循环（等 relayout 完成）再检测。
             # growth_required=False：overlay 挤压时窗口总宽未变，不适用相对增长
             # 条件（否则窗口没变宽永远不会自动展开），此处仅按绝对空间下限判断。
@@ -8751,9 +8809,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             if obj is getattr(self, "_workbench_frame", None) and self.__dict__.get(
                 "_settings_fullwindow_active", False
             ):
-                # 工作台窗格几何变化（splitter 重新分配/拖拽/撑满）：延后一拍合并同步
-                # 整窗设置宿主让位；动画期间按目标宽度算，不会逐帧改宿主宽度。
-                QTimer.singleShot(0, self._sync_settings_host_geometry)
+                # 动画帧在 setSizes 后同步裁剪。其余几何变化合并到同一拍。
+                if self._wb_anim is None or self._wb_anim.state() != QVariantAnimation.Running:
+                    self._schedule_settings_fullwindow_sync()
         # ── 右侧工作台浮层 hover 转发 ──
         # 浮层自身 WA_Hover 触发 HoverEnter/Leave，但不开信号；
         # 这里透传给控制器，让它在「光标停在浮层」时取消缓收计时。
@@ -8858,7 +8916,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         w = wrapper.width()
         if w <= 0:
             return
-        if self._content_stack.currentIndex() == 1:
+        if self._content_stack.currentIndex() == 1 and not self.__dict__.get("_settings_fullwindow_active", False):
             overlay_w = _current_overlay_width()
             pad = max(0, (w - overlay_w) // 2) if overlay_w and self._overlay_should_limit_width() else 0
         else:

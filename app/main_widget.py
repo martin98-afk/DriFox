@@ -2338,6 +2338,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         self._ensure_model_selector_card()
         content = self._model_selector_card_content = ModelSelectorCardContent()
+        content.providersRequested.connect(self._load_model_selector_to_card)
         content.modelSelected.connect(self._on_model_selected_from_popup)
         content.editRequested.connect(self._on_configure_providers_from_card)
         content.addRequested.connect(self._on_add_provider_from_card)
@@ -8259,6 +8260,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         except Exception:
             return []
 
+    def _prepare_model_selector(self):
+        """首次点击前准备浮层和本地页面，显示时再取最新模型目录。"""
+        self._ensure_model_selector_card_content()
+        self._model_selector_card.prepare_view()
+
     def _toggle_model_selector_card(self):
         """切换模型选择浮层的显示"""
         self._ensure_model_selector_card()
@@ -8266,7 +8272,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if popup.isVisible() and not popup.is_closing:
             popup.dismiss()
             return
-        self._load_model_selector_to_card()
+        # 键盘或极快点击未经过悬停，先启动本地页面，加载期间再构建模型目录。
+        self._prepare_model_selector()
+        popup.content.request_providers()
         # 顶层窗口从最小化恢复后再锚定，否则坐标按最小化前的几何算
         top_window = self.window()
         if top_window:
@@ -8283,7 +8291,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._ensure_model_selector_card_content()
         from app.core.modelmeta.selector_data import build_selector_provider_data
 
-        merged_provider_models = get_merged_provider_models()
+        # 启动早期实例配置仍在等待供应商，读取合并目录会在主线程等待插件扫描。
+        # 配置到达后 _load_model_configs 会主动刷新已打开的浮层。
+        loading = not self._valid_configs and bool(self.cfg.llm_saved_providers.value)
+        merged_provider_models = get_merged_provider_models() if self._valid_configs else {}
         provider_models_data, self._display_to_config_id, self._display_to_provider_name = (
             build_selector_provider_data(self._valid_configs, self._current_provider_name, merged_provider_models)
         )
@@ -8298,7 +8309,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             )
 
         self._model_selector_card_content.set_providers_data(
-            provider_models_data, current_display, self._current_model_name or "", self._display_to_provider_name
+            provider_models_data,
+            current_display,
+            self._current_model_name or "",
+            self._display_to_provider_name,
+            loading=loading,
         )
 
     # ──────────────────────────────────────────────

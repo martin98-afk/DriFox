@@ -618,7 +618,7 @@ function updateSelection(revision, ids) {
     }
   }
 }
-window.renderPicker = function(revision, providers, reset, emptyProvider, epoch, selection) {
+window.renderPicker = function(revision, providers, reset, emptyProvider, epoch, selection, loading) {
   showEpoch = epoch;
   if (selection) {
     updateSelection(revision, selection);
@@ -639,6 +639,8 @@ window.renderPicker = function(revision, providers, reset, emptyProvider, epoch,
     if (groups.length) {
       empty.textContent = '未找到匹配的模型';
       add(empty, 'button', '', '清空搜索').onclick = () => byId('clear').click();
+    } else if (loading) {
+      empty.textContent = '正在加载模型…';
     } else if (emptyProvider) {
       empty.textContent = '暂无可用的聊天模型';
       add(empty, 'button', '', '配置供应商').onclick = () => api.edit(emptyProvider);

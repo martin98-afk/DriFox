@@ -36,3 +36,107 @@ def test_settings_pages_and_model_selector_on_first_use(ui_app, qtbot):
     card._ensure_plugins_page()
     assert context is card._context_pipeline_page
     assert plugins is not None and plugins is card.pluginSettingsPage
+
+
+def test_first_hover_prepares_hidden_settings_and_model_popup(ui_app, qtbot):
+    from PyQt5.QtCore import QEvent
+
+    from app.widgets.cards.global_card_controller import get_global_card_controller
+
+    tm, win, app = ui_app["tm"], ui_app["chat_window"], ui_app["app"]
+    qtbot.waitUntil(lambda: not win._initialization_in_progress, timeout=30000)
+    gear = tm._tab_panel._personal_account_row._settings_btn
+    controller = get_global_card_controller()
+    for button in (gear, win.current_model_btn):
+        app.sendEvent(button, QEvent(QEvent.Enter))
+        app.sendEvent(button, QEvent(QEvent.Leave))
+    qtbot.wait(120)
+    assert win._model_selector_card is None and controller._settings_popup is None
+    app.sendEvent(gear, QEvent(QEvent.Enter))
+    qtbot.waitUntil(lambda: controller._settings_popup is not None, timeout=2000)
+    card = controller._settings_popup
+    assert card.isHidden() and not tm._settings_fullwindow_active
+    assert card.providerWebSection._view is None
+    app.sendEvent(gear, QEvent(QEvent.Leave))
+    app.sendEvent(win.current_model_btn, QEvent(QEvent.Enter))
+    qtbot.waitUntil(lambda: win._model_selector_card is not None, timeout=2000)
+    popup = win._model_selector_card
+    qtbot.waitUntil(lambda: popup.content._ready, timeout=10000)
+    assert popup.isHidden() and popup.content._sent == -1
+    view = popup.content._view
+    win.current_model_btn.click()
+    qtbot.waitUntil(lambda: popup._reveal_progress == 1, timeout=5000)
+    assert popup.content._view is view and popup.content._web_height > 0
+    popup.dismiss()
+    qtbot.waitUntil(popup.isHidden)
+
+    # 绕过悬停的直接触发。网页已回收，下一拍才构造列表，立刻关闭时取消请求。
+    popup.content._release()
+    app.sendEvent(win.current_model_btn, QEvent(QEvent.Enter))
+    app.sendEvent(win.current_model_btn, QEvent(QEvent.Leave))
+    qtbot.wait(80)
+    assert popup.content._view is None
+    requests = []
+    popup.content.providersRequested.connect(lambda: requests.append(1))
+    win.current_model_btn.click()
+    assert popup.content._catalog_timer.isActive()
+    popup.dismiss()
+    qtbot.waitUntil(popup.isHidden)
+    assert not popup.content._catalog_timer.isActive() and not requests
+    win.current_model_btn.click()
+    qtbot.waitUntil(lambda: popup._reveal_progress == 1, timeout=5000)
+    assert requests == [1] and popup.content._web_height > 0
+    popup.dismiss()
+    qtbot.waitUntil(popup.isHidden)
+
+
+def test_settings_with_workbench_preview_dock_and_drag(ui_app, qtbot):
+    from PyQt5.QtCore import QEvent, QPoint, QPointF, Qt
+    from PyQt5.QtGui import QMouseEvent
+
+    tm, app = ui_app["tm"], ui_app["app"]
+    tm.resize(1400, 800)
+    tm.set_workbench_visible(False, animate=False, persist=False, auto=False)
+    tm._tab_panel._personal_account_row._settings_btn.click()
+    host = tm._settings_fullwindow_host
+    qtbot.waitUntil(lambda: host.isVisible() and host._progress == 1)
+    card = tm._settings_fullwindow_card
+    tm._wb_preview_enter()
+    frame = tm._workbench_frame
+    overlay = tm._wb_overlay
+    qtbot.waitUntil(lambda: frame.isVisible() and overlay.width() == frame.width())
+    assert host.width() == card.width() == tm.width()
+    assert frame.isAncestorOf(overlay.childAt(overlay.width() - 80, 200))
+
+    tm.toggle_workbench()
+    qtbot.waitUntil(
+        lambda: (
+            tm.is_workbench_visible()
+            and (tm._wb_anim is None or tm._wb_anim.state() == tm._wb_anim.Stopped)
+            and tm._splitter_right_handle.isVisible()
+            and host.width() == frame.mapTo(tm, QPoint()).x()
+        )
+    )
+    handle = tm._splitter_right_handle
+    origin = handle.rect().center()
+    assert tm.childAt(handle.mapTo(tm, origin)) is handle
+    initial = card.width()
+    dest = handle.mapToGlobal(origin) - QPoint(60, 0)
+    qtbot.mousePress(handle, Qt.LeftButton, pos=origin)
+    try:
+        move = QMouseEvent(
+            QEvent.MouseMove,
+            QPointF(handle.mapFromGlobal(dest)),
+            QPointF(dest),
+            Qt.NoButton,
+            Qt.LeftButton,
+            Qt.NoModifier,
+        )
+        app.sendEvent(handle, move)
+        qtbot.waitUntil(lambda: card.width() < initial)
+    finally:
+        qtbot.mouseRelease(handle, Qt.LeftButton)
+    assert card.width() == handle.mapTo(tm, QPoint()).x()
+    card._nav_back_btn.click()
+    qtbot.waitUntil(host.isHidden)
+    assert tm.is_workbench_visible() and tm._content_area.isVisible()

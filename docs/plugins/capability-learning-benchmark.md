@@ -392,12 +392,13 @@ QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q tests/core/test_delivery
 
 ### 修复前失败与扩大复测
 
-另加两项受控场景，通过 `QT_QPA_PLATFORM=offscreen DRIFOX_FREE_DELIVERY=1 .venv/bin/python -m pytest -q -s tests/perf/test_delivery_evidence.py -k free_retest --show-capture=no` 运行。令牌按上方的免费模型评测配置。两项均在临时项目执行一次失败的只读脚本搜索、一次失败的单测、一次文件写入及一次复测。预设工具步骤由测试注入，最终总结和必要的核验由真实免费模型完成，同时比对流式输出、保存消息和最终答复。
+另加三项受控场景，通过 `QT_QPA_PLATFORM=offscreen DRIFOX_FREE_DELIVERY=1 .venv/bin/python -m pytest -q -s tests/perf/test_delivery_evidence.py -k free_retest --show-capture=no` 运行。令牌按上方的免费模型评测配置。三项均在临时项目执行一次失败的只读脚本搜索、一次失败的单测、一次文件写入及一次复测。预设工具步骤由测试注入，最终总结和必要的核验由真实免费模型完成，同时比对流式输出、保存消息和最终答复。
 
 - `wider` 在第二次 pytest 中显式保留原来的用例并增加一个测试文件。两项通过，保留中文总结，无额外模型核验。
 - `unrelated` 第二次 pytest 只通过了另一个文件。原失败仍待核实，不能确认全部完成。
+- `caught` 的脚本捕获了内部检索错误，外层正常返回。独立模型核验关闭，验证宿主不会把脚本诊断附在总结之后。
 
-两项最终复跑均通过，用时 16.32 秒。离线用例还覆盖相似用例名、不同目录、同批并发、筛除和跳过。这项核对依据显式目标和测试摘要，无法证明未显式列出的用例确实被运行。
+三项同时断言隔离学习页的结果。只有 `wider` 形成一条已验证的回归方法。`unrelated` 缺少原目标复测，`caught` 关闭了能力学习。离线用例还覆盖相似用例名、不同目录、同批并发、筛除和跳过。这项核对依据显式目标和测试摘要，无法证明未显式列出的用例确实被运行。
 
 ## 并发与断网重试评测
 

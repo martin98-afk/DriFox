@@ -508,7 +508,8 @@ class CardManager:
                 card_widget.setVisible(True)
             # [A2] 弹出过渡：仅覆盖层/补全弹出路径（本分支），dock 停靠分支
             # （上方早退）是侧栏嵌入形态、不做弹出动画。已可见卡早退不重放。
-            if not resume:
+            # 整窗设置由宿主裁剪。叠加透明度特效会把裁剪区平移到左上角并逐帧合成整页。
+            if not resume and not getattr(card_widget, "manages_popup_transition", False):
                 _animate_card_popup(card_widget)
         except RuntimeError:
             # 竞态条件：检测后 widget 被删除了
