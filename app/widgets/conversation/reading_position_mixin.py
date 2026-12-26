@@ -12,6 +12,24 @@ from app.widgets.message_card import MessageCard
 
 class ReadingPositionMixin:
 
+    def _mixed_scroll_body(self):
+        body = self.__dict__.get("chat_container")
+        motion = self.__dict__.get("_history_motion")
+        if (
+            motion and motion[1] > 0 and body is not None and body.__dict__.get("_frame_budget")
+            and getattr(body.__dict__.get("_servo_scroll_watch"), "_mixed_rows", 0)
+            and not self.__dict__.get("_jump_token") and not self.__dict__.get("_thumb_dragging")
+        ):
+            return body
+
+    def _mixed_height_anchor(self):
+        """落高和滚动共用已经选定的锚点，过期或已回收的卡交回默认算法。"""
+        reading = self.__dict__.get("_viewport_reading_anchor")
+        if reading and (body := self._mixed_scroll_body()) is not None:
+            card = reading[0]
+            if self._is_widget_alive(card) and card.parentWidget() is body and card.isVisible():
+                return card
+
     def _capture_scroll_reading_anchor(self, *, prefer_bottom: bool = False) -> None:
         """按当前滚动值维护锚点，优先复用视口卡片避免滚轮热路径全表扫描。"""
         bar = self.chat_scroll_area.verticalScrollBar()
@@ -20,14 +38,7 @@ class ReadingPositionMixin:
         reading = self.__dict__.get("_viewport_reading_anchor")
         # 混排上滚优先稳住已经排完、仍在视口里的回复。刚进入上沿的
         # 估高卡可能继续缩短，不能把它的高度误差传给下面的可读文字。
-        body = self.__dict__.get("chat_container")
-        motion = self.__dict__.get("_history_motion")
-        if (
-            motion and motion[1] > 0 and not prefer_bottom and top > 0
-            and body is not None and body.__dict__.get("_frame_budget")
-            and getattr(body.__dict__.get("_servo_scroll_watch"), "_mixed_rows", 0)
-            and not self.__dict__.get("_jump_token")
-        ):
+        if not prefer_bottom and top > 0 and (body := self._mixed_scroll_body()) is not None:
             for card in reversed(self.__dict__.get("_scroll_anchor_candidates") or ()):
                 if (
                     not self._is_widget_alive(card) or card.parentWidget() is not body

@@ -81,12 +81,14 @@ class HeightCommitBatch:
         container: QWidget,
         follow_bottom_fn: Callable[[], bool],
         programmatic_scroll_fn: Optional[Callable[[], contextlib.AbstractContextManager]] = None,
+        reading_card_fn: Callable[[], QWidget | None] | None = None,
     ):
         self._sa = scroll_area
         self._container = container
         self._follow_bottom = follow_bottom_fn
         # T9 away-set 死锁修复：程序滚动豁免上下文工厂（None 兼容测试桩）
         self._prog_ctx = programmatic_scroll_fn
+        self._reading_card = reading_card_fn
         self._pending: dict[int, tuple["MessageCard", QWidget | None, int]] = {}
         self._scheduled = False
         self._active = False
@@ -227,6 +229,10 @@ class HeightCommitBatch:
         """
         try:
             top = self._sa.verticalScrollBar().value()
+            if self._reading_card and (card := self._reading_card()) is not None:
+                # 使用当拍实际偏移，避免顶部估高卡覆盖滚动期间的真实阅读点。
+                if card.y() + card.height() > top and card.y() < top + self._sa.viewport().height():
+                    return card, card.y() - top
             layout = self._container.layout()
             if layout is None:
                 return

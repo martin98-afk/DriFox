@@ -10840,6 +10840,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             container,
             self._should_follow_bottom,
             programmatic_scroll_fn=self._programmatic_scroll,
+            reading_card_fn=self._mixed_height_anchor,
         )
         self._height_batch = batch
         return batch
