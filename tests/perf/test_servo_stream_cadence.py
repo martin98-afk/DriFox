@@ -69,6 +69,32 @@ def test_stream_cadence(qtbot, stream_card, size, interval, reasoning):
     card.finish_streaming()
 
 
+def test_stream_summary_invalidates_on_external_change(stream_card):
+    card, js = stream_card
+    if not card.viewer.__dict__.get("_retained_frontier"):
+        pytest.skip("当前宿主未启用正文增量计量")
+    result = js("""(() => {
+        const root = document.getElementById('content-placeholder');
+        const prior = window._streamingActive;
+        window._streamingActive = true;
+        const text = document.createTextNode(' ');
+        root.replaceChildren(text);
+        const read = () => contentSummary(root, 'svg,table', 8, 400);
+        const start = read();
+        appendMeasuredText(text, '正文' + String.fromCodePoint(0x1F600));
+        const fast = read() === start && start.solid && start.length === 5;
+        root.appendChild(document.createElement('table'));
+        appendMeasuredText(text, '字');
+        const chart = read().length;
+        text.data = '';
+        root.lastChild.remove();
+        const empty = read();
+        window._streamingActive = prior;
+        return [fast, chart, empty.length, empty.solid];
+    })()""")
+    assert result == [True, 406, 0, False]
+
+
 def test_single_batch_and_finish_in_same_turn(qtbot, stream_card):
     """末包和完成信号连发时，完成态接续首帧，不能瞬间整段跳出或丢字。"""
     card, js = stream_card

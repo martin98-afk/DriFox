@@ -98,6 +98,9 @@ class PluginConfigField:
         action: action 专用，ToolActionSpec 声明（必填；tool+args+可选 poll）
         required: 必填标记（默认 False）。true 时设置表单显示星号，
             当前生效值为空即计入「待配置」（插件条目置顶 + 导航提示）。
+        compact: model 字段未指定服务商和模型时收起空白模型下拉。
+        hidden: 仅供插件读写，不进入设置表单和搜索。
+        collapsed_group: 同名字段放入默认折叠的分组，空值直接显示。
         pipeline: 可选上下文流水线声明（role/scale/of/group/style 等），
             带此声明的字段会出现在上下文流水线的预算触发页。
     """
@@ -118,6 +121,9 @@ class PluginConfigField:
     action: Optional["ToolActionSpec"] = None
     required: bool = False
     pipeline: Optional[Dict[str, Any]] = None
+    hidden: bool = False
+    collapsed_group: str = ""
+    compact: bool = False
 
 
 @dataclass(frozen=True)
@@ -176,6 +182,11 @@ class PluginConfigSchema:
     plugin_name: str
     title: str
     fields: List[PluginConfigField] = field(default_factory=list)
+
+    @property
+    def form_fields(self) -> List[PluginConfigField]:
+        """只影响自动生成的设置页，读写与默认值仍使用全部字段。"""
+        return [f for f in self.fields if not f.hidden]
 
     def get_field(self, key: str) -> Optional[PluginConfigField]:
         for f in self.fields:
@@ -313,6 +324,9 @@ def parse_config_schema(plugin_name: str, raw: Optional[dict]) -> Optional[Plugi
                 # 非布尔真值按 bool() 归一化：社区插件常写 "true"/1
                 required=bool(item.get("required", False)),
                 pipeline=_parse_pipeline(item.get("pipeline")),
+                hidden=item.get("hidden") is True,
+                compact=item.get("compact") is True,
+                collapsed_group=str(item.get("collapsed_group") or "").strip()[:80],
             )
         )
     return PluginConfigSchema(plugin_name=plugin_name, title=title, fields=fields)

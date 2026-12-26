@@ -1,4 +1,6 @@
-"""执行过程中的上下文处理行。正文只由已校验的数字和固定文案生成。"""
+"""执行过程中的上下文处理行。正文只展示经过校验的模型名、数字和固定文案。"""
+
+from html import escape
 
 from app.core.context.activity import activity_label, clean_activity
 
@@ -28,6 +30,6 @@ def render_activity(item: object) -> str:
         detail += "用量为该步骤处理前后的历史估算值。"
     return (
         f'<details class="dfx-context-activity" data-state="{kind}">'
-        f'<summary><span aria-hidden="true">{icon}</span>{activity_label(event)}</summary>'
+        f'<summary><span aria-hidden="true">{icon}</span>{escape(activity_label(event))}</summary>'
         f"<div>{detail}</div></details>"
     )

@@ -1,0 +1,732 @@
+"""差异审阅交互。脚本嵌入本地文档，避免额外的静态资源请求。"""
+
+REVIEW_CONTROLS = r"""
+<script>
+
+(function() {
+    'use strict';
+    const files = window._dm;
+    if (!files.length) return;
+    const $ = (selector, root = document) => root.querySelector(selector);
+    const all = (selector, root = document) => Array.from(root.querySelectorAll(selector));
+    const scroll = $('.diff-scroll'), bar = $('.view-bar'), nav = $('.change-nav');
+    const picker = $('.path-picker'), tree = $('.tree-list'), options = $('.options');
+    const rail = $('.rail'), marks = $('.rail-marks'), find = $('.find-bar'), query = $('input', find);
+    const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
+    const items = all('.tree-item', tree);
+    let active, bridge, channel, noticeTimer, font = 14, lineHeight = 25;
+    let hits = [], hit = -1, searchTimer, match, drag, pendingScroll = false;
+    const history = [];
+    function notice(text) {
+        const node = $('.notice');
+        node.textContent = text;
+        node.hidden = false;
+        clearTimeout(noticeTimer);
+        noticeTimer = setTimeout(() => node.hidden = true, 2800);
+    }
+
+    // 每个版本的行号独立建索引。两种布局、评论、折叠和搜索共享代码文本和坐标。
+    function model(index) {
+        const file = files[index];
+        if (file.rows) return file;
+        const block = document.getElementById(file.id);
+        const data = document.getElementById('ld-' + file.id);
+        const lines = data ? JSON.parse(data.textContent) : Array.from(block.firstElementChild.children, row => {
+            if (row.classList.contains('hh')) return '@@';
+            const sign = {added:'+', deleted:'-', context:' '}[row.dataset.type];
+            return sign + row.lastElementChild.textContent;
+        });
+        const unified = [], split = [], changes = [], old = new Map(), newer = new Map();
+        let a = 1, b = 1;
+        function cell(i, side) {
+            const n = data ? (side === 'old' ? a++ : b++) :
+                Number(block.firstElementChild.children[i].children[side === 'old' ? 0 : 1].textContent);
+            const c = {n, side, text:lines[i].slice(1), source:i};
+            if (n) (side === 'old' ? old : newer).set(n, c);
+            return c;
+        }
+        function add(list, left, right, type, change) {
+            const layout = list === unified ? 'unified' : 'split';
+            const row = {left, right, type, change, pos:list.length};
+            list.push(row);
+            if (left) left[layout] = row;
+            if (right) right[layout] = row;
+            if (change && !change[layout]) change[layout] = row;
+        }
+        for (let i=0; i<lines.length;) {
+            const text = lines[i];
+            if (text.startsWith('@@')) {
+                const m = text.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)/);
+                if (m) { a = Number(m[1]); b = Number(m[2]); }
+                add(unified, null, null, 'header');
+                add(split, null, null, 'header');
+                i++;
+            } else if (text[0] === '-' || text[0] === '+') {
+                const change = {id:changes.length, old:[], new:[], a, b};
+                changes.push(change);
+                while (i<lines.length && lines[i][0] === '-') {
+                    const c = cell(i++, 'old');
+                    change.old.push(c);
+                    add(unified, c, null, 'deleted', change);
+                }
+                while (i<lines.length && lines[i][0] === '+') {
+                    const c = cell(i++, 'new');
+                    change.new.push(c);
+                    add(unified, null, c, 'added', change);
+                }
+                for (let j=0; j<Math.max(change.old.length,change.new.length); j++) {
+                    const l = change.old[j], r = change.new[j];
+                    add(split, l, r, !l ? 'added' : !r ? 'deleted' : 'modified', change);
+                }
+            } else {
+                const l = cell(i, 'old'), r = cell(i, 'new');
+                if (data && !text.startsWith(' ')) {
+                    old.delete(l.n); newer.delete(r.n);
+                    a--; b--; l.n = r.n = 0; l.text = r.text = text;
+                }
+                add(unified, l, r, 'context');
+                add(split, l, r, 'context');
+                i++;
+            }
+        }
+        Object.assign(file, {index, block, rows:{unified,split}, changes, old, newer, dynamic:!!data,
+            current:-1, notes:new Map(), folds:new Map(), views:{}, undone:new Set()});
+        return file;
+    }
+    function rowHtml(row, lang) {
+        if (row.type === 'header') return window._cv === 'split' ?
+            '<div class="ds-pair hh" data-type="hunk-header"></div>' : '<div class="du-row hh" data-type="hunk-header"></div>';
+        const l = row.left, r = row.right;
+        function code(c) {
+            if (!c) return '';
+            if (c.html !== undefined) return c.html;
+            const pair = c.split;
+            const highlight = text => hlTok(text,lang);
+            if (pair.left && pair.right && pair.type === 'modified') {
+                const part = wd(pair.left.text, pair.right.text, highlight);
+                pair.left.html = part.o; pair.right.html = part.n;
+            } else {
+                c.html = highlight(c.text);
+                if (pair.type === 'context') pair.left.html = pair.right.html = c.html;
+            }
+            return c.html;
+        }
+        if (window._cv === 'unified') return uRow(l?.n,r?.n,code(r || l),row.type);
+        const kind = {modified:'mod',deleted:'del',added:'add',context:'ctx'}[row.type];
+        return sPair(kind,l?.n,r?.n,code(l),code(r),row.type);
+    }
+    function visibleRows(file, layout) {
+        const rows = file.rows[layout], visible = [];
+        for (let i=0; i<rows.length;) {
+            if (rows[i].type !== 'context') { visible.push(rows[i++]); continue; }
+            const start = i;
+            while (i < rows.length && rows[i].type === 'context') i++;
+            const end = i, size = end - start;
+            if (size < 8) { visible.push(...rows.slice(start,end)); continue; }
+            const key = rows[start].right.source;
+            if (!file.folds.has(key)) file.folds.set(key, {
+                head:start && rows[start-1].type !== 'header' ? 3 : 0,
+                tail:end < rows.length && rows[end].type !== 'header' ? 3 : 0
+            });
+            const fold = file.folds.get(key);
+            const from = start + fold.head, to = end - fold.tail;
+            for (let j=start; j<end; j++) {
+                const row = rows[j];
+                row.fold = fold;
+                if (file.expanded || fold.open || j<from || j>=to) visible.push(row);
+                else if (j === from) visible.push({type:'fold', fold, count:to-from, left:row.left, right:row.right});
+            }
+        }
+        rows.forEach(row => row.visible = -1);
+        visible.forEach((row,i) => row.visible = i);
+        return visible;
+    }
+    function foldNode(row) {
+        const node = document.createElement('div');
+        node.className = 'fold-btn';
+        node.innerHTML = '<button title="从上方展开十行">↓ 10</button><button>展开 ' + row.count +
+            ' 行未更改代码</button><button title="从下方展开十行">↑ 10</button>';
+        all('button',node).forEach((btn,i) => btn.onclick = () => {
+            const anchor = remember();
+            if (i===1) row.fold.open = true;
+            else row.fold[i===0 ? 'head' : 'tail'] += 10;
+            rebuild(anchor);
+        });
+        return node;
+    }
+    function prepareView(file) {
+        const layout = window._cv;
+        let view = file.views[layout];
+        if (!view) {
+            let group = $('[data-view="'+layout+'"]',file.block);
+            if (!group) {
+                group = document.createElement('div');
+                group.className = 'diff-' + layout;
+                group.dataset.view = layout;
+                file.block.appendChild(group);
+            }
+            view = file.views[layout] = {group, mounted:new Map(), nodes:new Map()};
+            if (!file.dynamic) {
+                const rows = file.rows[layout];
+                Array.from(group.children).forEach((el,i) => view.nodes.set(rows[i],el));
+            }
+        }
+        if (!view.list) {
+            view.list = visibleRows(file,layout);
+            view.virtual = view.list.length > 120 && !file.complete;
+        }
+        for (const group of file.block.children) group.style.display = group === view.group ? '' : 'none';
+        file.view = view;
+        return view;
+    }
+    function bindRow(el, row) {
+        el._row = row;
+        if (!bridge?.appendDraft || el._bound || row.type === 'fold' || row.type === 'header') return;
+        el._bound = true;
+        all('.du-num, .ds-num',el).forEach((cell,i) => {
+            const point = i ? row.right : row.left;
+            if (!point?.n) return;
+            cell._point = point;
+            cell.classList.add('line-action');
+            cell.tabIndex = 0;
+            cell.setAttribute('role','button');
+            cell.title = label(point,point) + ' · 点击评论，拖动或按 Shift 选多行';
+            cell.setAttribute('aria-label',cell.title);
+        });
+    }
+    function paintRow(el,row) {
+        el.classList.toggle('current-line', !!row.change && row.change.id === active.current);
+        el.classList.toggle('hit', !!match && match[window._cv] === row);
+        const range = active.range;
+        const point = range && (range.start.side === 'old' ? row.left : row.right);
+        el.classList.toggle('selected-line', !!point && point.n>=range.start.n && point.n<=range.end.n);
+        el.classList.toggle('undone', !!row.change && active.undone.has(row.change.id));
+    }
+    function repaint() {
+        active.view.mounted.forEach((el,row) => paintRow(el,row));
+    }
+    // 长差异仅挂载可视行及上下缓冲。保持重叠节点，包括其上的编辑框和原生文本选择。
+    function render(center) {
+        const view = active.view, {group,list,virtual,mounted} = view;
+        const height = Math.max(1,Math.ceil(scroll.clientHeight/lineHeight));
+        const first = center === undefined ? Math.floor(scroll.scrollTop/lineHeight) : center - Math.floor(height/2);
+        if (virtual && center === undefined && first>=view.lo+5 && first+height<=view.hi-5) return;
+        const lo = virtual ? Math.max(0, first-14) : 0;
+        const hi = virtual ? Math.min(list.length, first+height+15) : list.length;
+        if (lo === view.lo && hi === view.hi) return;
+        view.lo = lo; view.hi = hi;
+        const rows = list.slice(lo,hi), remain = new Set(rows);
+        for (const [row,el] of mounted) {
+            if (!remain.has(row)) { el.remove(); mounted.delete(row); }
+        }
+        if (!view.initialized) {
+            group.textContent = '';
+            view.initialized = true;
+        }
+        group.style.paddingTop = (lo*lineHeight)+'px';
+        group.style.paddingBottom = ((list.length-hi)*lineHeight)+'px';
+        const batch = document.createElement('div');
+        const missing = rows.filter(row => row.type !== 'fold' && !mounted.has(row) && !view.nodes.has(row));
+        if (missing.length) {
+            batch.innerHTML = missing.map(row => rowHtml(row,active.block.dataset.lang)).join('');
+            for (const row of missing) {
+                const el = batch.firstElementChild;
+                el.remove();
+                view.nodes.set(row, el);
+            }
+        }
+        let next = null;
+        for (let i=rows.length-1;i>=0;i--) {
+            const row = rows[i];
+            let el = mounted.get(row);
+            if (!el) {
+                el = row.type === 'fold' ? foldNode(row) : view.nodes.get(row);
+                if (virtual) view.nodes.delete(row);
+                bindRow(el,row);
+                group.insertBefore(el,next);
+                mounted.set(row,el);
+            }
+            paintRow(el,row);
+            next = el;
+        }
+        if (!list.length) group.textContent = '此文件没有可显示的文本差异';
+        placeNotes();
+    }
+    function placeNotes() {
+        const {mounted,group} = active.view;
+        for (const {form,end} of active.notes.values()) {
+            const el = mounted.get(end[window._cv]);
+            if (el && form.previousElementSibling !== el) el.after(form);
+            if (!el && form.parentNode === group) form.remove();
+        }
+    }
+    function remember() {
+        const rect = scroll.getBoundingClientRect();
+        const top = rect.top + rect.height/2;
+        let best, distance = Infinity;
+        for (const [row,el] of active.view.mounted) {
+            if (!row.left && !row.right) continue;
+            const offset = el.getBoundingClientRect().top - top;
+            if (Math.abs(offset)<distance) {
+                distance = Math.abs(offset);
+                best = {point:row.right || row.left,offset};
+            }
+        }
+        return {top:scroll.scrollTop, layout:window._cv, ...best};
+    }
+    function reveal(point,offset=0) {
+        const row = point?.[window._cv];
+        if (!row) return;
+        if (row.visible < 0 && row.fold) {
+            row.fold.open = true;
+            rebuild();
+        }
+        render(row.visible);
+        const el = active.view.mounted.get(row);
+        if (!el) return;
+        const rect = scroll.getBoundingClientRect();
+        scroll.scrollTop += el.getBoundingClientRect().top - rect.top - rect.height/2 - offset;
+    }
+    function restore(anchor) {
+        const row = anchor?.point?.[window._cv];
+        if (row && row.visible >= 0) reveal(anchor.point,anchor.offset);
+        else {
+            render(0);
+            scroll.scrollTop = anchor?.top || 0;
+            if (active.view.virtual) render();
+        }
+        updateRail();
+    }
+    function rebuild(anchor) {
+        for (const view of Object.values(active.views)) {
+            view.list = null;
+            view.mounted.clear();
+            view.initialized = false;
+            view.lo = view.hi = -1;
+        }
+        prepareView(active);
+        restore(anchor);
+        drawRail();
+    }
+
+
+    function updateRail() {
+        const height = Math.max(1,scroll.scrollHeight);
+        const thumb = $('i',rail);
+        thumb.style.height = Math.min(100,100*scroll.clientHeight/height)+'%';
+        thumb.style.top = (100*scroll.scrollTop/height)+'%';
+    }
+    function drawRail() {
+        const count = active.view.list.length || 1;
+        const bins = new Map(), pixels = Math.max(64,rail.clientHeight);
+        active.changes.forEach(change => {
+            const row = change[window._cv];
+            const pos = row.visible/count;
+            const key = Math.floor(pos*pixels/3);
+            const first = change.new[0] || change.old[0];
+            const kind = change.old.length ? (change.new.length ? 'mod' : 'del') : 'add';
+            if (!bins.has(key) || change.id === active.current) {
+                bins.set(key,'<button tabindex="-1" data-change="'+change.id+'" class="'+kind+
+                    (change.id === active.current ? ' current' : '')+'" style="top:'+Math.min(99,100*pos)+
+                    '%" title="'+label(first,first)+'  +'+change.new.length+' −'+change.old.length+'"></button>');
+            }
+        });
+        marks.innerHTML = Array.from(bins.values()).join('');
+        updateRail();
+    }
+    rail.onclick = e => {
+        if (e.target.dataset.change !== undefined) go(Number(e.target.dataset.change));
+        else scroll.scrollTop = (e.clientY-rail.getBoundingClientRect().top)/rail.clientHeight*scroll.scrollHeight - scroll.clientHeight/2;
+    };
+    scroll.addEventListener('scroll', () => {
+        if (pendingScroll) return;
+        pendingScroll = true;
+        requestAnimationFrame(() => {
+            pendingScroll = false;
+            if (active.view.virtual) render();
+            updateRail();
+        });
+    });
+    function updateNav() {
+        const {current,changes} = active;
+        $('output',nav).textContent = (current<0 ? '' : (current+1)+'/')+changes.length;
+        $('.prev',nav).disabled = current<=0;
+        $('.next',nav).disabled = current+1>=changes.length;
+    }
+    function go(index) {
+        const change = active.changes[index];
+        if (!change) return;
+        active.current = index;
+        const row = change[window._cv];
+        reveal(row.right || row.left);
+        repaint(); updateNav(); drawRail();
+    }
+    $('.prev',nav).onclick = () => go(active.current-1);
+    $('.next',nav).onclick = () => go(active.current+1);
+    function layout(name) {
+        if (name === window._cv) return;
+        const anchor = remember();
+        window._cv = name;
+        for (const btn of all('.view-tgl button')) {
+            const on = btn.id === 'btn-'+name;
+            btn.classList.toggle('active',on);
+            btn.setAttribute('aria-pressed',String(on));
+        }
+        prepareView(active);
+        restore(anchor);
+        placeNotes(); repaint(); drawRail();
+    }
+    $('#btn-split').onclick = () => layout('split');
+    $('#btn-unified').onclick = () => layout('unified');
+    const filter = $('.file-tools input'), order = $('.file-tools select'), todo = $('.progress input');
+    const checked = new Set();
+    function progress() {
+        const done = checked.has(active.index);
+        $('.counts').setAttribute('aria-pressed',String(done));
+        $('.counts').title = $('.reviewed').textContent = done ? '取消已审阅' : '标记已审阅';
+        $('.progress span').textContent = '已审阅 '+checked.size+' / '+files.length;
+        const value = filter.value.trim().toLowerCase();
+        items.forEach((item,i) => {
+            item.hidden = (todo.checked && checked.has(i)) || !files[i].path.toLowerCase().includes(value);
+            item.classList.toggle('done',checked.has(i));
+        });
+    }
+    order.onchange = () => {
+        const sorted = files.map((f,i) => ({...f, index:i, name:f.path.split(/[\\/]/).pop()}));
+        const compare = [(a,b)=>a.index-b.index,(a,b)=>b.additions+b.deletions-a.additions-a.deletions,
+            (a,b)=>a.name.localeCompare(b.name),(a,b)=>a.path.localeCompare(b.path)];
+        sorted.sort(compare[order.selectedIndex]).forEach(f => tree.appendChild(items[f.index]));
+    };
+    filter.oninput = todo.onchange = progress;
+    $('.counts').onclick = $('.reviewed').onclick = () => {
+        if (checked.has(active.index)) checked.delete(active.index);
+        else checked.add(active.index);
+        progress();
+    };
+    function setMenu(on) {
+        options.hidden = !on;
+        $('.more').setAttribute('aria-expanded',String(on));
+        if (on) {
+            $('.earlier').disabled = active.index === 0;
+            $('.later').disabled = active.index === files.length-1;
+            $('.expand').textContent = active.expanded ? '折叠未更改代码' : '展开全部上下文';
+            $('.complete').hidden = active.rows.unified.length<=120;
+            $('.complete').textContent = active.complete ? '按视口加载' : '显示完整文件差异';
+        }
+    }
+    function setPicker(on) {
+        document.body.classList.toggle('picker-open',on);
+        picker.setAttribute('aria-expanded',String(on));
+        if (on) { filter.focus(); filter.select(); }
+    }
+    $('.more').onclick = () => setMenu(options.hidden);
+    picker.onclick = () => setPicker(!document.body.classList.contains('picker-open'));
+    document.addEventListener('click', e => {
+        if (!e.target.closest('.file-menu,.path-picker')) setPicker(false);
+        if (!e.target.closest('.more,.zoom')) setMenu(false);
+    });
+    function select(index, fromSearch=false) {
+        if (!files[index]) return;
+        setPicker(false);
+        if (active && index === active.index) return;
+        if (active) {
+            active.anchor = remember();
+            active.block.hidden = true;
+            items[active.index].classList.remove('active');
+            if (!fromSearch) closeFind();
+        }
+        active = model(index);
+        active.block.hidden = false;
+        items[index].classList.add('active');
+        const parts = active.path.replace(/\\/g,'/').split('/');
+        $('.path-file').textContent = parts.pop();
+        $('.path-parent bdi').textContent = parts.length ? parts.join(' / ')+' /' : '';
+        picker.title = active.path+' · 选择文件';
+        $('.counts span:first-child').textContent = '+'+active.additions;
+        $('.counts span:last-child').textContent = '−'+active.deletions;
+        prepareView(active);
+        restore(active.anchor);
+        updateNav(); progress(); drawRail(); repaint();
+        // 仅缓存最近三个文件的动态 DOM。编辑表单独立保存，重访时按行号挂回。
+        if (history.includes(index)) history.splice(history.indexOf(index),1);
+        history.push(index);
+        if (history.length>3) {
+            const cold = files[history.shift()];
+            if (cold.dynamic) {
+                cold.block.textContent = '';
+                cold.views = {};
+                cold.view = null;
+                for (const point of cold.old.values()) delete point.html;
+                for (const point of cold.newer.values()) delete point.html;
+            }
+        }
+    }
+    tree.onclick = e => {
+        const item = e.target.closest('.tree-item');
+        if (item) { e.preventDefault(); select(Number(item.dataset.target.slice(5))); picker.focus(); }
+    };
+    $('.earlier').onclick = () => select(active.index-1);
+    $('.later').onclick = () => select(active.index+1);
+    $('.expand').onclick = () => {
+        const anchor = remember();
+        active.expanded = !active.expanded;
+        active.folds.clear();
+        rebuild(anchor);
+    };
+    $('.complete').onclick = () => {
+        const anchor = remember();
+        active.complete = !active.complete;
+        rebuild(anchor);
+    };
+    $('.wrap').onclick = e => {
+        const anchor = remember();
+        e.target.textContent = scroll.classList.toggle('no-wrap') ? '开启自动换行' : '关闭自动换行';
+        restore(anchor);
+    };
+    function zoom(value) {
+        const anchor = remember();
+        font = clamp(value,10,26);
+        lineHeight = font+11;
+        scroll.style.setProperty('--fs',font+'px');
+        scroll.style.setProperty('--lh',lineHeight+'px');
+        $('.zoom button:nth-child(2)').textContent = font+' px';
+        rebuild(anchor);
+    }
+    all('.zoom button').forEach((btn,i) => btn.onclick = () => zoom([font-1,14,font+1][i]));
+    window.addEventListener('resize', () => {
+        if (active) { if (active.view.virtual) render(); drawRail(); }
+    });
+
+    // 搜索以补丁行号为准，包含折叠区及尚未创建 DOM 的文件。
+    function showFind(jump) {
+        find.hidden = false;
+        if (jump) query.value = ':';
+        query.focus();
+        if (!jump) query.select();
+        else query.setSelectionRange(1,1);
+        updateRail();
+    }
+    function closeFind() {
+        clearTimeout(searchTimer);
+        find.hidden = true;
+        hits = []; match = null; hit = -1;
+        $('output',find).textContent = '';
+        repaint(); updateRail();
+    }
+    function visit(i) {
+        if (!hits.length) return;
+        hit = (i+hits.length)%hits.length;
+        const [index,point] = hits[hit];
+        match = point;
+        select(index,true);
+        reveal(point);
+        repaint();
+        $('output',find).textContent = (hit+1)+'/'+hits.length;
+    }
+    function search() {
+        clearTimeout(searchTimer);
+        hits = []; match = null; hit = -1;
+        const value = query.value, mode = $('select',find).selectedIndex;
+        const exact = $('.case').getAttribute('aria-pressed') === 'true';
+        const needle = exact ? value : value.toLowerCase();
+        const line = /^:(-?)(\d+)$/.exec(value);
+        if (line) {
+            const point = (line[1] ? active.old : active.newer).get(Number(line[2]));
+            if (point) hits.push([active.index,point]);
+        } else if (needle && value !== ':') {
+            for (let i=0;i<files.length;i++) {
+                if (mode!==1 && i!==active.index) continue;
+                for (const row of model(i).rows.unified) {
+                    if (mode===2 && row.type!=='added' || mode===3 && row.type!=='deleted') continue;
+                    const p = row.right || row.left;
+                    if (p && (exact ? p.text : p.text.toLowerCase()).includes(needle)) hits.push([i,p]);
+                }
+            }
+        }
+        if (hits.length) visit(0);
+        else {
+            $('output',find).textContent = !value ? '' : line ? '未包含此行' : '0';
+            repaint();
+        }
+    }
+    $('.find',options).onclick = () => showFind(false);
+    $('.jump').onclick = () => showFind(true);
+    $('.close-find').onclick = closeFind;
+    $('.forward').onclick = () => visit(hit+1);
+    $('.back',find).onclick = () => visit(hit-1);
+    $('.case').onclick = e => {
+        e.target.setAttribute('aria-pressed',String(e.target.getAttribute('aria-pressed')!=='true'));
+        search();
+    };
+    $('select',find).onchange = search;
+    query.oninput = () => { clearTimeout(searchTimer); searchTimer = setTimeout(search,120); };
+    query.onkeydown = e => {
+        if (e.key==='Enter' && !e.isComposing) {
+            e.preventDefault();
+            if (searchTimer || !hits.length) search();
+            else visit(hit+(e.shiftKey ? -1 : 1));
+        }
+    };
+
+
+    function label(start,end) {
+        return (start.side==='old' ? '旧版' : '新版')+'第 '+start.n+(start.n===end.n?'':'–'+end.n)+' 行';
+    }
+    function rangeFor(a,b) {
+        if (!a || !b || a.side!==b.side) return;
+        const [start,end] = a.n<=b.n ? [a,b] : [b,a];
+        const map = start.side==='old' ? active.old : active.newer;
+        const lines = [];
+        for (let n=start.n;n<=end.n;n++) {
+            const c = map.get(n);
+            if (!c) { notice('所选范围包含补丁未提供的行，请分段选择'); return; }
+            lines.push(c.text);
+        }
+        return {start,end,lines};
+    }
+    function note(a,b) {
+        const range = rangeFor(a,b);
+        if (!range) return;
+        const {start,end,lines} = range, file = active;
+        const key = [start.side,start.n,end.n].join('/');
+        const existing = file.notes.get(key);
+        if (existing && $('textarea',existing.form)) { $('textarea',existing.form).focus(); return; }
+        const previous = file.range;
+        if (previous && !previous.input.value && !previous.input.disabled) previous.cancel();
+        file.range = range;
+        const form = document.createElement('form');
+        form.className = 'review-note';
+        form.dataset.side = start.side;
+        form.innerHTML = '<strong></strong><div class="range-tools"></div>'+
+            '<textarea aria-label="行评论" placeholder="写下修改建议，或选择上方操作…"></textarea>'+
+            '<div class="note-actions"><span class="note-status" role="status"></span>'+
+            '<button type="button">取消</button><button type="submit" disabled>加入对话草稿</button></div>';
+        const title = '审阅 '+file.path+'（'+label(start,end)+'）';
+        const tools = $('.range-tools',form), input = $('textarea',form), status = $('.note-status',form);
+        const submit = $('[type=submit]',form), cancel = $('[type=button]',form);
+        $('strong',form).textContent = label(start,end);
+        function action(name,fn) {
+            const button = document.createElement('button');
+            button.type = 'button'; button.textContent = name;
+            button.onclick = fn;
+            tools.appendChild(button);
+            return button;
+        }
+        function remove() {
+            if (file.range===range) file.range = null;
+            file.notes.delete(key);
+            form.remove(); repaint();
+        }
+        Object.assign(range,{form,input,cancel:remove});
+        file.notes.set(key,range);
+        action('复制代码', () => { bridge.copyText(lines.join('\n')); notice('已复制代码'); });
+        action('引用', () => send(''));
+        for (const [name,text] of [['解释','请解释这段代码和修改意图。'],['检查','请检查这段代码的正确性、边界条件和潜在风险。'],
+            ['重写','请在保持现有接口和行为的前提下重新实现这段代码。'],['补测试','请为这段代码补充正常情况和边界情况的测试。']]) {
+            action(name, () => { input.value = text+(input.value?'\n'+input.value:''); input.oninput(); input.focus(); });
+        }
+        const change = start.unified.change;
+        if (change && change===end.unified.change && file.reversible) {
+            const undo = action(file.undone.has(change.id)?'重新应用此处':'撤销此处', () => {
+                undo.disabled = true;
+                const revert = !file.undone.has(change.id);
+                bridge.toggleChange(file.path,change.id,revert,error => {
+                    undo.disabled = false;
+                    if (error) {status.textContent = error; return;}
+                    if (revert) file.undone.add(change.id); else file.undone.delete(change.id);
+                    undo.textContent = revert?'重新应用此处':'撤销此处';
+                    status.textContent = revert?'已撤销此改动块，当前显示回合快照':'已重新应用';
+                    repaint();
+                });
+            });
+            undo.className = 'revert';
+            undo.title = '作用于整个连续改动块，需确认后写入磁盘';
+        }
+        cancel.onclick = remove;
+        input.oninput = () => submit.disabled = !input.value.trim();
+        input.onkeydown = e => {
+            if (e.isComposing) return;
+            if (e.key==='Escape') { e.stopPropagation(); remove(); }
+            if (e.key==='Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); submit.click(); }
+        };
+        function send(body) {
+            if (input.disabled) return;
+            submit.disabled = cancel.disabled = input.disabled = true;
+            const text = title+'\n'+lines.map(line=>'> '+line).join('\n')+(body?'\n'+body:'');
+            bridge.appendDraft(title,text,error => {
+                if (error) {
+                    status.textContent = error; input.disabled = cancel.disabled = false; input.oninput(); return;
+                }
+                if (file.range===range) file.range = null;
+                file.notes.delete(key);
+                file.notes.set(Symbol(),range);
+                $('strong',form).textContent = label(start,end)+' · 已加入引用';
+                const p = document.createElement('p');
+                p.className = 'note-body'; p.textContent = body;
+                input.replaceWith(p); tools.remove(); $('.note-actions',form).remove();
+                repaint();
+            });
+        }
+        form.onsubmit = e => { e.preventDefault(); if (!submit.disabled) send(input.value.trim()); };
+        placeNotes(); repaint(); input.focus();
+    }
+    scroll.addEventListener('mousedown', e => {
+        if (e.button!==0 || !e.target._point) return;
+        drag = e.target._point;
+        e.preventDefault();
+    });
+    scroll.addEventListener('mouseover', e => {
+        const point = e.target._point;
+        if (!drag || !point || point.side!==drag.side || !(e.buttons&1)) return;
+        for (const [row,el] of active.view.mounted) {
+            const p = drag.side==='old' ? row.left : row.right;
+            el.classList.toggle('selected-line',!!p && p.n>=Math.min(drag.n,point.n) && p.n<=Math.max(drag.n,point.n));
+        }
+    });
+    document.addEventListener('mouseup', e => {
+        const start = drag, end = e.target._point;
+        drag = null;
+        if (!start) return;
+        repaint();
+        if (end && start!==end && start.side===end.side) {
+            active.last = start;
+            note(start,end);
+        }
+    });
+    scroll.addEventListener('click', e => {
+        const point = e.target._point;
+        if (!point) return;
+        const start = e.shiftKey && active.last?.side===point.side ? active.last : point;
+        active.last = start;
+        note(start,point);
+    });
+    scroll.addEventListener('keydown', e => {
+        if (e.target._point && ['Enter',' '].includes(e.key)) { e.preventDefault(); e.target.click(); }
+    });
+    document.addEventListener('keydown', e => {
+        if (e.isComposing) return;
+        const key = e.key.toLowerCase(), mod = e.metaKey || e.ctrlKey;
+        if (key==='escape') { setPicker(false); setMenu(false); closeFind(); return; }
+        if (e.target.closest('textarea,input,select,[contenteditable=true]')) return;
+        if (mod && (key==='f' || key==='g')) showFind(key==='g');
+        else if (mod && ['+','=','-','0'].includes(key)) zoom(key==='0'?14:font+(key==='-'?-1:1));
+        else if (e.altKey && ['arrowup','arrowdown'].includes(key)) select(active.index+(key==='arrowup'?-1:1));
+        else if (!mod && !e.altKey && ['j','k'].includes(key)) go(active.current+(key==='j'?1:-1));
+        else return;
+        e.preventDefault();
+    });
+    select(0);
+    function bindReview(connection) {
+        bridge = connection.objects.review;
+        $('.open-source').onclick = () => bridge.openFile(active.path);
+        $('.copy-path').onclick = $('.copy-menu').onclick = () => { bridge.copyText(active.path); notice('已复制文件路径'); };
+        if (!bridge.appendDraft) return;
+        active.view.mounted.forEach((el,row)=>bindRow(el,row));
+    }
+    window.connectDiffReview = transport => {
+        if (!channel) channel = new QWebChannel(transport,bindReview);
+    };
+    if (window.qt && qt.webChannelTransport) window.connectDiffReview(qt.webChannelTransport);
+})();
+</script>
+"""

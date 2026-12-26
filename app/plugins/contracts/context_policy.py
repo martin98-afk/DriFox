@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any, Dict, FrozenSet, List, Protocol, runtime_checkable
 
@@ -93,12 +94,17 @@ def checkpoint_matches(messages: list[dict], cache: dict) -> bool:
 
 @dataclass(frozen=True)
 class SummaryRequest:
-    """纯投影仅提出摘要请求。由 worker 在投影之外使用本轮模型执行，禁止携带工具。"""
+    """纯投影仅提出摘要请求。由 worker 在投影之外执行，禁止携带工具。"""
 
     messages: list[dict[str, Any]]
     max_tokens: int
     # 分段按时间排序，由 worker 依次执行，所有段成功后才安装摘要。
     remaining: tuple[SummaryRequest, ...] = ()
+
+
+# 插件可延迟提供按优先级排列的（独立模型配置，分段请求）。None 配置沿用当前模型。
+# 仅 worker 执行时解析，预览、检查点与请求日志均不携带连接信息。
+SummaryCandidates = Callable[[], Iterable[tuple[dict | None, SummaryRequest]]]
 
 
 @dataclass(frozen=True)
@@ -118,7 +124,7 @@ class TierOutcome:
     applied: bool = True
     # 可选的持久化检查点和一次性摘要请求，均随结果返回，不修改输入 view。
     checkpoint: dict[str, Any] | None = None
-    summary_request: SummaryRequest | None = None
+    summary_request: SummaryRequest | SummaryCandidates | None = None
 
     @staticmethod
     def skip() -> "TierOutcome":

@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import replace
 
 from app.plugins.contracts.context_policy import (
     CACHE_INVALIDATE,
     STAGE_SEND,
     STAGE_UI,
+    SummaryCandidates,
     SummaryRequest,
     TierOutcome,
     checkpoint_matches,
@@ -16,7 +18,15 @@ from app.plugins.contracts.context_policy import (
     user_text,
 )
 from app.plugins.contracts.plugin_config import PluginConfigValues
-from app.plugins.sdk import caps_for, count_messages_tokens, estimate_tokens, prune_skip_tools, tool_registry_api
+from app.plugins.sdk import (
+    caps_for,
+    count_messages_tokens,
+    estimate_tokens,
+    prune_skip_tools,
+    resolve_context_limit,
+    resolve_max_output_tokens,
+    tool_registry_api,
+)
 
 _PROMPT = (
     "用用户的语言为接手的助手写精简交接记录。按目标与最新约束、决策及依据、已完成及文件路径、"
@@ -244,9 +254,60 @@ def _segments(text: str, room: int, maximum: int) -> list[str]:
         result[largest : largest + 1] = [chunk[:mid], chunk[mid:]]
     return [_clip(part, room) for part in result]
 
-def _summary_request(transcript: str, window: int, limit: int, config: PluginConfigValues) -> SummaryRequest | None:
+def _summary_models(config: PluginConfigValues) -> tuple[str, str]:
+    return (
+        str(config.get("codex_summary_model") or "").strip(),
+        str(config.get("codex_summary_backup_model") or "").strip(),
+    )
+
+
+def _summary_request(
+    transcript: str, window: int, limit: int, config: PluginConfigValues
+) -> SummaryRequest | SummaryCandidates | None:
     enabled = config.get("codex_model_summary", False)
     if str(enabled).lower() not in ("1", "true", "yes", "on") or not transcript or limit <= 0:
+        return None
+    primary, backup = _summary_models(config)
+    if not primary and not backup:
+        return _plan_summary(transcript, window, limit, config)
+
+    def candidates():
+        # 当前模型沿用本轮连接。只有真正运行到指定模型时才读取其配置。
+        if not primary:
+            plan = _plan_summary(transcript, window, limit, config)
+            if plan:
+                yield None, plan
+        resolve = caps_for("model.config_for", plugin="system-context", surface="tool")
+        if not resolve:
+            return
+        for query in dict.fromkeys((primary, backup)):
+            provider, _, model = query.partition(":")
+            if not provider or not model:
+                continue
+            try:
+                target = resolve(query)
+                # 通用解析器支持模糊查询。已删除的配置不能静默切换到近似模型或同名服务商。
+                if not target or (target.get("模型名称") or target.get("model")) != model:
+                    continue
+                display = target.get("display_name") or target.get("provider_name") or provider
+                if display != provider:
+                    continue
+                percent = min(100, max(1, config.get_int("codex_effective_percent", 95)))
+                size = resolve_context_limit(target) * percent // 100
+                output = resolve_max_output_tokens(target)
+                plan = _plan_summary(transcript, size, min(limit, output, size // 4), config, output)
+            except Exception:
+                continue
+            if plan:
+                yield target, plan
+
+    return candidates
+
+
+def _plan_summary(
+    transcript: str, window: int, limit: int, config: PluginConfigValues, max_output: int | None = None
+) -> SummaryRequest | None:
+    if limit <= 0:
         return None
     # 摘要请求和发送给下一轮的摘要各有预算。额外保留的原文不能挤占推理模型的生成空间。
     system = {"role": "system", "content": _PROMPT}
@@ -267,7 +328,8 @@ def _summary_request(transcript: str, window: int, limit: int, config: PluginCon
         remaining = window - count_messages_tokens(messages)
         if remaining <= 0:
             return None
-        requests.append(SummaryRequest(messages, max(1, min(remaining, cap // len(chunks)))))
+        tokens = max(1, min(remaining, cap // len(chunks)))
+        requests.append(SummaryRequest(messages, min(tokens, max_output) if max_output else tokens))
     first = requests[0]
     return SummaryRequest(first.messages, first.max_tokens, tuple(requests[1:]))
 
@@ -414,6 +476,7 @@ class CodexCompactTier:
         raw = view.messages
         old = view.compaction_cache
         # 只让会改变已保留内容的设置失效。调整触发线不应冲掉可复用的前缀。
+        enabled = str(config.get("codex_model_summary", False)).lower() in ("1", "true", "yes", "on")
         policy = [
             4,
             config.get_int("codex_user_tokens", 20000),
@@ -421,8 +484,11 @@ class CodexCompactTier:
             config.get_int("codex_recent_tokens", 24000),
             config.get_int("codex_compact_reserve_percent", 25),
             config.get_int("codex_summary_parts", 3),
-            str(config.get("codex_model_summary", False)).lower() in ("1", "true", "yes", "on"),
+            enabled,
         ]
+        models = _summary_models(config)
+        if enabled and any(models):
+            policy.extend(models)
         compatible = old.get("kind") == "codex" and old.get("policy") == policy
         valid = compatible and checkpoint_matches(raw, old)
         replay = _replay_clips(raw, old) if compatible else raw

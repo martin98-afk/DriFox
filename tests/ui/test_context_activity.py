@@ -37,14 +37,20 @@ def test_context_activity_in_execution_group(ui_app, qtbot, ui_capture, monkeypa
         qtbot.waitUntil(lambda: bool(viewer._is_js_ready and js(expression)), timeout=10000)
 
     card.append_tool_result("read", {"path": "build.log"}, "E-913", True, tool_call_id="read-log")
-    window._on_context_activity({"kind": "running"})
+    window._on_context_activity({"kind": "running", "model": "small:7b"})
     wait_for("document.querySelector('.dfx-group-items .dfx-context-activity')?.offsetHeight > 0")
     assert js("document.querySelector('.dfx-group-overview').textContent") == "执行过程 · 1 次操作"
     assert js("document.querySelector('.dfx-group-items').lastElementChild.dataset.blockKind") == "context_activity"
+    label = "document.querySelector('.dfx-context-activity summary').textContent"
+    assert "small:7b" in js(label)
     ui_capture(card, "context-running")
+    window._on_context_activity({"kind": "running", "model": "backup-v2"})
+    wait_for(f"{label}.includes('backup-v2')")
+    assert "small:7b" not in js(label)
     window._on_context_activity({"kind": "fallback", "before": 8200, "after": 2400, "messages": 12})
     wait_for("document.querySelector('.dfx-context-activity')?.dataset.state === 'fallback'")
     assert js("document.querySelectorAll('.dfx-context-activity').length") == 1
+    assert "backup-v2" not in js(label)
     js("document.querySelector('.dfx-context-activity summary').click()")
     wait_for("document.querySelector('.dfx-context-activity > div')?.offsetHeight > 0")
     ui_capture(card, "context-fallback")

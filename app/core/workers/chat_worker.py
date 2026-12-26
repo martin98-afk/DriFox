@@ -4766,27 +4766,47 @@ class OpenAIChatWorker(QThread):
 
             ctx = self.__dict__.get("_request_context")
             if ctx is None:
-                ctx = self._request_context = RequestContext(self.__dict__.get("_compaction_cache"))
+                ctx = self._request_context = RequestContext(
+                    self.__dict__.get("_compaction_cache"),
+                    tool_executor=getattr(self, "tool_executor", None),
+                    session_id=getattr(self, "session_id", ""),
+                )
 
             previous = ctx.cache
 
-            def summarize(request):
+            def on_summary(name):
                 nonlocal summary_started
+                from app.core.context.activity import clean_activity
+
                 if summary_started is None:
                     summary_started = time.monotonic()
-                    self._publish_context_activity({"kind": "running"})
+                self._publish_context_activity(clean_activity({"kind": "running", "model": name}))
+
+            def cancelled():
+                return self._is_cancelled or self._lifetime_expired()
+
+            def summarize(request):
                 transport = self._get_chat_transport(self._resolve_transport_id(self.llm_config))
                 return collect_summary(
                     request,
                     self.llm_config,
                     transport,
-                    lambda: self._is_cancelled or self._lifetime_expired(),
+                    cancelled,
                     stream_guard=self._guard_summary_stream,
                     auth_headers=self._build_auth_headers(),
                 )
 
             try:
-                projected = ctx.project(messages, self.llm_config, self.tools, summarize, install)
+                projected = ctx.project(
+                    messages,
+                    self.llm_config,
+                    self.tools,
+                    summarize,
+                    install,
+                    cancelled=cancelled,
+                    stream_guard=self._guard_summary_stream,
+                    on_summary=on_summary,
+                )
             finally:
                 if summary_started is not None:
                     self._publish_context_activity({"kind": "interrupted"})
@@ -4941,7 +4961,7 @@ class OpenAIChatWorker(QThread):
 
                                 ctx.provider_limit = min(limit, resolve_context_limit(self.llm_config))
                                 retry_config = {**self.llm_config, "声明_上下文长度": ctx.provider_limit}
-                                retry = ctx.project(source_messages, retry_config, self.tools, lambda _: "", install)
+                                retry = ctx.project(source_messages, retry_config, self.tools, None, install)
                             elif not project_request:
                                 retry = self._trim_messages_for_context(messages, error_str)
                                 retry_config = {**self.llm_config, "声明_上下文长度": limit}

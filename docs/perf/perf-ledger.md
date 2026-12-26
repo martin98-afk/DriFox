@@ -11,11 +11,23 @@
 
 ## 一、实施台账（2026-11-19 性能批）
 
+### 2026-12-26 · 第十二阶段的快滚交接与四组共享画布
+
+当前默认 `native/bin/drifox-servo-host` 为已签名并逐字节核对的第十一阶段。第十阶段保留在宿主的 `target/stage10/`。候选单独设置 `DRIFOX_SERVO_HOST` 指向 `target/stage12/drifox-servo-host`，清除此变量重启即恢复。macOS arm64 调试构建未启用 GStreamer。
+
+按 `ready.retained_frontier` 合并历史脚本交接并主动提交管道内的已有数据。短页仅剪掉已验证原图中多余的预留行。所有屏幕都不超过 4000 × 1600 物理像素时，紧凑页可协商 `quad_canvas`，每四个八页组共用一个物理画布。静态页首次离屏增长按屏分批，同一压缩行带可从仍存活且未变化的原图复制。Windows 与 Linux 设置 `DRIFOX_SERVO_SHARED_CANVAS=1` 才请求通用 RGBA 分带路径，原机尚未验证。远程页保持独立。
+
+复用下节主窗口命令，设置 `DRIFOX_CANVAS_MIX=1` 和 `DRIFOX_CANVAS_WHEEL=640`。抓图时 `DRIFOX_CANVAS_INK=all` 可配 `DRIFOX_CANVAS_STRICT=1` 验收实测交接、无空白、像素一致与锚点稳定。时间线可加 `DRIFOX_CANVAS_TIMELINE=1` 与 `DRIFOX_CANVAS_CLOCK=1`，计时时关闭上述探针。32 卡可单独设置 `DRIFOX_CANVAS_PEAK=1` 在建卡、滚动、流式三段采集峰值。命令和逐轮数据在本地 `docs/perf/stage12-results.md` 及 Servo 的 `docs/components/rendering-stage12.md`。
+
+离屏 2 倍。混排第十二阶段五轮未检测到等待、近纯色网页或可比锚点位移。五轮主窗口滚动 CPU 中位数从 3327 到 2561 ms，步间 P95 从 24.40 升至 26.50 ms。32 卡独立三轮采样合计峰值从 740.29 到 515.59 MiB。四轮交替计时滚动 CPU 从 749.5 到 602 ms，但滚动期间两进程中位数之和从 428.81 升到 480.00 MiB。打字机 14 项通过。原生桌面与触控板待实测。
+
 ### 2026-12-26 · 第十一阶段的画布直读、常驻卡停放与快滚交接
 
-当前默认 `native/bin/drifox-servo-host` 为已签名并逐字节核对的第十阶段。第九阶段保留在宿主的 `target/stage9/`。第十一阶段测试时将 `DRIFOX_SERVO_HOST` 指向 `target/stage11/drifox-servo-host`，取消变量重启即恢复。两版是 macOS 调试构建，未启用 GStreamer。
+当时默认 `native/bin/drifox-servo-host` 为已签名并逐字节核对的第十阶段。第九阶段保留在宿主的 `target/stage9/`。第十一阶段测试时将 `DRIFOX_SERVO_HOST` 指向 `target/stage11/drifox-servo-host`，取消变量重启即恢复。两版是 macOS 调试构建，未启用 GStreamer。
 
-客户端在创建共享页时申请 `native_rows`。仅当本次映射事件明确同时返回 `canvas` 和 `native_rows`，Qt 才以小端预乘 BGRA 接收原生行，历史行带保留原格式。截图和管道仍为 RGBA。宿主报告 `ready.retained_handoff` 后，连续滚动的前瞻同时跟踪最近四次实际路程和交接反馈。可见占位建卡也允许一次队列清空后续取。相邻问答共用布局事务，原始排版与逐帧揭示由 Servo 处理。停放相邻常驻卡前核对快照额度、尺寸、内容代次及高度。纯正文可预留少量行，收尾归还。完整口径、原始数值和回退见[第十一阶段采样](stage11-results.md)。
+客户端在创建共享页时申请 `native_rows`。仅当本次映射事件明确同时返回 `canvas` 和 `native_rows`，Qt 才以小端预乘 BGRA 接收原生行，历史行带保留原格式。截图和管道仍为 RGBA。宿主报告 `ready.retained_handoff` 后，连续滚动的前瞻同时跟踪最近四次实际路程和交接反馈。可见占位建卡也允许一次队列清空后续取。相邻问答共用布局事务，原始排版与逐帧揭示由 Servo 处理。停放相邻常驻卡前核对快照额度、尺寸、内容代次及高度。纯正文可预留少量行，收尾归还。本机逐轮样本保存在 `docs/perf/stage11-results.md`，按本仓库规则只在本地保留。
+
+macOS Qt 离屏 2 倍。混排每步 480 逻辑像素抓图三轮，首次等待由 17、42、20 步降到 0、0、0，网页另有 1/1278 次近纯色，0/1282 个可比锚点漂移。640 像素单轮仍有首次 25 步和回程 7 步等待。关闭抓图后主窗口滚动和流式合计 CPU 中位数分别从 3630、1296 降到 3121、1181 ms。32 张常驻卡滚动物理内存中位数从 540.25 降至 399.93 MiB，单轮仍有 521.72 MiB。流式 CPU 从 1437 降至 1081 ms，滚动 CPU 则从 536 升至 578 ms。新增轻量卡 12 页平均 5.453 MB，最大 7.471 MB。原生桌面视觉与硬件输入仍待验证。
 
 ### 2026-12-26 · 第十阶段候选版的快滚、帧调度和离屏内存
 
@@ -1752,3 +1764,48 @@ macOS arm64、Python 3.14、Qt offscreen。本机同一组 `tests/perf/test_ui_i
 复测命令为 `QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -qs tests/perf/test_ui_interactions.py`。离屏测量未覆盖系统合成器、实体鼠标或触控板。
 
 整窗抽样用 `DRIFOX_CANVAS_INK=all DRIFOX_CANVAS_SESSION=1 QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -qs tests/ui/test_servo_canvas_session.py`。一次往返 255 步，最远离底 11,520 px，103 次占位或遮罩采样未检出空白，407 次正文采样未检出纯色，21 次交接图像对比一致。单步 P95 为 21.55 ms，包含测试主动等待 16 ms 和 Qt 事件处理。追加 80 批文本收到 186 个呈现信号，信号间隔 P95 为 19.56 ms，最终离底 0 px。该项为当前工作树观测，未对照旧版本。
+
+## 2026-12-26 交互专项复测
+
+### 操作与边界
+
+- 批量粘贴模型名时按首次出现顺序去重并置顶。先创建前 12 行，后续每批至多 6 行，约 5 ms 后交回事件循环。模型数据立即可查，尚未显示的行也能批量启停。启停只更新文字颜色和开关状态。
+- 在长草稿中输入时，草稿缓存复用同一份 Python 字符串。模型补全直接读取下拉框的数据模型。
+- 会话内搜索先定位再显示，数字随定位即时更新，底部细线展示当前匹配位置。边缘导航缓存至多 12 条裁切后的预览排版结果，换会话失效，键盘模式停止鼠标轮询。
+- 开关、预览和工作台反向切换时从当前帧继续，遵循减少动态效果设置。回复面板解除裁剪时保留内容自然高度，避免小窗口内成果行突然缩短。各页正文显式采用常规字重。
+- 流式回复末段符合条件的长 Markdown 在渲染池排版，卡片复用或新一轮开始后丢弃旧结果。协议扩展和特殊围栏仍走原渲染路径。测试读取 Servo 最终文档，核对 650 段正文和加粗结束标记。
+
+### 局部操作
+
+macOS、Qt offscreen，同一工作区、同一组测试。对照组导入 e555966a4 中对应的六个原始模块，其余依赖不变。只计同步处理，事件循环和延迟删除在计时区间外。前三项预热 5 次，再分别采样 40、40、10 次。预览测量重复访问，首次访问仍需排版。
+
+| 操作 | 改前 ms | 改后 ms |
+| --- | ---: | ---: |
+| 约 43.5 万字符草稿带监听器追加单字 P95 | 5.347 | 2.482 |
+| 五条长回复之间往返，单次预览 P95 | 1.530 | 0.050 |
+| 重载 1000 个候选 P95 | 33.952 | 0.209 |
+| 240 个模型中后续 228 行的累计构建 | 871.9 | 168.7 |
+| 同一批模型中最慢一次建行回调 | 38.2 | 5.0 |
+| 批量停用 240 个模型 | 51.8 | 5.4 |
+
+### 整窗观察
+
+80 轮会话、约 4.8 万字符流式回复。单位为毫秒，每格为主线程 8 ms 心跳的 P95 / 最大间隔。工作区存在并行改动，整窗结果仅观察波动，不能将变化全部归因于单项修改。
+
+| 场景 | 改前 | 改后第一次 | 改后第二次 |
+| --- | ---: | ---: | ---: |
+| 首屏 | 12.6 / 19.8 | 11.9 / 14.6 | 10.4 / 22.1 |
+| 切换会话 | 11.9 / 27.5 | 11.9 / 31.3 | 12.6 / 31.3 |
+| 滚动 | 15.7 / 20.7 | 14.0 / 23.1 | 13.7 / 25.4 |
+| 流式回复 | 9.1 / 59.7 | 9.1 / 69.1 | 9.1 / 40.3 |
+| 历史列表 | 12.3 / 44.2 | 11.8 / 44.3 | 12.8 / 33.1 |
+
+流式收尾同步调用从 28.1 ms 降到 13.0 和 18.8 ms。随后等待文档高度稳定分别为 1797.1、1794.2 和 1593.0 ms。另一次加探针运行中，流式输入阶段的 81.5 ms 间隔与一次 51 ms 的 Python 第 2 代垃圾回收重合。未改变全局回收策略。整窗仍可能出现长帧，原生合成和实体设备交互需单独验证。
+
+```bash
+export QT_QPA_PLATFORM=offscreen DRIFOX_UI_VISIBLE=0
+.venv/bin/python -m pytest -qs tests/perf/test_ui_interactions.py
+.venv/bin/python -m pytest -q tests/widgets/test_{desktop_interactions,servo_band_switch,sidebar_hover_workbench,inline_todo_panel}.py
+.venv/bin/python -m pytest -q tests/ui/test_{reply_panels,long_reply_finish,inline_panel_scroll,message_search_flow,sidebar_drag_live,background_selftest}.py
+.venv/bin/python benchmarks/bench_scene_fluency.py --scenes first_paint,switch,scroll,stream,history --session-rounds 80 --stream-chars 48000 --rounds 3
+```

@@ -539,8 +539,12 @@ class EdgeNavigator(QWidget):
             return
         self.current = row
         if not tracking_target and not retarget(
-            self.track, self.lens, target, epsilon=0.01,
-            duration=Animations.HOVER_MS if self.progress else 0, curve=Animations.EASE_HOVER,
+            self.track,
+            self.lens,
+            target,
+            epsilon=0.01,
+            duration=Animations.HOVER_MS if self.progress else 0,
+            curve=Animations.EASE_HOVER,
         ):
             self.lens = target
         self._sync()
@@ -704,9 +708,13 @@ class EdgeNavigator(QWidget):
     def _slide(self, target):
         duration = Animations.ENTER_MS if target else Animations.EXIT_MS
         if not retarget(
-            self.anim, self.progress, target, epsilon=1 / 255,
+            self.anim,
+            self.progress,
+            target,
+            epsilon=1 / 255,
             duration=round(duration * abs(target - self.progress)),
-            curve=Animations.EASE_ENTER if target else Animations.EASE_EXIT, on_finished=self._settled,
+            curve=Animations.EASE_ENTER if target else Animations.EASE_EXIT,
+            on_finished=self._settled,
         ):
             self._frame(target)
             self._settled()

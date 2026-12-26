@@ -157,3 +157,47 @@ def test_plugin_settings_card_refresh_and_blocked_switch(qtbot):
     card.setExpand(False)
     qtbot.waitUntil(card.view.isHidden)
     assert card.height() == card.card.height()
+
+
+def test_combo_popup_uses_theme_and_keeps_keyboard_selection(qtbot, monkeypatch):
+    from app.ui import ComboBox
+    from app.utils.design_tokens import Colors
+
+    monkeypatch.setattr(Colors, "CONTENT_BG", "#202933")
+    combo = ComboBox()
+    qtbot.addWidget(combo)
+    combo.addItem("本地", userData="local")
+    combo.addItem("不可用", userData="disabled")
+    combo.addItem("在线服务", userData="remote")
+    combo.setItemEnabled(1, False)
+    combo.resize(220, combo.sizeHint().height())
+    combo.show()
+    combo.showPopup()
+    view = combo.view()
+    try:
+        qtbot.waitUntil(view.isVisible)
+        # 取未选行右侧空白处，捕捉窗口透明或系统底色盖过主题的回归。
+        rect = view.visualRect(combo.model().index(2, 0))
+        image = view.viewport().grab().toImage()
+        scale = image.devicePixelRatio()
+        pixel = image.pixelColor(int((rect.right() - 12) * scale), int(rect.center().y() * scale))
+        assert pixel.alpha() == 255 and pixel.name() == Colors.CONTENT_BG
+        QTest.keyClick(view, Qt.Key_Down)
+        QTest.keyClick(view, Qt.Key_Return)
+        assert combo.currentData() == "remote"
+    finally:
+        combo.hidePopup()
+
+
+def test_spin_buttons_keep_native_hit_areas(qtbot):
+    from app.ui import SpinBox
+
+    spin = SpinBox()
+    qtbot.addWidget(spin)
+    spin.setSingleStep(5)
+    spin.resize(200, spin.sizeHint().height())
+    spin.show()
+    for fraction, expected in ((1, 5), (3, 0)):
+        pos = QPoint(spin.width() - 15, spin.height() * fraction // 4)
+        QTest.mouseClick(spin, Qt.LeftButton, pos=pos)
+        assert spin.value() == expected

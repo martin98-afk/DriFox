@@ -95,6 +95,50 @@ def test_adjacent_compact_needs_exact_snapshot_credit(page, monkeypatch, reason)
     assert not view._frames_paused and not control.has_snapshot()
 
 
+@pytest.mark.parametrize("reason", ["visible", "stream", "chart", "resize", "offscreen", "detach"])
+def test_offscreen_growth_cannot_delay_visible_content(page, reason):
+    view, control, bar = page
+    view._last_resize = (250, 40, view.devicePixelRatioF())
+    view._full_card_height = True
+    view._has_charts = False
+    view._paint_y = 0
+    watch = control._scroll
+    assert control.defer_growth(view, 250, 160)
+    assert control in watch.pending
+    if reason == "detach":
+        control.detach()
+    elif reason == "offscreen":
+        calls = []
+        view._resize_page = lambda: calls.append(control.allocated)
+        watch._advance()
+        assert calls == [True]
+    else:
+        if reason == "visible":
+            bar.setValue(1100)
+        view._streaming = reason == "stream"
+        view._has_charts = reason == "chart"
+        assert not control.defer_growth(view, 300 if reason == "resize" else 250, 160)
+    assert control not in watch.pending
+
+
+@pytest.mark.parametrize("valid", (True, False))
+def test_park_keeps_only_verified_rows(page, valid):
+    view, control, _ = page
+    view._retained_frontier = True
+    view._reserve_rows = 320
+    view._history_frame_verified = valid
+    width, height = view._image.width(), view._image.height()
+    view._image = QImage(width, height + 24, QImage.Format_RGBA8888_Premultiplied)
+    view._image.setDevicePixelRatio(view.devicePixelRatioF())
+    view._image.fill(0xFF112233)
+    original = view._image.copy(0, 0, width, height)
+    assert control._cache_frame(view) == valid
+    if valid:
+        assert view._image == original
+    else:
+        assert view._image.height() == height + 24
+
+
 def test_compact_canvas_keeps_parked_image_without_decode(page):
     view, control, _ = page
     view.settled = True

@@ -98,8 +98,8 @@ class PluginEntry:
         schema = PluginConfigRegistry.get_instance().get(info.name)
         if schema is not None:
             terms.append(schema.title)
-            for item in schema.fields:
-                terms.extend((item.label, item.key, item.description))
+            for item in schema.form_fields:
+                terms.extend((item.label, item.key, item.description, item.collapsed_group))
         return any(keyword in str(text).casefold() for text in terms if text)
 
 
@@ -524,6 +524,8 @@ class _PluginDetailView(QWidget):
         if old is not None:
             old.deleteLater()
         area.setWidget(widget)
+        # setWidget 会自动开启系统底色，遮住详情面板的主题背景。
+        widget.setAutoFillBackground(False)
 
     def _on_segment_changed(self, key: str) -> None:
         area = self._pages.get(key)
@@ -779,7 +781,7 @@ class PluginSettingsPage(QWidget):
         self._search.setPlaceholderText("搜索插件")
         self._search.setToolTip("搜索插件、配置字段或能力名称")
         self._search.setClearButtonEnabled(True)
-        self._search.setFixedHeight(32)
+        self._search.setMinimumHeight(32)
         self._search_timer = QTimer(self)
         self._search_timer.setSingleShot(True)
         self._search_timer.setInterval(_SEARCH_DEBOUNCE_MS)
@@ -829,6 +831,7 @@ class PluginSettingsPage(QWidget):
         self._list_layout.setSpacing(2)
         self._list_layout.addStretch(1)
         self._list_area.setWidget(list_body)
+        list_body.setAutoFillBackground(False)
         sidebar_layout.addWidget(self._list_area, 1)
         body.addWidget(self._sidebar)
 
@@ -1164,6 +1167,8 @@ class PluginSettingsPage(QWidget):
 
     def _select(self, name: str, force: bool = False) -> None:
         if not force and name == self._current:
+            if self._detail._form:
+                self._detail._form.reveal_matches(self._keyword)
             return
         entry = next((e for e in self._entries if e.info.name == name), None)
         if entry is None:
@@ -1174,6 +1179,8 @@ class PluginSettingsPage(QWidget):
         self._empty.hide()
         self._detail.show()
         self._detail.show_entry(entry)
+        if self._detail._form:
+            self._detail._form.reveal_matches(self._keyword)
 
     def refresh_style(self) -> None:
         """主题/字号切换后刷新行样式、文字色、图标与字号（设置面板统一调用）
@@ -1181,11 +1188,14 @@ class PluginSettingsPage(QWidget):
         字号链路：部分标签和输入框在 QSS 中指定字号，setFont 不生效；
         _font_px 级控件只在构建时写入，字号变更后必须逐个重写 stylesheet。
         """
+        from app.ui.controls import refresh_field_styles
+
         for row in self._rows:
             row._apply_style()
             row.refresh_icon()
             row.update_entry(row._entry.state, row._entry.missing)
             _font_px(row._name, 0)
+        refresh_field_styles(self)
         self._detail.refresh_theme()
         _font_px(self._detail._title, 3)
         _font_px(self._detail._meta, -1)

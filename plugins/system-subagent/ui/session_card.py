@@ -15,14 +15,25 @@ import time
 from typing import Any, Callable, Dict, List, Optional
 
 from loguru import logger
-from PyQt5.QtCore import Qt, QTimer
-from PyQt5.QtWidgets import QFrame, QHBoxLayout, QInputDialog, QLabel, QPushButton, QSizePolicy, QVBoxLayout, QWidget
-from app.plugins.sdk import ComboBox, LineEdit, PrimaryPushButton
+from PyQt5.QtCore import QPointF, Qt, QTimer
+from PyQt5.QtGui import QPainter, QPen, QPolygonF
+from PyQt5.QtWidgets import (
+    QFrame,
+    QHBoxLayout,
+    QInputDialog,
+    QLabel,
+    QListView,
+    QPushButton,
+    QSizePolicy,
+    QVBoxLayout,
+    QWidget,
+)
 
+from app.plugins.sdk import ComboBox, ElidedLabel, LineEdit, PrimaryPushButton, WebView, is_light_theme, qcolor_from_token
 from app.utils.design_tokens import Colors, scale_font_size
-from app.plugins.sdk import ElidedLabel, WebView, is_light_theme, qcolor_from_token
 from app.utils.utils import get_font_family_css, get_icon
 from app.widgets.cards.settings.base_settings_card import BaseSettingsCard
+from app.widgets.composer_buttons import HoverMotion
 
 try:
     from .session_render import (
@@ -196,6 +207,53 @@ def _current_facade():
         return None, ""
 
 
+class _ThreadActionBox(ComboBox):
+    """保留原生键盘选择与动作数据，外观跟随主输入栏。"""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self._hover = HoverMotion(self)
+        self.setView(QListView(self))
+        popup = self.view().window()
+        if popup.windowType() == Qt.Popup:
+            popup.setAttribute(Qt.WA_TranslucentBackground)
+        self.currentTextChanged.connect(self._fit_label)
+
+    def _fit_label(self):
+        self.setFixedWidth(max(72, self.fontMetrics().horizontalAdvance(self.currentText()) + 40))
+
+    def refresh_style(self, surface):
+        size = scale_font_size(12)
+        self.setFixedHeight(max(30, size + 12))
+        self.setStyleSheet(f"""
+            QComboBox {{ combobox-popup: 0; color: {Colors.TEXT_PRIMARY}; font-size: {size}px;
+                background: {Colors.HOVER_BG}; border: 1px solid {Colors.BORDER};
+                border-radius: 9px; padding: 0 24px 0 11px; }}
+            QComboBox:hover {{ background: {Colors.HOVER_BG_STRONG}; border-color: {Colors.TEXT_MUTED}; }}
+            QComboBox:focus, QComboBox:on {{ border-color: {Colors.TEXT_ACCENT}; }}
+            QComboBox::drop-down {{ width: 0; border: none; }}
+            QComboBox::down-arrow {{ image: none; }}
+            QListView {{ color: {Colors.TEXT_PRIMARY}; background: {surface}; outline: none;
+                border: 1px solid {Colors.BORDER}; border-radius: 10px; padding: 4px; font-size: {size}px; }}
+            QListView::item {{ height: {max(30, size + 14)}px; padding: 0 10px; border-radius: 6px; }}
+            QListView::item:selected {{ background: {Colors.HOVER_BG_STRONG}; color: {Colors.TEXT_ACCENT}; }}
+        """)
+        width = max(self.fontMetrics().horizontalAdvance(self.itemText(i)) for i in range(self.count()))
+        self.view().setMinimumWidth(max(136, width + 48))
+        self._fit_label()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        opened = self.view().isVisible()
+        x, y = self.width() - 14, self.height() / 2 + self._hover.progress
+        dy = -1.75 if opened else 1.75
+        ink = Colors.TEXT_ACCENT if opened or self.underMouse() else Colors.REALTIME_TEXT_SECONDARY
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(QPen(qcolor_from_token(ink), 1.4, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        painter.drawPolyline(QPolygonF([QPointF(x - 3.5, y - dy), QPointF(x, y + dy), QPointF(x + 3.5, y - dy)]))
+
+
 class SubAgentSessionCard(BaseSettingsCard):
     """内嵌子智能体会话卡片 - 消息滚动区和底部操作框"""
 
@@ -270,7 +328,7 @@ class SubAgentSessionCard(BaseSettingsCard):
         composer.setSpacing(7)
         layout = QHBoxLayout()
         layout.setSpacing(8)
-        self._action = ComboBox(self._thread_controls)
+        self._action = _ThreadActionBox(self._thread_controls)
         for label, action in (
             ("追问", "send"),
             ("答复问题", "answer"),
@@ -290,8 +348,6 @@ class SubAgentSessionCard(BaseSettingsCard):
         apply_button.clicked.connect(self._control_thread)
         self._message.setAccessibleName("给子代理的消息")
         self._action.setAccessibleName("子代理操作")
-        self._action.setMinimumWidth(110)
-        self._action.setFixedHeight(30)
         apply_button.setFixedSize(58, 31)
         self._message.setMinimumWidth(0)
         composer.addWidget(self._message)
@@ -920,12 +976,7 @@ class SubAgentSessionCard(BaseSettingsCard):
             QFrame#threadComposer {{ background: {surface}; border: 1px solid {Colors.INPUT_BORDER};
                                     border-radius: 18px; }}
         """)
-        self._action.setStyleSheet(f"""
-            QPushButton {{ text-align: left; padding: 0 24px 0 10px; color: {Colors.TEXT_PRIMARY};
-                font-size: {scale_font_size(11)}px; border-radius: 9px;
-                background: {Colors.HOVER_BG}; border: 1px solid {Colors.BORDER}; }}
-            QPushButton:hover, QPushButton:focus {{ border-color: {Colors.TEXT_ACCENT}; }}
-        """)
+        self._action.refresh_style(surface)
         self._apply_button.setStyleSheet(f"""
             QPushButton {{ background: {Colors.TEXT_PRIMARY}; color: {surface}; border: none;
                 font-size: {scale_font_size(12)}px; font-weight: 500; border-radius: 14px; }}

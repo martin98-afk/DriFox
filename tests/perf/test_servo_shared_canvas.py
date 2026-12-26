@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import statistics
 import sys
+from threading import Event, Thread
 import time
 
 import psutil
@@ -14,11 +15,26 @@ import pytest
 
 from app.widgets.message_card import MessageCard
 from app.widgets.servo_view import ServoView, servo_host_path
-from tools.perf.benchmark_core import footprint_mb
+from tools.perf.benchmark_core import footprint_mb as mac_footprint
+
+MEMORY_METRIC = "phys_footprint" if sys.platform == "darwin" else "rss"
+
+
+def footprint_mb(pid=None):
+    if sys.platform == "darwin":
+        return mac_footprint(pid)
+    return psutil.Process(pid).memory_info().rss / 1024**2
+
+
+def canvas_platform():
+    return sys.platform == "darwin" or (
+        sys.platform in ("win32", "linux") and os.getenv("DRIFOX_SERVO_SHARED_CANVAS") == "1"
+    )
+
 
 pytestmark = [
     pytest.mark.perf,
-    pytest.mark.skipif(sys.platform != "darwin" or not os.getenv("DRIFOX_CANVAS_CARDS"), reason="显式运行共享画布基准"),
+    pytest.mark.skipif(not canvas_platform() or not os.getenv("DRIFOX_CANVAS_CARDS"), reason="显式运行共享画布基准"),
 ]
 
 
@@ -111,6 +127,40 @@ def test_compact_canvas_wrap_and_recycle(qtbot, dense):
             view.shutdownRenderer()
 
 
+class _PeakSampler:
+    """独立于 Qt 事件循环采样，覆盖建卡、滚动与输出。仅用于单独的内存组。"""
+
+    def __init__(self):
+        self.stop = Event()
+        self.thread = None
+        self.phase = "load"
+        self.samples = {}
+
+    def start(self, pid):
+        def sample():
+            while not self.stop.is_set():
+                phase = self.phase
+                try:
+                    host = footprint_mb(pid)
+                    qt = footprint_mb()
+                except psutil.NoSuchProcess:
+                    return
+                if host > 0 and qt > 0:
+                    row = self.samples.setdefault(phase, dict(count=0, host=0, combined=0))
+                    row["count"] += 1
+                    row["host"] = max(row["host"], round(host, 2))
+                    row["combined"] = max(row["combined"], round(host + qt, 2))
+                self.stop.wait(0.01)
+
+        self.thread = Thread(target=sample, daemon=True)
+        self.thread.start()
+
+    def finish(self):
+        if self.thread is not None:
+            self.stop.set()
+            self.thread.join()
+
+
 def test_history_scroll_and_stream(qtbot):
     count = int(os.environ["DRIFOX_CANVAS_CARDS"])
     assert count >= 8
@@ -126,6 +176,7 @@ def test_history_scroll_and_stream(qtbot):
     cards, views, frames, reads = [], [], [], []
 
     areas = []
+    peak = _PeakSampler() if os.getenv("DRIFOX_CANVAS_PEAK") == "1" else None
     readback_bytes = None
 
     def watch(view):
@@ -157,6 +208,8 @@ def test_history_scroll_and_stream(qtbot):
             view = card.viewer
             views.append(view)
             watch(view)
+            if peak and peak.thread is None and (pid := int(view._process.processId())) > 0:
+                peak.start(pid)
             if i % 4 == 3:
                 qtbot.wait(30)
         layout.addStretch()
@@ -205,7 +258,8 @@ def test_history_scroll_and_stream(qtbot):
                 assert stats[0]["canvas_count"] == (count + capacity - 1) // capacity
                 print("画布数量", stats[0]["canvas_count"], "每组上限", capacity, flush=True)
                 if views[0].__dict__.get("_scene_replay"):
-                    per_surface = 2 if views[0]._dense_canvas else 1
+                    per_surface = 4 if views[0].__dict__.get("_quad_canvas") else 2 if views[0]._dense_canvas else 1
+                    print("物理画布", stats[0]["surface_count"], "每张逻辑组上限", per_surface, flush=True)
                     assert stats[0]["surface_count"] == (stats[0]["canvas_count"] + per_surface - 1) // per_surface
             if views[0].__dict__.get("_scene_replay"):
                 # 共享画布只有全部组都暂停才收缩。单独暂停第二张画布，核对释放后再恢复。
@@ -229,6 +283,8 @@ def test_history_scroll_and_stream(qtbot):
 
         qtbot.waitUntil(blue, timeout=6000)
         assert views[1]._image.isNull() or views[1]._image.pixelColor(5, 5).getRgb()[:3] != (20, 40, 230)
+        if peak:
+            peak.phase = "scroll"
         memory = []
         gaps = []
         missing = 0
@@ -241,6 +297,14 @@ def test_history_scroll_and_stream(qtbot):
             gaps.append((now - last) * 1000)
             last = now
             missing += any(v._image.isNull() and not v.visibleRegion().isEmpty() for v in views[:-1])
+            if os.getenv("DRIFOX_CANVAS_RESIDENCY") and step % 25 == 0:
+                def trace(data, step=step):
+                    print("常驻采样", step, data["views"][0]["canvas_size"],
+                          [(i, v.height(), v._streaming, c.is_layout_height_settled(), len(v._markdown_text),
+                            v._canvas_visibility.has_snapshot(), v._image.isNull(), getattr(c, "_streaming", None))
+                           for i, (c, v) in enumerate(zip(cards, views)) if not v._frames_paused],
+                          sum(v._image.sizeInBytes() for v in views), round(footprint_mb(host.pid)), flush=True)
+                marker.requestDebugStats(trace)
             if step % 10 == 0:
                 memory.append([footprint_mb(host.pid), footprint_mb()])
             if step == 0:
@@ -264,8 +328,11 @@ def test_history_scroll_and_stream(qtbot):
             "cpu_ms": [cpu_ms(p) - t for p, t in zip((host, parent), cpu)],
             "host_mib": round(statistics.median(x[0] for x in memory), 2),
             "host_peak_mib": round(max(x[0] for x in memory), 2),
+            "combined_peak_mib": round(max(map(sum, memory)), 2),
             "qt_mib": round(statistics.median(x[1] for x in memory), 2),
         }
+        if peak:
+            peak.phase = "stream"
         card, view = cards[-1], views[-1]
         js = view._run_js_sync
         card.start_streaming_anim()
@@ -316,6 +383,9 @@ def test_history_scroll_and_stream(qtbot):
         assert scroll["missing_ticks"] == 0
         card.finish_streaming()
         assert all(not v._error for v in views)
+        if peak:
+            peak.finish()
+            assert set(peak.samples) == {"load", "scroll", "stream"}
         print(
             "CANVAS_RESULT",
             json.dumps(
@@ -323,8 +393,10 @@ def test_history_scroll_and_stream(qtbot):
                     cards=count,
                     dpr=marker.devicePixelRatioF(),
                     shared=enabled,
+                    metric=MEMORY_METRIC,
                     parked=parked,
                     initial_readback_bytes=readback_bytes,
+                    peaks=peak.samples if peak else None,
                     scroll=scroll,
                     stream=stream,
                 )
@@ -332,6 +404,8 @@ def test_history_scroll_and_stream(qtbot):
             flush=True,
         )
     finally:
+        if peak:
+            peak.finish()
         for c in cards:
             c.cleanup()
         area.close()
@@ -373,7 +447,7 @@ def test_light_card_budget(qtbot):
         delta = [
             [round((b - a) * 1048576 / 1e6, 3) for a, b in zip(old, new)] for old, new in zip(samples, samples[1:])
         ]
-        print("BUDGET_RESULT", json.dumps(dict(shared=enabled, delta_mb=delta, threads=threads)), flush=True)
+        print("BUDGET_RESULT", json.dumps(dict(shared=enabled, metric=MEMORY_METRIC, delta_mb=delta, threads=threads)), flush=True)
     finally:
         for c in cards:
             c.cleanup()

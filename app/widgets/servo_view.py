@@ -589,6 +589,15 @@ def _servo_diag_interval_ms() -> int:
         return 30_000
 
 
+def _canvas_options(platform, requested, portable=False):
+    """桌面端本地画布。未经原机验证的平台需要显式开启。"""
+    if platform == "darwin" and requested != "0":
+        return {"canvas": True, "native_rows": not portable}
+    if platform in ("win32", "linux") and requested == "1":
+        return {"canvas": True, "native_rows": False}
+    return {}
+
+
 def _apply_servo_process_defaults(environment: QProcessEnvironment, platform: str | None = None) -> None:
     """应用已测平台的 Servo 偏好，保留调用者显式配置。"""
     if (platform or sys.platform) != "darwin":
@@ -615,6 +624,10 @@ class _ChatServoProcess(_ServoProcess):
         self._idle_close = QTimer(self)
         self._idle_close.setSingleShot(True)
         self._idle_close.timeout.connect(self.close_view)
+        self._handoff = QTimer(self)
+        self._handoff.setSingleShot(True)
+        self._handoff.timeout.connect(self._publish_handoff)
+        self._publishing = False
         self.started.connect(self._start_views)
         self.readyReadStandardOutput.connect(self._route_packets)
         self.readyReadStandardError.connect(self._read_stderr)
@@ -741,6 +754,31 @@ class _ChatServoProcess(_ServoProcess):
                     document,
                 )
             )
+
+    def schedule_handoff(self):
+        # 多张卡的交接合并到同一个事件。当前调用栈可能还在搬移控件和释放帧映射。
+        if not self.retiring and not self._handoff.isActive():
+            self._handoff.start(0)
+
+    def _publish_handoff(self):
+        if self._publishing or self.retiring or self.state() != QProcess.Running:
+            return
+        self._publishing = True
+        try:
+            # QProcess 每次可写通知可能只提交一个块。只推进已入队的数据，管道满时
+            # 立刻交回原来的通知机制，不等待宿主，也不在 GUI 线程无限追赶新写入。
+            remaining = self.bytesToWrite()
+            for _ in range(12):
+                if remaining <= 0 or self.retiring or self.state() != QProcess.Running:
+                    break
+                if not self.waitForBytesWritten(0):
+                    break
+                pending = self.bytesToWrite()
+                if pending >= remaining:
+                    break
+                remaining = pending
+        finally:
+            self._publishing = False
 
     def _start_views(self):
         self.buffer.clear()
@@ -1036,6 +1074,8 @@ class ServoView(QWidget):
         # 只跨同一次同步交接。异步回调、导航、尺寸和其他协议命令都是边界。
         if scripts := self.__dict__.pop("_history_scripts", None):
             self._send("evaluate_batch", scripts=scripts)
+            if self.__dict__.get("_retained_frontier") and self._view_id and not self._closed:
+                self._process.schedule_handoff()
 
     def _finish_history_transfer(self):
         self._flush_history_scripts()
@@ -1143,18 +1183,19 @@ class ServoView(QWidget):
     def _open_shared_page(self):
         self._page_created = True
         # 仅本地助手卡片声明分区能力。旧宿主忽略附加字段，仍按独立视图收帧。
-        canvas = (
-            sys.platform == "darwin"
-            and not self._remote
-            and getattr(self, "_canvas_candidate", False)
-            and os.environ.get("DRIFOX_SERVO_SHARED_CANVAS", "1") != "0"
-        )
-        self._canvas_requested = canvas
-        options = {"canvas": True, "native_rows": True} if canvas else {}
+        options = {}
+        if not self._remote and getattr(self, "_canvas_candidate", False):
+            options = _canvas_options(
+                sys.platform, os.getenv("DRIFOX_SERVO_SHARED_CANVAS"), os.getenv("DRIFOX_CANVAS_GL_READ") == "1"
+            )
+        canvas = self._canvas_requested = bool(options)
         if canvas and getattr(self, "_compact_canvas", False):
             options["compact_canvas"] = True
             if getattr(self, "_dense_canvas", False):
                 options["dense_canvas"] = True
+                if self.__dict__.get("_quad_requested"):
+                    options["quad_canvas"] = True
+                    self._quad_canvas = True
         elif canvas and getattr(self, "_paired_canvas", False):
             options["paired_canvas"] = True
         self._send("create_view", **options)
@@ -1974,6 +2015,12 @@ class ServoView(QWidget):
                 self._send("geometry", size=pixels[:2], available=pixels[2:4], rect=pixels[4:], **timing)
         width = max(1, round(self.width() * scale))
         height = max(1, round(self._surface_height() * scale))
+        if (
+            self.__dict__.get("_retained_frontier") and self.__dict__.get("_compact_canvas")
+            and (visibility := self.__dict__.get("_canvas_visibility")) is not None
+            and visibility.defer_growth(self, width, height)
+        ):
+            return
         if self._surface_receiver is None:
             self._resize_frame_mapping(width * height * 4)
         size = (width, height, scale)

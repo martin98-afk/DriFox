@@ -1,6 +1,8 @@
-"""上下文处理的展示事件。仅保留操作类别和计量，不复制摘要、工具输出或异常。"""
+"""上下文处理的展示事件。仅保留操作类别、模型名和计量，不复制摘要、工具输出或异常。"""
 
 from __future__ import annotations
+
+import re
 
 TITLES = {
     "running": "正在压缩上下文 · 生成摘要",
@@ -20,7 +22,10 @@ def clean_activity(item: object) -> dict:
     kind = item.get("kind")
     if not isinstance(kind, str) or kind not in TITLES:
         return {}
-    result = {"kind": kind}
+    result: dict = {"kind": kind}
+    model = item.get("model")
+    if kind in ("running", "model") and isinstance(model, str) and re.fullmatch(r"[\w.:/@+ -]{1,100}", model):
+        result["model"] = model
     for key in ("before", "after", "messages", "chars", "seconds"):
         value = item.get(key)
         if type(value) is int and 0 <= value < 2**53:
@@ -42,14 +47,14 @@ def checkpoint_activity(previous: dict, checkpoint: dict, attempted: bool) -> di
         if method == "model":
             kind = "model"
         elif method == "local":
-            kind = "fallback" if attempted else "local"
+            kind = "fallback" if attempted or state.get("summary_fallback") else "local"
         else:
             kind = "window"
     elif checkpoint.get("clips") and checkpoint.get("clips") != previous.get("clips"):
         kind = "tools"
     else:
         return {}
-    event = {"kind": kind}
+    event = {"kind": kind, "model": state.get("summary_model")}
     if kind != "tools":
         event["messages"] = state.get("summarized_count")
     stats = checkpoint.get("pipeline_stats")
@@ -61,6 +66,8 @@ def checkpoint_activity(previous: dict, checkpoint: dict, attempted: bool) -> di
 
 def activity_label(event: dict) -> str:
     fields = [TITLES[event["kind"]]]
+    if event.get("model"):
+        fields.append(event["model"])
     if "before" in event and "after" in event:
         fields.append(f"约 {event['before']:,} → {event['after']:,} tokens")
     if event.get("chars"):

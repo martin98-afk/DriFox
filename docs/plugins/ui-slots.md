@@ -14,6 +14,10 @@ DriFox 0.8.0 的插件可从 `app.plugins.sdk` 按需导入 PyQt5 控件。设�
 弹窗可使用 `FormDialog(parent)`，向 `viewLayout` 添加内容并设置 `yesButton` 和 `cancelButton` 的文案。
 菜单使用 `CheckableMenu` 和 `Action`，图标使用 `AppIcon`，深浅主题切换可通过 `on_theme_changed` 订阅。
 
+插件设置表单可直接使用 SDK 的 `LineEdit`、`PasswordLineEdit`、`SearchLineEdit`、`TextEdit`、`SpinBox`、`ComboBox` 和 `EditableComboBox`。
+这些控件与 `config_schema` 自动生成的表单共用主题样式。下拉框会按可用宽度省略长文字，读取完整值可用 `currentText()` 或 `currentData()`。
+在控件上直接调用 `setStyleSheet()` 会替换默认样式，插件需自行维护主题切换时的外观。
+
 ### 1.1 渲染器 / 工厂（内容层）
 
 ```python

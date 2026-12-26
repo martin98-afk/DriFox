@@ -814,3 +814,289 @@ def test_handoff_activity_requires_injected_document(monkeypatch):
     ChatBackend.trigger_session_start_hook(backend, session, handoff=handoff)
     restored = ChatSession.from_dict(session.to_dict())
     assert [m.get("_handoff_received") for m in restored.messages] == [None, True]
+
+
+def test_summary_picker_roundtrip(qapp, tmp_path, monkeypatch):
+    from app.plugins import sdk
+    from app.widgets.cards.settings.model_picker import FOLLOW_LABEL, ModelPickerRow
+    from app.widgets.cards.settings.plugin_config_form import PluginConfigForm
+
+    root = Path(__file__).resolve().parents[2] / "plugins"
+    store = _isolated_codex_config(root, tmp_path, monkeypatch, sdk)
+    manifest = orjson.loads((root / "system-context/.drifox-plugin/plugin.json").read_bytes())
+    assert {"provider.list", "model.enumerate", "model.config_for"} <= set(manifest["capabilities"])
+
+    def picker_caps(key, *, plugin, surface):
+        assert (plugin, surface) == ("system-context", "ui")
+        return {
+            "provider.list": lambda: [{"id": "p", "display_name": "本地"}],
+            "model.enumerate": lambda cid: [{"name": "chat"}, {"name": "small:7b"}],
+        }[key]
+
+    monkeypatch.setattr("app.plugins.capabilities.resolve.caps_for", picker_caps)
+    form = PluginConfigForm("system-context")
+    picker = form._rows["codex_summary_model"]
+    backup = form._rows["codex_summary_backup_model"]
+    assert isinstance(picker, ModelPickerRow) and isinstance(backup, ModelPickerRow)
+    assert picker.provider_combo.currentText() == FOLLOW_LABEL
+    assert backup.provider_combo.currentText() == "不使用备用模型"
+    picker.provider_combo.setCurrentIndex(1)
+    picker.model_combo.setCurrentIndex(1)
+    assert store.get("system-context", "codex_summary_model") == "本地:small:7b"
+    assert not store.get("system-context", "codex_summary_backup_model")
+    restored = PluginConfigForm("system-context")._rows["codex_summary_model"]
+    assert restored.currentData() == "本地:small:7b"
+    restored.provider_combo.setCurrentIndex(0)
+    assert store.get("system-context", "codex_summary_model") == ""
+    assert store.get("system-context", "codex_model_summary") is False
+
+
+@pytest.fixture
+def summary_route(monkeypatch, settings):
+    from app.core.tools.execution_context import get_active_tool_context
+    from app.plugins.registries.transport_registry import TransportRegistry
+
+    settings.update(codex_summary_model="独立:small:7b", codex_summary_parts=5)
+    compact = import_module("plugins.system-context.context_tiers.codex_compact")
+    registry = TransportRegistry()
+    import_module("plugins.system-transports.transports.openai_responses").register(registry)
+    monkeypatch.setattr(TransportRegistry, "get_instance", staticmethod(lambda: registry))
+    resolved = []
+    executor = object()
+    models = {
+        "独立:small:7b": {
+            "display_name": "独立",
+            "模型名称": "small:7b",
+            "API_KEY": "summary-test-key",
+            "API_URL": "https://summary.invalid/v1",
+            "协议入口": "responses",
+            "context_limit": 3200,
+            "最大输出": 300,
+        }
+    }
+
+    def resolve(query):
+        resolved.append((query, get_active_tool_context().get("tool_executor")))
+        return models.get(query)
+
+    original = compact.caps_for
+    monkeypatch.setattr(
+        compact, "caps_for", lambda key, **kw: resolve if key == "model.config_for" else original(key, **kw)
+    )
+    raw = [SYSTEM, user("old"), reply(" foo" * 3800 + "MIDDLE_FACT" + " bar" * 3800), user("current")]
+    return RequestContext(tool_executor=executor), raw, models, resolved
+
+
+def test_summary_model_uses_own_responses_client_budget_and_checkpoint(monkeypatch, settings, summary_route):
+    import httpx
+    from openai import OpenAI
+
+    from app.core.context.activity import checkpoint_activity
+    from app.core.tools.execution_context import get_active_tool_context
+    from app.widgets.render.context_activity import render_activity
+
+    ctx, raw, models, resolved = summary_route
+    chat = {**CONFIG, "API_KEY": "chat-test-key", "API_URL": "https://main.invalid/v1"}
+    snapshot = deepcopy((chat, models, raw))
+    calls, clients, activity = [], [], []
+
+    def respond(request):
+        calls.append((request, orjson.loads(request.content)))
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=(
+                b'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"selected"}\n\n'
+                b'event: response.completed\ndata: {"type":"response.completed","response":{"status":"completed"}}\n\n'
+                b'data: [DONE]\n\n'
+            ),
+        )
+
+    def build(**kwargs):
+        client = OpenAI(**kwargs, http_client=httpx.Client(transport=httpx.MockTransport(respond)))
+        clients.append(client)
+        return client
+
+    monkeypatch.setattr("app.utils.http_client.build_openai_client", build)
+    pipeline = ContextPipeline()
+    assert not pipeline.project_for_ui(raw[1:], chat).summary_request
+    assert pipeline.project_for_send(raw[1:], chat).summary_request
+    assert not resolved and not calls
+    original = get_active_tool_context()
+    projected = ctx.project(raw, chat, [], lambda _: pytest.fail("不应调用聊天连接"), on_summary=activity.append)
+    assert resolved == [("独立:small:7b", ctx.tool_executor)] and get_active_tool_context() == original
+    assert len(clients) == 1 and clients[0].is_closed()
+    assert 2 <= len(calls) <= 5 and activity == ["small:7b"]
+    assert "MIDDLE_FACT" in str([body for _, body in calls])
+    for req, body in calls:
+        assert str(req.url) == "https://summary.invalid/v1/responses"
+        assert req.headers["authorization"] == "Bearer summary-test-key"
+        assert body["model"] == "small:7b" and not body.get("tools")
+        assert 0 < body["max_output_tokens"] <= 300
+        assert "chat-test-key" not in str(body) and "rules" not in str(body)
+    assert "selected" in str(projected) and snapshot == (chat, models, raw)
+    assert "test-key" not in str(ctx.cache) and "summary.invalid" not in str(ctx.cache)
+    event = checkpoint_activity({}, ctx.cache, True)
+    assert "small:7b" in render_activity(event) and event["kind"] == "model"
+    assert "script" not in render_activity({"kind": "model", "model": "<script>bad</script>"})
+    restored = RequestContext(orjson.loads(orjson.dumps(ctx.cache)))
+    assert restored.project(raw, chat, [], lambda _: pytest.fail("应重放")) == projected
+    assert len(resolved) == 1
+    settings["codex_summary_model"] = ""
+    again = restored.project(raw, chat, [], lambda _: "follow")
+    assert "follow" in str(again) and "selected" not in str(again)
+    assert restored.cache["state"]["summary_model"] == chat["模型名称"]
+
+
+@pytest.mark.parametrize("reason", ["missing", "renamed", "provider", "disabled"])
+def test_summary_unavailable_never_uses_unselected_model(summary_route, settings, reason, monkeypatch):
+    from app.core.context.activity import checkpoint_activity
+
+    ctx, raw, models, resolved = summary_route
+    target = models["独立:small:7b"]
+    if reason == "missing":
+        models.clear()
+    elif reason == "renamed":
+        target["模型名称"] = "small:7b-new"
+    elif reason == "provider":
+        target["display_name"] = "独立 #2"
+    else:
+        settings["codex_model_summary"] = False
+    monkeypatch.setattr("app.utils.http_client.build_openai_client", lambda **kw: pytest.fail("不能建立连接"))
+    ctx.project(raw, CONFIG, [], lambda _: pytest.fail("不能回到聊天模型"))
+    assert bool(resolved) == (reason != "disabled")
+    event = checkpoint_activity({}, ctx.cache, False)
+    assert event["kind"] == ("local" if reason == "disabled" else "fallback")
+
+
+@pytest.mark.parametrize("cancel", [True, False])
+def test_summary_backup_restarts_all_segments_and_respects_cancel(summary_route, settings, monkeypatch, cancel):
+    from types import SimpleNamespace
+
+    ctx, raw, models, resolved = summary_route
+    settings["codex_summary_backup_model"] = "备用:backup"
+    models["备用:backup"] = {**models["独立:small:7b"], "模型名称": "backup", "display_name": "备用"}
+    calls, closed = [], []
+
+    def collect(request, *, config, **kwargs):
+        calls.append(config["模型名称"])
+        assert count_messages_tokens(request.messages) + request.max_tokens <= 3200 * 0.95
+        if len(calls) == 1:
+            return "PARTIAL"
+        return "" if len(calls) == 2 else "FULL"
+
+    monkeypatch.setattr("app.core.context.request.collect_summary", collect)
+    monkeypatch.setattr(
+        "app.utils.http_client.build_openai_client", lambda **kw: SimpleNamespace(close=lambda: closed.append(1))
+    )
+    projected = ctx.project(
+        raw, CONFIG, [], lambda _: pytest.fail("不能回到聊天模型"), cancelled=lambda: cancel and len(calls) == 2
+    )
+    assert calls[:2] == ["small:7b"] * 2 and "PARTIAL" not in str(ctx.cache)
+    if cancel:
+        assert projected is raw and not ctx.cache and len(resolved) == len(closed) == 1
+    else:
+        assert len(resolved) == len(closed) == 2 and len(calls) >= 5 and set(calls[2:]) == {"backup"}
+        assert "FULL" in str(projected) and ctx.cache["state"]["summary_model"] == "backup"
+
+
+@pytest.mark.parametrize("subagent", [False, True])
+def test_summary_uses_worker_window_and_keeps_chat_connection(monkeypatch, summary_route, subagent):
+    import queue
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from app.plugins.capabilities import resolve
+    from app.plugins.capabilities.providers import tool_core
+    from app.plugins.capabilities.registry import CapabilityRegistry
+    from app.plugins.registries.transport_registry import TransportRegistry
+    from tests.core.test_retry_interject_abort import _make_worker, _SignalStub
+    from tests.core.test_subagent_api_cache import _build_executor
+
+    _, raw, models, _ = summary_route
+    compact = import_module("plugins.system-context.context_tiers.codex_compact")
+    registry = CapabilityRegistry()
+    tool_core.register(registry)
+    original = compact.caps_for
+
+    def capabilities(key, **kwargs):
+        if key != "model.config_for":
+            return original(key, **kwargs)
+        return resolve.caps_for(key, **kwargs)
+
+    monkeypatch.setattr(compact, "caps_for", capabilities)
+    monkeypatch.setattr(resolve, "_registry", lambda: registry)
+    monkeypatch.setattr(resolve, "active_main_widget", lambda: pytest.fail("不能使用前台窗口"))
+    queries, main_calls = [], []
+
+    class Window:
+        def _get_model_config(self):
+            return CONFIG
+
+        def _resolve_model_config_by_query(self, query, **kwargs):
+            queries.append(query)
+            return models[query].copy()
+
+    def main_stream(config, messages, **kwargs):
+        main_calls.append((config, messages))
+        return iter([])
+
+    def configure(worker):
+        worker.llm_config = {**CONFIG, "API_KEY": "main-test-key", "API_URL": "https://main.invalid/v1"}
+        worker._serialize_for_api = lambda msgs, *args: SimpleNamespace(messages=wire(msgs)[1])
+        backend = SimpleNamespace(_get_model_config=Window()._get_model_config, _hook_message_queue=queue.Queue())
+        worker.tool_executor = SimpleNamespace(_backend=backend)
+
+    client = MagicMock()
+    client.responses.create.side_effect = lambda **kwargs: iter([
+        {"type": "response.output_text.delta", "delta": "independent summary"},
+        {"type": "response.completed"},
+    ])
+    monkeypatch.setattr("app.utils.http_client.build_openai_client", lambda **kw: client)
+    if subagent:
+        worker = _build_executor()
+        configure(worker)
+        worker._api_client = MagicMock()
+        monkeypatch.setattr(worker, "_protocol_flags", lambda cfg: ProtocolFlags())
+        TransportRegistry.get_instance().register(SimpleNamespace(id="openai_chat", create_stream=main_stream))
+        worker._make_api_call(raw, llm_config=worker.llm_config)
+    else:
+        chat = _make_worker(None, queue.Queue(), monkeypatch)
+        configure(chat)
+        activity = _SignalStub()
+        # 测试 worker 跳过了 Qt 初始化，直接写入信号替身，避免读取未绑定的 Qt 信号。
+        chat.__dict__.update(context_activity=activity, context_checkpoint=_SignalStub())
+        monkeypatch.setattr(chat, "_emit_compaction_status", lambda state: None)
+        chat.__dict__["_chat_transport"].create_stream = main_stream
+        chat._make_api_call(raw)
+        events = [event for event, in activity.emitted]
+        assert [(e["kind"], e.get("model")) for e in events] == [("running", "small:7b"), ("model", "small:7b")]
+    assert queries == ["独立:small:7b"]
+    assert client.responses.create.call_count >= 2 and client.close.call_count == 1
+    assert len(main_calls) == 1 and main_calls[0][0]["API_KEY"] == "main-test-key"
+    assert main_calls[0][0]["模型名称"] == "gpt-4" and "independent summary" in str(main_calls[0][1])
+
+
+def test_summary_local_overflow_retry_does_not_resolve_any_models(summary_route, settings):
+    ctx, raw, _, resolved = summary_route
+    settings["codex_summary_backup_model"] = "备用:backup"
+    projected = ctx.project(raw, CONFIG, [], None)
+    assert not resolved and projected != raw
+    assert ctx.cache["state"]["summary_method"] == "local"
+
+
+@pytest.mark.parametrize("succeed", [True, False])
+def test_summary_follow_only_resolves_backup_after_failure(summary_route, settings, monkeypatch, succeed):
+    from types import SimpleNamespace
+
+    ctx, raw, models, resolved = summary_route
+    settings.update(codex_summary_model="", codex_summary_backup_model="独立:small:7b")
+    models["独立:small:7b"].update(display_name="", provider_name="独立")
+    monkeypatch.setattr("app.utils.http_client.build_openai_client", lambda **kw: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr("app.core.context.request.collect_summary", lambda *a, **kw: "backup result")
+    starts = []
+    projected = ctx.project(raw, CONFIG, [], lambda _: "chat result" if succeed else "", on_summary=starts.append)
+    if succeed:
+        assert starts == ["gpt-4"] and not resolved and "chat result" in str(projected)
+    else:
+        assert starts == ["gpt-4", "small:7b"] and len(resolved) == 1 and "backup result" in str(projected)

@@ -44,7 +44,7 @@ class InlinePanelStyle:
         if secondary:
             size = max(9, cls.DETAIL + round((scale_font_size(14) - 14) * 0.6))
             font = f"font-size: {size}px"
-        return f"background: transparent; color: {color}; {get_font_family_css()} {font};"
+        return f"background: transparent; color: {color}; font-weight: normal; {get_font_family_css()} {font};"
 
     @classmethod
     def action_css(cls, selector):

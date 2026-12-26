@@ -18,6 +18,12 @@ class _ScrollWatch(QObject):
     def __init__(self, area, body):
         super().__init__(body)
         self.members = WeakSet()
+        # 已有完整图的停放页会在 paintEvent 按需解码。移动事件只需定位无图页。
+        self.uncovered = WeakSet()
+        self.pending = WeakKeyDictionary()
+        self._wave = QTimer(self)
+        self._wave.setSingleShot(True)
+        self._wave.timeout.connect(self._advance)
         self._idle = QTimer(self)
         self._idle.setSingleShot(True)
         self._idle.timeout.connect(self._settled)
@@ -31,14 +37,27 @@ class _ScrollWatch(QObject):
     def eventFilter(self, obj, event):
         if event.type() in (QEvent.Move, QEvent.Resize, QEvent.Show):
             self._idle.start(90)
-            for member in self.members:
-                if (
-                    not sip.isdeleted(member)
-                    and member._parked
-                    and (member not in _SNAPSHOTS or event.type() == QEvent.Resize)
-                ):
+            candidates = self.members if event.type() == QEvent.Resize else self.uncovered
+            for member in candidates:
+                if not sip.isdeleted(member) and member._parked:
                     member.schedule()
         return False
+
+    def _advance(self):
+        # 每批下发一屏左右的离屏成品帧。已曝光、变宽或转入流式的卡随时可以抢先。
+        pixels = 0
+        for member in list(self.pending):
+            self.pending.pop(member, None)
+            view = member._view()
+            if view is None or sip.isdeleted(view) or member._scroll is not self or view._frames_paused:
+                continue
+            member.allocated = True
+            view._resize_page()
+            pixels += view.width() * view.height()
+            if pixels >= self.parent().width() * member._viewport.height():
+                break
+        if self.pending:
+            self._wave.start(32)
 
     def page_resumed(self):
         # 全程命中快照时，保留起点的一屏预取，反向滚回不必重建。
@@ -76,6 +95,7 @@ class CanvasVisibility(QObject):
     def __init__(self, view):
         super().__init__(view)
         self._view = ref(view)
+        self.allocated = False
         self._scroll = None
         self._watched = []
         self._card = None
@@ -102,7 +122,10 @@ class CanvasVisibility(QObject):
             if not sip.isdeleted(widget):
                 widget.removeEventFilter(self)
         if self._scroll is not None:
+            self._scroll.pending.pop(self, None)
+            self.allocated = False
             self._scroll.members.discard(self)
+            self._scroll.uncovered.discard(self)
             self._scroll = None
         self._watched.clear()
         self._viewport = None
@@ -131,6 +154,7 @@ class CanvasVisibility(QObject):
                         body._scene_replay = self._view().__dict__.get("_scene_replay", False)
                         body._frame_budget = self._view().__dict__.get("_frame_budget", False)
                         body._retained_handoff = self._view().__dict__.get("_retained_handoff", False)
+                        body._retained_frontier = self._view().__dict__.get("_retained_frontier", False)
                         ready = body.__dict__.pop("_servo_seed_ready", None)
                         if ready and body._servo_paired_surface:
                             ready()
@@ -151,6 +175,31 @@ class CanvasVisibility(QObject):
         if not self._timer.isActive():
             self._timer.start(0)
 
+    def defer_growth(self, view, width, height):
+        watch = self._scroll
+        if self.allocated or watch is None or sip.isdeleted(watch):
+            return False
+        last = view._last_resize
+        if (
+            last and last[0] == width and last[1] < height and last[2] == view.devicePixelRatioF()
+            and view._full_card_height and view._is_js_ready and not view._streaming
+            and not view._has_charts and not view._paint_y and view._band_pending is None
+            and not view.__dict__.get("_exporting_image") and not view.__dict__.get("_image_export")
+            and 0 < width * height * 4 <= 3 * 1024 * 1024 and view.isVisible()
+            and self._viewport is not None and not sip.isdeleted(self._viewport)
+            and self._viewport.isAncestorOf(view)
+        ):
+            y = view.mapTo(self._viewport, QPoint()).y()
+            if y >= self._viewport.height() * 2 or y + view.height() <= -self._viewport.height():
+                watch.pending[self] = True
+                if not watch._wave.isActive():
+                    watch._wave.start(0)
+                return True
+        if self in watch.pending:
+            watch.pending.pop(self)
+            self.allocated = True
+        return False
+
     def resume(self):
         view = self._view()
         if not self._parked or view is None or sip.isdeleted(view) or not view.isVisible():
@@ -160,6 +209,7 @@ class CanvasVisibility(QObject):
         _SNAPSHOTS.pop(self, None)
         self._parked = False
         if self._scroll is not None and not sip.isdeleted(self._scroll):
+            self._scroll.uncovered.discard(self)
             self._scroll.page_resumed()
         view.setFramesPaused(False)
         view._sync_visible_band()
@@ -170,7 +220,7 @@ class CanvasVisibility(QObject):
     def thaw(self, view):
         frozen, self._frozen = self._frozen, None
         if frozen is not None and view._image.isNull():
-            image = frozen.decode(view)
+            image = frozen.decode(view, share_rows=bool(view.__dict__.get("_quad_canvas")))
             if image is not None:
                 view._image = image
                 if (
@@ -182,6 +232,9 @@ class CanvasVisibility(QObject):
                     self._scroll.page_resumed()
             else:
                 _SNAPSHOTS.pop(self, None)
+                if self._scroll is not None and self._parked:
+                    self._scroll.uncovered.add(self)
+                    self.schedule()
 
     def _release_decoded(self):
         view = self._view()
@@ -241,6 +294,23 @@ class CanvasVisibility(QObject):
         return True
 
     def _cache_frame(self, view):
+        # 快滚后停放的短页可能仍带预分配的尾行。只剪掉未显示的余量，
+        # 保留已核验的原分辨率像素，避免反向滚到此页时丢掉唯一成品帧。
+        if (
+            view.__dict__.get("_retained_frontier") and view.__dict__.get("_reserve_rows")
+            and view.__dict__.get("_history_frame_verified") and not view.__dict__.get("_has_charts")
+            and not view.__dict__.get("_image_y") and not view.__dict__.get("_paint_y")
+            and view._image_generation == view._frame_generation
+        ):
+            image = view._image
+            ratio = view.devicePixelRatioF()
+            rows = round(view.height() * ratio)
+            if (
+                0 < rows < image.height() and image.devicePixelRatioF() == ratio
+                and image.width() == round(view.width() * ratio)
+                and rows * image.bytesPerLine() <= 3 * 1024 * 1024
+            ):
+                view._image = image.copy(0, 0, image.width(), rows)
         if not self._can_cache_frame(view):
             return False
         _SNAPSHOTS[self] = view._image.sizeInBytes()
@@ -262,6 +332,10 @@ class CanvasVisibility(QObject):
             return
         y = view.mapTo(viewport, QPoint()).y()
         height = viewport.height()
+        if self._scroll is not None and self in self._scroll.pending:
+            if y < 2 * height and y + view.height() > -height:
+                view._resize_page()
+            return
         # 提前一屏恢复，离开一屏半再回收，减少边界往返时的分配。
         margin = height if self._parked else height * 3 // 2
         far = y >= height + margin or y + view.height() <= -margin
@@ -294,7 +368,12 @@ class CanvasVisibility(QObject):
             card = self._card() if self._card else None
             if card is None or sip.isdeleted(card) or not card.is_layout_height_settled():
                 return
-            if not settled:
+            # 已收到同代原尺寸帧的静态常驻卡直接让出物理分区，不等待下一批卡加载。
+            if not settled and not (
+                view.__dict__.get("_retained_frontier") and view.__dict__.get("_compact_canvas")
+                and not view.__dict__.get("_has_charts") and not view.__dict__.get("_image_y")
+                and not view.__dict__.get("_reserve_rows") and self._can_cache_frame(view)
+            ):
                 self._idle.start(120)
                 return
             self._parked = True
@@ -303,6 +382,8 @@ class CanvasVisibility(QObject):
             try:
                 view.setFramesPaused(True)
                 self._freeze(view)
+                if self._scroll is not None and self not in _SNAPSHOTS:
+                    self._scroll.uncovered.add(self)
             finally:
                 view._preserve_hidden_frame = preserve
         elif not park and self._parked:

@@ -14,8 +14,8 @@ from __future__ import annotations
 
 from typing import Any, Callable, Dict, List, Sequence, Tuple
 
-from PyQt5.QtCore import Qt, pyqtSignal
-from PyQt5.QtWidgets import QStyle, QStyleOptionComboBox, QStylePainter, QSizePolicy, QVBoxLayout, QWidget
+from PyQt5.QtCore import pyqtSignal
+from PyQt5.QtWidgets import QSizePolicy, QStyleOptionComboBox, QVBoxLayout, QWidget
 
 from app.widgets.cards.settings.settings_form_widgets import NoWheelComboBox
 
@@ -27,8 +27,6 @@ FOLLOW_LABEL = "跟随当前会话模型"
 _MAX_VISIBLE_ITEMS = 10
 # 下拉最小宽度：低于此值文本区已无法辨读，且会挤掉左侧字段说明
 _MIN_COMBO_WIDTH = 140
-# ComboBox 右侧箭头区 + 左右内边距（省略宽度按总宽扣除）
-_COMBO_TEXT_INSET = 44
 
 
 class _ElidedComboBox(NoWheelComboBox):
@@ -38,15 +36,9 @@ class _ElidedComboBox(NoWheelComboBox):
         return self.currentText()
 
     def text(self) -> str:
-        return self.fontMetrics().elidedText(self.currentText(), Qt.ElideRight, max(0, self.width() - _COMBO_TEXT_INSET))
-
-    def paintEvent(self, event):
         option = QStyleOptionComboBox()
         self.initStyleOption(option)
-        option.currentText = self.text()
-        painter = QStylePainter(self)
-        painter.drawComplexControl(QStyle.CC_ComboBox, option)
-        painter.drawControl(QStyle.CE_ComboBoxLabel, option)
+        return self._elided_text(option)
 
 
 def build_model_tree(
@@ -102,8 +94,11 @@ class ModelPickerRow(QWidget):
         tree: ModelTree,
         follow_label: str = FOLLOW_LABEL,
         parent: QWidget | None = None,
+        *,
+        compact: bool = False,
     ):
         super().__init__(parent)
+        self._compact = compact
         self._tree: Dict[str, List[Tuple[str, bool]]] = {}
         self._current = ""
 
@@ -168,6 +163,8 @@ class ModelPickerRow(QWidget):
     def _fill_models(self, provider: str, selected: str) -> None:
         """按服务商重填模型下拉；服务商为空且无旧值时置灰。"""
         self.model_combo.blockSignals(True)
+        # 原生占位符会让首个新增项保持未选中，填充前清空，保留旧模型回显。
+        self.model_combo.setPlaceholderText("")
         self.model_combo.clear()
         if provider:
             for name, is_current in self._tree.get(provider, []):
@@ -187,7 +184,11 @@ class ModelPickerRow(QWidget):
                 self.model_combo.setEnabled(True)
             else:
                 self.model_combo.setEnabled(False)
+        if not self.model_combo.count():
+            self.model_combo.setPlaceholderText("暂无可用模型" if provider else "请先选择服务商")
         self.model_combo.blockSignals(False)
+        if self._compact:
+            self.model_combo.setVisible(bool(provider or selected))
         self._sync_model_tooltip()
 
     def _sync_model_tooltip(self, *_args) -> None:

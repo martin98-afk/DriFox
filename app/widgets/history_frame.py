@@ -109,13 +109,11 @@ class HistoryFrame:
             and self.size.height() == round(target.height() * self.ratio)
         )
 
-    def decode(self, target):
+    def decode(self, target, *, share_rows=False):
         if not self.matches(target):
             return None
         if isinstance(self.data, RasterScene):
-            image = self.data.decode(self.size)
-            image.setDevicePixelRatio(self.ratio)
-            return image
+            return self.data.decode(self.size, share_rows=share_rows, ratio=self.ratio)
         data = codec.decompress(self.data)
         image = QImage(data, self.size.width(), self.size.height(), self.image_format)
         image.setDevicePixelRatio(self.ratio)

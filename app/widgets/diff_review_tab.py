@@ -17,12 +17,10 @@ from app.widgets.servo_view import ServoView, chat_servo_owner
 class DiffReviewView(ServoView):
     """工作台共用的差异渲染器。只有对话审阅页提供行评论桥接。"""
 
-    def __init__(self, parent, project_root, bridge_factory=ClipboardBridge, *, review=True):
+    def __init__(self, parent, project_root, bridge_factory=ClipboardBridge):
         # 本地文档统一并入全局聊天共享宿主，避免每个差异页各起独立 Servo 进程。
-        # 共享宿主只接受透明本地页：页面自带实色背景，透明宿主下视觉不变。
         super().__init__(parent, transparent=True, chat_owner=chat_servo_owner(parent))
-        self._review = review
-        self.setAttribute(Qt.WA_TranslucentBackground, review)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.channel = QWebChannel(self)
         self.bridge = bridge_factory(self.channel)
         self.bridge.project_root = Path(project_root) if project_root else None
@@ -30,7 +28,7 @@ class DiffReviewView(ServoView):
         self.transport = LocalDocumentTransport(self, self.channel, "connectDiffReview")
 
     def load_report(self, html):
-        self.setHtml(review_document(html, review=self._review) if html else "")
+        self.setHtml(review_document(html) if html else "")
         self.transport.bind_document(self.url())
 
 

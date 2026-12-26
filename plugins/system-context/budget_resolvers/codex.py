@@ -33,6 +33,8 @@ class CodexBudgetResolver:
             config.get_int("codex_user_tokens", 20000),
             config.get_int("codex_summary_tokens", 2048),
             config.get_int("codex_summary_parts", 3),
+            config.get("codex_summary_model", ""),
+            config.get("codex_summary_backup_model", ""),
             str(config.get("codex_model_summary", False)).lower() in ("1", "true", "yes", "on"),
         )
 

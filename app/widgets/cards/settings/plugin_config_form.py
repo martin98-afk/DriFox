@@ -35,6 +35,7 @@ from app.ui import (
     SpinBox,
     SwitchButton,
     TextEdit,
+    TransparentToolButton,
 )
 from app.utils.app_icon import AppIcon
 
@@ -148,7 +149,8 @@ def evaluate_config_status(plugin_name: str) -> Tuple[str, list]:
     schema = PluginConfigRegistry.get_instance().get(plugin_name)
     if schema is None:
         return ("none", [])
-    if not schema.fields:
+    fields = schema.form_fields
+    if not fields:
         return ("ok", [])
     try:
         values = PluginConfigStore().effective_values(plugin_name)
@@ -156,11 +158,11 @@ def evaluate_config_status(plugin_name: str) -> Tuple[str, list]:
         logger.debug(f"[PluginConfigForm] {plugin_name} 配置状态判定失败: {e}")
         return ("ok", [])
     # bool/link/action 无「空值」语义：布尔没有必填概念，后两者不落存储
-    requires = [f for f in schema.fields if getattr(f, "required", False) and f.type not in ("bool", "link", "action")]
+    requires = [f for f in fields if getattr(f, "required", False) and f.type not in ("bool", "link", "action")]
     if requires:
         missing = [f.label for f in requires if not str(values.get(f.key) or "").strip()]
         return ("missing", missing) if missing else ("ok", [])
-    fillable = [f for f in schema.fields if f.type in ("text", "password", "textarea")]
+    fillable = [f for f in fields if f.type in ("text", "password", "textarea")]
     if fillable and all(not str(values.get(f.key) or "").strip() for f in fillable):
         return ("unconfigured", [])
     return ("ok", [])
@@ -177,6 +179,8 @@ class PluginConfigForm(QWidget):
         self._rows: Dict[str, QWidget] = {}
         self._bool_switches: Dict[str, SwitchButton] = {}
         self._model_tree = None
+        self._groups: Dict[str, Tuple[TransparentToolButton, QVBoxLayout]] = {}
+        self._search_expanded: set[str] = set()
         # 文本字段回显基线：记录最近一次 setText 的值，用于判断"内容是否真正变化"
         self._echoed: Dict[str, str] = {}
         # 回显/程序化设值期间置位，阻断信号触发 _on_field_changed（防循环写盘）
@@ -190,9 +194,61 @@ class PluginConfigForm(QWidget):
         schema = PluginConfigRegistry.get_instance().get(plugin_name)
         if schema is None:
             return
-        for f in schema.fields:
+        self._form_fields = schema.form_fields
+        for f in self._form_fields:
             self._build_field(f)
         self.echo()
+
+    def _group_layout(self, title: str) -> QVBoxLayout:
+        if not title:
+            return self._layout
+        if title in self._groups:
+            return self._groups[title][1]
+
+        toggle = TransparentToolButton(self)
+        toggle.setText(title)
+        toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        toggle.setCheckable(True)
+        toggle.setArrowType(Qt.ArrowType.RightArrow)
+        panel = QWidget(self)
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(16, 0, 0, 6)
+        layout.setSpacing(0)
+        panel.hide()
+
+        def expand(opened: bool) -> None:
+            toggle.setArrowType(Qt.ArrowType.DownArrow if opened else Qt.ArrowType.RightArrow)
+            panel.setVisible(opened)
+
+        toggle.toggled.connect(expand)
+        toggle.clicked.connect(lambda: self._search_expanded.discard(title))
+        self._layout.addWidget(toggle, 0, Qt.AlignmentFlag.AlignLeft)
+        self._layout.addWidget(panel)
+        self._groups[title] = (toggle, layout)
+        return layout
+
+    def reveal_matches(self, keyword: str) -> None:
+        """搜索时临时展开命中组，清空后保留用户手动展开的组。"""
+        if not self._groups:
+            return
+        matched = set()
+        if keyword:
+            matched = {
+                f.collapsed_group
+                for f in self._form_fields
+                if f.collapsed_group
+                and any(
+                    keyword in text.casefold() for text in (f.collapsed_group, f.key, f.label, f.description)
+                )
+            }
+        for title, (toggle, _) in self._groups.items():
+            if title in matched and not toggle.isChecked():
+                toggle.setChecked(True)
+                self._search_expanded.add(title)
+            elif title not in matched and title in self._search_expanded:
+                toggle.setChecked(False)
+                self._search_expanded.discard(title)
+
     # ── 字段构建 ──────────────────────────────────────────
 
     def _build_field(self, f) -> None:
@@ -215,7 +271,9 @@ class PluginConfigForm(QWidget):
             # 能力动态填充；服务商首项「跟随当前会话模型」= 空值（f.placeholder 可改名）
             if self._model_tree is None:
                 self._model_tree = self._load_model_tree()
-            picker = ModelPickerRow(self._model_tree, follow_label=f.placeholder or FOLLOW_LABEL, parent=self)
+            picker = ModelPickerRow(
+                self._model_tree, follow_label=f.placeholder or FOLLOW_LABEL, parent=self, compact=f.compact
+            )
             picker.valueChanged.connect(lambda _v, _k=f.key: self._on_field_changed(_k))
             self._rows[f.key] = picker
             self._add_field_row(f, picker)
@@ -314,7 +372,7 @@ class PluginConfigForm(QWidget):
             row.addWidget(control, 0, Qt.AlignRight | Qt.AlignVCenter)
         else:
             row.addWidget(control, 2)
-        self._layout.addWidget(block)
+        self._group_layout(f.collapsed_group).addWidget(block)
 
     # ── 回显与保存 ────────────────────────────────────────
 
@@ -481,6 +539,6 @@ class PluginConfigForm(QWidget):
         schema = PluginConfigRegistry.get_instance().get(self._plugin_name)
         haystack = [self._plugin_name, schema.title if schema else ""]
         if schema is not None:
-            for f in schema.fields:
-                haystack.extend((f.label, f.key, f.description))
+            for f in schema.form_fields:
+                haystack.extend((f.label, f.key, f.description, f.collapsed_group))
         return any(kw in str(text).lower() for text in haystack if text)

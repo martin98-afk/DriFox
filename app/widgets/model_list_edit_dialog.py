@@ -33,7 +33,13 @@ from PyQt5.QtWidgets import (
 from app.ui import CheckBox, PushButton, SwitchButton, TransparentToolButton
 from app.utils.app_icon import AppIcon
 
-from app.utils.design_tokens import Colors, font_size_css, get_unified_scrollbar_style, qcolor_from_token, scale_font_size
+from app.utils.design_tokens import (
+    Colors,
+    font_size_css,
+    get_unified_scrollbar_style,
+    qcolor_from_token,
+    scale_font_size,
+)
 from app.utils.utils import get_font_family_css
 from app.widgets.capability_badges import ModelCapabilityBadges
 from app.widgets.flow_layout import FlowLayout  # noqa: F401  （候选区/外部沿用导入路径）
@@ -288,8 +294,7 @@ class _ModelRowWidget(QWidget):
     def _apply_text_style(self):
         Colors.refresh()
         self.name_label.setStyleSheet(
-            f"font-weight: 600; {get_font_family_css()} "
-            f"{font_size_css(14)}; background: transparent; border: none;"
+            f"font-weight: 600; {get_font_family_css()} {font_size_css(14)}; background: transparent; border: none;"
         )
         self.sub_label.setStyleSheet(
             f"color: {Colors.TEXT_MUTED}; {get_font_family_css()} {font_size_css(11)}; "

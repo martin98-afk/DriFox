@@ -246,6 +246,7 @@ function __next_sleep() {
         if (best < 0 || left < best) best = left;
     }
     // 有在飞批次时按轮询间隔取结果，避免工具耗时拖住 sleep。
+    if (__batches.size === 1 && !__sleepers.size) return 0; // 宿主 poll 已有等待上限
     if (__batches.size) best = best < 0 ? 10 : Math.min(best, 10);
     return best;
 }
@@ -339,7 +340,7 @@ function __poll() {
     if (!__batches.size) return false;
     let settled = false;
     for (const [batch, ids] of [...__batches]) {
-        const reply = request('poll', null, {batch});
+        const reply = request('poll', null, {batch, wait:__batches.size === 1 && !__sleepers.size});
         if (!reply.ok) throw Object.assign(new Error(reply.error || '批次结果获取失败'), outcome(reply));
         if (!Array.isArray(reply.value)) continue;
         __batches.delete(batch);
@@ -615,7 +616,7 @@ def _bounded_output(result, limit):
         piece_bytes //= 2
 
 
-def run(pipe, program, output_limit=32768, timeout=None, args=None):
+def run(pipe, program, output_limit=32768, timeout=None, args=None, boot=None):
     try:
         import time
 
@@ -667,7 +668,7 @@ def run(pipe, program, output_limit=32768, timeout=None, args=None):
         vm.add_callable("__image", image)
         vm.add_callable("__artifact", artifact_frame)
         vm.add_callable("__progress", progress)
-        vm.eval_bytecode(vm.compile(_BOOT, _BOOT_FILE))
+        vm.eval_bytecode(boot if boot is not None else vm.compile(_BOOT, _BOOT_FILE))
         if args is not None:
             vm.set("args", vm.parse_json(json.dumps(args, ensure_ascii=False)))
 
@@ -725,6 +726,64 @@ def run(pipe, program, output_limit=32768, timeout=None, args=None):
             pass  # 父进程已拒绝子调用并关闭管道。
     finally:
         pipe.close()
+
+
+def _launch_workers(control_fd, idle):
+    """单线程独立解释器只预加载依赖。每次收一个新管道，执行进程独占该管道。"""
+    import os
+    import signal
+    import socket
+    import sys
+    import sysconfig
+    from multiprocessing.connection import Connection
+
+    # -I -S 禁止用户路径、.pth 与 sitecustomize 在 fork 前加载桌面依赖或启动线程。
+    sys.path.extend((sysconfig.get_path("purelib"), sysconfig.get_path("platlib")))
+    import quickjs
+
+    # 仅保留固定引导代码的字节码，编译用的临时上下文不跨 fork。
+    boot = quickjs.Context().compile(_BOOT, _BOOT_FILE)
+    with socket.socket(fileno=control_fd) as control:
+        while True:
+            control.settimeout(idle)
+            try:
+                request, fds, _, _ = socket.recv_fds(control, 1, 1)
+            except OSError:
+                return
+            if request != b"+" or len(fds) != 1:
+                return
+            control.setblocking(True)
+            with Connection(fds[0]) as pipe:
+                pid = os.fork()
+                if pid == 0:
+                    try:
+                        control.close()
+                        code, limit, timeout, args = json.loads(pipe.recv_bytes(2 * 1024 * 1024))
+                        # 启动器异常消失时，纯 JS 死循环也有最终退出期限。
+                        signal.signal(signal.SIGALRM, signal.SIG_DFL)
+                        signal.alarm(timeout + 2)
+                        run(pipe, code, limit, timeout, args, boot)
+                    finally:
+                        os._exit(0)
+            try:
+                control.sendall(b"+")
+                if control.recv(1) != b"-":
+                    return
+            finally:
+                # 宿主收到结果、取消、超时或断开时，回收本次执行进程后才接受下一项。
+                if not os.waitpid(pid, os.WNOHANG)[0]:
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    os.waitpid(pid, 0)
+            control.sendall(b"-")
+
+
+if __name__ == "__main__":
+    import sys
+
+    _launch_workers(int(sys.argv[1]), float(sys.argv[2]))
 
 
 if __name__ == "__ptc__":

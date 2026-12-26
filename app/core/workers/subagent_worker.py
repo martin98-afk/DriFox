@@ -1566,10 +1566,12 @@ class SubAgentExecutor(QThread):
 
             ctx = self.__dict__.get("_request_context")
             if ctx is None:
-                ctx = self._request_context = RequestContext()
+                ctx = self._request_context = RequestContext(
+                    tool_executor=getattr(self, "tool_executor", None),
+                    session_id=_request_session_id(self, self.task_id),
+                )
 
             def summarize(request):
-                self._set_activity("compacting", "正在整理较早的对话记录")
                 return collect_summary(
                     request,
                     config,
@@ -1580,7 +1582,14 @@ class SubAgentExecutor(QThread):
                     cap_max_tokens=lambda m, v: self._cap_max_output_tokens(m, v, config),
                 )
 
-            projected = ctx.project(messages, config, tools, summarize)
+            projected = ctx.project(
+                messages,
+                config,
+                tools,
+                summarize,
+                cancelled=lambda: self._is_cancelled,
+                on_summary=lambda _: self._set_activity("compacting", "正在整理较早的对话记录"),
+            )
             if self._is_cancelled:
                 return "", [], ""
             # 投影没有改写输入时才能复用增量缓存。裁剪、摘要和过滤结果单独序列化。

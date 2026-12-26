@@ -41,6 +41,29 @@ def test_native_channels_survive_storage_and_partial_replay(sample, replay):
         assert canvas == native
 
 
+def test_shared_rows_require_unchanged_live_image(sample, monkeypatch):
+    from weakref import ref
+
+    from app.widgets import history_scene
+
+    target, image, _ = sample
+    frame = history_frame.HistoryFrame(image, "原文", replay=True)
+    twin = history_frame.HistoryFrame(image, "副本", replay=True)
+    source = frame.decode(target, share_rows=True)
+    decompress = history_scene.codec.decompress
+    calls = []
+    monkeypatch.setattr(history_scene.codec, "decompress", lambda data: calls.append(1) or decompress(data))
+    copy = twin.decode(target, share_rows=True)
+    assert copy == source == image and not calls
+    copy.fill(0)
+    assert frame.decode(target, share_rows=True) == image and calls
+    handle = ref(copy)
+    del copy
+    assert handle() is None
+    calls.clear()
+    assert twin.decode(target, share_rows=True) == image and calls
+
+
 def test_detached_commands_replay_exact_strips_after_source_is_gone(sample):
     from PyQt5.QtCore import QRect
     from PyQt5.QtGui import QPainter

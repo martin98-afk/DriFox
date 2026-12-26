@@ -1,6 +1,6 @@
 """工作台审阅视图的行评论控件，使用 Qt 自带 WebChannel。"""
 
-REVIEW_CONTROLS = r"""
+REVIEW_STYLE = r"""
 <style>
 /* 底色来自工作台。弹层单独提供对比度，正文只给改动上色。 */
 :root {
@@ -20,18 +20,16 @@ REVIEW_CONTROLS = r"""
 }
 html, body, .app, .content, .diff-scroll { background:transparent; }
 .content { min-width:0; }
-.view-bar { background:transparent; border-bottom:1px solid var(--rule); min-height:46px;
+.view-bar { background:transparent; border-bottom:1px solid var(--rule); min-height:46px; flex-shrink:0;
     padding:7px 8px; display:flex; align-items:center; gap:0; color:var(--ink); }
 .view-bar > * + * { margin-left:5px; }
-.review-summary, #sidebar-toggle, .file-hdr, .file-block:not(.review-current), .view-bar .spacer {display:none;}
-.file-block.review-current {border:0; margin:0; border-radius:0;}
 .diff-scroll {padding:8px 0 24px;}
 .pill, .view-tgl {border:1px solid var(--rule); border-radius:18px; background:var(--pill);
     box-shadow:0 1px 4px rgba(0,0,0,.035); height:30px; color:var(--ink); font:13px var(--sans);}
 button {cursor:pointer;}
 .pill:focus, .view-tgl button:focus {outline:none;}
 .line-action:focus {outline:2px solid var(--accent); outline-offset:-2px;}
-.path-picker {display:flex; flex:0 1 auto; margin-right:auto; align-items:center; min-width:0; padding:0 10px; white-space:nowrap; text-align:left;}
+.path-picker {display:flex; flex:0 1 auto; align-items:center; min-width:0; padding:0 10px; white-space:nowrap; text-align:left;}
 .path-parent {min-width:0; overflow:hidden; text-overflow:ellipsis; direction:rtl; text-align:left; color:var(--muted);}
 .path-parent bdi {direction:ltr;}
 .path-file {font-weight:600; margin-left:4px; overflow:hidden; text-overflow:ellipsis; flex-shrink:0; max-width:86%;}
@@ -46,7 +44,6 @@ button {cursor:pointer;}
 .change-nav output {font:11px var(--mono); color:var(--muted); min-width:23px; text-align:center;}
 .change-nav button:disabled {opacity:.32; cursor:default;}
 .view-tgl {display:flex; flex-shrink:0; align-items:center; padding:0 2px;}
-.view-tgl button:first-child {border:0;}
 .view-tgl button.active {border-radius:14px; background:var(--hover); color:var(--ink);}
 .layout-icon {display:inline-flex; width:14px; height:11px; padding:1px; border:1px solid currentColor; border-radius:3px;}
 .layout-icon::before, .layout-icon::after {content:""; flex:1; background:var(--red); opacity:.8;}
@@ -60,14 +57,12 @@ button {cursor:pointer;}
     .open-source {width:29px; padding:0;}
     .path-picker {padding:0 7px;}
 }
-.sidebar, .sidebar.collapsed {display:none;}
-body.picker-open .sidebar {display:flex; position:absolute; left:8px; top:43px; bottom:auto; z-index:50;
+.file-menu {display:none; flex-direction:column; overflow:hidden;}
+body.picker-open .file-menu {display:flex; position:absolute; left:8px; top:43px; bottom:auto; z-index:50;
     width:calc(100vw - 16px); max-width:360px; min-width:0; max-height:75vh; padding:6px;
     background:var(--menu); color:var(--ink); border:1px solid var(--rule); border-radius:12px; box-shadow:0 6px 24px rgba(0,0,0,.16);}
-.sidebar .sb-hdr {padding:5px 7px; border:0; font-size:12px; color:var(--muted);}
-.sidebar .sb-stats, .tree-item .icon {display:none;}
-.sidebar .sb-search {padding:4px; border:0;}
-.sidebar .sb-search input {border-radius:6px; font:13px var(--sans); padding:6px 8px;}
+.file-menu .sb-hdr {padding:5px 7px; border:0; font-size:12px; color:var(--muted);}
+
 .tree-item {padding:6px 8px; border:0; border-radius:6px;}
 .tree-item.active {background:var(--hover);}
 .tree-item .name {font:600 12px var(--sans);}
@@ -78,7 +73,7 @@ body.picker-open .sidebar {display:flex; position:absolute; left:8px; top:43px; 
     white-space:pre-wrap; overflow-wrap:anywhere; overflow:visible; tab-size:4;}
 .du-row .du-num, .ds-side .ds-num {font:12px/var(--lh) var(--mono); min-width:38px; width:38px; padding:0 4px;}
 .du-row[data-type] .du-num, .ds-pair.ctx .ds-side .ds-num {color:var(--muted);}
-.du-sign, .du-row .du-num:empty, .du-row.ctx .du-num:first-child:not(:empty) {display:none;}
+.du-row .du-num:empty, .du-row[data-type=context] .du-num:first-child:not(:empty) {display:none;}
 .du-row[data-type=deleted], .ds-pair.del .ds-side:first-child, .ds-pair.mod .ds-side:first-child {background:var(--red-bg); border-left-color:var(--red);}
 .du-row[data-type=added], .ds-pair.add .ds-side:last-child, .ds-pair.mod .ds-side:last-child {background:var(--green-bg); border-left-color:var(--green);}
 .du-row[data-type=deleted] .du-num {color:var(--red);}
@@ -86,7 +81,7 @@ body.picker-open .sidebar {display:flex; position:absolute; left:8px; top:43px; 
 .ds-pair.del .ds-side:last-child, .ds-pair.add .ds-side:first-child {
     background:repeating-linear-gradient(135deg,transparent 0px,transparent 4px,var(--hatch) 4px,var(--hatch) 5px);}
 .w-add, .word-add, .w-del, .word-del {color:inherit; border-radius:3px;}
-.word-add {background:var(--word-add-bg);} .word-del {background:var(--word-del-bg);}
+.w-add, .word-add {background:var(--word-add-bg);} .w-del, .word-del {background:var(--word-del-bg);}
 .copy-path {width:30px; flex-shrink:0; display:grid; place-items:center;}
 .copy-icon {position:relative; width:12px; height:10px; border:1px solid currentColor; border-radius:3px;}
 .copy-icon::before {content:""; position:absolute; left:-4px; top:-4px; width:9px; height:7px;
@@ -100,11 +95,11 @@ body.picker-open .sidebar {display:flex; position:absolute; left:8px; top:43px; 
 .s, .s1, .s2, .sd, .sa, .c, .c1, .cm {color:var(--str);}
 .mi, .mf, .mh {color:var(--num);}
 .du-row.hh, .ds-pair.hh {background:transparent; border:0; min-height:10px; border-top:1px dashed var(--rule);}
-.du-row.hh > *, .ds-pair.hh > *, [data-view] > .hh:first-child {display:none;}
+[data-view] > .hh:first-child {display:none;}
 .fold-btn {color:var(--muted); background:transparent; border:0; font-size:11px;}
 .line-action {cursor:pointer; color:inherit; background:transparent; border:none; border-radius:4px;
-    font:inherit; width:100%; position:relative; text-align:right; padding:0 2px;}
-.line-action:hover, .line-action:focus {color:var(--bg); background:var(--accent);}
+    position:relative; text-align:right;}
+.line-action:hover, .line-action:focus {color:var(--bg) !important; background:var(--accent);}
 .line-action:hover::before, .line-action:focus::before {content:"+"; position:absolute; left:2px;}
 .review-note {margin:6px 12px 10px 40px; padding:10px 12px; color:var(--ink); background:var(--pill);
     border:1px solid var(--rule); border-radius:10px; box-shadow:0 2px 7px rgba(0,0,0,.04);}
@@ -119,255 +114,129 @@ body.picker-open .sidebar {display:flex; position:absolute; left:8px; top:43px; 
 .note-actions button:disabled {opacity:.5; cursor:default;}
 .note-status {color:var(--muted); margin-right:auto;}
 .note-body {white-space:pre-wrap; overflow-wrap:anywhere; user-select:text;}
+[hidden] {display:none !important;}
+button:focus-visible, .pill:focus-visible {outline:2px solid var(--accent); outline-offset:-2px;}
+.review-body {display:flex; min-height:0; flex:1; position:relative;}
+.counts, .file-tools select, .find-bar select, .find-bar button, .options button, .range-tools button, .fold-btn button {
+    background:transparent; color:var(--ink); font:12px var(--sans); border:0; border-radius:6px; padding:5px 7px;}
+.counts {white-space:nowrap; margin-right:auto; font:12px var(--mono);}
+.counts span:first-child {color:var(--green);}
+.counts span:last-child {color:var(--red);}
+.counts[aria-pressed=true]::before, .tree-item.done::before {content:"✓ "; color:var(--green); margin-right:4px;}
+.counts:hover, .options button:hover, .find-bar button:hover, .fold-btn button:hover, .range-tools button:hover {background:var(--hover);}
+.more {min-width:30px; flex:none; font-size:11px;}
+.options {position:absolute; right:6px; top:42px; z-index:52; width:214px; max-height:80vh; overflow:auto;
+    padding:6px; background:var(--menu); border:1px solid var(--rule); border-radius:12px; box-shadow:0 6px 20px #0002;}
+.options > button {display:flex; justify-content:space-between; width:100%; padding:8px; font-size:13px;}
+.options button span {color:var(--muted); font-size:11px;}
+.options button:disabled, .find-bar button:disabled {opacity:.4; cursor:default;}
+.options hr {border:none; border-top:1px solid var(--rule); margin:4px;}
+.zoom, .file-tools, .progress, .find-bar, .range-tools {display:flex; align-items:center; justify-content:space-between;}
+.zoom button {flex:1; font-size:14px;}
+.file-tools, .progress {padding:4px 6px;}
+.progress {color:var(--muted); font:12px var(--sans);}
+.progress input {vertical-align:middle;}
+.file-tools input, .find-bar input {flex:1; min-width:0; padding:5px 8px; border:1px solid var(--rule);
+    border-radius:7px; color:var(--ink); background:var(--pill); font:13px var(--sans); user-select:text;}
+.file-tools select, .find-bar select {appearance:auto; background:var(--menu);}
+.find-bar {padding:4px 8px; border-bottom:1px solid var(--rule); flex:none;}
+.find-bar button, .find-bar output {white-space:nowrap; flex:none;}
+.find-bar output {color:var(--muted); padding:0 4px; font:11px var(--mono);}
+.find-bar .case[aria-pressed=true] {background:var(--accent-bg); color:var(--accent);}
+.rail {width:8px; position:relative; flex:none; cursor:pointer;}
+.rail-marks, .rail i {position:absolute; top:0; width:100%; height:100%;}
+.rail i {border:1px solid var(--muted); background:var(--hover); pointer-events:none; opacity:.65;}
+.rail button {position:absolute; width:6px; left:1px; min-height:3px; border:0; border-radius:2px; background:var(--green);}
+.rail .del {background:var(--red);}
+.rail .mod {background:linear-gradient(to right,var(--red) 50%,var(--green) 50%);}
+.rail .current {box-shadow:0 0 0 1px var(--ink);}
+.diff-scroll {overflow-anchor:none;}
+.diff-scroll .hit {outline:2px solid var(--accent); outline-offset:-2px;}
+.diff-scroll .selected-line, .diff-scroll .current-line {box-shadow:inset 0 0 0 1px var(--accent);}
+.diff-scroll .selected-line {background:var(--accent-bg);}
+.range-tools {justify-content:flex-start; flex-wrap:wrap; padding:5px 0;}
+.range-tools button {border:1px solid var(--rule); margin:2px;}
+.range-tools .revert {color:var(--red);}
+.notice {position:absolute; bottom:14px; align-self:center; padding:7px 12px; z-index:60; max-width:90%;
+    background:var(--menu); border:1px solid var(--rule); color:var(--ink); border-radius:9px; box-shadow:0 2px 8px #0002;}
+.fold-btn button {color:var(--muted); font:11px var(--sans);}
+.line-action {user-select:none;}
+.no-wrap .du-row .du-code, .no-wrap .ds-pair .ds-side .ds-code {white-space:pre; overflow-x:auto;}
+@media(max-width:600px) {
+    .counts {display:none;} .path-picker {margin-right:auto;}
+    .open-label {display:none;} .open-source {width:30px; padding:0; flex:none;}
+}
+@media(max-width:420px) {
+    .view-bar > * + * {margin-left:3px;}
+    .copy-path {display:none;} .find-bar {flex-wrap:wrap;} .find-bar input {min-width:85px;}
+}
 </style>
-<script>{{webchannel_js}}</script>
-<script>
-(function() {
-
-    const scroll = document.getElementById('diff-scroll');
-    const bar = document.querySelector('.view-bar');
-    const files = window._dm;
-    if (!files.length) { bar.hidden = true; bar.style.display = 'none'; return; }
-    const picker = document.createElement('button');
-    picker.className = 'pill path-picker';
-    picker.innerHTML = '<span class="path-parent"><bdi></bdi></span><span class="path-file"></span><i class="chevron"></i>';
-    picker.setAttribute('aria-expanded', 'false');
-    bar.prepend(picker);
-    const nav = document.createElement('div');
-    nav.className = 'pill change-nav';
-    nav.innerHTML = '<button class="prev" aria-label="上一处改动" title="上一处改动"><i class="chevron"></i></button>' +
-        '<output></output><button class="next" aria-label="下一处改动" title="下一处改动"><i class="chevron"></i></button>';
-    bar.insertBefore(nav, bar.querySelector('.view-tgl'));
-    const open = document.createElement('button');
-    open.className = 'pill open-source';
-    open.innerHTML = '<span class="open-label">打开 </span><span aria-hidden="true">↗</span>';
-    open.setAttribute('aria-label', '在默认编辑器中打开文件');
-    open.title = '在默认编辑器中打开文件';
-    bar.appendChild(open);
-    const copy = document.createElement('button');
-    copy.className = 'pill copy-path';
-    copy.title = '复制文件路径';
-    copy.setAttribute('aria-label', copy.title);
-    copy.innerHTML = '<i class="copy-icon" aria-hidden="true"></i>';
-    bar.appendChild(copy);
-    const tree = document.querySelector('.tree-list');
-    const search = document.querySelector('.sb-search input');
-    let selected = 0, currentChange = -1, changes = [];
-
-    function setPicker(visible) {
-        document.body.classList.toggle('picker-open', visible);
-        picker.setAttribute('aria-expanded', String(visible));
-        if (visible) { search.focus(); search.select(); }
-    }
-    function updateNav() {
-        nav.querySelector('output').textContent = currentChange < 0 ? String(changes.length) :
-            (currentChange + 1) + '/' + changes.length;
-        nav.querySelector('.prev').disabled = currentChange <= 0;
-        nav.querySelector('.next').disabled = currentChange >= changes.length - 1;
-    }
-    // 文件行加载后固定，替换文件时新的视图节点会重新建立索引。
-    const changeIndexes = new WeakMap();
-    function indexChanges(block) {
-        const group = block.querySelector('[data-view="' + window._cv + '"]');
-        changes = changeIndexes.get(group);
-        if (!changes) {
-            changes = [];
-            let changedBefore = false;
-            group.querySelectorAll('.du-row, .ds-pair').forEach(function(row) {
-                const changed = ['added','deleted','modified'].includes(row.dataset.type);
-                if (changed && !changedBefore) changes.push(row);
-                changedBefore = changed;
-            });
-            changeIndexes.set(group, changes);
-        }
-        currentChange = Math.min(currentChange, Math.max(changes.length - 1, 0));
-        updateNav();
-    }
-    function selectFile(index) {
-        const file = files[index];
-        const block = document.getElementById(file.id);
-        document.querySelectorAll('.review-current, .tree-item.active').forEach(function(el) {
-            el.classList.remove('review-current', 'active');
-        });
-        block.classList.add('review-current');
-        tree.querySelector('[data-target="' + file.id + '"]').classList.add('active');
-        loadFile(file.id, index);
-        const parts = file.path.replace(/\\/g, '/').split('/');
-        picker.querySelector('.path-file').textContent = parts.pop();
-        picker.querySelector('bdi').textContent = parts.length ? parts.join(' / ') + ' /' : '';
-        picker.title = file.path + ' · 选择文件';
-        selected = index;
-        currentChange = -1;
-        scroll.scrollTop = 0;
-        indexChanges(block);
-        setPicker(false);
-    }
-    picker.onclick = function() { setPicker(!document.body.classList.contains('picker-open')); };
-    tree.addEventListener('click', function(e) {
-        const item = e.target.closest('.tree-item');
-        if (!item) return;
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        selectFile(Number(item.dataset.target.slice(5)));
-        picker.focus();
-    }, true);
-    document.addEventListener('click', function(e) {
-        if (!e.target.closest('.sidebar, .path-picker')) setPicker(false);
-    });
-    document.addEventListener('keydown', function(e) {
-        if (e.key === 'Escape' && document.body.classList.contains('picker-open')) {
-            setPicker(false); picker.focus();
-        }
-    });
-    nav.querySelectorAll('button').forEach(function(btn) {
-        btn.onclick = function() {
-            goToChange(btn.classList.contains('prev') ? -1 : 1);
-        };
-    });
-    bar.querySelectorAll('.view-tgl button').forEach(function(btn) {
-        btn.title = btn.textContent;
-        btn.setAttribute('aria-label', btn.title);
-        btn.setAttribute('aria-pressed', String(btn.classList.contains('active')));
-        btn.innerHTML = '<i class="layout-icon" aria-hidden="true"></i>';
-        btn.addEventListener('click', function() {
-            bar.querySelectorAll('.view-tgl button').forEach(function(b) {
-                b.setAttribute('aria-pressed', String(b.classList.contains('active')));
-            });
-            indexChanges(document.getElementById(files[selected].id));
-        });
-    });
-    function goToChange(direction) {
-        const index = Math.max(0, Math.min(currentChange + direction, changes.length - 1));
-        const row = changes[index];
-        if (!row) return;
-        currentChange = index;
-        row.scrollIntoView({block:'center'});
-        if (row.animate) row.animate([{opacity:.55}, {opacity:1}], {duration:320});
-        updateNav();
-    }
-    document.addEventListener('keydown', function(e) {
-        if (e.target.closest('textarea,input,button') || document.body.classList.contains('picker-open')) return;
-        if (['ArrowDown','ArrowUp','j','k'].includes(e.key)) {
-            e.stopImmediatePropagation();
-            if (e.key === 'j' || e.key === 'k') { e.preventDefault(); goToChange(e.key === 'j' ? 1 : -1); }
-        }
-    }, true);
-    selectFile(0);
-
-    function bindReview(channel) {
-        open.onclick = function() { channel.objects.review.openFile(files[selected].path); };
-        copy.onclick = function() {
-            channel.objects.review.copyText(files[selected].path);
-            copy.textContent = '✓';
-            setTimeout(function() { copy.innerHTML = '<i class="copy-icon" aria-hidden="true"></i>'; }, 1000);
-        };
-        if (!channel.objects.review.appendDraft) return;
-        const anchors = new Map();
-        const notes = new Map();
-        const editors = new Map();
-        function bindLines(block) {
-            block.querySelectorAll('.du-num, .ds-num').forEach(function(cell) {
-                const line = Number(cell.textContent);
-                if (!line || cell.firstElementChild) return;
-                const splitSide = cell.closest('.ds-side');
-                const sideElement = splitSide || cell;
-                const side = sideElement.previousElementSibling ? '新版' : '旧版';
-                const row = cell.closest('.du-row, .ds-pair');
-                const view = row.parentElement.dataset.view;
-                const key = [block.id, side, line].join('/');
-                if (!anchors.has(key)) anchors.set(key, {});
-                anchors.get(key)[view] = row;
-                const button = document.createElement('button');
-                button.className = 'line-action';
-                button.textContent = line;
-                button.title = side + '第 ' + line + ' 行 · 添加评论';
-                button.setAttribute('aria-label', button.title);
-                cell.textContent = '';
-                cell.appendChild(button);
-                button.onclick = function() {
-                    const existing = editors.get(key);
-                    if (existing && existing.querySelector('textarea')) {
-                        existing.querySelector('textarea').focus();
-                        return;
-                    }
-                    const form = document.createElement('form');
-                    form.className = 'review-note';
-                    form.dataset.side = side === '新版' ? 'new' : 'old';
-                    form.innerHTML = '<strong></strong><textarea aria-label="行评论" placeholder="写下这行代码需要怎样修改…"></textarea>' +
-                        '<div class="note-actions"><span class="note-status" role="status"></span>' +
-                        '<button type="button">取消</button><button type="submit" disabled>加入对话草稿</button></div>';
-                    const label = side + '第 ' + line + ' 行';
-                    form.querySelector('strong').textContent = label;
-                    const input = form.querySelector('textarea');
-                    const cancel = form.querySelector('[type=button]');
-                    const submit = form.querySelector('[type=submit]');
-                    const status = form.querySelector('.note-status');
-                    notes.set(form, anchors.get(key));
-                    editors.set(key, form);
-                    row.after(form);
-                    input.focus();
-                    cancel.onclick = function() { notes.delete(form); editors.delete(key); form.remove(); button.focus(); };
-                    input.oninput = function() { submit.disabled = !input.value.trim(); };
-                    input.onkeydown = function(e) {
-                        if (e.isComposing) return;
-                        if (e.key === 'Escape') cancel.click();
-                        if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) submit.click();
-                    };
-                    form.onsubmit = function(e) {
-                        e.preventDefault();
-                        const body = input.value.trim();
-                        if (!body || submit.disabled) return;
-                        submit.disabled = cancel.disabled = input.disabled = true;
-                        const path = window._dm[Number(block.id.slice(5))].path;
-                        const code = (splitSide || row).querySelector('.du-code, .ds-code').textContent;
-                        const title = '审阅 ' + path + '（' + label + '）';
-                        channel.objects.review.appendDraft(title, title + '\n' + '> ' + code + '\n' + body, function(error) {
-                            if (error) {
-                                status.textContent = error;
-                                submit.disabled = cancel.disabled = input.disabled = false;
-                                return;
-                            }
-                            editors.delete(key);
-                            form.querySelector('strong').textContent = label + ' · 已加入引用';
-                            const text = document.createElement('p');
-                            text.className = 'note-body';
-                            text.textContent = body;
-                            input.replaceWith(text);
-                            form.querySelector('.note-actions').remove();
-                        });
-                    };
-                };
-            });
-        }
-        document.querySelectorAll('.file-block').forEach(bindLines);
-        document.addEventListener('diff-file-loaded', function(e) { bindLines(e.target); });
-        document.querySelector('.view-tgl').addEventListener('click', function() {
-            notes.forEach(function(rows, form) { rows[window._cv].after(form); });
-        });
-    }
-    let reviewChannel;
-    window.connectDiffReview = function(transport) {
-        if (!reviewChannel) reviewChannel = new QWebChannel(transport, bindReview);
-    };
-    if (window.qt && qt.webChannelTransport) window.connectDiffReview(qt.webChannelTransport);
-})();
-</script>
 """
 
 
-PREVIEW_CONTROLS = r"""
-<script>{{webchannel_js}}</script>
+def review_toolbar(file: dict, default_view: str, changes: int) -> str:
+    from html import escape
+
+    path = file["path"]
+    directory, _, name = path.replace("\\", "/").rpartition("/")
+    parent = escape(directory.replace("/", " / ") + " /") if directory else ""
+
+    def toggle(layout, title):
+        active = layout == default_view
+        return (
+            f'<button id="btn-{layout}" class="{"active" if active else ""}" title="{title}" '
+            f'aria-label="{title}" aria-pressed="{str(active).lower()}"><i class="layout-icon" aria-hidden="true"></i></button>'
+        )
+
+    return f"""<div class="view-bar">
+    <button class="pill path-picker" aria-expanded="false" title="{escape(path)} · 选择文件">
+        <span class="path-parent"><bdi>{parent}</bdi></span><span class="path-file">{escape(name)}</span><i class="chevron"></i>
+    </button>
+    <button class="counts" title="标记已审阅" aria-pressed="false"><span>+{file["additions"]}</span> <span>−{file["deletions"]}</span></button>
+    <div class="pill change-nav">
+        <button class="prev" disabled aria-label="上一处改动" title="上一处改动"><i class="chevron"></i></button>
+        <output>{changes}</output>
+        <button class="next" {"" if changes else "disabled"} aria-label="下一处改动" title="下一处改动"><i class="chevron"></i></button>
+    </div>
+    <div class="view-tgl">{toggle("split", "并排")}{toggle("unified", "单栏")}</div>
+    <button class="pill open-source" title="在默认编辑器中打开文件" aria-label="在默认编辑器中打开文件">
+        <span class="open-label">打开 </span><span aria-hidden="true">↗</span>
+    </button>
+    <button class="pill copy-path" title="复制文件路径" aria-label="复制文件路径"><i class="copy-icon" aria-hidden="true"></i></button>
+    <button class="pill more" aria-label="更多审阅操作" aria-expanded="false" title="更多审阅操作">•••</button>
+</div>"""
+
+
+REVIEW_PANELS = r"""
+<div class="find-bar" hidden>
+    <input aria-label="搜索差异" placeholder="搜索差异或 :行号">
+    <select aria-label="搜索范围"><option>当前文件</option><option>全部文件</option><option>新增行</option><option>删除行</option></select>
+    <button class="case" aria-label="区分大小写" title="区分大小写" aria-pressed="false">Aa</button>
+    <output aria-live="polite"></output>
+    <button class="back" aria-label="上一个结果">↑</button><button class="forward" aria-label="下一个结果">↓</button>
+    <button class="close-find" aria-label="关闭搜索">×</button>
+</div>
+<div class="options" hidden>
+    <button class="find">查找代码<span>⌘ / Ctrl F</span></button>
+    <button class="jump">跳转到行<span>⌘ / Ctrl G</span></button>
+    <button class="reviewed">标记已审阅</button>
+    <button class="earlier">上一个文件<span>Alt ↑</span></button>
+    <button class="later">下一个文件<span>Alt ↓</span></button>
+    <hr>
+    <button class="copy-menu">复制文件路径</button>
+    <button class="wrap">关闭自动换行</button>
+    <button class="expand">展开全部上下文</button>
+    <button class="complete">显示完整文件差异</button>
+    <div class="zoom"><button aria-label="缩小字号">−</button><button title="恢复默认字号">14 px</button><button aria-label="放大字号">+</button></div>
+</div>
+<div role="status" class="notice" hidden></div>
+"""
+ 
+PAYLOAD_CONTROLS = r"""
 <script>
 window.connectDiffReview = function(transport) {
     new QWebChannel(transport, function(channel) {
         const bridge = channel.objects.review;
-        document.addEventListener('click', function(event) {
-            const anchor = event.target.closest('a[href^="drifox://open-file?"]');
-            if (!anchor) return;
-            event.preventDefault();
-            const path = new URL(anchor.href).searchParams.get('path');
-            if (path) bridge.openFile(path);
-        });
         const payload = document.getElementById('payload');
         const copy = document.querySelector('button.cbtn');
         if (payload && copy) {
@@ -385,10 +254,9 @@ window.connectDiffReview = function(transport) {
 """
 
 
-def review_document(html: str, *, review: bool = True) -> str:
+def review_document(html: str) -> str:
+    """页面布局由生成器一次完成，这里只接入宿主通信和内容安全策略。"""
     from app.utils.web_channel_client import web_channel_script
 
-    controls = (REVIEW_CONTROLS if review else PREVIEW_CONTROLS).replace("{{webchannel_js}}", web_channel_script())
     policy = '<meta http-equiv="Content-Security-Policy" content="default-src &apos;none&apos;; script-src &apos;unsafe-inline&apos;; style-src &apos;unsafe-inline&apos;; img-src data:; form-action &apos;none&apos;; base-uri &apos;none&apos;">'
-    html = html.replace("<head>", "<head>" + policy, 1)
-    return html.removesuffix("</body></html>") + controls + "</body></html>"
+    return html.replace("<head>", f"<head>{policy}<script>{web_channel_script()}</script>", 1)

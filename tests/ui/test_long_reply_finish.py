@@ -21,13 +21,15 @@ def test_long_reply_final_patch_after_cleanup(ui_app, qtbot):
         assert viewer.__dict__.get("_history_text_job") is not None
         qtbot.waitUntil(lambda: not viewer._final_render_pending, timeout=10000)
         qtbot.waitUntil(
-            lambda: bool(viewer._run_js_sync(
-                """(() => {
+            lambda: bool(
+                viewer._run_js_sync(
+                    """(() => {
                     const el = document.getElementById("content-placeholder");
                     return el.querySelector("strong")?.textContent === "结束标记"
                         && el.textContent.split("流式正文内容").length === 651;
                 })()"""
-            )),
+                )
+            ),
             timeout=10000,
         )
     finally:

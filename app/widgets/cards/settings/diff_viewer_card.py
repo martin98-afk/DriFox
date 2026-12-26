@@ -13,7 +13,7 @@ class DiffViewerCard(BaseSettingsCard):
         super().__init__("文件差异对比", icon_svg="差异对比", parent=parent)
         self.setMinimumHeight(200)
         self.set_height_mode("proportional")
-        self._webview = DiffReviewView(self, Path.cwd(), review=False)
+        self._webview = DiffReviewView(self, Path.cwd())
         self.content_layout.addWidget(self._webview, 1)
 
     def load_html(self, html_content: str, title: str = "文件差异对比"):

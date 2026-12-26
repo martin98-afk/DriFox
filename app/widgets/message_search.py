@@ -118,8 +118,12 @@ class _MatchCount(QLabel):
         self.setText(f"{current}/{total}")
         target = current / total
         if not retarget(
-            self._slide, self._progress, target, epsilon=0.005,
-            duration=Animations.HOVER_MS if self.isVisible() else 0, curve=Animations.EASE_HOVER,
+            self._slide,
+            self._progress,
+            target,
+            epsilon=0.005,
+            duration=Animations.HOVER_MS if self.isVisible() else 0,
+            curve=Animations.EASE_HOVER,
         ):
             self._set_progress(target)
 

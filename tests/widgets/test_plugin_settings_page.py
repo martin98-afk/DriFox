@@ -667,3 +667,98 @@ def test_detail_frame_bg_refreshes_on_theme_toggle(env, qapp, monkeypatch):
     new_css = page._detail_frame.styleSheet()
     assert new_css != old_css
     assert "rgba(9, 8, 7, 140)" in new_css and "#010203" in new_css
+
+
+def test_form_recolors_in_place_and_preserves_plugin_styles(env, qtbot, monkeypatch):
+    page = page_mod.PluginSettingsPage()
+    qtbot.addWidget(page)
+    page.reload(force=True)
+    page._select("voice-reply")
+    form = page._detail._form
+    assert not page._list_area.widget().autoFillBackground()
+    assert not page._detail.current_scroll().widget().autoFillBackground()
+    editor = form._rows["engine"]
+    editor.setText("未保存的输入")
+    password = form._rows["api_key"]
+    custom = "QLineEdit { color: #123456; }"
+    password.setStyleSheet(custom)
+    # 同一深浅模式下更换配色，不触发 themeChanged。
+    monkeypatch.setattr(page_mod.Colors, "INPUT_FOCUS_BORDER", "#dc6843")
+    page.refresh_style()
+    assert page._detail._form is form
+    assert editor.text() == "未保存的输入"
+    for field in (editor, page._search, page._status_combo, page._type_combo):
+        assert "#dc6843" in field.styleSheet()
+    assert password.styleSheet() == custom
+
+
+def test_context_model_first_and_searchable_collapsed_groups(env, qapp, tmp_path, monkeypatch):
+    import json
+
+    from PyQt5.QtWidgets import QSpinBox
+
+    from app.plugins.managers.plugin_config_store import PluginConfigStore
+    from app.widgets.cards.settings.model_picker import ModelPickerRow
+
+    name = "system-context"
+    manifest = json.loads((Path(__file__).parents[2] / "plugins" / name / ".drifox-plugin/plugin.json").read_text())
+    registry = PluginConfigRegistry()
+    schema = parse_config_schema(name, manifest["config_schema"])
+    assert schema is not None
+    registry.register(schema)
+    monkeypatch.setattr(PluginConfigRegistry, "get_instance", staticmethod(lambda: registry))
+    monkeypatch.setattr(PluginConfigStore, "_path", lambda self, plugin: tmp_path / plugin / "config.json")
+    monkeypatch.setattr(page_mod.PluginConfigForm, "_load_model_tree", lambda self: [("本地", [("small", True)])])
+    env._plugins = [PluginInfo(name=name, manifest=manifest, path=tmp_path / name, plugin_type="system")]
+    env._enabled.add(name)
+    store = PluginConfigStore()
+    assert page_mod.evaluate_config_status(name) == ("ok", [])
+    assert store.set_values(name, {"context_pipeline_layout": "saved-layout", "codex_summary_tokens": 3072})
+    page = page_mod.PluginSettingsPage()
+    page.resize(1024, 600)
+    page.reload(force=True)
+    page.show()
+    _pump(qapp)
+    form = page._detail._form
+    assert form is not None
+    assert [key for key, control in form._rows.items() if control.isVisible()] == [
+        "codex_summary_model",
+        "codex_summary_backup_model",
+        "codex_model_summary",
+    ]
+    picker = form._rows["codex_summary_model"]
+    backup = form._rows["codex_summary_backup_model"]
+    assert isinstance(picker, ModelPickerRow) and isinstance(backup, ModelPickerRow)
+    assert not picker.model_combo.isVisible() and not backup.model_combo.isVisible()
+    picker.provider_combo.setCurrentIndex(1)
+    _pump(qapp)
+    assert picker.model_combo.isVisible() and picker.currentData() == "本地:small"
+    picker.provider_combo.setCurrentIndex(0)
+    _pump(qapp)
+    assert not picker.model_combo.isVisible() and picker.currentData() == ""
+    first = form._layout.itemAt(0)
+    block = first.widget() if first else None
+    assert block is not None and block.isAncestorOf(picker)
+    assert "context_pipeline_layout" not in form._rows
+    assert not page._entries[0].matches("context_pipeline_layout")
+    assert not form.matches("context_pipeline_layout")
+
+    def search(keyword):
+        page._search.setText(keyword)
+        page._apply_filter()
+        _pump(qapp)
+
+    form._groups["压缩时机与窗口"][0].click()
+    search("摘要上限")
+    tokens = form._rows["codex_summary_tokens"]
+    assert isinstance(tokens, QSpinBox) and tokens.isVisible() and tokens.value() == 3072
+    assert not form._rows["single_result_threshold"].isVisible()
+    tokens.setValue(4096)
+    search("工具结果处理")
+    assert not tokens.isVisible() and form._rows["single_result_threshold"].isVisible()
+    search("")
+    assert form._rows["codex_effective_percent"].isVisible()
+    assert not form._rows["single_result_threshold"].isVisible()
+    assert int(store.get(name, "codex_summary_tokens")) == 4096
+    assert store.get(name, "context_pipeline_layout") == "saved-layout"
+    page.close()

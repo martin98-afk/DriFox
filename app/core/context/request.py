@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
+from functools import partial
 from typing import Any
 
 from loguru import logger
@@ -11,7 +13,7 @@ from loguru import logger
 from app.core.context.budget import ContextBudgetError, resolve_context_budget
 from app.core.context.pipeline import ContextPipeline
 from app.core.infra.token_estimator import count_messages_tokens, count_tools_tokens
-from app.plugins.contracts.context_policy import SummaryRequest, checkpoint_matches, prefix_digest
+from app.plugins.contracts.context_policy import SummaryCandidates, SummaryRequest, checkpoint_matches, prefix_digest
 
 
 SUMMARY_FAILURE_REASONS = frozenset(
@@ -67,7 +69,7 @@ def collect_summary(
     stream_guard: Callable | None = None,
     **options: Any,
 ) -> str:
-    """复用本轮协议、模型与连接，不启工具，不把摘要流混入聊天正文。"""
+    """使用传入的协议、模型与连接，不启工具，不把摘要流混入聊天正文。"""
     if cancelled():
         return ""
     params = {**config, "最大输出": request.max_tokens}
@@ -114,10 +116,54 @@ def collect_summary(
         return ""
 
 
+@contextmanager
+def _selected_summary(config: dict, session_id: str, cancelled: Callable, stream_guard: Callable | None):
+    """单批摘要共用所选模型的连接，禁止复用聊天模型的认证头和已绑定的 transport。"""
+    from app.core.modelmeta.provider_profile import resolve_extra_headers
+    from app.core.workers.protocol_dispatch import resolve_transport_target
+    from app.plugins.registries.model_adapter_registry import ModelAdapterRegistry
+    from app.plugins.registries.transport_registry import TransportRegistry
+    from app.utils.http_client import build_openai_client
+
+    url = str(config.get("API_URL") or "").strip()
+    if not url:
+        raise ValueError("未配置摘要模型地址")
+    adapter = ModelAdapterRegistry.get_instance().resolve(config)
+    target = resolve_transport_target(config, adapter.protocol_flags(config) if adapter else None)
+    if target is None or isinstance(target, str):
+        transport = TransportRegistry.get_instance().resolve(target)
+        if transport is None or (target and transport.id != target):
+            raise ValueError("缺少摘要模型协议")
+    else:
+        transport = target
+    key = str(config.get("API_KEY") or "").strip()
+    headers = {}
+    if config.get("认证方式") == "bce":
+        import base64
+
+        headers["Authorization"] = "Basic " + base64.b64encode(f"{key}:{key}".encode()).decode()
+    headers.update(resolve_extra_headers(config, session_id) or {})
+    client = build_openai_client(api_key=key, base_url=url, timeout=120.0)
+    try:
+        yield partial(
+            collect_summary,
+            config=config,
+            transport=transport,
+            cancelled=cancelled,
+            stream_guard=stream_guard,
+            auth_headers=headers or None,
+            client=client,
+        )
+    finally:
+        client.close()
+
+
 class RequestContext:
     """每个 worker 独占摘要及上次 API 用量边界，不把可变状态放入注册表单例。"""
 
-    def __init__(self, cache: dict | None = None):
+    def __init__(self, cache: dict | None = None, *, tool_executor=None, session_id: str = ""):
+        self.tool_executor = tool_executor
+        self.session_id = session_id
         self.cache = cache or {}
         self.prompt_tokens = 0
         self.message_count = 0
@@ -125,6 +171,65 @@ class RequestContext:
         self._model = ""
         self._tools_tokens = 0
         self.provider_limit = 0
+
+    def _candidates(self, request: SummaryRequest | SummaryCandidates, cancelled: Callable[[], bool]):
+        if not callable(request):
+            yield None, request
+            return
+        from contextvars import copy_context
+
+        from app.core.tools.execution_context import activate_tool_context, get_active_tool_context
+
+        # 在独立上下文内绑定本窗口，延迟解析备用模型，不影响后续的工具和聊天请求。
+        context = copy_context()
+        if self.tool_executor is not None:
+            context.run(activate_tool_context, {**get_active_tool_context(), "tool_executor": self.tool_executor})
+        plans = context.run(lambda: iter(request()))
+        while not cancelled():
+            plan = context.run(next, plans, None)
+            if plan is None:
+                return
+            yield plan
+
+    def _summaries(
+        self,
+        request: SummaryRequest | SummaryCandidates,
+        pipeline: ContextPipeline,
+        config: dict,
+        summarize: Callable[[SummaryRequest], str],
+        cancelled: Callable[[], bool],
+        stream_guard: Callable | None,
+        on_summary: Callable[[str], None] | None,
+    ):
+        for target, plan in self._candidates(request, cancelled):
+            if cancelled():
+                return
+            selected = target if target is not None else config
+            name = str(selected.get("模型名称") or selected.get("model") or "")
+            if on_summary:
+                on_summary(name)
+            source = (
+                nullcontext(summarize)
+                if target is None
+                else _selected_summary(target, self.session_id, cancelled, stream_guard)
+            )
+            # 各候选独立分段。失败时丢弃整批，不与下一模型的摘要拼接。
+            parts = []
+            try:
+                with source as generate:
+                    for segment in (plan, *plan.remaining):
+                        if cancelled():
+                            return
+                        safe = pipeline.filter_request(segment.messages, selected, projected=True)
+                        part = generate(replace(segment, messages=safe, remaining=())).strip()
+                        if not part:
+                            break
+                        parts.append(part)
+            except Exception as exc:
+                logger.warning(f"[Context] 摘要请求未完成 ({type(exc).__name__})")
+                continue
+            if len(parts) == 1 + len(plan.remaining) and not cancelled():
+                yield name, "\n".join(parts)
 
     def measured_checkpoint(self, messages: list[dict]) -> dict:
         """把本次真实输入计量绑定到已压缩请求。只保存原文指纹，不复制对话。"""
@@ -144,8 +249,12 @@ class RequestContext:
         messages: list[dict],
         config: dict,
         tools: list[dict] | None,
-        summarize: Callable[[SummaryRequest], str],
+        summarize: Callable[[SummaryRequest], str] | None,
         on_checkpoint: Callable[[dict], None] | None = None,
+        *,
+        cancelled: Callable[[], bool] = lambda: False,
+        stream_guard: Callable | None = None,
+        on_summary: Callable[[str], None] | None = None,
     ) -> list[dict]:
         """按完整请求做只读投影。需要模型摘要时先离开纯投影，再把结果交还同一插件处理。"""
         if self.provider_limit:
@@ -198,25 +307,25 @@ class RequestContext:
         if overhead >= resolve_context_budget(config):
             raise ContextBudgetError("[上下文超限] 系统指令与工具定义已占满输入预算，请减少工具或输出预留。")
         view = project()
-        if view.used_tokens <= view.budget and view.summary_request is not None:
+        # 服务商超限后的本地重试显式传 None，不能通过插件候选绕过该限制。
+        if summarize is not None and view.used_tokens <= view.budget and view.summary_request is not None:
+            info = {"summary_fallback": True}
             try:
-                first_request = view.summary_request
-                parts = []
-                for request in (first_request, *first_request.remaining):
-                    safe = pipeline.filter_request(request.messages, config, projected=True)
-                    part = summarize(replace(request, messages=safe, remaining=())).strip()
-                    if not part:
-                        parts.clear()
-                        break
-                    parts.append(part)
-                summary = "\n".join(parts)
-            except Exception as exc:
-                logger.warning(f"[Context] 摘要调用失败，使用本地投影 ({type(exc).__name__})")
-            else:
-                if summary:
+                for name, summary in self._summaries(
+                    view.summary_request, pipeline, config, summarize, cancelled, stream_guard, on_summary
+                ):
                     candidate = project(summary)
                     if candidate.used_tokens <= candidate.budget:
                         view = candidate
+                        info = {"summary_model": name}
+                        break
+            except Exception as exc:
+                logger.warning(f"[Context] 摘要调用失败，使用本地投影 ({type(exc).__name__})")
+            if cancelled():
+                return messages
+            cache = view.compaction_cache
+            if cache != self.cache and cache.get("state"):
+                view.compaction_cache = {**cache, "state": {**cache["state"], **info}}
         if view.used_tokens > view.budget:
             raise ContextBudgetError(
                 f"[上下文超限] 保留当前请求和必要工具后仍需 {view.used_tokens} Token，"

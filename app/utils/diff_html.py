@@ -17,7 +17,6 @@ import difflib
 import re
 from pathlib import Path
 from typing import Dict, List, Optional
-from urllib.parse import quote
 
 import orjson as json
 from loguru import logger
@@ -29,6 +28,8 @@ from app.utils.diff_highlight import (
     _get_diff_lexer,
     set_diff_highlight_style,
 )
+from app.utils.diff_review_html import PAYLOAD_CONTROLS, REVIEW_PANELS, REVIEW_STYLE, review_toolbar
+from app.utils.diff_review_script import REVIEW_CONTROLS
 
 _HUNK_HEADER_PATTERN = re.compile(r"@@ -(\d+),?\d* \+(\d+),?\d* @@")
 
@@ -227,45 +228,18 @@ __ROOT_VARS__
         user-select:none;
     }
     /* 代码区域可选中，UI 元素保持不可选中 */
-    .du-code, .ds-code, .file-hdr .fh-path, .sb-search input { user-select:text; -webkit-user-select:text; }
+    .du-code, .ds-code, .file-tools input { user-select:text; -webkit-user-select:text; }
 
     /* ---- Layout ---- */
     .app { display:flex; height:100vh; }
 
-    /* ---- Sidebar ---- */
-    .sidebar {
-        width:180px; min-width:180px;
-        background:var(--bg2); border-right:1px solid var(--border);
-        display:flex; flex-direction:column; overflow:hidden;
-        transition:width 0.15s ease, min-width 0.15s ease;
-    }
-    /* 折叠状态：宽度归零，内容被 overflow:hidden 裁掉，仅保留 view-bar 上的展开按钮 */
-    .sidebar.collapsed { width:0; min-width:0; border-right:none; }
-    .sb-hdr {
-        padding:12px 14px 8px; border-bottom:1px solid var(--border);
-        font-size:11px; font-weight:600; text-transform:uppercase;
-        letter-spacing:0.5px; color:var(--text2); flex-shrink:0;
-    }
-    .sb-search {
-        padding:6px 10px; border-bottom:1px solid var(--border); flex-shrink:0;
-    }
-    .sb-search input {
+    /* ---- 文件选择菜单 ---- */
+    .file-tools input {
         width:100%; padding:5px 8px; background:var(--bg);
         border:1px solid var(--border); border-radius:4px;
         color:var(--text); font-size:11px; outline:none;
     }
-    .sb-search input:focus { border-color:var(--accent); }
-    .sb-stats {
-        padding:6px 10px; background:var(--bg3); border-bottom:1px solid var(--border);
-        display:flex; align-items:center; gap:8px; font-size:11px; flex-shrink:0;
-    }
-    #toggle-fold-btn { padding:3px 7px; font:11px var(--sans); border:1px solid var(--border);
-        border-radius:4px; background:var(--bg2); color:var(--text2); cursor:pointer; }
-    .review-summary { margin-left:8px; }
-    .file-hdr .fh-del, .file-hdr .fh-add { margin-left:7px; }
-    .file-block[data-placeholder] { min-height:96px; }
-    .sb-stats .add { color:var(--green); font-weight:600; }
-    .sb-stats .del { color:var(--red); font-weight:600; }
+    .file-tools input:focus { border-color:var(--accent); }
     .tree-list { flex:1; overflow-y:auto; padding:2px 0; }
     .tree-item {
         display:flex; align-items:center; padding:6px 10px 6px 12px;
@@ -275,7 +249,6 @@ __ROOT_VARS__
     }
     .tree-item:hover { background:var(--hover-bg); }
     .tree-item.active { background:var(--accent-bg); border-left-color:var(--accent); }
-    .tree-item .icon { margin-right:6px; font-size:13px; opacity:0.7; flex-shrink:0; }
     .tree-item .info { flex:1; min-width:0; }
     .tree-item .name {
         font-family:var(--mono); font-size:11px; white-space:nowrap;
@@ -297,212 +270,19 @@ __ROOT_VARS__
     /* ---- Content ---- */
     .content { flex:1; display:flex; flex-direction:column; overflow:hidden; }
 
-    /* View toggle */
-    .view-bar {
-        display:flex; align-items:center; padding:5px 10px;
-        background:var(--bg2); border-bottom:1px solid var(--border);
-        gap:8px; flex-shrink:0;
-    }
-    .view-bar .spacer { flex:1; }
-    .view-bar .side-btn {
-        padding:4px 8px; font-size:11px; font-family:var(--sans);
-        background:transparent; border:1px solid var(--border); border-radius:4px;
-        color:var(--text2); cursor:pointer; flex-shrink:0;
-        transition:all 0.15s ease;
-    }
-    .view-bar .side-btn:hover {
-        border-color:var(--accent); color:var(--accent);
-        background:var(--accent-bg-2);
-    }
-    .view-tgl {
-        display:flex; border:1px solid var(--border); border-radius:4px;
-        overflow:hidden;
-    }
-    .view-tgl button {
-        padding:4px 12px; font-size:11px; font-family:var(--sans);
-        background:transparent; color:var(--text2); border:none;
-        cursor:pointer; transition:all 0.15s ease; position:relative;
-    }
-    .view-tgl button:first-child { border-right:1px solid var(--border); }
-    .view-tgl button.active {
-        background:var(--accent-bg); color:var(--accent); font-weight:500;
-    }
-    .view-tgl button:hover:not(.active) {
-        background:var(--hover-bg2); color:var(--text);
-    }
+    .diff-scroll { flex:1; min-width:0; overflow:auto; }
 
-    /* ---- Diff scroll area ---- */
-    .diff-scroll { flex:1; overflow:auto; padding:10px; }
-    .review-summary { font-size:12px; font-weight:600; white-space:nowrap; }
-    .review-summary b { margin-left:4px; font:500 11px var(--mono); }
-    .fh-add { color:var(--green); } .fh-del { color:var(--red); }
-    .collapse-file { border:0; border-radius:4px; background:transparent; color:var(--text2);
-        width:24px; height:24px; cursor:pointer; font-size:17px; }
-    .collapse-file:hover { background:var(--hover-bg2); }
-    .file-folded .collapse-file { transform:rotate(-90deg); }
-    .file-folded [data-view] { display:none !important; }
-    .file-folded .file-hdr { border-bottom:0; }
-    @media(max-width:679px) {
-        .sidebar:not(.collapsed) { position:absolute; top:42px; bottom:0; left:0; z-index:20;
-            box-shadow:3px 3px 12px var(--border); }
-        .diff-scroll { padding:6px; }
+    .du-row, .ds-pair {
+        display:flex; align-items:stretch; min-height:var(--lh);
+        font:var(--fs)/var(--lh) var(--mono);
     }
-
-    /* 横向滚动通过 JS 同步各行的滚动位置，实现容器级一致的滚动体验 */
-
-    /* ---- File block ---- */
-    .file-block { border:1px solid var(--border); border-radius:7px; margin-bottom:10px; }
-    .file-hdr { border-radius:7px 7px 0 0; }
-
-    .file-hdr {
-        position:sticky; top:0; z-index:10;
-        background:var(--bg2); padding:7px 9px;
-        border-bottom:1px solid var(--border);
-        display:flex; align-items:center; gap:8px;
-    }
-    .file-hdr .fh-icon { font-size:14px; }
-    .file-hdr .fh-path {
-        color:var(--text); font-family:var(--mono); font-size:12px;
-        flex:1; min-width:0; white-space:nowrap; overflow:hidden;
-        text-overflow:ellipsis; cursor:pointer; text-decoration:none;
-    }
-    .file-hdr .fh-path { display:flex; align-items:baseline; }
-    .fh-name { font-weight:600; overflow:hidden; text-overflow:ellipsis; flex-shrink:0; max-width:100%; }
-    .fh-dir { font:11px var(--sans); color:var(--text2); margin-left:7px;
-        overflow:hidden; text-overflow:ellipsis; }
-    .file-hdr .fh-path:hover { text-decoration:underline; }
-    .file-hdr .fh-add { color:var(--green); font-family:var(--mono); font-size:11px; }
-    .file-hdr .fh-del { color:var(--red); font-family:var(--mono); font-size:11px; }
-    .file-hdr .fh-open {
-        padding:3px 10px; font-size:10px; font-family:var(--sans);
-        background:var(--bg2); border:1px solid var(--border); border-radius:4px;
-        color:var(--text2); cursor:pointer; flex-shrink:0;
-        transition:all 0.15s ease;
-    }
-    .file-hdr .fh-open:hover {
-        background:var(--accent-bg-2);
-        border-color:var(--accent); color:var(--accent);
-    }
-    .file-hdr .fh-open:active {
-        background:var(--accent-bg-hover);
-    }
-
-    /* ================================================================ */
-    /*  UNIFIED VIEW — 删除块 → 新增块，不逐行配对                       */
-    /* ================================================================ */
-    .diff-unified { width:100%; }
-
-    .du-row {
-        display:flex; align-items:stretch;
-        min-height:var(--lh); font-family:var(--mono);
-        font-size:var(--fs); line-height:var(--lh);
-    }
-    .du-num {
-        width:44px; min-width:44px; padding:0 6px;
-        text-align:right; color:var(--text3); user-select:none;
-        font-size:10px; line-height:var(--lh);
-    }
-    .du-sign {
-        width:16px; min-width:16px; text-align:center;
-        user-select:none; font-size:11px; line-height:var(--lh);
-    }
-    .du-code {
-        flex:1; padding:0 10px; white-space:pre;
-        line-height:var(--lh); overflow-x:auto; overflow-y:hidden;
-    }
-
-    /* Unified: hunk header */
-    .du-row.hh {
-        background:var(--accent-bg);
-        border-top:1px solid var(--accent-border);
-        border-bottom:1px solid var(--accent-border);
-    }
-    .du-row.hh .du-num { color:transparent; }
-    .du-row.hh .du-sign { color:var(--accent); }
-    .du-row.hh .du-code { color:var(--text2); font-size:11px; }
-
-    /* Unified: delete block */
-    .du-row.del-s { background:var(--red-bg); }
-    .du-row.del-m { background:var(--red-bg); }
-    .du-row.del-e { background:var(--red-bg); }
-    .du-row.del-s .du-num, .du-row.del-m .du-num, .du-row.del-e .du-num { color:var(--text3); }
-    .du-row.del-s .du-sign, .du-row.del-m .du-sign, .du-row.del-e .du-sign { color:var(--red); }
-    .du-row.del-s .du-code, .du-row.del-m .du-code, .du-row.del-e .du-code { color:var(--code-fg); }
-
-    /* Unified: add block */
-    .du-row.add-s { background:var(--green-bg); }
-    .du-row.add-m { background:var(--green-bg); }
-    .du-row.add-e { background:var(--green-bg); }
-    .du-row.add-s .du-num, .du-row.add-m .du-num, .du-row.add-e .du-num { color:var(--text3); }
-    .du-row.add-s .du-sign, .du-row.add-m .du-sign, .du-row.add-e .du-sign { color:var(--green); }
-    .du-row.add-s .du-code, .du-row.add-m .du-code, .du-row.add-e .du-code { color:var(--code-fg); }
-
-    /* Unified: context */
-    .du-row.ctx { background:transparent; }
-    .du-row.ctx .du-num { color:var(--text3); }
-    .du-row.ctx .du-sign { color:var(--text3); }
-    .du-row.ctx .du-code { color:var(--text); }
-
-    /* Word-diff highlights */
-    .w-add { background:var(--word-add-bg); border-radius:2px; color:var(--word-add-fg); }
-    .w-del { background:var(--word-del-bg); border-radius:2px; color:var(--word-del-fg); }
-
-    /* ================================================================ */
-    /*  SPLIT VIEW — 真正的左右并排                                     */
-    /* ================================================================ */
-    .diff-split { width:100%; }
-
-    .ds-pair {
-        display:flex; align-items:stretch;
-        min-height:var(--lh); font-family:var(--mono);
-        font-size:var(--fs); line-height:var(--lh);
-    }
-    .ds-side {
-        flex:1; min-width:0; display:flex; align-items:stretch;
-    }
-    .ds-side:first-child { border-right:1px solid var(--border); }
-    .ds-num {
-        width:38px; min-width:38px; padding:0 4px;
-        text-align:right; color:var(--text3); user-select:none;
-        font-size:10px; line-height:var(--lh);
-    }
-    .ds-code {
-        flex:1; padding:0 8px; white-space:pre;
-        line-height:var(--lh); overflow-x:auto; overflow-y:hidden;
-    }
-
-    /* Split: hunk header */
-    .ds-pair.hh { background:var(--accent-bg); }
-    .ds-pair.hh .ds-num { color:transparent; }
-
-    /* Split: deleted (left red, right empty) */
-    .ds-pair.del .ds-side:first-child { background:var(--red-bg); }
-    .ds-pair.del .ds-side:first-child .ds-code { color:var(--code-fg); }
+    .ds-side { flex:1; min-width:0; display:flex; align-items:stretch; }
+    .du-num, .ds-num { text-align:right; user-select:none; }
+    .du-code, .ds-code { flex:1; line-height:var(--lh); }
     .ds-pair.del .ds-side:first-child .ds-num { color:var(--red); }
-    .ds-pair.del .ds-side:last-child { background:var(--empty-bg); }
-    .ds-pair.del .ds-side:last-child .ds-code { color:transparent; }
-    .ds-pair.del .ds-side:last-child .ds-num { color:transparent; }
-
-    /* Split: added (left empty, right green) */
-    .ds-pair.add .ds-side:first-child { background:var(--empty-bg); }
-    .ds-pair.add .ds-side:first-child .ds-code { color:transparent; }
-    .ds-pair.add .ds-side:first-child .ds-num { color:transparent; }
-    .ds-pair.add .ds-side:last-child { background:var(--green-bg); }
-    .ds-pair.add .ds-side:last-child .ds-code { color:var(--code-fg); }
     .ds-pair.add .ds-side:last-child .ds-num { color:var(--green); }
-
-    /* Split: modified (both have content) */
-    .ds-pair.mod .ds-side:first-child { background:var(--red-bg); }
-    .ds-pair.mod .ds-side:first-child .ds-code { color:var(--code-fg); }
     .ds-pair.mod .ds-side:first-child .ds-num { color:var(--red); }
-    .ds-pair.mod .ds-side:last-child { background:var(--green-bg); }
-    .ds-pair.mod .ds-side:last-child .ds-code { color:var(--code-fg); }
     .ds-pair.mod .ds-side:last-child .ds-num { color:var(--green); }
-
-    /* Split: context */
-    .ds-pair.ctx .ds-side { background:transparent; }
-    .ds-pair.ctx .ds-side .ds-code { color:var(--text); }
-    .ds-pair.ctx .ds-side .ds-num { color:var(--text3); }
 
     /* ---- Fold button ---- */
     .fold-btn {
@@ -555,17 +335,6 @@ __ROOT_VARS__
     .du-code::-webkit-scrollbar-thumb, .ds-code::-webkit-scrollbar-thumb { background:var(--scroll-thumb-code); }
     .du-code::-webkit-scrollbar-thumb:hover, .ds-code::-webkit-scrollbar-thumb:hover { background:var(--scroll-thumb-code-hover); }
 
-    /* ---- Initial loading pulse ---- */
-    .diff-scroll:empty::after {
-        content: '加载差异中...';
-        display:flex; align-items:center; justify-content:center;
-        height:200px; color:var(--text2); font-size:13px;
-        animation:pulse 1.5s ease-in-out infinite;
-    }
-    @keyframes pulse {
-        0%,100% { opacity:0.3; } 50% { opacity:0.8; }
-    }
-    .file-block[data-placeholder] { min-height:40px; }
 </style>
 """
 
@@ -706,7 +475,7 @@ DIFF_HIGHLIGHT_JS = r"""
 var HL_KW = new Set(['if','else','elif','for','while','return','def','class','import','from','as','with','try','except','final','in','not','and','or','is','None','True','False','null','true','false','function','var','let','const','new','await','async','yield','public','private','protected','static','void','int','float','double','string','bool','boolean','struct','enum','interface','type','package','fn','match','case','when','then','end','do','of','to','this','self','super','print','echo','raise','throw','catch','using','namespace','export','default','switch','break','continue','pass','lambda','global','nonlocal','assert','del','goto','unsigned','long','char','typeof','instanceof','extends','implements','trait','where','mut','pub','mod','macro','select','group','order','by','insert','update','delete','create','table','values','set','into','nullptr','auto','constexpr','virtual','override','template','typename','func','protocol','init','guard']);
 
 function hlTok(src, lang){
-  if(src===undefined||src===null) return '';
+  if(!src) return '';
   src=String(src);
   if(lang==='other'||lang==='') return esc(src);
   var out='', i=0, n=src.length;
@@ -741,54 +510,6 @@ function hlTok(src, lang){
   return out;
 }
 
-function highlightCell(cell, lang){
-  if(!cell) return;
-  var nodes=Array.prototype.slice.call(cell.childNodes);
-  for(var i=0;i<nodes.length;i++){
-    var node=nodes[i];
-    if(node.nodeType===3){
-      if(node.nodeValue==='') continue;
-      var html=hlTok(node.nodeValue, lang);
-      var tmp=document.createElement('span'); tmp.innerHTML=html;
-      while(tmp.firstChild) cell.insertBefore(tmp.firstChild, node);
-      cell.removeChild(node);
-    } else if(node.nodeType===1){
-      var cls=(node.className||'');
-      if(cls.indexOf('w-del')>=0||cls.indexOf('w-add')>=0){
-        node.innerHTML=hlTok(node.textContent, lang);
-      }
-    }
-  }
-}
-
-function _extToLang(ext){
-  ext=(ext||'').toLowerCase();
-  var m={py:'py',pyi:'py',js:'js',mjs:'js',cjs:'js',jsx:'jsx',ts:'ts',tsx:'tsx',java:'java',go:'go',rs:'rust',c:'c',h:'c',cpp:'cpp',cc:'cpp',cxx:'cpp',hpp:'cpp',cs:'csharp',rb:'ruby',php:'php',sh:'sh',bash:'sh',zsh:'sh',fish:'sh',sql:'sql',json:'json',jsonc:'json',yml:'yaml',yaml:'yaml',toml:'toml',ini:'ini',cfg:'ini',conf:'ini',lua:'lua',kt:'kt',kts:'kt',swift:'swift',r:'r',dart:'dart',vue:'vue',xml:'xml',html:'html',htm:'html',css:'css',scss:'css',less:'css',md:'md',markdown:'md'};
-  return m[ext]||'other';
-}
-// 服务端 data-lang 缺失/为 other 时，用文件头路径再推断一次，避免整块无高亮
-function _inferLang(block){
-  var p=block.getAttribute('data-lang')||'';
-  if(p && p!=='other') return p;
-  var a=block.querySelector('.fh-path');
-  if(a){ var name=a.querySelector('.fh-name'); var t=(name||a).textContent||''; var d=t.lastIndexOf('.'); if(d>=0) return _extToLang(t.slice(d+1)); }
-  return 'other';
-}
-function postHighlight(block){
-  if(!block) return;
-  var lang=_inferLang(block);
-  if(lang==='other') return;
-  var cells=block.querySelectorAll('.du-code, .ds-code');
-  for(var x=0;x<cells.length;x++){
-    var cell=cells[x];
-    if(cell.getAttribute('data-hl')==='1') continue;
-    var row=cell.parentNode;
-    var dt=(row?row.getAttribute('data-type'):'');
-    if(dt==='hunk-header'){ cell.setAttribute('data-hl','1'); continue; }
-    highlightCell(cell, lang);
-    cell.setAttribute('data-hl','1');
-  }
-}
 """
 
 
@@ -826,102 +547,103 @@ class DiffHtmlGenerator:
     ) -> str:
         if diff_output is None:
             diff_output = ""
+        if default_view not in ("unified", "split"):
+            default_view = "unified"
 
         # 深浅模式：未显式指定时跟随应用当前主题
         if light is None:
             light = _detect_light_theme()
         # 同步 Pygments 服务端高亮风格（与 message_card 一致：浅色用 friendly，深色用 dracula）
         set_diff_highlight_style("friendly" if light else "dracula")
+        theme = "light" if light else "dark"
         theme_css = _build_theme_css(light)
         highlight_js = _build_highlight_js(light)
 
         files = cls._parse_diff(diff_output)
-        total_adds = sum(f["additions"] for f in files)
-        total_dels = sum(f["deletions"] for f in files)
         total_files = len(files)
 
-        tree_html = ""
-        blocks_html = ""
-        preload_n = min(2, total_files) if lazy_load else total_files
+        tree_items = []
+        blocks = []
+        # 审阅页每次只显示一个文件，其余文件在选择时生成。
+        preload_n = min(1, total_files) if lazy_load else total_files
         files_meta = cls._gen_files_meta(files)
 
         for i, fi in enumerate(files):
             fid = f"file-{i}"
-            tree_html += cls._tree_item(fi, fid)
-            if i < preload_n:
-                blocks_html += cls._file_block(fi, fid, default_view)
+            tree_items.append(cls._tree_item(fi, fid))
+            if i < preload_n and len(fi['lines']) <= 120:
+                blocks.append(cls._file_block(fi, fid, default_view))
             else:
-                blocks_html += (
+                hidden = ' hidden' if i else ''
+                blocks.append(
                     f'<div class="file-block" id="{fid}" data-lang="{cls._lang_for_path(fi["path"])}" '
-                    'data-placeholder="true"></div>'
+                    f'data-placeholder="true"{hidden}></div>'
                 )
-            lines_json = json.dumps(fi["lines"]).decode("utf-8").replace("</", "\\u003C/")
-            blocks_html += f'\n<script type="application/json" id="ld-{fid}">{lines_json}</script>'
+                lines_json = json.dumps(fi["lines"]).decode("utf-8").replace("</", "\\u003C/")
+                blocks.append(f'<script type="application/json" id="ld-{fid}">{lines_json}</script>')
 
+        tree_html = "".join(tree_items)
+        blocks_html = "".join(blocks)
+
+        toolbar = ""
         if not files:
             blocks_html = """<div class="empty-state"><div class="icon">&#10003;</div>
                 <h2>没有可显示的文件差异</h2></div>"""
-
-        split_on = "active" if default_view == "split" else ""
-        unified_on = "active" if default_view == "unified" else ""
+        else:
+            # 与导航索引一致，连续的增删行算作一处改动。
+            lines = files[0]["lines"]
+            changes = sum(
+                line.startswith(("+", "-")) and (i == 0 or not lines[i - 1].startswith(("+", "-")))
+                for i, line in enumerate(lines)
+            )
+            toolbar = review_toolbar(files[0], default_view, changes)
         dv = json.dumps(default_view).decode("utf-8")
 
         return f"""<!DOCTYPE html>
-<html lang="zh-CN" data-theme="{'light' if light else 'dark'}">
-<head><meta charset="UTF-8"><title>文件差异对比</title>{theme_css}</head>
+<html lang="zh-CN" data-theme="{theme}">
+<head><meta charset="UTF-8"><title>文件差异对比</title>{theme_css}{REVIEW_STYLE}</head>
 <body>
 <div class="app">
-<div class="sidebar">
+<div class="file-menu">
     <div class="sb-hdr">已修改的文件 <span style="font-weight:400;color:var(--text3)">({total_files})</span></div>
-    <div class="sb-search"><input placeholder="搜索文件..." oninput="filterFiles(this.value)"></div>
-    <div class="sb-stats">
-        <button class="fh-open" id="toggle-fold-btn" onclick="toggleFold()">展开上下文</button>
+    <div class="file-tools"><input type="search" aria-label="搜索文件" placeholder="搜索文件…">
+        <select aria-label="文件排序"><option>原顺序</option><option>修改量</option><option>文件名</option><option>目录</option></select>
     </div>
+    <div class="progress"><label><input type="checkbox"> 仅未审阅</label><span></span></div>
     <div class="tree-list">{tree_html}</div>
 </div>
 <div class="content">
-    <div class="view-bar">
-        <button class="side-btn" id="sidebar-toggle" onclick="toggleSidebar()" data-tip="折叠/展开文件列表">&#171;</button>
-        <span class="review-summary">{total_files} 个文件 <b class="fh-add">+{total_adds}</b> <b class="fh-del">−{total_dels}</b></span>
-        <span class="spacer"></span>
-        <div class="view-tgl">
-            <button class="{split_on}" id="btn-split" onclick="switchView('split')">并排</button>
-            <button class="{unified_on}" id="btn-unified" onclick="switchView('unified')">单栏</button>
-        </div>
-
+    {toolbar}
+    {REVIEW_PANELS if files else ""}
+    <div class="review-body"><div class="diff-scroll" id="diff-scroll">{blocks_html}</div>
+        <div class="rail" aria-label="改动分布"><div class="rail-marks"></div><i></i></div>
     </div>
-    <div class="diff-scroll" id="diff-scroll">{blocks_html}</div>
 </div>
 </div>
 <script>
-window._dm={files_meta};window._lf=new Set({list(range(preload_n))});
-window._pc={preload_n};window._cv={dv};window._ae=false;
+window._dm={files_meta};
+window._cv={dv};
 
-// 🐛 修复：预加载文件块不走 loadFile → applyView 路径（Python 端已按
-// default_view 控制初始 display），此处再兜底一次：懒加载占位块虽无
-// [data-view] 子元素（applyView 无操作），但保证任何遗漏块都被纠正到
-// 默认视图，杜绝"默认统一直列却显示并排"。
-document.querySelectorAll('.file-block').forEach(function(b){{applyView(b);}});
+function esc(s){{
+    return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+}}
 
-function esc(s){{var d=document.createElement('div');d.textContent=s||'';return d.innerHTML;}}
-
-function wd(o,n){{
-    if(o.length+n.length>2000)return{{o:esc(o),n:esc(n)}};
+function wd(o,n,highlight){{
+    if(o.length+n.length>2000)return{{o:highlight(o),n:highlight(n)}};
     var a=Array.from(o),b=Array.from(n),ma=a.length,mb=b.length,p=0,ss=0;
     while(p<ma&&p<mb&&a[p]===b[p])p++;
     while(ss<ma-p&&ss<mb-p&&a[ma-1-ss]===b[mb-1-ss])ss++;
-    var pre=a.slice(0,p).join(''),suf=a.slice(ma-ss).join('');
+    var pre=highlight(a.slice(0,p).join('')),suf=highlight(a.slice(ma-ss).join(''));
     var om=a.slice(p,ma-ss).join(''),nm=b.slice(p,mb-ss).join('');
-    return{{o:esc(pre)+(om?'<span class="w-del">'+esc(om)+'</span>':'')+esc(suf),
-             n:esc(pre)+(nm?'<span class="w-add">'+esc(nm)+'</span>':'')+esc(suf)}};
+    return{{o:pre+(om?'<span class="w-del">'+highlight(om)+'</span>':'')+suf,
+             n:pre+(nm?'<span class="w-add">'+highlight(nm)+'</span>':'')+suf}};
 }}
 
 // ---- Unified: block-based rows ----
-function uRow(cls,on,nn,sg,cd,dt){{
-    return '<div class="du-row '+cls+'" data-type="'+(dt||'')+'">'+
+function uRow(on,nn,cd,dt){{
+    return '<div class="du-row" data-type="'+dt+'">'+
         '<span class="du-num">'+(on||'')+'</span>'+
         '<span class="du-num">'+(nn||'')+'</span>'+
-        '<span class="du-sign">'+(sg||'')+'</span>'+
         '<span class="du-code">'+(cd||'')+'</span></div>';
 }}
 
@@ -931,152 +653,6 @@ function sPair(cls,on,nn,oc,nc,dt){{
         '<div class="ds-side"><span class="ds-num">'+(on||'')+'</span><span class="ds-code">'+(oc||'')+'</span></div>'+
         '<div class="ds-side"><span class="ds-num">'+(nn||'')+'</span><span class="ds-code">'+(nc||'')+'</span></div></div>';
 }}
-
-function genRows(ls){{
-    var uh='',sh='',oln=1,nln=1,i=0;
-    while(i<ls.length){{
-        var ln=ls[i];
-        if(ln.indexOf('@@')===0){{
-            var m=ln.match(/@@ -(\\d+),?\\d* \\+(\\d+),?\\d* @@/);
-            if(m){{oln=parseInt(m[1]);nln=parseInt(m[2]);}}
-            uh+=uRow('hh','','','',esc(ln),'hunk-header');
-            sh+=sPair('hh','','',esc(ln),'','hunk-header');
-            i++;
-        }}else if(ln.indexOf('-')===0){{
-            // Collect delete block
-            var ds=i,delLines=[],delNums=[];
-            while(i<ls.length&&ls[i].indexOf('-')===0){{
-                delLines.push(ls[i].substring(1)); delNums.push(oln++); i++;
-            }}
-            var dc=delLines.length;
-            // Collect add block (if immediately follows)
-            var addLines=[],addNums=[];
-            if(i<ls.length&&ls[i].indexOf('+')===0){{
-                while(i<ls.length&&ls[i].indexOf('+')===0){{
-                    addLines.push(ls[i].substring(1)); addNums.push(nln++); i++;
-                }}
-            }}
-            var ac=addLines.length;
-            var pc=Math.min(dc,ac);
-
-            // Build unified: delete block + add block
-            for(var k=0;k<dc;k++){{
-                var cl=k===0&&dc>1?'del-s':k===dc-1?'del-e':'del-m';
-                if(dc===1)cl='del-e';
-                var w=pc>0&&k<pc?wd(delLines[k],addLines[k]):null;
-                uh+=uRow(cl,delNums[k],'',w?'-':'-',w?w.o:esc(delLines[k]),'deleted');
-            }}
-            for(var k=0;k<ac;k++){{
-                var cl=k===0&&ac>1?'add-s':k===ac-1?'add-e':'add-m';
-                if(ac===1)cl='add-e';
-                var w=pc>0&&k<pc?wd(delLines[k],addLines[k]):null;
-                uh+=uRow(cl,'',addNums[k],w?'+':'+',w?w.n:esc(addLines[k]),'added');
-            }}
-
-            // Build split: delete (left filled, right empty) then add (left empty, right filled)
-            for(var k=0;k<dc;k++){{
-                if(k<pc){{
-                    var w=wd(delLines[k],addLines[k]);
-                    sh+=sPair('mod',delNums[k],addNums[k],w.o,w.n,'modified');
-                }}else{{
-                    sh+=sPair('del',delNums[k],'',esc(delLines[k]),'','deleted');
-                }}
-            }}
-            for(var k=pc;k<ac;k++){{
-                sh+=sPair('add','',addNums[k],'',esc(addLines[k]),'added');
-            }}
-        }}else if(ln.indexOf('+')===0){{
-            // Standalone added (no preceding delete block) — no border
-            uh+=uRow('add-m','',nln,'+',esc(ln.substring(1)),'added');
-            sh+=sPair('add','',nln,'',esc(ln.substring(1)),'added');
-            nln++;i++;
-        }}else if(ln.indexOf(' ')==0){{
-            var ct=ln.substring(1);
-            uh+=uRow('ctx',oln,nln,'',esc(ct),'context');
-            sh+=sPair('ctx',oln,nln,esc(ct),esc(ct),'context');
-            oln++;nln++;i++;
-        }}else{{
-            uh+=uRow('ctx','','','',esc(ln),'context');
-            sh+=sPair('ctx','','',esc(ln),'','context');
-            i++;
-        }}
-    }}
-    return{{u:uh,s:sh}};
-}}
-
-function genBlock(fi,lines){{
-    var as=fi.additions>0?'<span class="fh-add">+'+fi.additions+'</span>':'';
-    var ds=fi.deletions>0?'<span class="fh-del">-'+fi.deletions+'</span>':'';
-    var ep=encodeURIComponent(fi.path);
-    var parts=fi.path.replace(/\\\\/g,'/').split('/');
-    var name=parts.pop(),dir=parts.join('/');
-    var h='<div class="file-hdr">'+
-        '<button class="collapse-file" aria-label="折叠文件" aria-expanded="true" onclick="foldFile(this)">⌄</button>'+
-        '<a class="fh-path" href="drifox://open-file?path='+ep+'" data-tip="点击打开"><span class="fh-name">'+esc(name)+'</span>'+
-        (dir?'<span class="fh-dir">'+esc(dir)+'</span>':'')+'</a>'+
-        as+ds+'</div>';
-    var r=genRows(lines);
-    // 🐛 修复：懒加载块首帧即按当前视图渲染（与 Python 端 _file_block 一致），
-    // 避免先显示 split 再被 applyView 纠正的闪帧。
-    var uDisp=window._cv==='unified'?'':'none';
-    var sDisp=window._cv==='split'?'':'none';
-    return h+'<div class="diff-unified" data-view="unified" style="display:'+uDisp+'">'+r.u+'</div>'+
-        '<div class="diff-split" data-view="split" style="display:'+sDisp+'">'+r.s+'</div>';
-}}
-
-
-function loadFile(id,idx){{
-    if(window._lf.has(idx))return;
-    window._lf.add(idx);
-    var fi=window._dm[idx];if(!fi)return;
-    var el=document.getElementById(id);
-    if(el){{
-        var ld=document.getElementById('ld-'+id);
-        var lines=ld?JSON.parse(ld.textContent):[];
-        el.innerHTML=genBlock(fi,lines);
-        el.removeAttribute('data-placeholder');
-        postHighlight(el);
-        applyFold(el);applyView(el);
-        el.dispatchEvent(new CustomEvent("diff-file-loaded", {{bubbles:true}}));
-    }}
-}}
-
-function applyView(c){{
-    var v=window._cv;
-    c.querySelectorAll('[data-view]').forEach(function(t){{t.style.display=t.getAttribute('data-view')===v?'':'none';}});
-}}
-
-function foldFile(button){{
-    var folded=button.closest('.file-block').classList.toggle('file-folded');
-    button.setAttribute('aria-expanded', String(!folded));
-    button.setAttribute('aria-label', folded?'展开文件':'折叠文件');
-}}
-function switchView(v){{
-    window._cv=v;
-    document.querySelectorAll('.view-tgl button').forEach(function(b){{b.classList.remove('active');}});
-    document.getElementById(v==='split'?'btn-split':'btn-unified').classList.add('active');
-    document.querySelectorAll('.file-block').forEach(function(b){{applyView(b);}});
-}}
-
-// ---- Sidebar collapse (宽度不足时自动折叠，手动切换后不再自动干预) ----
-var _sbUser=false;
-function setSidebar(collapsed){{
-    var sb=document.querySelector('.sidebar');
-    if(!sb)return;
-    sb.classList.toggle('collapsed',!!collapsed);
-    var btn=document.getElementById('sidebar-toggle');
-    if(btn)btn.innerHTML=collapsed?'&#9776;':'&#171;';
-}}
-function toggleSidebar(){{
-    var sb=document.querySelector('.sidebar');
-    _sbUser=true;
-    setSidebar(!(sb&&sb.classList.contains('collapsed')));
-}}
-function autoSidebar(){{
-    if(_sbUser)return;
-    setSidebar(window.innerWidth<680);
-}}
-window.addEventListener('resize',autoSidebar);
 
 // ---- 自绘 tooltip（样式对齐全局自定义 tooltip：主题色实底、圆角6px、细边框） ----
 var _tipEl=null;
@@ -1120,162 +696,9 @@ document.addEventListener('mouseout',function(e){{
 }});
 var _lastTipEl=null;
 
-// Context folding
-function applyFold(c){{
-    var TH=8,HD=3,TL=3;
-    // For unified: fold .du-row where data-type=context
-    // For split: fold .ds-pair where data-type=context
-    var tables=c.querySelectorAll('.diff-unified, .diff-split');
-    tables.forEach(function(t){{
-        var isSplit=t.classList.contains('diff-split');
-        var sel=isSplit?'.ds-pair':'.du-row';
-        var rows=t.querySelectorAll(sel);
-        if(!rows.length||t.dataset.foldReady)return;
-        t.dataset.foldReady='1';
-        var ranges=[],start=-1;
-        for(var i=0;i<rows.length;i++){{
-            var dt=rows[i].getAttribute('data-type');
-            if(dt==='context'){{if(start===-1)start=i;}}
-            else{{if(start!==-1){{ranges.push({{s:start,e:i-1,
-                prev:start>0?rows[start-1].getAttribute('data-type'):null,
-                next:rows[i].getAttribute('data-type')}});start=-1;}}}}
-        }}
-        if(start!==-1){{ranges.push({{s:start,e:rows.length-1,
-            prev:start>0?rows[start-1].getAttribute('data-type'):null,next:null}});}}
-        for(var r=ranges.length-1;r>=0;r--){{
-            var rg=ranges[r],cnt=rg.e-rg.s+1;
-            var kh=(rg.prev==='hunk-header'||rg.prev===null)?0:HD;
-            var kt=(rg.next==='hunk-header'||rg.next===null)?0:TL;
-            var fc=cnt-kh-kt;if(cnt<TH||fc<=0)continue;
-            var fs=rg.s+kh,fe=rg.e-kt,hidden=[];
-            for(var i=fs;i<=fe;i++){{rows[i].style.display='none';hidden.push(rows[i]);}}
-            var btn=document.createElement('div');btn.className='fold-btn';
-            btn.innerHTML='<span>&#9662;</span> '+fc+' 行未更改';
-            btn._h=hidden;
-            btn.addEventListener('click',function(){{this._h.forEach(function(rr){{rr.style.display='';}});this.style.display='none';}});
-            var anchor=fe+1<rows.length?rows[fe+1]:null;
-            if(anchor&&anchor.parentNode===t)t.insertBefore(btn,anchor);else t.appendChild(btn);
-        }}
-    }});
-}}
-
-function toggleFold(){{
-    window._ae=!window._ae;
-    var tb=document.getElementById('toggle-fold-btn');
-    document.querySelectorAll('.fold-btn').forEach(function(btn){{
-        var h=btn._h;if(!h||!h.length)return;
-        if(window._ae){{h.forEach(function(r){{r.style.display='';}});btn.style.display='none';}}
-        else{{h.forEach(function(r){{r.style.display='none';}});btn.style.display='';}}
-    }});
-    if(tb)tb.textContent=window._ae?'折叠上下文':'展开上下文';
-}}
-
-function openFile(p){{
-    var a=document.createElement('a');
-    a.href='drifox://open-file?path='+encodeURIComponent(p);
-    document.body.appendChild(a);a.click();document.body.removeChild(a);
-}}
-
-// File tree interaction
-document.querySelectorAll('.tree-item').forEach(function(item){{
-    item.addEventListener('click',function(e){{
-        e.preventDefault();
-        var tid=this.getAttribute('data-target');
-        var idx=parseInt(tid.replace('file-',''));
-        loadFile(tid,idx);
-        document.querySelectorAll('.tree-item').forEach(function(el){{el.classList.remove('active');}});
-        this.classList.add('active');
-        var t=document.getElementById(tid);
-        if(window.innerWidth<680)setSidebar(true);
-        if(t)t.scrollIntoView({{behavior:'smooth',block:'start'}});
-    }});
-}});
-
-document.addEventListener('keydown',function(e){{
-    if(e.target.closest('textarea,input,button,[contenteditable=true]'))return;
-    if(['j','k','ArrowDown','ArrowUp'].indexOf(e.key)===-1)return;
-    var items=Array.from(document.querySelectorAll('.tree-item:not([style*="display: none"])'));
-    if(!items.length)return;
-    var act=document.querySelector('.tree-item.active'),idx=items.indexOf(act);
-    if(idx===-1)idx=0;
-    if(e.key==='j'||e.key==='ArrowDown')idx=Math.min(idx+1,items.length-1);
-    else idx=Math.max(idx-1,0);
-    items[idx].click();e.preventDefault();
-}});
-
-var _st=null;
-function filterFiles(q){{
-    clearTimeout(_st);
-    _st=setTimeout(function(){{
-        q=q.toLowerCase();
-        document.querySelectorAll('.tree-item').forEach(function(item){{
-            var nm=(item.querySelector('.name')||item).textContent.toLowerCase();
-            var dr=(item.querySelector('.dir')||{{textContent:''}}).textContent.toLowerCase();
-            var tl=(item.getAttribute('title')||'').toLowerCase();
-            item.style.display=(tl+nm+dr).indexOf(q)===-1&&nm.indexOf(q)===-1&&dr.indexOf(q)===-1?'none':'';
-        }});
-    }},q?150:0);
-}}
-
-window._do=new IntersectionObserver(function(es){{
-    es.forEach(function(e){{
-        if(e.isIntersecting){{
-            var id=e.target.id,idx=parseInt(id.replace('file-',''));
-            loadFile(id,idx);
-
-        }}
-    }});
-}},{{threshold:0.1,rootMargin:'200px'}});
-
-document.querySelectorAll('.file-block').forEach(function(b){{window._do.observe(b);}});
-var diffScroll=document.getElementById('diff-scroll');
-diffScroll.addEventListener('scroll', function(){{
-    var rect=diffScroll.getBoundingClientRect();
-    var hit=document.elementFromPoint(rect.left+rect.width/2, rect.top+22);
-    var block=hit && hit.closest('.file-block');
-    if(!block)return;
-    var active=document.querySelector('.tree-item.active');
-    var next=document.querySelector('.tree-item[data-target="'+block.id+'"]');
-    if(next && next!==active){{if(active)active.classList.remove('active');next.classList.add('active');}}
-}});
-
-requestAnimationFrame(function(){{
-    document.querySelectorAll('.file-block').forEach(function(b){{ try{{postHighlight(b);}}catch(e){{}} try{{applyFold(b);}}catch(e){{}} try{{applyView(b);}}catch(e){{}} }});
-    var f=document.querySelector('.tree-item');if(f)f.classList.add('active');
-    autoSidebar();
-}});
-
-// ---- Horizontal scroll sync ----
-(function(){{
-    function syncCodeCells(container, rowSelector, cellSelector){{
-        container.querySelectorAll(rowSelector).forEach(function(row){{
-            var cells=row.querySelectorAll(cellSelector);
-            if(cells.length<2)return;
-            var _busy=false;
-            cells.forEach(function(cell){{
-                cell.addEventListener('scroll',function(){{
-                    if(_busy)return;_busy=true;
-                    var l=this.scrollLeft;
-                    cells.forEach(function(o){{if(o!==this)o.scrollLeft=l;}},this);
-                    _busy=false;
-                }});
-            }});
-        }});
-    }}
-    // Unified: 每个 .du-row 内的所有 .du-code 同步（同一行只有一个，无操作）
-    // Split: 每个 .ds-pair 内左右两个 .ds-code 同步
-    document.querySelectorAll('.file-block').forEach(function(block){{
-        syncCodeCells(block,'.ds-pair','.ds-code');
-    }});
-    // 懒加载新文件时自动绑定
-    document.addEventListener('diff-file-loaded', function(e){{
-        syncCodeCells(e.target,'.ds-pair','.ds-code');
-    }});
-}})();
 {highlight_js}
-// 立即对预渲染文件块做高亮（脚本解析完即执行，不依赖 rAF 时序）
-try{{ document.querySelectorAll('.file-block').forEach(function(b){{ postHighlight(b); }}); }}catch(e){{}}
 </script>
+{REVIEW_CONTROLS}
 </body></html>"""
 
     # ======================================================================
@@ -1352,7 +775,7 @@ try{{ document.querySelectorAll('.file-block').forEach(function(b){{ postHighlig
         if path.startswith('"') and path.endswith('"'):
             try:
                 path = ast.literal_eval("b" + path).decode("utf-8", "replace")
-            except (SyntaxError, ValueError):
+            except SyntaxError, ValueError:
                 pass
         return path[2:] if path.startswith(("a/", "b/")) else path
 
@@ -1363,7 +786,6 @@ try{{ document.querySelectorAll('.file-block').forEach(function(b){{ postHighlig
         adds = fi["additions"]
         dels = fi["deletions"]
         st = fi.get("status", "modified")
-        icon = cls._icon(p)
         name = Path(p).name
         d = str(Path(p).parent).replace("\\", "/")
         if d == ".":
@@ -1380,37 +802,18 @@ try{{ document.querySelectorAll('.file-block').forEach(function(b){{ postHighlig
                 badges += f'<span class="tree-badge del">-{dels}</span>'
         dir_h = f'<span class="dir">{cls.escape_html(d)}</span>' if d else ""
         return f'''<a href="#{fid}" class="tree-item" data-target="{fid}" data-tip="{cls.escape_html(p)}">
-            <span class="icon">{icon}</span>
             <div class="info"><span class="name">{cls.escape_html(name)}</span>{dir_h}</div>{badges}</a>'''
 
     # ---- File block (pre-rendered) ----
     @classmethod
     def _file_block(cls, fi: Dict, fid: str, default_view: str = "unified") -> str:
-        p = fi["path"]
-        adds = fi["additions"]
-        dels = fi["deletions"]
-        icon = cls._icon(p)
-        lang = cls._lang_for_path(p)
-        add_s = f'<span class="fh-add">+{adds}</span>' if adds > 0 else ""
-        del_s = f'<span class="fh-del">-{dels}</span>' if dels > 0 else ""
-        ep = cls.escape_html(p)
-        directory, _, filename = p.replace("\\\\", "/").rpartition("/")
-        name = cls.escape_html(filename)
-        dir_html = f'<span class="fh-dir">{cls.escape_html(directory)}</span>' if directory else ""
-        url = quote(p, safe="")
-        header = f"""<div class="file-hdr">
-            <button class="collapse-file" aria-label="折叠文件" aria-expanded="true" onclick="foldFile(this)">⌄</button>
-            <a class="fh-path" href="drifox://open-file?path={url}" data-tip="{ep}"><span class="fh-name">{name}</span>{dir_html}</a>
-            {add_s}{del_s}</div>"""
-
+        lang = cls._lang_for_path(fi["path"])
+        hidden = "" if fid == "file-0" else " hidden"
         rows = cls._gen_rows(fi)
-        # 🐛 修复：预加载块不走 JS loadFile → applyView 路径，之前 unified 写死
-        # display:none、split 恒显示，导致 default_view="unified" 时进去仍显示并排。
-        # 这里按 default_view 直接控制初始 display，静态 HTML 即为正确视图。
+        # 预渲染文件直接显示默认布局，无需等待脚本切换。
         unified_disp = "" if default_view == "unified" else "none"
         split_disp = "" if default_view == "split" else "none"
-        return f'''<div class="file-block" id="{fid}" data-lang="{lang}">
-            {header}
+        return f'''<div class="file-block" id="{fid}" data-lang="{lang}"{hidden}>
             <div class="diff-unified" data-view="unified" style="display:{unified_disp}">{rows["u"]}</div>
             <div class="diff-split" data-view="split" style="display:{split_disp}">{rows["s"]}</div></div>'''
 
@@ -1452,17 +855,8 @@ try{{ document.querySelectorAll('.file-block').forEach(function(b){{ postHighlig
                 if m:
                     oln = int(m.group(1))
                     nln = int(m.group(2))
-                esc = cls.escape_html(ln)
-                u.append(
-                    f'<div class="du-row hh" data-type="hunk-header">'
-                    f'<span class="du-num"></span><span class="du-num"></span>'
-                    f'<span class="du-sign"></span><span class="du-code">{esc}</span></div>'
-                )
-                s.append(
-                    '<div class="ds-pair hh" data-type="hunk-header">'
-                    f'<div class="ds-side"><span class="ds-num"></span><span class="ds-code">{esc}</span></div>'
-                    '<div class="ds-side"><span class="ds-num"></span><span class="ds-code"></span></div></div>'
-                )
+                u.append('<div class="du-row hh" data-type="hunk-header"></div>')
+                s.append('<div class="ds-pair hh" data-type="hunk-header"></div>')
                 i += 1
 
             elif ln.startswith("-"):
@@ -1487,76 +881,47 @@ try{{ document.querySelectorAll('.file-block').forEach(function(b){{ postHighlig
                 ac = len(add_texts)
                 pc = min(dc, ac)
 
-                # ===== UNIFIED: 删除块 + 新增块，不逐行配对 =====
-                for k in range(dc):
-                    cls_suffix = "del-s" if (k == 0 and dc > 1) else ("del-e" if k == dc - 1 else "del-m")
-                    if dc == 1:
-                        cls_suffix = "del-e"
-                    # 仅在可配对的行上做 word-diff
-                    if k < pc:
-                        o_h, n_h = _wd(del_texts[k], add_texts[k])
-                        u.append(
-                            f'<div class="du-row {cls_suffix}" data-type="deleted">'
-                            f'<span class="du-num">{del_nums[k]}</span><span class="du-num"></span>'
-                            f'<span class="du-sign">-</span><span class="du-code">{o_h}</span></div>'
-                        )
-                    else:
-                        u.append(
-                            f'<div class="du-row {cls_suffix}" data-type="deleted">'
-                            f'<span class="du-num">{del_nums[k]}</span><span class="du-num"></span>'
-                            f'<span class="du-sign">-</span><span class="du-code">{_h(del_texts[k])}</span></div>'
-                        )
-                for k in range(ac):
-                    cls_suffix = "add-s" if (k == 0 and ac > 1) else ("add-e" if k == ac - 1 else "add-m")
-                    if ac == 1:
-                        cls_suffix = "add-e"
-                    if k < pc:
-                        o_h, n_h = _wd(del_texts[k], add_texts[k])
-                        u.append(
-                            f'<div class="du-row {cls_suffix}" data-type="added">'
-                            f'<span class="du-num"></span><span class="du-num">{add_nums[k]}</span>'
-                            f'<span class="du-sign">+</span><span class="du-code">{n_h}</span></div>'
-                        )
-                    else:
-                        u.append(
-                            f'<div class="du-row {cls_suffix}" data-type="added">'
-                            f'<span class="du-num"></span><span class="du-num">{add_nums[k]}</span>'
-                            f'<span class="du-sign">+</span><span class="du-code">{_h(add_texts[k])}</span></div>'
-                        )
-
-                # ===== SPLIT: 修改行做 word-diff，纯删/纯增行 做空对侧 =====
-                for k in range(dc):
-                    if k < pc:
-                        o_h, n_h = _wd(del_texts[k], add_texts[k])
-                        s.append(
-                            f'<div class="ds-pair mod" data-type="modified">'
-                            f'<div class="ds-side"><span class="ds-num">{del_nums[k]}</span><span class="ds-code">{o_h}</span></div>'
-                            f'<div class="ds-side"><span class="ds-num">{add_nums[k]}</span><span class="ds-code">{n_h}</span></div></div>'
-                        )
-                    else:
-                        s.append(
-                            f'<div class="ds-pair del" data-type="deleted">'
-                            f'<div class="ds-side"><span class="ds-num">{del_nums[k]}</span><span class="ds-code">{_h(del_texts[k])}</span></div>'
-                            f'<div class="ds-side"><span class="ds-num"></span><span class="ds-code"></span></div></div>'
-                        )
-                for k in range(pc, ac):
-                    s.append(
-                        f'<div class="ds-pair add" data-type="added">'
-                        f'<div class="ds-side"><span class="ds-num"></span><span class="ds-code"></span></div>'
-                        f'<div class="ds-side"><span class="ds-num">{add_nums[k]}</span><span class="ds-code">{_h(add_texts[k])}</span></div></div>'
+                # 单栏先删后增，并排按位置配对。相同文本只做一次词级比较和着色。
+                pairs = [_wd(del_texts[k], add_texts[k]) for k in range(pc)]
+                for k, number in enumerate(del_nums):
+                    old = pairs[k][0] if k < pc else _h(del_texts[k])
+                    u.append(
+                        f'<div class="du-row" data-type="deleted">'
+                        f'<span class="du-num">{number}</span><span class="du-num"></span>'
+                        f'<span class="du-code">{old}</span></div>'
                     )
+                    kind, change = ("mod", "modified") if k < pc else ("del", "deleted")
+                    new_number, new = (add_nums[k], pairs[k][1]) if k < pc else ("", "")
+                    s.append(
+                        f'<div class="ds-pair {kind}" data-type="{change}">'
+                        f'<div class="ds-side"><span class="ds-num">{number}</span><span class="ds-code">{old}</span></div>'
+                        f'<div class="ds-side"><span class="ds-num">{new_number}</span><span class="ds-code">{new}</span></div></div>'
+                    )
+                for k, number in enumerate(add_nums):
+                    new = pairs[k][1] if k < pc else _h(add_texts[k])
+                    u.append(
+                        f'<div class="du-row" data-type="added">'
+                        f'<span class="du-num"></span><span class="du-num">{number}</span>'
+                        f'<span class="du-code">{new}</span></div>'
+                    )
+                    if k >= pc:
+                        s.append(
+                            '<div class="ds-pair add" data-type="added">'
+                            '<div class="ds-side"><span class="ds-num"></span><span class="ds-code"></span></div>'
+                            f'<div class="ds-side"><span class="ds-num">{number}</span><span class="ds-code">{new}</span></div></div>'
+                        )
 
             elif ln.startswith("+"):
-                # 孤立新增（前面没有删除行）— 无底部边框
+                new = _h(ln[1:])
                 u.append(
-                    f'<div class="du-row add-m" data-type="added">'
+                    f'<div class="du-row" data-type="added">'
                     f'<span class="du-num"></span><span class="du-num">{nln}</span>'
-                    f'<span class="du-sign">+</span><span class="du-code">{_h(ln[1:])}</span></div>'
+                    f'<span class="du-code">{new}</span></div>'
                 )
                 s.append(
                     f'<div class="ds-pair add" data-type="added">'
                     f'<div class="ds-side"><span class="ds-num"></span><span class="ds-code"></span></div>'
-                    f'<div class="ds-side"><span class="ds-num">{nln}</span><span class="ds-code">{_h(ln[1:])}</span></div></div>'
+                    f'<div class="ds-side"><span class="ds-num">{nln}</span><span class="ds-code">{new}</span></div></div>'
                 )
                 nln += 1
                 i += 1
@@ -1564,9 +929,9 @@ try{{ document.querySelectorAll('.file-block').forEach(function(b){{ postHighlig
             elif ln.startswith(" "):
                 ct = _h(ln[1:] if ln else "")
                 u.append(
-                    f'<div class="du-row ctx" data-type="context">'
+                    f'<div class="du-row" data-type="context">'
                     f'<span class="du-num">{oln}</span><span class="du-num">{nln}</span>'
-                    f'<span class="du-sign"></span><span class="du-code">{ct}</span></div>'
+                    f'<span class="du-code">{ct}</span></div>'
                 )
                 s.append(
                     f'<div class="ds-pair ctx" data-type="context">'
@@ -1580,9 +945,9 @@ try{{ document.querySelectorAll('.file-block').forEach(function(b){{ postHighlig
             else:
                 esc = _h(ln)
                 u.append(
-                    f'<div class="du-row ctx" data-type="context">'
+                    f'<div class="du-row" data-type="context">'
                     f'<span class="du-num"></span><span class="du-num"></span>'
-                    f'<span class="du-sign"></span><span class="du-code">{esc}</span></div>'
+                    f'<span class="du-code">{esc}</span></div>'
                 )
                 s.append(
                     '<div class="ds-pair ctx" data-type="context">'
@@ -1622,30 +987,13 @@ try{{ document.querySelectorAll('.file-block').forEach(function(b){{ postHighlig
                 {
                     "id": f"file-{i}",
                     "path": fi["path"],
-                    "icon": cls._icon(fi["path"]),
                     "additions": fi["additions"],
                     "deletions": fi["deletions"],
                     "status": fi.get("status", "modified"),
-                    "lang": cls._lang_for_path(fi["path"]),
                 }
             )
         r = json.dumps(data).decode("utf-8")
         return r.replace("</", "\\u003C/")
-
-    # ---- Icon ----
-    @classmethod
-    def _icon(cls, path: str) -> str:
-        if path.endswith(".py"):
-            return "&#128464;"
-        elif path.endswith(".json"):
-            return "&#128196;"
-        elif path.endswith((".js", ".ts")):
-            return "&#128203;"
-        elif path.endswith((".html", ".css", ".htm")):
-            return "&#127760;"
-        elif path.endswith((".md", ".txt")):
-            return "&#128214;"
-        return "&#128196;"
 
     # ---- Diff generation ----
     @classmethod
@@ -1797,4 +1145,5 @@ pre{{padding:16px;font-family:var(--mono);font-size:12px;line-height:1.55;white-
 <script>function cp(){{var t=document.getElementById('payload').innerText;var ta=document.createElement('textarea');
 ta.value=t;document.body.appendChild(ta);ta.select();document.execCommand('copy');document.body.removeChild(ta);
 var tip=document.getElementById('copied');tip.style.display='inline';setTimeout(function(){{tip.style.display='none'}},1400);}}</script>
+{PAYLOAD_CONTROLS}
 </body></html>"""

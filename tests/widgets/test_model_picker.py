@@ -42,6 +42,19 @@ def test_roundtrip_and_follow_state(qapp):
     assert row.model_combo.isEnabled() is False
 
 
+def test_disabled_model_hint_is_never_an_option(qapp):
+    row = _build_row([("空服务商", [])])
+    assert row.model_combo.placeholderText() == "请先选择服务商"
+    assert row.model_combo.count() == 0
+    assert row.currentData() == ""
+    row.setCurrentData("空服务商:")
+    assert row.model_combo.placeholderText() == "暂无可用模型"
+    assert row.model_combo.currentData() is None
+    row.setCurrentData("旧模型")
+    assert row.model_combo.placeholderText() == ""
+    assert row.currentData() == "旧模型"
+
+
 def test_set_current_data_does_not_emit(qapp):
     """回显不得触发 valueChanged（否则表单会循环写盘）。"""
     row = _build_row()

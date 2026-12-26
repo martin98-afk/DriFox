@@ -869,6 +869,9 @@ class CodeWebViewer(ServoView):
             and screen.size().height() * screen.devicePixelRatio() <= 3200
             for screen in QApplication.screens()
         )
+        self._quad_requested = self._dense_canvas and all(
+            screen.size().height() * screen.devicePixelRatio() <= 1600 for screen in QApplication.screens()
+        )
         self._canvas_visibility = None
         self._band_has_svg = False
         owner = chat_servo_owner(parent) if _shared_chat_owner is None else _shared_chat_owner
@@ -1567,7 +1570,9 @@ class CodeWebViewer(ServoView):
             pixels = max(1, round(self.width() * ratio))
             band = min(4000, self._compact_canvas_pixels // pixels)
             if self.__dict__.get("_dense_canvas"):
-                band = min(band, 3200 if pixels <= 4000 else 1600 if pixels <= 8000 else 800)
+                # 四组合并仅用于一条原分辨率绘制带能覆盖整屏的设备。
+                unit = 400 if self.__dict__.get("_quad_canvas") else 800
+                band = min(band, unit * (4 if pixels <= 4000 else 2 if pixels <= 8000 else 1))
             limit = min(limit, max(1, int(band / ratio)))
         if not self.__dict__.get("_full_card_height"):
             return min(self.height(), limit)
@@ -1622,10 +1627,12 @@ class CodeWebViewer(ServoView):
             self._frame_budget = bool(event.get("frame_budget") and self._scene_replay)
             self._script_batch = bool(event.get("script_batch") and self._frame_budget)
             self._retained_handoff = bool(event.get("retained_handoff") and self._frame_budget)
+            self._retained_frontier = bool(event.get("retained_frontier") and self._retained_handoff)
             if self._frame_budget:
                 cover = self.page().__dict__.get("_history_cover")
                 if cover is not None and cover.__dict__.get("_reserve_rows"):
                     self._reserve_rows = cover._reserve_rows
+            self._quad_canvas = bool(event.get("quad_canvas") and self.__dict__.get("_quad_requested"))
             if not self._scene_replay:
                 self._dense_canvas = False
             self._composite_band = bool(event.get("composite_band") and event.get("canvas"))
@@ -1667,6 +1674,17 @@ class CodeWebViewer(ServoView):
 
     def _sync_visible_band(self):
         if not self._is_js_ready or self._band_pending is not None or self.__dict__.get("_exporting_image"):
+            return
+        # 已停放的完整静态原图没有可切换的绘制带。尺寸、倍率改变时仍走常规校验。
+        if (
+            self.__dict__.get("_quad_canvas") and self._frames_paused
+            and not self._paint_y and not self._image_y and not self.__dict__.get("_plane_active")
+            and not self._streaming and not self._has_charts
+            and self._canvas_visibility is not None and self._canvas_visibility.has_snapshot()
+            and self._image.devicePixelRatioF() == (ratio := self.devicePixelRatioF())
+            and self._image.height() == round(self.height() * ratio)
+            and self._image.width() == round(self.width() * ratio)
+        ):
             return
         self._resize_page()  # 外层窗口改变高度时，正文控件的逻辑尺寸可能完全不变。
         surface = self._surface_height()
@@ -3162,7 +3180,8 @@ class CodeWebViewer(ServoView):
         self.__dict__.pop("_reset_installed", None)
         if self.__dict__.get("_frame_budget"):
             motion = "window._dfxMotion=matchMedia('(prefers-reduced-motion: reduce)');" if self.__dict__.get("_retained_handoff") else ""
-            self.page().runJavaScript("window._dfxFrameBudget=true;" + motion)
+            flags = "window._dfxFrontier=true;" if self.__dict__.get("_retained_frontier") else ""
+            self.page().runJavaScript("window._dfxFrameBudget=true;" + motion + flags)
         if self._canvas_visibility is not None:
             self._canvas_visibility.schedule()
         # 崩溃/上下文丢失自愈成功的唯一确认点（contentReady 已到）。
@@ -7134,7 +7153,8 @@ class CodeWebViewer(ServoView):
                     }}
                     var tailNode = dest.lastChild;
                     if (tailNode && tailNode.nodeType === 3) {{
-                        tailNode.appendData(text);
+                        if (window._dfxFrontier) appendMeasuredText(tailNode, text);
+                        else tailNode.appendData(text);
                     }} else {{
                         dest.appendChild(document.createTextNode(text));
                     }}
@@ -7858,6 +7878,48 @@ class CodeWebViewer(ServoView):
                     setTimeout(() => reportHeightDebounced(), 30);
                 }}
                 {_CONTENT_AUTOSCROLL_JS}
+                // 保留上一轮已核验的正文长度和实体权重。只有同一个文本节点
+                // 的单次追加可以沿用，其余结构、属性、异步图表变化全部重算。
+                function contentSummary(root, selector, cap, weight) {{
+                    const enabled = window._dfxFrontier && window._streamingActive && window.MutationObserver;
+                    let observer = root._dfxObserver;
+                    if (!enabled && observer) {{
+                        observer.disconnect();
+                        delete root._dfxObserver;
+                        delete root._dfxSummary;
+                    }}
+                    if (enabled) {{
+                        if (!observer) {{
+                            observer = root._dfxObserver = new MutationObserver(() => {{ root._dfxSummary = null; }});
+                            observer.observe(root, {{childList:true, characterData:true, attributes:true, subtree:true}});
+                        }}
+                        if (observer.takeRecords().length) root._dfxSummary = null;
+                        if (root._dfxSummary) return root._dfxSummary;
+                    }}
+                    const value = root.textContent || '';
+                    const count = root.querySelectorAll(selector).length;
+                    const result = {{length:value.length + Math.min(count, cap) * weight, solid:!!count || /\\S/.test(value)}};
+                    if (enabled) root._dfxSummary = result;
+                    return result;
+                }}
+                function appendMeasuredText(node, text) {{
+                    const root = document.getElementById('content-placeholder');
+                    const observer = root?._dfxObserver;
+                    const summary = root?._dfxSummary;
+                    if (!summary || !observer || !root.contains(node)) {{
+                        node.appendData(text);
+                        return;
+                    }}
+                    root._dfxSummary = null;
+                    const clean = !observer.takeRecords().length;
+                    node.appendData(text);
+                    const records = observer.takeRecords();
+                    if (clean && records.length === 1 && records[0].type === 'characterData' && records[0].target === node) {{
+                        summary.length += text.length;
+                        summary.solid = summary.solid || /\\S/.test(text);
+                        root._dfxSummary = summary;
+                    }}
+                }}
                 function reportHeight(explicitToggle) {{
                     // 拼图期间 body 临时受限于视口高度，撤下样式时会重新测量。
                     if (document.getElementById('dfx-export-style')) return;
@@ -7912,18 +7974,13 @@ class CodeWebViewer(ServoView):
                     // 口径修正：每个实体内容节点按等效字符折算计重，纯图表正文不再判空。
                     // 该字段只用于「是否近乎空」的判据，折算值不影响真实文本语义。
                     var _cl = -1;
-                    var _cpText = '';
+                    var _hasSolid = false;
                     try {{
                         var _cpL = document.getElementById('content-placeholder');
                         if (_cpL) {{
-                            _cpText = _cpL.textContent || '';
-                            _cl = _cpText.length;
-                            // 实体内容（图/表/码/公式/插件组件）本身承载信息但没有文本，
-                            // 按 SOLID_WEIGHT 折算；上限避免巨型表格把哨兵永久压制。
-                            var _solid = _cpL.querySelectorAll(_CP_SOLID_SEL);
-                            if (_solid.length) {{
-                                _cl += Math.min(_solid.length, _CP_SOLID_MAX) * _CP_SOLID_WEIGHT;
-                            }}
+                            const summary = contentSummary(_cpL, _CP_SOLID_SEL, _CP_SOLID_MAX, _CP_SOLID_WEIGHT);
+                            _cl = summary.length;
+                            _hasSolid = summary.solid;
                         }}
                     }} catch (_e2) {{}}
                     // [T38] 空正文折叠：长工具循环期间正文无内容却仍占一块空白，
@@ -7933,7 +7990,6 @@ class CodeWebViewer(ServoView):
                     try {{
                         var _cpE = document.getElementById('content-placeholder');
                         if (_cpE) {{
-                            var _hasSolid = /\\S/.test(_cpText) || !!(_solid && _solid.length);
                             var _blank = !_hasSolid;
                             if (_blank !== _cpE._blankState) {{
                                 _cpE._blankState = _blank;
@@ -11443,12 +11499,19 @@ class CodeWebViewer(ServoView):
             not live_key_now or any(item.key == live_key_now for item in (*content_ops.items, *tool_ops.items))
         ):
             js.append("if(typeof window._v2LiveFlush==='function')window._v2LiveFlush();")
-        if force_full:
+        # 新消息交接时，上一条回复的阅读位置、图表与折叠态不属于新消息。
+        # 仅在重置和首个补丁同批提交时走此路，同一条消息的刷新仍保留完整状态。
+        fresh_slot = (
+            force_full and self.__dict__.get("_retained_frontier")
+            and "_history_scripts" in self.__dict__ and self._is_history and not self._streaming
+            and self._full_card_height and page.__dict__.get("_history_cover") is not None
+        )
+        if force_full and not fresh_slot:
             # 整页清空前快照滚动位置（body / 正文容器 / 工具区）：清空瞬间
             # scrollHeight 归零，scrollTop 被浏览器强制钳到 0 且不会自己回来
             # → 流式期间用户上滚阅读被弹回顶部。restore 见下方 patch 之后。
             js.append("if(typeof window._v2ScrollSave==='function')window._v2ScrollSave();")
-        elif _has_patch_ops:
+        elif _has_patch_ops and not fresh_slot:
             # 局部 patch 的锚点包（不清容器，故用「视口顶第一个块 + 偏移」而不是
             # scrollTop 快照）：替换块在视口上方且高度变化时保持阅读位置。
             js.append(
@@ -11456,7 +11519,7 @@ class CodeWebViewer(ServoView):
                 "window._v2AnchorC=window._v2AnchorCapture(document.getElementById('content-placeholder'));"
                 "window._v2AnchorT=window._v2AnchorCapture(document.getElementById('tool-content'));}"
             )
-        if force_full:
+        if force_full and not fresh_slot:
             # 全量落地前清两个容器：v2 首帧 / 内容整体替换 / ctx 切换时容器里
             # 可能残留旧路径节点（无 data-block-key，splice 不认），不清会叠加。
             # 清空即销毁全部 echarts 节点 → 先逐个 dispose（同 refresh_theme 语义）。
@@ -11524,7 +11587,7 @@ class CodeWebViewer(ServoView):
                 + json.dumps(_pending_tail).decode("utf-8")
                 + (",true);" if reveal_tail else ",false);")
             )
-        if force_full:
+        if force_full and not fresh_slot:
             js.append("if(typeof window._v2FinishWidgetCarry==='function')window._v2FinishWidgetCarry();")
             # 清空后：先回填折叠态/body（插入时即终态），再还原滚动位置。
             # 两者都必须在 _v2AfterPatch 之前（它里面的搬移还会再动一次高度）。
@@ -11534,7 +11597,7 @@ class CodeWebViewer(ServoView):
                 "document.getElementById('tool-content')],window.__v2Carry);window.__v2Carry=null;}"
             )
             js.append("if(typeof window._v2ScrollRestore==='function')window._v2ScrollRestore();")
-        elif _has_patch_ops:
+        elif _has_patch_ops and not fresh_slot:
             js.append(
                 "if(typeof window._v2AnchorRestore==='function'){"
                 "window._v2AnchorRestore(document.getElementById('content-placeholder'),window._v2AnchorC);"

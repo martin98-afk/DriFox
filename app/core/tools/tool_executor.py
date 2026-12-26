@@ -1285,9 +1285,12 @@ class ToolExecutor:
         # 旧 services 键由能力池投影：只有一份实现（providers/tool_core.py）。
         # 键表进程级冻结（_tool_legacy_projection），只消除重复的静态过滤；
         # pool.legacy / "cap in pool" 仍每次调用，host 相关值不缓存。
+        # 显式声明所需旧键的工具只投影这些键，避免纯脚本和读文件也初始化 MCP、子代理。
+        # 未声明的插件仍保留全部兼容键。这里仅收窄投影，授权仍由能力池判定。
+        requested = (getattr(reg, "metadata", None) or {}).get("legacy_services")
         services = {}
         for _old, _cap in _tool_legacy_projection():
-            if _cap in pool:
+            if (requested is None or _old in requested) and _cap in pool:
                 # 用 pool.legacy 而非 pool[_cap]：一个能力可对应多个语义不同的
                 # 旧键（如 agent.read → get_agent_manager / get_agent_prompt），
                 # 直接取主实现会让两个键拿到同一个值。
@@ -1299,7 +1302,8 @@ class ToolExecutor:
                 services[_svc_key] = _AuditedService(plugin_name, _svc_key, services[_svc_key])
 
         # subagent 历史上走 ctx["sub_agent_manager"] 而非 services 键，单独取
-        sub_agent = pool["subagent.run"] if "subagent.run" in pool else None
+        needs_subagent = requested is None or "sub_agent_manager" in requested
+        sub_agent = pool["subagent.run"] if needs_subagent and "subagent.run" in pool else None
         if sub_agent is not None:
             sub_agent = _AuditedService(plugin_name, "subagent", sub_agent)
 

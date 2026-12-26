@@ -16,10 +16,45 @@ import pytest
 from app.widgets.servo_view import (
     ServoView,
     _apply_servo_process_defaults,
+    _canvas_options,
     _frame_buffer_capacity,
     _servo_diag_interval_ms,
     servo_host_path,
 )
+
+
+@pytest.mark.parametrize("platform", ("darwin", "win32", "linux", "other"))
+def test_local_canvas_transport(platform):
+    assert not _canvas_options(platform, "0")
+    assert bool(_canvas_options(platform, None)) == (platform == "darwin")
+    options = _canvas_options(platform, "1")
+    if platform == "other":
+        assert not options
+    else:
+        assert options == {"canvas": True, "native_rows": platform == "darwin"}
+        assert not _canvas_options(platform, "1", portable=True)["native_rows"]
+
+
+@pytest.mark.parametrize("case", ("empty", "full", "busy", "retired", "partial", "flood"))
+def test_history_pipe_drain_is_bounded(case):
+    from app.widgets.servo_view import _ChatServoProcess
+
+    calls = []
+    sizes = iter((0,) if case == "empty" else range(1000, -1, -1) if case == "flood" else (42, 17, 0))
+
+    def publish(ms):
+        calls.append(ms)
+        # 处理回执时可能同步排入下一批，禁止嵌套推进。
+        _ChatServoProcess._publish_handoff(proc)
+        return case != "full"
+
+    proc = SimpleNamespace(
+        retiring=case == "retired", _publishing=case == "busy",
+        state=lambda: QProcess.Running, bytesToWrite=lambda: next(sizes), waitForBytesWritten=publish,
+    )
+    _ChatServoProcess._publish_handoff(proc)
+    assert calls == [0] * {"full": 1, "partial": 2, "flood": 12}.get(case, 0)
+    assert proc._publishing == (case == "busy")
 
 
 def test_servo_diagnostics_are_opt_in(monkeypatch):

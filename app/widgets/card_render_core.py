@@ -4737,6 +4737,14 @@ _STREAMING_DOCK_JS = """
 # 内存与 CPU 成本显著下降。
 _RESET_CONTENT_FOR_REUSE_JS = """
                 (function () {
+                    // 已归还的滚动位置在移除正文前一次清空，避免重置中途反复排版空容器。
+                    if (window._dfxFrontier) {
+                        for (const element of [document.body, document.getElementById('content-placeholder'), document.getElementById('tool-content')]) {
+                            if (element && element.scrollTop) element.scrollTop = 0;
+                        }
+                        window._dfxHistoryTag?.remove();
+                        delete window._dfxHistoryTag;
+                    }
                     window._dfxBandMarker?.remove();
                     delete window._dfxBandMarker;
                     document.documentElement.style.removeProperty('--dfx-page-top');
@@ -4746,13 +4754,13 @@ _RESET_CONTENT_FOR_REUSE_JS = """
                     // 摘录控件可能先于复用页面销毁，清掉随正文提交的交接底色。
                     document.head.querySelector('style[id^="dfx-history-backdrop-"]')?.remove();
                     var c = document.getElementById('content-placeholder');
-                    if (c) { c.innerHTML = ''; c.removeAttribute('data-pending-break'); c.scrollTop = 0;
+                    if (c) { c.innerHTML = ''; c.removeAttribute('data-pending-break'); if (!window._dfxFrontier) c.scrollTop = 0;
                         delete c._groupOverrides; }
                     document.body.classList.remove('dfx-grouped', 'dock-reading');
                     window._dfxSetResizing?.(false);
                     window._dfxCancelGroupMotion?.();
                     var t = document.getElementById('tool-content');
-                    if (t) { t.innerHTML = ''; t.scrollTop = 0; }
+                    if (t) { t.innerHTML = ''; if (!window._dfxFrontier) t.scrollTop = 0; }
                     // 计数药丸复位：清空工具区不等于清空头部文本，不复位会让
                     // 复用卡在新内容到达前顶着上一张卡的「N 次思考 · N 次操作」
                     var _tsc = document.querySelector('#tool-separator > .ts-count');
@@ -4793,7 +4801,7 @@ _RESET_CONTENT_FOR_REUSE_JS = """
                         _tcR0._downScrollBaseMax = 0;
                         _tcR0._dfxReleaseRaf = 0;
                     }
-                    document.body.scrollTop = 0;
+                    if (!window._dfxFrontier) document.body.scrollTop = 0;
                     window._userScrolledWithin = false;
                     window._userScrolledUp = false;
                     window._suppressScrollEvent = false;

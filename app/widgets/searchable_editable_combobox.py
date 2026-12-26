@@ -1,9 +1,8 @@
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QCompleter
-from app.ui import EditableComboBox
 
-from app.utils.design_tokens import Colors, font_size_css, readable_text_on
-from app.utils.utils import get_font_family_css
+from app.ui import EditableComboBox
+from app.utils.design_tokens import Colors, set_style_sheet_if_changed
 
 MAX_COMBO_VISIBLE_ITEMS = 15  # 下拉框最大同时显示数量
 
@@ -25,8 +24,8 @@ class SearchableEditableComboBox(EditableComboBox):
         # 2. 使用标准的 setCompleter 方法注册
         self.setCompleter(self._search_completer)
 
-        # 3. 应用主题感知样式（含 QLineEdit、下拉列表、补全弹窗）
-        self._apply_theme_style()
+        # 补全列表是独立窗口，单独复用下拉菜单样式。
+        self._search_completer.popup().setStyleSheet(self._popup_style(Colors))
 
         # 内部维护一个纯文本列表用于同步
         self._item_texts = []
@@ -39,105 +38,13 @@ class SearchableEditableComboBox(EditableComboBox):
         except Exception:
             pass
 
-    def _combo_lineedit_style(self) -> str:
-        """主题感知的 QLineEdit 内嵌输入框样式"""
-        Colors.refresh()
-        return f"""
-            QLineEdit {{
-                background-color: {Colors.CONTENT_BG};
-                color: {Colors.TEXT_PRIMARY};
-                border: 1px solid {Colors.BORDER};
-                border-radius: 4px;
-                padding: 4px 8px;
-                selection-background-color: {Colors.TEXT_ACCENT};
-                {font_size_css(12)}
-                {get_font_family_css()}
-            }}
-            QLineEdit:focus {{
-                border-color: {Colors.INPUT_FOCUS_BORDER};
-            }}
-            QLineEdit::placeholder {{
-                color: {Colors.INPUT_PLACEHOLDER};
-            }}
-        """
-
-    def _dropdown_style(self) -> str:
-        """主题感知的下拉列表样式"""
-        Colors.refresh()
-        selected_fg = readable_text_on(Colors.TEXT_ACCENT, Colors.BUTTON_TEXT_ON_ACCENT)
-        return f"""
-            QAbstractItemView {{
-                background-color: {Colors.CONTENT_BG};
-                color: {Colors.TEXT_PRIMARY};
-                border: 1px solid {Colors.BORDER};
-                border-radius: 6px;
-                padding: 4px;
-                outline: none;
-            }}
-            QAbstractItemView::item {{
-                padding: 6px 14px 6px 12px;
-                min-height: 36px;
-                border-radius: 3px;
-                color: {Colors.TEXT_PRIMARY};
-            }}
-            QAbstractItemView::item:hover {{
-                background-color: {Colors.HOVER_BG};
-            }}
-            QAbstractItemView::item:selected {{
-                background-color: {Colors.TEXT_ACCENT};
-                color: {selected_fg};
-            }}
-        """
-
-    def _completer_popup_style(self) -> str:
-        """主题感知的补全弹窗样式"""
-        Colors.refresh()
-        selected_fg = readable_text_on(Colors.TEXT_ACCENT, Colors.BUTTON_TEXT_ON_ACCENT)
-        return f"""
-            QAbstractItemView {{
-                background-color: {Colors.CONTENT_BG};
-                color: {Colors.TEXT_PRIMARY};
-                border: 1px solid {Colors.BORDER};
-                border-radius: 4px;
-                padding: 4px;
-                outline: none;
-            }}
-            QAbstractItemView::item {{
-                padding: 6px 14px 6px 12px;
-                min-height: 36px;
-                border-radius: 3px;
-                color: {Colors.TEXT_PRIMARY};
-            }}
-            QAbstractItemView::item:hover {{
-                background-color: {Colors.HOVER_BG};
-            }}
-            QAbstractItemView::item:selected {{
-                background-color: {Colors.TEXT_ACCENT};
-                color: {selected_fg};
-            }}
-        """
-
-    def _apply_theme_style(self):
-        """应用主题感知样式（QLineEdit + 下拉 + 补全弹窗）"""
-        self.setStyleSheet(self._combo_lineedit_style())
-        self._style_completer_popup()
-        # 刷新已存在的下拉菜单样式
-        try:
-            self.view().setStyleSheet(self._dropdown_style())
-        except Exception:
-            pass
+    def _sync_style(self):
+        super()._sync_style()
+        if hasattr(self, "_search_completer"):
+            set_style_sheet_if_changed(self._search_completer.popup(), self._popup_style(Colors))
 
     def refresh_style(self):
-        """主题变更时刷新所有子控件样式"""
-        self._apply_theme_style()
-
-    def _style_completer_popup(self):
-        """给补全弹出列表设置主题感知样式"""
-        try:
-            popup = self._search_completer.popup()
-            popup.setStyleSheet(self._completer_popup_style())
-        except Exception:
-            pass
+        self._sync_style()
 
     def addItem(self, text: str, icon=None, userData=None):
         """重写单条添加：去重（基类 addItem 不查重，重复调用会产生重复菜单项）"""

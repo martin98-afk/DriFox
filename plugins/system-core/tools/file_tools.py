@@ -528,7 +528,8 @@ def _read_impl(tool_ctx, **kwargs):
         page = f"has_more=true next_startline={end_idx + 1}" if has_more else "has_more=false"
         ref = engine.issue(owner, full_path, raw, [(startline, end_idx)]) if editable else None
         tag = f" [ref={ref}]" if ref else ""
-        fingerprint = _fingerprint(raw) if ref else ""
+        # 嵌套 read 只交付 data。保留完整快照与可编辑 ref，跳过仅用于展示的全文哈希。
+        fingerprint = _fingerprint(raw) if ref and not tool_ctx.get("structured_result") else ""
         fingerprint_tag = f"#{fingerprint}" if fingerprint else ""
         header = f"#File: {display}{fingerprint_tag}{tag} (Lines {startline}-{end_idx} of {total_lines}) {page}"
         if show_line_numbers:
@@ -1690,7 +1691,7 @@ def register(registry):
         summarize=_make_file_summarize("read"),
         # provides_image：读取图片时返回 image_data（协议 B），供 chat_worker 视觉模型注入
         result_view=_read_result_view,
-        metadata={"permission_arg": "filePath", "provides_image": True, "ptc_parallel": True, "discovery_intent": "file_read"},
+        metadata={"legacy_services": ("window_state",), "permission_arg": "filePath", "provides_image": True, "ptc_parallel": True, "discovery_intent": "file_read"},
     )
     registry.register(
         "write", _WRITE_SCHEMA, impl=_write_impl,
@@ -1701,7 +1702,7 @@ def register(registry):
         summarize=_make_file_summarize("write"),
         render=_render_edit_diff_body,  # 全部 diff 渲染走插件闭包（主程序无兜底）
         keep_in_content=True,  # diff 卡常驻正文，不迁入工具折叠区
-        metadata={"permission_arg": "filePath", "discovery_intent": "file_create"},
+        metadata={"legacy_services": ("window_state",), "permission_arg": "filePath", "discovery_intent": "file_create"},
     )
     registry.register(
         "edit", _EDIT_SCHEMA, impl=_edit_impl,
@@ -1714,7 +1715,7 @@ def register(registry):
         summarize=_make_file_summarize("edit"),
         # reconstruct_diff：历史消息 diff 缺失时，渲染层按 operations 参数重建伪 diff
         # （仅 edit 的 operations/anchor/lines 结构支持重建）
-        metadata={"permission_arg": "filePath", "reconstruct_diff": True, "discovery_intent": "file_patch"},
+        metadata={"legacy_services": ("window_state",), "permission_arg": "filePath", "reconstruct_diff": True, "discovery_intent": "file_patch"},
     )
     registry.register(
         "multi_edit", _MULTI_EDIT_SCHEMA, impl=_multi_edit_impl,
@@ -1725,7 +1726,7 @@ def register(registry):
         keep_in_content=True,
         preview=_desc_preview(_make_file_preview("multi_edit"), _file_path_tail),
         summarize=_make_file_summarize("multi_edit"),
-        metadata={"permission_arg": "filePath", "discovery_intent": "file_batch"},
+        metadata={"legacy_services": ("window_state",), "permission_arg": "filePath", "discovery_intent": "file_batch"},
     )
     registry.register(
         "grep", _GREP_SCHEMA, impl=_grep_impl,
@@ -1735,7 +1736,7 @@ def register(registry):
         render_mode="inline",
         preview=_make_file_preview("grep"),
         summarize=_make_file_summarize("grep"),
-        metadata={"ptc_parallel": True, "discovery_intent": "source_text"},
+        metadata={"legacy_services": ("window_state",), "ptc_parallel": True, "discovery_intent": "source_text"},
     )
     registry.register(
         "list", _LIST_SCHEMA, impl=_list_impl,
@@ -1745,7 +1746,7 @@ def register(registry):
         render_mode="inline",
         preview=_make_file_preview("list"),
         summarize=_make_file_summarize("list"),
-        metadata={"ptc_parallel": True, "discovery_intent": "directory"},
+        metadata={"legacy_services": ("window_state",), "ptc_parallel": True, "discovery_intent": "directory"},
     )
     registry.register(
         "glob", _GLOB_SCHEMA, impl=_glob_impl,
@@ -1755,7 +1756,7 @@ def register(registry):
         render_mode="inline",
         preview=_make_file_preview("glob"),
         summarize=_make_file_summarize("glob"),
-        metadata={"ptc_parallel": True, "discovery_intent": "file_pattern"},
+        metadata={"legacy_services": ("window_state",), "ptc_parallel": True, "discovery_intent": "file_pattern"},
     )
     registry.register(
         "scan_repo", _SCAN_REPO_SCHEMA, impl=_scan_repo_impl,
@@ -1765,5 +1766,5 @@ def register(registry):
         render_mode="inline",
         preview=_make_file_preview("scan_repo"),
         summarize=_make_file_summarize("scan_repo"),
-        metadata={"discovery_intent": "repository"},
+        metadata={"legacy_services": ("window_state",), "discovery_intent": "repository"},
     )

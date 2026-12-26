@@ -4,15 +4,13 @@ import json
 import os
 from pathlib import Path
 import statistics
-import sys
 import time
 
 import psutil
 import pytest
 
-from tests.perf.test_servo_shared_canvas import cpu_ms, p95
+from tests.perf.test_servo_shared_canvas import MEMORY_METRIC, canvas_platform, cpu_ms, footprint_mb, p95
 from tests.ui.test_scroll_stability import _wheel, chat  # noqa: F401
-from tools.perf.benchmark_core import footprint_mb
 
 
 @pytest.fixture(autouse=True)
@@ -36,7 +34,7 @@ def variable_heights(monkeypatch):
 
 
 @pytest.mark.ui
-@pytest.mark.skipif(sys.platform != "darwin" or not os.getenv("DRIFOX_CANVAS_SESSION"), reason="显式运行主窗口基准")
+@pytest.mark.skipif(not canvas_platform() or not os.getenv("DRIFOX_CANVAS_SESSION"), reason="显式运行主窗口基准")
 def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
     from app.widgets.card_viewers import CodeWebViewer
     from app.widgets.servo_view import servo_host_path
@@ -99,6 +97,40 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
                 positions[i] = (id(card), viewer.height(), viewer.mapTo(viewport, QPoint()).y())
             return positions
 
+        if probe == "all" and os.getenv("DRIFOX_CANVAS_TIMELINE"):
+            accept = CodeWebViewer._accept_geometry_report
+            present = CodeWebViewer._present_frame
+            sent, measured = {}, set()
+            recv = CodeWebViewer._dispatch
+
+            def clock_read(viewer, event):
+                text = event.get("text", "")
+                if event.get("event") == "console" and "pywebview_batch_clock:" in text:
+                    values = json.loads(text.split("pywebview_batch_clock:")[1])
+                    values.append(round(time.time() * 1000))
+                    print("时钟", viewer._view_id, *(b - a for a, b in zip(values, values[1:])))
+                    return
+                recv(viewer, event)
+
+            monkeypatch.setattr(CodeWebViewer, "_dispatch", clock_read)
+
+            def geometry(viewer, parts):
+                key = viewer._view_id, int(parts[7]) if len(parts) >= 8 else -1
+                valid = accept(viewer, parts)
+                if key in sent and key not in measured and int(parts[4]) > 0:
+                    measured.add(key)
+                    print("落高", *key, round((time.perf_counter() - sent[key]) * 1000), int(valid))
+                return valid
+
+            def received(viewer, *args, **kwargs):
+                key = viewer._view_id, viewer._geometry_epoch
+                present(viewer, *args, **kwargs)
+                if key in sent and viewer.__dict__.get("_history_frame_verified"):
+                    print("验收", *key, round((time.perf_counter() - sent.pop(key)) * 1000))
+
+            monkeypatch.setattr(CodeWebViewer, "_accept_geometry_report", geometry)
+            monkeypatch.setattr(CodeWebViewer, "_present_frame", received)
+
         script_batches = []
         if probe == "all":
             flush = CodeWebViewer._flush_history_scripts
@@ -106,6 +138,17 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
             def count_batch(viewer):
                 if scripts := viewer.__dict__.get("_history_scripts"):
                     script_batches.append(len(scripts))
+                    if os.getenv("DRIFOX_CANVAS_TIMELINE"):
+                        sent[viewer._view_id, viewer._geometry_epoch] = time.perf_counter()
+                        if os.getenv("DRIFOX_CANVAS_CLOCK"):
+                            print("积压", viewer._view_id, viewer._process.bytesToWrite())
+                            scripts.insert(0, f"window._dfxTimes=[{round(time.time()*1000)}, Date.now()];")
+                            scripts.insert(-1, "window._dfxTimes.push(Date.now());")
+                            scripts.append(
+                                "window._dfxTimes.push(Date.now());"
+                                "console.log('pywebview_batch_clock:'+JSON.stringify(window._dfxTimes));"
+                                "delete window._dfxTimes;"
+                            )
                 flush(viewer)
 
             monkeypatch.setattr(CodeWebViewer, "_flush_history_scripts", count_batch)
@@ -156,6 +199,10 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
             uniform = bytes(1 if abs(i - base) < 32 else 0 for i in range(256))
             if b"\0" in gray.translate(uniform):
                 return False
+            if probe == "all" and isinstance(widget, CodeWebViewer):
+                print("近单色网页", len(gaps) + 1, widget._view_id, widget.visibleRegion().boundingRect(),
+                      widget.size(), widget._image.size(), widget.__dict__.get("_history_frame_verified"),
+                      bool(widget.page().__dict__.get("_history_cover")), flush=True)
             if probe == "trace":
                 frame = widget.__dict__.get("_frame")
                 print("单色区域", len(gaps), type(widget).__name__, widget.visibleRegion().boundingRect(),
@@ -334,4 +381,11 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
     print("流式后画布", canvas_stats(), flush=True)
     card.finish_streaming()
     assert not view._error
-    print("WINDOW_RESULT", json.dumps(dict(shared=enabled, scroll=scroll, stream=stream)), flush=True)
+    print("WINDOW_RESULT", json.dumps(dict(shared=enabled, metric=MEMORY_METRIC, scroll=scroll, stream=stream)), flush=True)
+    if os.getenv("DRIFOX_CANVAS_STRICT") == "1":
+        # 对照旧版时仍可完整记录失败样本。验收时还须证明走到真实的交接与回放路径。
+        assert os.getenv("DRIFOX_CANVAS_INK") == "all"
+        assert scroll["sampled"] and scroll["body_samples"] and scroll["anchor_samples"]
+        assert scroll["scene_checks"] and scroll["compared"]
+        assert scroll["blank_regions"] == scroll["body_uniform"] == 0
+        assert scroll["max_shift"] == scroll["different"] == 0

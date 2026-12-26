@@ -142,6 +142,10 @@ class HistoryCardCover(QWidget):
                 tag.style.cssText = 'all:initial!important;position:fixed!important;top:0!important;left:0!important;'
                     + 'width:1px!important;height:1px!important;pointer-events:none!important;'
                     + 'z-index:2147483647!important;background:#{self._stamp[:3].hex()}!important;';
+                if (window._dfxFrontier) {{
+                    window._dfxHistoryTag?.remove();
+                    window._dfxHistoryTag = tag;
+                }}
                 document.documentElement.appendChild(tag);
             }}
             reportHeight();

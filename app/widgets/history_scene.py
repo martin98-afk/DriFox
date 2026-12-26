@@ -13,10 +13,24 @@ except ImportError:
 
 
 class _Strip:
-    __slots__ = ("data", "__weakref__")
+    __slots__ = ("data", "source", "__weakref__")
 
     def __init__(self, data):
         self.data = data
+        self.source = None
+
+    def copy_rows(self, bits, offset, size):
+        # 相邻停放页可能共用完全相同的行带。只借用仍存活且未被改写的原图，
+        # 返回时立即拷入目标图，不额外常驻一份解码数据。
+        if self.source is not None:
+            owner, key, start, length = self.source
+            image = owner()
+            if size == length and image is not None and image.cacheKey() == key:
+                pixels = image.constBits()
+                pixels.setsize(image.sizeInBytes())
+                bits[offset : offset + size] = memoryview(pixels)[start : start + size]
+                return
+        bits[offset : offset + size] = codec.decompress(self.data)
 
 
 # 压缩结果完全相同才合并，弱索引不延长资源生命期。每条指令自带行号和行数。
@@ -44,13 +58,21 @@ class RasterScene:
     def __len__(self):
         return self.length
 
-    def decode(self, size):
+    def decode(self, size, *, share_rows=False, ratio=1):
         image = QImage(size, self.image_format)
+        image.setDevicePixelRatio(ratio)
         stride = image.bytesPerLine()
         bits = image.bits()
         bits.setsize(image.sizeInBytes())
         for y, end, resource in self.commands:
-            bits[y * stride : end * stride] = codec.decompress(resource.data)
+            if share_rows:
+                resource.copy_rows(bits, y * stride, (end - y) * stride)
+            else:
+                bits[y * stride : end * stride] = codec.decompress(resource.data)
+        if share_rows:
+            owner, key = ref(image), image.cacheKey()
+            for y, end, resource in self.commands:
+                resource.source = owner, key, y * stride, (end - y) * stride
         return image
 
     def paint(self, painter, rect, width, ratio):

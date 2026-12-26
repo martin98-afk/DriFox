@@ -1,7 +1,7 @@
 """桌面基础控件。业务自定义的样式优先，控件只刷新自己仍在使用的默认样式。"""
 
-from PyQt5.QtCore import QRectF, QSize, Qt, QTimer, QUrl, QVariantAnimation, pyqtSignal
-from PyQt5.QtGui import QColor, QDesktopServices, QPainter, QPen
+from PyQt5.QtCore import QPointF, QRectF, QSize, Qt, QTimer, QUrl, QVariantAnimation, pyqtSignal
+from PyQt5.QtGui import QColor, QDesktopServices, QPainter, QPen, QPolygonF
 from PyQt5.QtWidgets import (
     QAbstractButton,
     QCheckBox,
@@ -19,6 +19,11 @@ from PyQt5.QtWidgets import (
     QSizePolicy,
     QSlider,
     QSpinBox,
+    QStyle,
+    QStyledItemDelegate,
+    QStyleOptionComboBox,
+    QStyleOptionSpinBox,
+    QStylePainter,
     QTextEdit,
     QToolButton,
     QWidget,
@@ -159,16 +164,50 @@ class HyperlinkButton(TransparentPushButton):
 
 
 class _Field(_Styled):
+    _selector = "QLineEdit"
+
     def _style(self, c):
-        return f"""QLineEdit,QComboBox,QSpinBox,QTextEdit {{background:{c.CONTENT_BG};color:{c.TEXT_PRIMARY};
-        border:1px solid {c.BORDER};border-radius:6px;padding:5px 8px;selection-background-color:{c.INFO};}}
-        QLineEdit:focus,QComboBox:focus,QSpinBox:focus,QTextEdit:focus {{border-color:{c.INPUT_FOCUS_BORDER};}}
-        QComboBox QAbstractItemView {{background:{c.CONTENT_BG};color:{c.TEXT_PRIMARY};selection-background-color:{c.SELECTED_BG};
-        selection-color:{c.TEXT_PRIMARY};outline:none;}}"""
+        from app.utils.design_tokens import opaque_surface_color, qcolor_from_token, readable_text_on
+
+        selector = self._selector
+        base = c.CONTENT_BG
+        if qcolor_from_token(base).lightness() > 127:
+            base = opaque_surface_color("#ffffff", 185, base).name()
+        hover = opaque_surface_color(c.TEXT_PRIMARY, 10, base).name()
+        edge = opaque_surface_color(c.TEXT_PRIMARY, 64, base).name()
+        # 底边始终占两像素，聚焦时只换色，光标与文字不会上下移动。
+        return f"""
+        {selector} {{
+            background: {base}; color: {c.TEXT_PRIMARY};
+            border: 1px solid {c.BORDER}; border-bottom: 2px solid {edge};
+            border-radius: 7px; padding: 5px 9px 4px;
+            selection-background-color: {c.INPUT_FOCUS_BORDER};
+            selection-color: {readable_text_on(c.INPUT_FOCUS_BORDER)};
+        }}
+        {selector}:hover {{ background: {hover}; border-color: {edge}; }}
+        {selector}:focus {{
+            background: {base}; border-color: {c.BORDER}; border-bottom-color: {c.INPUT_FOCUS_BORDER};
+        }}
+        {selector}:disabled {{ background: {c.TOOLBAR_BG}; color: {c.TEXT_MUTED}; border-color: {c.DIVIDER_COLOR}; }}
+        """
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._init_style()
+
+
+def refresh_field_styles(root):
+    """同为深色或浅色的主题互切时，Qt 的 themeChanged 不会发射。"""
+    for field in root.findChildren((LineEdit, TextEdit, SpinBox, ComboBox)):
+        field._sync_style()
+
+
+def _draw_chevron(painter, rect, *, up, color, size=4):
+    x, y = rect.x() + rect.width() / 2, rect.y() + rect.height() / 2
+    dy = (-1 if up else 1) * size / 2
+    painter.setRenderHint(QPainter.Antialiasing)
+    painter.setPen(QPen(color, 1.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+    painter.drawPolyline(QPolygonF([QPointF(x - size, y - dy), QPointF(x, y + dy), QPointF(x + size, y - dy)]))
 
 
 class LineEdit(_Field, QLineEdit):
@@ -176,6 +215,10 @@ class LineEdit(_Field, QLineEdit):
 
 
 class PasswordLineEdit(LineEdit):
+    def _style(self, c):
+        # U+2022 比系统默认的实心圆更适合连续显示。
+        return super()._style(c) + "QLineEdit { lineedit-password-character: 8226; }"
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setEchoMode(self.Password)
@@ -212,20 +255,114 @@ class SearchLineEdit(LineEdit):
 
 
 class TextEdit(_Field, QTextEdit):
-    pass
+    _selector = "QTextEdit"
 
 
 class SpinBox(_Field, QSpinBox):
+    _selector = "QSpinBox"
+
+    def _style(self, c):
+        return f"""{super()._style(c)}
+        QSpinBox {{ padding-right: 2px; }}
+        QSpinBox::up-button, QSpinBox::down-button {{
+            subcontrol-origin: padding; width: 28px; border: none; background: transparent;
+        }}
+        QSpinBox::up-button {{ subcontrol-position: top right; border-top-right-radius: 6px; }}
+        QSpinBox::down-button {{ subcontrol-position: bottom right; border-bottom-right-radius: 6px; }}
+        QSpinBox::up-button:hover, QSpinBox::down-button:hover {{ background: {c.HOVER_BG_STRONG}; }}
+        QSpinBox::up-arrow, QSpinBox::down-arrow {{ image: none; }}
+        """
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self.styleSheet() != self._default_sheet or self.buttonSymbols() == self.NoButtons:
+            return
+        option = QStyleOptionSpinBox()
+        self.initStyleOption(option)
+        painter = QPainter(self)
+        for up, part, step in (
+            (True, QStyle.SC_SpinBoxUp, self.StepUpEnabled),
+            (False, QStyle.SC_SpinBoxDown, self.StepDownEnabled),
+        ):
+            rect = self.style().subControlRect(QStyle.CC_SpinBox, option, part, self)
+            painter.setOpacity(0.8 if option.stepEnabled & step else 0.3)
+            color = option.palette.text().color()
+            if self.buttonSymbols() == self.PlusMinus:
+                painter.setPen(color)
+                painter.drawText(rect, Qt.AlignCenter, "+" if up else "−")
+            else:
+                _draw_chevron(painter, rect, up=up, color=color, size=3.5)
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setRange(0, 2**31 - 1)
 
 
 class ComboBox(_Field, QComboBox):
+    _selector = "QComboBox"
+
+    def _style(self, c):
+        return f"""{super()._style(c)}
+        QComboBox {{ combobox-popup: 0; padding: 5px 1px 4px 11px; }}
+        QComboBox:on {{ border-bottom-color: {c.INPUT_FOCUS_BORDER}; }}
+        QComboBox::drop-down {{ subcontrol-origin: padding; subcontrol-position: center right;
+            width: 30px; border: none; background: transparent; }}
+        QComboBox::down-arrow {{ image: none; }}
+        QComboBox QLineEdit {{ background: transparent; color: {c.TEXT_PRIMARY}; border: none; padding: 0; }}
+        QComboBox QLineEdit:disabled {{ color: {c.TEXT_MUTED}; }}
+        QFrame {{ border: none; background: transparent; }}
+        {self._popup_style(c)}
+        """
+
+    @staticmethod
+    def _popup_style(c):
+        return f"""
+        QAbstractItemView {{
+            background: {c.CONTENT_BG}; color: {c.TEXT_PRIMARY}; outline: none;
+            border: 1px solid {c.BORDER}; border-radius: 8px; padding: 4px;
+            selection-background-color: {c.SELECTED_BG}; selection-color: {c.TEXT_PRIMARY};
+        }}
+        QAbstractItemView::item {{ padding: 6px 10px; border-radius: 5px; }}
+        QAbstractItemView::item:hover {{ background: {c.HOVER_BG_STRONG}; }}
+        QAbstractItemView::item:selected {{ background: {c.SELECTED_BG}; color: {c.TEXT_PRIMARY}; }}
+        QAbstractItemView::item:disabled {{ color: {c.TEXT_MUTED}; }}
+        QScrollBar:vertical {{ background: transparent; border: none; width: 7px; }}
+        QScrollBar::handle:vertical {{ background: {c.SCROLLBAR_HANDLE_BG}; border-radius: 3px; min-height: 20px; }}
+        QScrollBar::handle:vertical:hover {{ background: {c.SCROLLBAR_HANDLE_HOVER_BG}; }}
+        QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
+        QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: none; }}
+        """
+
+    def _elided_text(self, option):
+        rect = self.style().subControlRect(QStyle.CC_ComboBox, option, QStyle.SC_ComboBoxEditField, self)
+        icon_width = 0 if option.currentIcon.isNull() else option.iconSize.width() + 4
+        text = self.placeholderText() if self.currentIndex() < 0 else option.currentText
+        return option.fontMetrics.elidedText(text, Qt.ElideRight, max(0, rect.width() - icon_width))
+
+    def paintEvent(self, event):
+        if self.styleSheet() != self._default_sheet:
+            return super().paintEvent(event)
+        option = QStyleOptionComboBox()
+        self.initStyleOption(option)
+        if not self.isEditable():
+            option.currentText = self._elided_text(option)
+        painter = QStylePainter(self)
+        painter.drawComplexControl(QStyle.CC_ComboBox, option)
+        painter.drawControl(QStyle.CE_ComboBoxLabel, option)
+        rect = self.style().subControlRect(QStyle.CC_ComboBox, option, QStyle.SC_ComboBoxArrow, self)
+        painter.setOpacity(0.85 if self.isEnabled() else 0.5)
+        _draw_chevron(painter, rect, up=bool(option.state & QStyle.State_On), color=option.palette.buttonText().color())
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setSizeAdjustPolicy(self.AdjustToMinimumContentsLengthWithIcon)
         self.setMinimumContentsLength(4)
+        # 原生菜单代理会绕过列表的行距、圆角和选中色。
+        self.setItemDelegate(QStyledItemDelegate(self))
+        self.view().setTextElideMode(Qt.ElideRight)
+        popup = self.view().window()
+        if popup.windowType() == Qt.Popup:
+            popup.setAttribute(Qt.WA_TranslucentBackground)
         self.setCursor(Qt.PointingHandCursor)
 
     def addItem(self, text, icon=None, userData=None):
@@ -315,8 +452,12 @@ class SwitchButton(QAbstractButton):
             self._slide = QVariantAnimation(self)
             self._slide.valueChanged.connect(self._set_position)
         if not retarget(
-            self._slide, self._position, target,
-            duration=Animations.HOVER_MS, curve=Animations.EASE_HOVER, epsilon=1 / 255,
+            self._slide,
+            self._position,
+            target,
+            duration=Animations.HOVER_MS,
+            curve=Animations.EASE_HOVER,
+            epsilon=1 / 255,
         ):
             self._set_position(target)
 

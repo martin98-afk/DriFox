@@ -212,7 +212,11 @@ def test_wrong_prediction_keeps_frame_and_queued_input(qapp, direction, pos, exp
 def test_composite_band_ignores_outdated_frame_after_cancel(qapp):
     sent = []
     view = _viewer_stub(
-        _plane_active=True, _band_pending=None, _band_serial=7, _image_generation=3, _send=sent.append,
+        _plane_active=True,
+        _band_pending=None,
+        _band_serial=7,
+        _image_generation=3,
+        _send=sent.append,
     )
     view._dispatch({"event": "frame", "band_token": 6})
     assert sent == ["presented"]
