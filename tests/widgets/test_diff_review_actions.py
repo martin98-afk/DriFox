@@ -292,3 +292,40 @@ def test_rail_scales_mixed_changes(review):
     js("tap('#btn-split')")
     assert js("pick('.rail .mod').offsetHeight / pick('.rail').offsetHeight") == pytest.approx(1 / 5, abs=0.01)
     assert js("pick('.rail .add').offsetHeight / pick('.rail').offsetHeight") == pytest.approx(2 / 5, abs=0.01)
+
+
+@pytest.mark.parametrize("light", [True, False])
+def test_review_controls_share_system_icons(review, qtbot, light):
+    load, view, *_ = review
+    view.resize(482, 410)
+    js = load(DiffHtmlGenerator.generate_html_report("--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-old\n+new\n", light=light))
+    js("tap('.more'); tap('.find')")
+    boxes = js("""Array.from(document.querySelectorAll('.view-bar i, .find-bar i'), node => {
+        const box = node.getBoundingClientRect();
+        const style = getComputedStyle(node);
+        return [box.x,box.y,box.width,box.height,style.backgroundImage.includes('data:image/svg+xml'),
+                document.elementFromPoint(box.x + box.width/2, box.y + box.height/2) === node.parentElement];
+    })""")
+    assert len(boxes) >= 13
+    assert all(14 <= w <= 18 and h == w and embedded and clickable for x, y, w, h, embedded, clickable in boxes)
+
+    def painted():
+        image = view._image
+        if image.isNull():
+            return False
+        # 透明 Servo 页面上，实际栅格化的图标必须覆盖按钮底色，不能只有透明点击区域。
+        sx, sy = image.width() / view.width(), image.height() / view.height()
+        for x, y, w, h, *_ in boxes:
+            colors = [
+                image.pixelColor(px, py)
+                for px in range(round(x * sx), round((x + w) * sx))
+                for py in range(round(y * sy), round((y + h) * sy))
+            ]
+            if not any(c.alpha() > 35 and (c.red() < 125 if light else c.red() > 150) for c in colors):
+                return False
+        return True
+
+    qtbot.waitUntil(painted, timeout=5000)
+    js("tap('#btn-split'); tap('.case'); tap('.scope-choice')")
+    assert js("pick('#btn-split').classList.contains('active') && pick('.case').getAttribute('aria-pressed')==='true'")
+    assert js("!pick('.choice-menu').hidden")

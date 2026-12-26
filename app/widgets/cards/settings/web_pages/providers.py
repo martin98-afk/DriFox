@@ -28,7 +28,7 @@ STYLE = """/* 供应商统一页：列表 / 供应商墙 / 表单共用同一搜
 .pr-catalog-dot[data-status="loading"] { background: var(--accent); animation: prPulse 1.1s ease-in-out infinite; }
 @keyframes prPulse { 50% { opacity: .35; } }
 .pr-catalog-refresh { flex: 0 0 auto; display: inline-flex; align-items: center; gap: 5px; }
-.pr-catalog-refresh svg { width: 13px; height: 13px; }
+
 .pr-catalog-refresh[disabled] { opacity: .55; }
 
 /* 工具栏：搜索框在列表/供应商墙间保持同一位置 */
@@ -49,7 +49,10 @@ STYLE = """/* 供应商统一页：列表 / 供应商墙 / 表单共用同一搜
     gap: 5px;
     white-space: nowrap;
 }
-.pr-primary svg { width: 13px; height: 13px; flex: 0 0 auto; display: block; }
+.pr-toolbar .pr-primary::before, .pr-catalog-refresh::before, .pr-back-btn::before, .pr-return::before {
+    content: ""; flex: none; width: 15px; height: 15px;
+    background: var(--primary-add-icon) center/contain no-repeat;
+}
 .pr-primary:hover { filter: brightness(.95); transform: none; }
 .pr-spacer { flex: 1; }
 
@@ -205,7 +208,9 @@ STYLE = """/* 供应商统一页：列表 / 供应商墙 / 表单共用同一搜
     font: inherit; font-size: .86em; cursor: pointer;
     white-space: nowrap;
 }
-.pr-back-btn svg { width: 14px; height: 14px; }
+.pr-catalog-refresh::before { background-image: var(--df-icon-refresh); }
+.pr-return { display: inline-flex; align-items: center; gap: 5px; }
+.pr-back-btn::before, .pr-return::before { background-image: var(--df-icon-right); transform: rotate(180deg); }
 .pr-back-btn:hover { background: var(--hover); color: var(--text); border-color: var(--border-strong); }
 .pr-back-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .pr-form-section { display: flex; flex-direction: column; gap: 8px; }
@@ -236,19 +241,18 @@ details.pr-form-section > summary::before {
     background: var(--accent); opacity: .85;
 }
 details.pr-form-section > summary::after {
-    content: "▾"; margin-left: auto; color: var(--text-muted); font-size: .85em;
+    content: ""; margin-left: auto; width: 15px; height: 15px; opacity: .7;
+    background: var(--df-icon-down) center/contain no-repeat;
 }
-details.pr-form-section[open] > summary::after { content: "▴"; }
+details.pr-form-section[open] > summary::after { transform: rotate(180deg); }
 details.pr-form-section > .pr-form-card,
 details.pr-form-section > .models { margin-top: 8px; }
 """
 
 SCRIPT = r"""
 // 供应商统一页：模型缓存栏 + 搜索工具栏 + 列表/供应商墙/表单三视图（同一文档内切换）
-const PR_SVG_PLUS = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"></path></svg>';
-const PR_SVG_REFRESH = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 1 0-2.3 5.7"></path><path d="M20 4v7h-7"></path></svg>';
 const PR_GRIP_HTML = '<span class="wds-grip" aria-hidden="true"></span>';
-const PR_SVG_BACK = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"></path></svg>';
+
 
 const PROVIDER_RENDERERS = {};
 function prAvatar(item) {
@@ -295,7 +299,7 @@ function makeProviders(row) {
     catalogLeft.appendChild(catalogMeta);
     const catalogBtn = el('button', 'action small pr-catalog-refresh', '刷新模型缓存');
     catalogBtn.type = 'button';
-    catalogBtn.innerHTML = PR_SVG_REFRESH + '<span>刷新模型缓存</span>';
+    catalogBtn.innerHTML = '<span>刷新模型缓存</span>';
     catalogBtn.addEventListener('click', () => {
         if (catalogBtn.disabled) return;
         if (bridge) bridge.invoke('provider:refresh_catalog');
@@ -317,14 +321,13 @@ function makeProviders(row) {
     // ── 搜索工具栏：位置在列表/供应商墙间不变 ──────────────────────
     const toolbar = el('div', 'plugins-toolbar pr-toolbar');
     const search = el('div', 'plugins-search pr-search');
-    search.innerHTML = SEARCH_ICON;
     const input = el('input', 'input');
     input.type = 'text';
     input.spellcheck = false;
     input.placeholder = row.search_placeholder || '搜索供应商 / 模型';
     input.setAttribute('aria-label', row.search_placeholder || '搜索供应商');
     search.appendChild(input);
-    const clear = el('button', 'plugins-clear', '×');
+    const clear = el('button', 'plugins-clear');
     clear.type = 'button';
     clear.setAttribute('aria-label', '清空搜索');
     clear.hidden = true;
@@ -607,7 +610,7 @@ function makeProviders(row) {
         const actions = el('div', 'pr-form-actions');
         const back = el('button', 'pr-back-btn');
         back.type = 'button';
-        back.innerHTML = PR_SVG_BACK + '<span>' + (data.back_label || (data.back_to === 'wall' ? '返回供应商墙' : '返回供应商')) + '</span>';
+        back.textContent = data.back_label || (data.back_to === 'wall' ? '返回供应商墙' : '返回供应商');
         back.addEventListener('click', () => { if (bridge) bridge.invoke('provider:inline_back'); });
         const save = el('button', 'action small pr-primary pr-form-save', '保存');
         save.type = 'button';
@@ -633,12 +636,14 @@ function makeProviders(row) {
         formRoot.hidden = target !== 'form';
         toolbar.hidden = target === 'form';
         if (target === 'wall') {
-            actionBtn.textContent = '← 返回列表';
+            actionBtn.textContent = '返回列表';
+            actionBtn.classList.add('pr-return');
             actionBtn.classList.remove('pr-primary');
             resetSearch('搜索供应商', '搜索供应商');
             renderWall();
         } else if (target === 'list') {
-            actionBtn.innerHTML = PR_SVG_PLUS + '<span>' + (row.add_label || '添加供应商') + '</span>';
+            actionBtn.textContent = row.add_label || '添加供应商';
+            actionBtn.classList.remove('pr-return');
             actionBtn.classList.add('pr-primary');
             resetSearch(row.search_placeholder || '搜索供应商 / 模型', '搜索供应商');
             renderList();

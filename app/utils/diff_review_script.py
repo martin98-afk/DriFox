@@ -145,8 +145,8 @@ REVIEW_CONTROLS = r"""
     function foldNode(row) {
         const node = document.createElement('div');
         node.className = 'fold-btn';
-        node.innerHTML = '<button title="从上方展开十行">↓ 10</button><button>展开 ' + row.count +
-            ' 行未更改代码</button><button title="从下方展开十行">↑ 10</button>';
+        node.innerHTML = '<button title="从上方展开十行" aria-label="从上方展开十行">10</button><button>展开 ' + row.count +
+            ' 行未更改代码</button><button title="从下方展开十行" aria-label="从下方展开十行">10</button>';
         if (row.count<=10) { node.firstElementChild.hidden = true; node.lastElementChild.hidden = true; }
         all('button',node).forEach((btn,i) => btn.onclick = () => {
             const anchor = remember();

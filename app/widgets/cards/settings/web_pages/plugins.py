@@ -88,17 +88,7 @@ STYLE = """/* 技能详情：行内展开，避免弹层在长网页里定位 */
 .skill-tree-row:hover { background: var(--selected); color: var(--text); }
 .skill-tree-row[aria-selected="true"] { background: var(--selected); color: var(--text); }
 .skill-tree-row.dir { color: var(--text); font-weight: 600; }
-.skill-tree-chevron {
-    flex: 0 0 auto;
-    width: 6px;
-    height: 6px;
-    border: solid var(--text-muted);
-    border-width: 0 1.4px 1.4px 0;
-    transform: rotate(-45deg);
-    transition: transform .15s;
-}
-.skill-tree-row[aria-expanded="true"] .skill-tree-chevron { transform: rotate(45deg); }
-.skill-tree-spacer { flex: 0 0 auto; width: 6px; }
+.skill-tree-spacer { flex: 0 0 auto; width: 14px; }
 .skill-tree-name { overflow: hidden; text-overflow: ellipsis; }
 .skill-tree-children[hidden] { display: none; }
 .skill-preview {
@@ -167,14 +157,13 @@ function makePlugins(row) {
 
     const toolbar = el('div', 'plugins-toolbar');
     const search = el('div', 'plugins-search');
-    search.innerHTML = SEARCH_ICON;
     const input = el('input', 'input');
     input.type = 'text';
     input.spellcheck = false;
     input.placeholder = row.search_placeholder || '搜索';
     input.setAttribute('aria-label', row.search_placeholder || '搜索');
     search.appendChild(input);
-    const clear = el('button', 'plugins-clear', '×');
+    const clear = el('button', 'plugins-clear');
     clear.type = 'button';
     clear.setAttribute('aria-label', '清空搜索');
     clear.hidden = true;
@@ -530,14 +519,13 @@ function makeGroups(row) {
 
     const toolbar = el('div', 'plugins-toolbar');
     const search = el('div', 'plugins-search');
-    search.innerHTML = SEARCH_ICON;
     const input = el('input', 'input');
     input.type = 'text';
     input.spellcheck = false;
     input.placeholder = row.search_placeholder || '搜索';
     input.setAttribute('aria-label', row.search_placeholder || '搜索');
     search.appendChild(input);
-    const clear = el('button', 'plugins-clear', '×');
+    const clear = el('button', 'plugins-clear');
     clear.type = 'button';
     clear.setAttribute('aria-label', '清空搜索');
     clear.hidden = true;

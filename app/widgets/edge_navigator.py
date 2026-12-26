@@ -86,15 +86,17 @@ class _Rail(_Surface):
         stop = min(nav.count_visible(), (dirty.bottom() - _PAD) // _PITCH + 1)
         max_length = max(1, self.width() - 5)
         color = QColor(nav.ink)
+        last = nav.count_visible() - 1
         for slot in range(first, stop):
             distance = abs(slot - nav.lens)
-            weight = max(0.0, 1 - distance / 4) ** 1.5
-            emphasis = weight * nav.progress
+            emphasis = (1 - distance / 4) ** 1.5 * nav.progress if distance < 4 else 0.0
             reading = slot == reading_slot
-            length = 7 + (8 * reading) * (1 - nav.progress) + 23 * emphasis
-            length = min(length, max_length)
+            major = last >= 9 and (slot % 5 == 0 or slot == last)
+            base = 16 if reading else 11 if major else 6
+            length = min(base + (30 - base) * emphasis, max_length)
             ink = QColor(nav.accent) if reading or emphasis >= 0.75 else color
-            ink.setAlpha(round(64 + 140 * reading * (1 - nav.progress) + 185 * emphasis**3))
+            alpha = 208 if reading else 104 if major else 65
+            ink.setAlpha(round(alpha + (249 - alpha) * emphasis**2))
             painter.setBrush(ink)
             y = _PAD + (slot + 0.5) * _PITCH
             painter.drawRoundedRect(QRectF(0, y - 1.1, length, 2.2), 0.5, 0.5)
@@ -173,16 +175,7 @@ class _Rail(_Surface):
         nav = self.nav
         if not nav.rows:
             return
-        delta = event.pixelDelta().y() / _PITCH or event.angleDelta().y() / 120
-        nav.wheel_remainder += delta
-        steps = int(nav.wheel_remainder)
-        nav.wheel_remainder -= steps
-        row = self.row_at(event.pos())
-        slot = nav.slot_for_row(row)
-        start, end = nav.slot_bounds(slot)
-        nav.select(max(start, min(end - 1, row - steps)))
-        nav.expand()
-        event.accept()
+        nav.browse_group(event, self.row_at(event.pos()))
 
 
 class _BookmarkButton(QAbstractButton):
@@ -233,6 +226,9 @@ class _Preview(_Surface):
         self.title = self.body = ""
         self._card_image = None
         self._body_cache = {}
+        self.scrub_rect = QRect()
+        self._scrubbing = False
+        self._group_key = None
 
     def prepare(self, row, width, max_height):
         nav = self.nav
@@ -245,13 +241,12 @@ class _Preview(_Surface):
         title_metrics = QFontMetrics(nav.title_font)
         self.title_height = max(26, title_metrics.height())
         self.title = title_metrics.elidedText(row.title, Qt.TextElideMode.ElideRight, max(0, width - 64))
-        start, end = nav.slot_bounds(nav.slot_for_row(nav.current))
-        self.caption = (
-            f"第 {nav.current + 1} / {len(nav.rows)} {nav.item_unit} · 滚轮逐{nav.item_unit}浏览"
-            if end - start > 1
-            else ""
-        )
-        self.caption_height = fm.height() + 3 if self.caption else 0
+        group_key = (nav.slot_for_row(nav.current), width, max_height, nav.count_visible())
+        if group_key != self._group_key:
+            self._prepare_group(width, max_height)
+            self._group_key = group_key
+        if self.caption_height:
+            self.caption = f"{self._prefix}{nav.current + 1}{self._suffix}"
         # 预览最多三行，限制插件提供的任意长正文进入 Qt 排版的长度。
         excerpt = row.excerpt
         body = excerpt[:1024] + "…" if len(excerpt) > 1024 else excerpt
@@ -264,11 +259,49 @@ class _Preview(_Surface):
             self._body_cache[key] = self._fit_body(fm, body, width, limit)
         self.body, body_height = self._body_cache[key]
         height = 32 + self.title_height + self.caption_height + (4 + body_height if self.body else 0)
+        # 固定组内轨道的屏幕位置，短答与长答交替时仍可在原处滚轮微调。
         self.resize(width, min(max_height, height))
+        self.anchor_height = self.height()
+        if self.scrub_rect.isValid():
+            self.anchor_height = min(max_height, 36 + self.title_height + self.caption_height + max(0, limit))
         self.bookmark.move(width - 42, 15)
         self.bookmark.setChecked(row.key in nav.bookmarks)
         self.setAccessibleName(row.title)
         self.setAccessibleDescription(self.body)
+
+    def _prepare_group(self, width, max_height):
+        nav = self.nav
+        start, end = nav.slot_bounds(nav.slot_for_row(nav.current))
+        self.scrub_rect = QRect()
+        self.caption = ""
+        self.caption_height = 0
+        if end - start <= 1:
+            return
+        fm = QFontMetrics(nav.caption_font)
+        available = max_height - self.title_height - 38
+        line = fm.height() + 3
+        if available < line:
+            return
+        self.caption_height = line
+        hint = f"滚轮逐{nav.item_unit}浏览"
+        # 窄卡优先保留可拖动区域，放不下两个端点数字时只显示轮号。
+        track_height = max(22, line)
+        if end - start >= 8 and width >= 128 and available >= line + track_height + 4:
+            self.scrub_rect = QRect(18, 19 + self.title_height + line, width - 36, track_height)
+            inset = 29 + max(fm.horizontalAdvance(str(start + 1)), fm.horizontalAdvance(str(end)))
+            self.track_labels = width >= 2 * inset + 80
+            if not self.track_labels:
+                inset = 24
+            self.track_left, self.track_right = inset, width - inset - 1
+            self.caption_height += track_height + 4
+            hint = "拖动或滚轮细选"
+        # 同一分组用末项预留宽度，拖过十进制位数边界时提示不闪动。
+        total = len(nav.rows)
+        suffix = f" / {total} {nav.item_unit}"
+        for prefix, tail in (("第 ", f"{suffix}  ·  {hint}"), ("第 ", suffix), ("", f"/{total}"), ("", "")):
+            self._prefix, self._suffix = prefix, tail
+            if fm.horizontalAdvance(f"{prefix}{end}{tail}") <= width - 36:
+                break
 
     def _fit_body(self, fm, body, width, limit):
         if not body or limit < fm.height():
@@ -322,21 +355,67 @@ class _Preview(_Surface):
         painter.setFont(nav.title_font)
         painter.drawText(QRect(18, 15, self.width() - 64, self.title_height), Qt.AlignmentFlag.AlignVCenter, self.title)
         painter.setPen(nav.secondary)
-        painter.setFont(nav.font())
         y = 19 + self.title_height
         if self.caption:
-            caption = QFontMetrics(nav.font()).elidedText(self.caption, Qt.TextElideMode.ElideRight, self.width() - 36)
-            painter.drawText(
-                QRect(18, y, self.width() - 36, self.caption_height), Qt.AlignmentFlag.AlignVCenter, caption
-            )
+            painter.setFont(nav.caption_font)
+            fm = QFontMetrics(nav.caption_font)
+            caption = fm.elidedText(self.caption, Qt.TextElideMode.ElideRight, self.width() - 36)
+            painter.drawText(QRect(18, y, self.width() - 36, fm.height() + 3), Qt.AlignmentFlag.AlignVCenter, caption)
+        if self.scrub_rect.isValid():
+            painter.save()
+            self._paint_track(painter)
+            painter.restore()
+        painter.setFont(nav.font())
         painter.drawText(QRect(18, y + self.caption_height, self.width() - 36, self.height()), self._wrap, self.body)
 
-    def mousePressEvent(self, a0):
-        if a0 is None:
-            return
-        event = a0
+    def _paint_track(self, painter):
+        nav = self.nav
+        start, end = nav.slot_bounds(nav.slot_for_row(nav.current))
+        left, right = self.track_left, self.track_right
+        y = self.scrub_rect.center().y()
+        x = left + round((right - left) * (nav.current - start) / (end - start - 1))
+        if self.track_labels:
+            painter.drawText(self.scrub_rect, Qt.AlignLeft | Qt.AlignVCenter, str(start + 1))
+            painter.drawText(self.scrub_rect, Qt.AlignRight | Qt.AlignVCenter, str(end))
+        painter.setPen(Qt.PenStyle.NoPen)
+        muted = QColor(nav.secondary)
+        muted.setAlpha(60)
+        painter.setBrush(muted)
+        painter.drawRoundedRect(QRectF(left, y - 1.5, right - left, 3), 1.5, 1.5)
+        painter.setBrush(nav.accent)
+        painter.drawRoundedRect(QRectF(left, y - 1.5, x - left, 3), 1.5, 1.5)
+        painter.drawEllipse(QPoint(x, y), 5, 5)
+
+    def _scrub(self, x):
+        start, end = self.nav.slot_bounds(self.nav.slot_for_row(self.nav.current))
+        span = self.track_right - self.track_left
+        offset = min(span, max(0, x - self.track_left))
+        self.nav.select(start + round(offset * (end - start - 1) / span))
+
+    def wheelEvent(self, event):
+        if self.nav.opened and self.nav.rows:
+            self.nav.browse_group(event, self.nav.current)
+
+    def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton and self.nav.opened:
-            self.nav.choose(self.nav.current)
+            if self.scrub_rect.contains(event.pos()):
+                self._scrubbing = True
+                self._scrub(event.x())
+            else:
+                self.nav.choose(self.nav.current)
+
+    def mouseMoveEvent(self, event):
+        if self._scrubbing and self.scrub_rect.isValid() and self.nav.opened:
+            self._scrub(event.x())
+
+    def mouseReleaseEvent(self, event):
+        if self._scrubbing and event.button() == Qt.MouseButton.LeftButton:
+            self._scrubbing = False
+            if self.scrub_rect.isValid() and self.nav.opened:
+                self._scrub(event.x())
+
+    def hideEvent(self, event):
+        self._scrubbing = False
 
 
 class EdgeNavigator(QWidget):
@@ -351,6 +430,8 @@ class EdgeNavigator(QWidget):
         self.native_overlay = native_overlay
         self.item_unit = item_unit
         self.rows = []
+        self._slot_marks: list[int | None] = []
+        self.marked_rows: list[int] = []
         self.current = self.reading = 0
         self.progress = self.lens = self.wheel_remainder = 0.0
         self.opened = self.keyboard = False
@@ -359,7 +440,7 @@ class EdgeNavigator(QWidget):
         self.bookmarks = set()
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setAccessibleName(accessible_name)
-        self.setAccessibleDescription("回车展开，方向键选择，B 切换书签")
+        self.setAccessibleDescription("回车展开，方向键逐条选择，PageUp 和 PageDown 切换分组，B 切换书签")
         self.resize(1, 1)
         self.enter_timer = self._delay_timer(65)
         self.leave_timer = self._delay_timer(150)
@@ -419,13 +500,14 @@ class EdgeNavigator(QWidget):
     def refresh_style(self):
         self.setFont(get_unified_font(11))
         self.title_font = get_unified_font(11, bold=True)
+        self.caption_font = get_unified_font(9)
         self.background = parse_color(Colors.CARD_BG.format(alpha=255))
         self.ink = parse_color(Colors.TEXT_PRIMARY)
         self.accent = parse_color(Colors.TEXT_ACCENT)
         self.secondary = parse_color(Colors.TEXT_SECONDARY)
         self.border = parse_color(Colors.DIVIDER_COLOR)
         if self.preview:
-            self.preview.layout_key = None
+            self.preview.layout_key = self.preview._group_key = None
         self._sync()
 
     refresh_theme = refresh_style
@@ -451,7 +533,7 @@ class EdgeNavigator(QWidget):
             self.surface.setAccessibleName(self.accessibleName())
             self.preview = _Preview(self)
         if self.preview:
-            self.preview.layout_key = None
+            self.preview.layout_key = self.preview._group_key = None
             self.preview._body_cache.clear()
             self.preview._card_image = None
         self._sync_lens()
@@ -476,26 +558,29 @@ class EdgeNavigator(QWidget):
             cast(pyqtBoundSignal, self.bookmarkToggled).emit(key, checked)
 
     def _index_bookmarks(self):
-        if not self.bookmarks:
-            self.marked_rows = []
-            return
-        self.marked_rows = [i for i, row in enumerate(self.rows) if row.key in self.bookmarks]
+        self.marked_rows = [i for i, row in enumerate(self.rows) if row.key in self.bookmarks] if self.bookmarks else []
+        self._refresh_slots()
+
+    def _refresh_slots(self):
+        # 每格只记首个书签。几何或书签变化时计算一次，绘制和命中不再反复读取视口高度。
+        capacity = max(1, (self.viewport.height() * 2 // 3 - 2 * _PAD) // _PITCH)
+        count = min(len(self.rows), capacity)
+        self._slot_marks = [None] * count
+        if self.marked_rows:
+            for slot in range(count):
+                start, end = self.slot_bounds(slot)
+                pos = bisect_left(self.marked_rows, start)
+                if pos < len(self.marked_rows) and self.marked_rows[pos] < end:
+                    self._slot_marks[slot] = self.marked_rows[pos]
 
     def bookmark_in_slot(self, slot):
-        if self.marked_rows:
-            start, end = self.slot_bounds(slot)
-            pos = bisect_left(self.marked_rows, start)
-            if pos < len(self.marked_rows) and self.marked_rows[pos] < end:
-                return self.marked_rows[pos]
-        return None
+        return self._slot_marks[slot]
 
     def count_visible(self):
-        # 短会话一问一线；超出可用高度才合并。区段只取决于问题数和视口高度。
-        capacity = max(1, (self.viewport.height() * 2 // 3 - 2 * _PAD) // _PITCH)
-        return min(len(self.rows), capacity)
+        return len(self._slot_marks)
 
     def slot_for_row(self, row):
-        return row * self.count_visible() // max(1, len(self.rows))
+        return row * len(self._slot_marks) // len(self.rows) if self.rows else 0
 
     def slot_bounds(self, slot):
         count = self.count_visible()
@@ -511,6 +596,18 @@ class EdgeNavigator(QWidget):
         start, end = self.slot_bounds(slot)
         return end - 1 if end == len(self.rows) else start
 
+    def browse_group(self, event, row):
+        slot = self.slot_for_row(row)
+        if self.slot_for_row(self.current) != slot or event.phase() == Qt.ScrollPhase.ScrollBegin:
+            self.wheel_remainder = 0.0
+        self.wheel_remainder += event.pixelDelta().y() / _PITCH or event.angleDelta().y() / 120
+        steps = int(self.wheel_remainder)
+        self.wheel_remainder -= steps
+        start, end = self.slot_bounds(slot)
+        self.select(max(start, min(end - 1, row - steps)))
+        self.expand()
+        event.accept()
+
     def _sync_lens(self):
         self.track.stop()
         self.lens = float(self.slot_for_row(self.current))
@@ -522,7 +619,7 @@ class EdgeNavigator(QWidget):
             if not self.opened and not self.enter_timer.isActive() and self.progress == 0:
                 self._follow_reading()
             slot = self.slot_for_row(row)
-            if self.progress < 1 and slot != old_slot and self.surface:
+            if slot != old_slot and self.surface:
                 for changed in (old_slot, slot):
                     self.surface.update(0, _PAD + changed * _PITCH, self.surface.width(), _PITCH)
 
@@ -535,10 +632,14 @@ class EdgeNavigator(QWidget):
             return
         target = float(self.slot_for_row(row))
         tracking_target = self.track.state() == QAbstractAnimation.State.Running and self.track.endValue() == target
-        if self.current == row and (self.lens == target or tracking_target):
+        if tracking_target or (self.lens == target and self.track.state() != QAbstractAnimation.State.Running):
+            if self.current != row:
+                # 组内拖动只换预览内容，纵向刻度和跟随动画保持原样。
+                self.current = row
+                self._sync(preview_only=True)
             return
         self.current = row
-        if not tracking_target and not retarget(
+        if not retarget(
             self.track,
             self.lens,
             target,
@@ -627,7 +728,7 @@ class EdgeNavigator(QWidget):
         if self.preview is not None and self.preview.isVisible():
             self._move_preview()
 
-    def _sync(self):
+    def _sync(self, *, preview_only=False):
         if self.surface is None or self.preview is None:
             return
         # macOS 拖动循环内 AppKit 已同步移动子窗口；此时 Qt 的全局坐标可能滞后，
@@ -637,6 +738,9 @@ class EdgeNavigator(QWidget):
 
             if _wds.any_window_dragging:
                 return
+        if preview_only and self.preview.isVisible() and not self._layout_timer.isActive():
+            self._sync_preview(self.preview.width(), self.viewport.height())
+            return
         window = self.window()
         self._layout_timer.stop()
         if not self.isVisible() or not self.rows or window is None or not window.isVisible() or window.isMinimized():
@@ -665,7 +769,12 @@ class EdgeNavigator(QWidget):
         if self.progress <= 0 or width < 84 or bounds.height() < 58:
             self._set_layer_visible(self.preview, False)
             return
-        self.preview.prepare(self.rows[self.current], width, bounds.height())
+        self._sync_preview(width, bounds.height())
+
+    def _sync_preview(self, width, max_height):
+        if self.preview is None:
+            return
+        self.preview.prepare(self.rows[self.current], width, max_height)
         self._move_preview()
         if self._popup_region.intersects(self.preview.geometry()):
             self._set_layer_visible(self.preview, False)
@@ -680,8 +789,9 @@ class EdgeNavigator(QWidget):
         rail = self.surface.geometry()
         viewport_height = self.viewport.height()
         top = (viewport_height - rail.height()) // 2
-        y = round(top + _PAD + (self.lens + 0.5) * _PITCH - self.preview.height() / 2)
-        y = max(0, min(y, viewport_height - self.preview.height()))
+        height = self.preview.anchor_height
+        y = round(top + _PAD + (self.lens + 0.5) * _PITCH - height / 2)
+        y = max(0, min(y, viewport_height - height))
         self.preview.move(rail.right() + 1, rail.top() - top + y)
 
     def _track_frame(self, value):
@@ -787,6 +897,8 @@ class EdgeNavigator(QWidget):
     def _leave(self):
         # ⚠️ geometry() 是父窗口坐标，QCursor.pos() 是全局坐标：两者直接比较时
         # 只有主窗口恰好在屏幕 (0,0) 才成立，其余情况恒判「在外部」而提前收起。
+        if self.preview and self.preview._scrubbing:
+            return
         if not self._pointer_over_layers():
             self.collapse()
 
@@ -813,6 +925,15 @@ class EdgeNavigator(QWidget):
             self.collapse()
         elif self.opened and key == Qt.Key.Key_B:
             self.toggle_bookmark()
+        elif self.opened and key in (Qt.Key.Key_PageUp, Qt.Key.Key_PageDown):
+            self._set_keyboard(True)
+            self.leave_timer.stop()
+            slot = self.slot_for_row(self.current)
+            target = slot + (1 if key == Qt.Key.Key_PageDown else -1)
+            if 0 <= target < self.count_visible():
+                start, end = self.slot_bounds(target)
+                offset = self.current - self.slot_bounds(slot)[0]
+                self.select(min(start + offset, end - 1))
         elif self.opened and key in (Qt.Key.Key_Up, Qt.Key.Key_Down, Qt.Key.Key_Home, Qt.Key.Key_End):
             self._set_keyboard(True)
             self.leave_timer.stop()
@@ -832,6 +953,8 @@ class EdgeNavigator(QWidget):
         super().focusOutEvent(a0)
 
     def showEvent(self, a0):
+        self._refresh_slots()
+        self._sync_lens()
         self._sync()
 
     def hideEvent(self, a0):
@@ -854,6 +977,7 @@ class EdgeNavigator(QWidget):
         elif typ in (QEvent.Type.Resize, QEvent.Type.Move):
             if self.isVisible() and self.rows:
                 if typ == QEvent.Type.Resize and obj is self.viewport:
+                    self._refresh_slots()
                     self._sync_lens()
                 # 分隔条移动会同时调整多层祖先，定位只需读取本轮最终几何。
                 # macOS 拖动窗口时 AppKit 已同步移动子窗口，拖动中不逐帧重定位，

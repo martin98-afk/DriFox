@@ -202,7 +202,10 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
             if probe == "all" and isinstance(widget, CodeWebViewer):
                 print("近单色网页", len(gaps) + 1, widget._view_id, widget.visibleRegion().boundingRect(),
                       widget.size(), widget._image.size(), widget.__dict__.get("_history_frame_verified"),
-                      bool(widget.page().__dict__.get("_history_cover")), flush=True)
+                      bool(widget.page().__dict__.get("_history_cover")), widget._frames_paused,
+                      widget._last_resize, widget._image_generation, widget._frame_generation,
+                      widget._paint_y, widget._image_y, widget.__dict__.get("_reserve_rows"),
+                      bool(widget._canvas_visibility and widget._canvas_visibility.has_snapshot()), flush=True)
             if probe == "trace":
                 frame = widget.__dict__.get("_frame")
                 print("单色区域", len(gaps), type(widget).__name__, widget.visibleRegion().boundingRect(),

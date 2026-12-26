@@ -32,6 +32,8 @@ from PyQt5.QtWidgets import (
 from PyQt5.QtWidgets import QAction as Action
 from app.ui.menus import CheckableMenu
 
+from app.utils.app_icon import AppIcon
+from app.utils.color_parse import parse_color
 from app.utils.design_tokens import (
     BorderRadius,
     CardStyles,
@@ -41,7 +43,7 @@ from app.utils.design_tokens import (
     scale_font_size,
 )
 from app.utils.scroll_tuning import install_fast_wheel
-from app.utils.utils import get_font_family_css, get_unified_font
+from app.utils.utils import get_font_family_css, get_icon, get_unified_font
 from app.widgets.cards.card_container import CardContainer
 
 # 风险档位
@@ -167,7 +169,7 @@ class PermissionApprovalWidget(QWidget):
         # 因为默认值未重置而顺延成下一个（可能是另一个工具）的授权范围。
         # 这是安全默认的一部分：每次审批都从最小范围（当前工具）开始。
         self._remember_scope = REMEMBER_TOOL
-        self._scope_btn.setText(f"{_SCOPE_LABELS[REMEMBER_TOOL]} ▾")
+        self._scope_btn.setText(_SCOPE_LABELS[REMEMBER_TOOL])
         from datetime import datetime
 
         self._request_time = datetime.now().strftime("%H:%M:%S")
@@ -186,7 +188,7 @@ class PermissionApprovalWidget(QWidget):
         self._review_note = ""
         # 作用域一并复位：避免清理后残留的会话级选中被下一次请求继承
         self._remember_scope = REMEMBER_TOOL
-        self._scope_btn.setText(f"{_SCOPE_LABELS[REMEMBER_TOOL]} ▾")
+        self._scope_btn.setText(_SCOPE_LABELS[REMEMBER_TOOL])
         self.stop_countdown()
         self._decided = True  # 清理后不再允许 emit
         self.setVisible(False)
@@ -340,7 +342,8 @@ class PermissionApprovalWidget(QWidget):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(2)
 
-        self._meta_toggle = QPushButton("▸ 详情")
+        self._meta_toggle = QPushButton(get_icon("chevron-right"), "详情")
+        self._meta_toggle.setIconSize(QSize(14, 14))
         self._meta_toggle.setObjectName("papMetaToggle")
         self._meta_toggle.setCursor(Qt.PointingHandCursor)
         self._meta_toggle.setFlat(True)
@@ -389,7 +392,10 @@ class PermissionApprovalWidget(QWidget):
         self._preview_btn.clicked.connect(self._on_preview)
         lay.addWidget(self._preview_btn)
 
-        self._scope_btn = QPushButton(f"{_SCOPE_LABELS[REMEMBER_TOOL]} ▾")
+        self._scope_btn = QPushButton(_SCOPE_LABELS[REMEMBER_TOOL])
+        self._scope_btn.setIcon(get_icon("展开"))
+        self._scope_btn.setIconSize(QSize(14, 14))
+        self._scope_btn.setLayoutDirection(Qt.RightToLeft)
         self._scope_btn.setObjectName("papSecondary")
         self._scope_btn.setCursor(Qt.PointingHandCursor)
         self._scope_btn.setFixedHeight(26)
@@ -430,8 +436,7 @@ class PermissionApprovalWidget(QWidget):
         self._title_label.setText(title)
         self._title_label.setFont(get_unified_font(12, True))
 
-        icon, risk_text = self._risk_visual()
-        self._risk_icon.setText(icon)
+        _, risk_text = self._risk_visual()
         self._source_label.setText(f"{risk_text} · {self._source_text}")
 
         self._cmd_label.setText(self._format_arguments())
@@ -480,10 +485,10 @@ class PermissionApprovalWidget(QWidget):
     def _risk_visual(self) -> tuple:
         """风险档位 → (图标, 文案)。色值由 _apply_card_style 单独取（每次 refresh）"""
         if self._risk == RISK_DANGER:
-            return "⚠️", "危险操作"
+            return AppIcon.WARNING, "危险操作"
         if self._risk == RISK_WARN:
-            return "⚡", "需要确认"
-        return "●", "权限请求"
+            return AppIcon.WARNING, "需要确认"
+        return AppIcon.INFO, "权限请求"
 
     def _risk_color(self) -> str:
         if self._risk == RISK_DANGER:
@@ -549,7 +554,10 @@ class PermissionApprovalWidget(QWidget):
         Colors.refresh()
         risk_color = self._risk_color()
         self.setStyleSheet(CardStyles.floating("PermissionApprovalWidget", alpha=250, border=risk_color))
-        self._risk_icon.setStyleSheet(f"color:{risk_color};background:transparent;{font_size_css(12)}")
+        icon, _ = self._risk_visual()
+        tint = Colors.REALTIME_TEXT_SECONDARY if self._risk == RISK_INFO else risk_color
+        self._risk_icon.setPixmap(icon.icon(color=parse_color(tint)).pixmap(16, 16))
+        self._risk_icon.setStyleSheet("background:transparent;")
         self._title_label.setStyleSheet(f"color:{Colors.REALTIME_TEXT};background:transparent;{get_font_family_css()}")
         self._source_label.setStyleSheet(
             f"QLabel#papSource {{ color:{risk_color}; background:{Colors.REALTIME_TAG_BG};"
@@ -674,7 +682,7 @@ class PermissionApprovalWidget(QWidget):
     def _toggle_meta(self) -> None:
         visible = not self._meta_label.isVisible()
         self._meta_label.setVisible(visible)
-        self._meta_toggle.setText("▾ 详情" if visible else "▸ 详情")
+        self._meta_toggle.setIcon(get_icon("展开" if visible else "chevron-right"))
         self.updateGeometry()
         self._emit_height_changed()
 
@@ -756,7 +764,7 @@ class PermissionApprovalWidget(QWidget):
         if scope == REMEMBER_SESSION and self._risk == RISK_DANGER:
             return
         self._remember_scope = scope
-        self._scope_btn.setText(f"{_SCOPE_LABELS[scope]} ▾")
+        self._scope_btn.setText(_SCOPE_LABELS[scope])
 
     def _decide(self, decision: str, remember: str, reason: str = "") -> None:
         """统一出口：危险操作防误触闸门 + 防重复 emit + 清理定时器

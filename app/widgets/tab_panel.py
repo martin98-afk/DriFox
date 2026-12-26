@@ -835,7 +835,8 @@ class _PluginGridMenu(RoundedMenu):
         max_h = max(self.CELL_H, limit)
         scroll.setFixedHeight(min(content_h, max_h))
 
-        create = QPushButton("＋   创建自己的插件", panel)
+        create = QPushButton(get_icon("新建"), "创建自己的插件", panel)
+        create.setIconSize(QSize(16, 16))
         create.setObjectName("pluginGridCreate")
         # 入口固定在顶部（分隔线在下）：条目多要滚动时依然一眼可见，
         # 不用滚到底部才能新建

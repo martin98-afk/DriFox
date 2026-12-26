@@ -115,14 +115,23 @@ _STYLE = r"""
 .cpw-picker-trigger:hover,.cpw-picker-trigger[aria-expanded=true] { border-color:var(--accent); }
 .cpw-picker-trigger:focus-visible,.cpw-picker-option:focus-visible { outline:2px solid var(--accent); outline-offset:1px; }
 .cpw-picker-trigger span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.cpw-picker-trigger::after { content:""; flex:none; width:7px; height:7px; border-right:1.5px solid currentColor; border-bottom:1.5px solid currentColor; transform:translateY(-2px) rotate(45deg); transition:transform .16s; }
-.cpw-picker-trigger[aria-expanded=true]::after { transform:translateY(2px) rotate(225deg); }
+.cpw-picker-trigger::after, .cpw-expand::after, .cpw-add[data-jump]::after, .cpw-add[data-toggle]::before,
+.cpw-ibtn::before, .cpw-picker-option[aria-selected=true]::after {
+    content:""; display:inline-block; flex:none; width:14px; height:14px; vertical-align:middle; opacity:.75;
+    background:var(--df-icon-down) center/contain no-repeat;
+}
+.cpw-picker-trigger::after { transition:transform .16s; }
+.cpw-picker-trigger[aria-expanded=true]::after, .cpw-expand[aria-expanded=true]::after { transform:rotate(180deg); }
+.cpw-add[data-jump]::after { background-image:var(--df-icon-open); margin-left:4px; }
+.cpw-add[data-toggle]::before { background-image:var(--df-icon-add); margin-right:3px; }
+.cpw-ibtn::before { background-image:var(--df-icon-arrow-down); }
+.cpw-ibtn[data-move$=":-1"]::before { background-image:var(--df-icon-arrow-up); }
 .cpw-picker-menu { position:absolute; top:calc(100% + 5px); left:0; z-index:50; display:flex; flex-direction:column; gap:2px; min-width:100%; max-width:min(320px,80vw); max-height:240px; overflow:auto; padding:5px; border:1px solid var(--border); border-radius:var(--r-md); background:var(--panel); box-shadow:0 10px 28px rgba(0,0,0,.3); }
 .cpw-picker-menu.edge-right { box-shadow:-10px 12px 24px -12px rgba(0,0,0,.28); }
 .cpw-picker-menu[hidden] { display:none; }
 .cpw-picker-option { display:flex; align-items:center; gap:8px; min-height:30px; padding:6px 9px; border:0; border-radius:var(--r-sm); background:transparent; color:var(--text-secondary); font-family:inherit; font-size:.9em; font-weight:500; line-height:1.35; text-align:left; white-space:normal; cursor:pointer; }
 .cpw-picker-option:hover,.cpw-picker-option[aria-selected=true] { background:var(--selected); color:var(--text); }
-.cpw-picker-option[aria-selected=true]::after { content:"✓"; margin-left:auto; color:var(--accent); }
+.cpw-picker-option[aria-selected=true]::after { margin-left:auto; background-image:var(--df-icon-check); }
 .cpw-fields { display:flex; flex-direction:column; gap:8px; margin-top:8px; }
 .cpw-note { margin-top:8px; font-size:.85em; color:var(--text-muted); line-height:1.5; }
 .cpw-note.warn { color:var(--danger); }
@@ -242,13 +251,13 @@ function changeHtml(c){
     const index=state.preview.metrics.findIndex(m=>m.id===id);
     if(index<0)return "";
     const label=state.preview.metrics[index].label;
-    return '<button class="cpw-add" data-jump="'+esc(id)+'">第 '+(index+1)+' 步 · '+esc(label)+' ↗</button>';
+    return '<button class="cpw-add" data-jump="'+esc(id)+'">第 '+(index+1)+' 步 · '+esc(label)+'</button>';
   }).join('');
   return '<article class="cpw-change"><div class="cpw-change-head">'+
     '<span class="cpw-change-tag '+esc(c.status)+'">'+tag+'</span>'+
     '<span class="cpw-change-label">'+esc(item.label)+'</span>'+links+'</div>'+
     body+
-    '<button class="cpw-expand" aria-expanded="false">展开内容 ▾</button></article>';
+    '<button class="cpw-expand" aria-expanded="false">展开内容</button></article>';
 }
 function renderComparison(preview,active){
   if(preview.failed) return '<section class="cpw-card" role="alert">样例试跑失败 · '+esc(preview.summary)+'</section>';
@@ -370,14 +379,14 @@ function renderSteps(){
       '<button type="button" class="cpw-step-copy cpw-step-select" data-step-select="'+esc(m.id)+'" aria-pressed="'+(m.id===selectedTier)+'" title="'+esc(m.description)+'">'+
         '<span class="cpw-step-name">'+esc(m.label)+'</span><span class="cpw-step-desc cpw-delta '+dcls+'">'+dtxt+'</span></button>'+
       `<div class="cpw-step-actions">`+
-        `<button class="cpw-ibtn" data-move="${esc(m.id)}:-1" ${m.can_up?'':'disabled'} title="${m.can_up?'上移':(i===0?'已是第一步':'受依赖顺序限制，不能上移')}" aria-label="上移 ${esc(m.label)}">↑</button>`+
-        `<button class="cpw-ibtn" data-move="${esc(m.id)}:1" ${m.can_down?'':'disabled'} title="${m.can_down?'下移':(i===active.length-1?'已是最后一步':'受依赖顺序限制，不能下移')}" aria-label="下移 ${esc(m.label)}">↓</button>`+
+        `<button class="cpw-ibtn" data-move="${esc(m.id)}:-1" ${m.can_up?'':'disabled'} title="${m.can_up?'上移':(i===0?'已是第一步':'受依赖顺序限制，不能上移')}" aria-label="上移 ${esc(m.label)}"></button>`+
+        `<button class="cpw-ibtn" data-move="${esc(m.id)}:1" ${m.can_down?'':'disabled'} title="${m.can_down?'下移':(i===active.length-1?'已是最后一步':'受依赖顺序限制，不能下移')}" aria-label="下移 ${esc(m.label)}"></button>`+
         `<button class="switch" data-toggle="${esc(m.id)}" role="switch" aria-checked="true" aria-label="从流水线移除 ${esc(m.label)}" title="从流水线移除"></button>`+
       `</div></article>`+
       (i<active.length-1?'<div class="cpw-connector"><span>'+(metric?'↓ '+n(metric.after)+' tokens':'')+'</span></div>':'');
   }).join(''):'<div class="cpw-empty">没有启用的步骤。</div>';
   const candRows=list=>list.map(c=>{
-    const btn=c.can_add?`<button class="cpw-add" data-toggle="${esc(c.id)}">＋ 加入</button>`:`<span class="cpw-unavail">${esc(c.status||'不可用')}</span>`;
+    const btn=c.can_add?`<button class="cpw-add" data-toggle="${esc(c.id)}">加入</button>`:`<span class="cpw-unavail">${esc(c.status||'不可用')}</span>`;
     return `<div class="cpw-cand${c.can_add?'':' blocked'}"><div class="cpw-cand-copy"><div class="cpw-cand-name">${esc(c.label)}</div><div class="cpw-cand-desc">${esc(c.description||'')} · ${esc(c.source_label||'')}</div></div>${btn}</div>`;
   }).join('');
   const candidates=addable.length?'<div class="cpw-group-title blocked">可加入的模块</div>'+candRows(addable):'';
@@ -478,7 +487,7 @@ function bind(){
     button.addEventListener('click',()=>{
       const expanded=card.classList.toggle('expanded');
       button.setAttribute('aria-expanded',String(expanded));
-      button.textContent=expanded?'收起内容 ▴':'展开内容 ▾';
+      button.textContent=expanded?'收起内容':'展开内容';
       reportHeight();
     });
   });

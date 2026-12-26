@@ -104,7 +104,12 @@
 #dri-select-menu>button{display:block;position:relative;width:100%;height:auto;min-height:32px;padding:7px 30px 7px 10px;text-align:left;background:none;border:none;border-radius:8px;
   color:inherit;font:inherit;font-size:13px;line-height:18px;white-space:normal;overflow-wrap:anywhere;cursor:pointer}
 #dri-select-menu>button[data-active],#dri-select-menu>button:enabled:hover{background:var(--bt-hover)}
-#dri-select-menu>button[aria-selected=true]::after{content:"✓";position:absolute;right:10px;color:var(--bt-accent)}
+#dri-select-menu>button>.dri-glyph{position:absolute;right:10px;top:50%;margin-top:-7px;width:14px;height:14px;color:var(--bt-accent);pointer-events:none}
+:is(.bt-x,.bt-token button,#dismiss,#memory-close,#room-add-member,.dri-folder-back,.dri-reference-chip)>.dri-glyph{
+  width:15px;height:15px;vertical-align:middle;flex:none;pointer-events:none}
+.bt-token button>.dri-glyph{width:12px;height:12px}
+.dri-reference-chip{position:relative;padding-right:24px}
+.dri-reference-chip>.dri-glyph{position:absolute;right:5px;top:50%;margin-top:-7px}
 #dri-select-menu>button:disabled{opacity:.5;cursor:default}
 
 /* The host can shrink the chat pane independently of the desktop window. */

@@ -38,6 +38,7 @@ from loguru import logger
 
 from app.utils.scroll_tuning import scroll_wheel_to
 from app.utils.web_channel_client import web_channel_script
+from app.utils.web_icons import icon_css, icon_url
 from app.widgets.servo_channel import LocalDocumentTransport
 from app.widgets.servo_view import ServoView, chat_servo_owner
 from app.widgets.web_title_bar import install_web_title_bar
@@ -72,6 +73,7 @@ def _theme_css() -> str:
     from app.utils.design_tokens import BorderRadius, Colors, current_theme
 
     theme = current_theme()
+    knob = _knob_color()
     pairs = (
         ("--surface", _css_surface()),
         ("--panel", theme.get("card_bg_solid", "rgba(33,33,38,250)")),
@@ -81,8 +83,8 @@ def _theme_css() -> str:
         ("--text-secondary", theme.get("text_secondary", "rgba(255,255,255,.5)")),
         ("--text-muted", theme.get("text_muted", "rgba(255,255,255,.35)")),
         ("--accent", theme.get("accent", "#f59e0b")),
-        ("--switch-knob", _knob_color()),
-        ("--chevron", _CHEVRON),
+        ("--switch-knob", knob),
+        ("--primary-add-icon", icon_url("add", knob)),
         ("--hover", theme.get("hover_bg", "rgba(255,255,255,.08)")),
         ("--selected", theme.get("selected_bg", "rgba(255,255,255,.14)")),
         # 细项区底色：深色主题用微亮、浅色主题用微暗，都是「下沉一层」的语义
@@ -124,14 +126,6 @@ def _font_css() -> str:
     )
 
 
-_CHEVRON = (
-    "url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' "
-    "viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%23888' stroke-width='1.4' "
-    "stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E\")"
-)
-
-
-
 def _is_dark() -> bool:
     """当前生效深浅（决定 color-scheme，原生 select/滚动条跟着走）"""
     from app.utils.config import Settings
@@ -171,6 +165,7 @@ def _document(
         + _font_css()
         + "</style>"
         + "<style>"
+        + icon_css(style + extra_style)
         + style + "\n" + extra_style
         + "</style></head><body>"
         + '<main id="root"></main>'

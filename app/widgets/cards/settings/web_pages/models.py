@@ -92,6 +92,11 @@ STYLE = """/* 服务商编辑表单：紧凑字段行（标签右对齐 + 输入
 .models-toolbar { display: flex; align-items: center; gap: 10px; }
 .models-toggle[data-active="true"] { border-color: var(--accent); color: var(--accent); }
 .model-head .sortable { cursor: pointer; user-select: none; }
+.model-head .sortable[data-order]::after {
+    content: ""; display: inline-block; width: 13px; height: 13px; margin-left: 3px;
+    vertical-align: middle; background: var(--df-icon-arrow-up) center/contain no-repeat;
+}
+.model-head .sortable[data-order=desc]::after { transform: rotate(180deg); }
 .model-head .sortable:hover { color: var(--text-secondary); }
 .model-head .sortable[data-sort-active="true"] { color: var(--accent); }
 .models-add-row { display: flex; align-items: center; gap: 8px; }
@@ -468,14 +473,13 @@ function makeModels(row) {
 
     const toolbar = el('div', 'models-toolbar');
     const search = el('div', 'plugins-search');
-    search.innerHTML = SEARCH_ICON;
     const input = el('input', 'input');
     input.type = 'text';
     input.spellcheck = false;
     input.placeholder = row.search_placeholder || '搜索模型';
     input.setAttribute('aria-label', row.search_placeholder || '搜索');
     search.appendChild(input);
-    const clear = el('button', 'plugins-clear', '×');
+    const clear = el('button', 'plugins-clear');
     clear.type = 'button';
     clear.setAttribute('aria-label', '清空搜索');
     clear.hidden = true;
@@ -676,7 +680,7 @@ function makeModels(row) {
                 node.classList.add('sortable');
                 node.dataset.sortActive = sortKey === key ? 'true' : 'false';
                 node.title = '点击排序';
-                if (sortKey === key) node.textContent = label + (sortDesc ? ' ↓' : ' ↑');
+                if (sortKey === key) node.dataset.order = sortDesc ? 'desc' : 'asc';
                 node.addEventListener('click', () => {
                     if (sortKey === key) sortDesc = !sortDesc;
                     else {

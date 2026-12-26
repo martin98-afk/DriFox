@@ -710,7 +710,7 @@
     }
     const close = el("button", "", "pi-attachment-remove");
     close.type = "button";
-    close.setAttribute("aria-label", (file.name || "文件") + " ×");
+    close.setAttribute("aria-label", "移除 " + (file.name || "文件"));
     close.title = "移除文件";
     close.append(icon("CloseIcon"));
     close.onclick = remove;
@@ -7325,7 +7325,8 @@
         type.type = "button";
         type.onclick = () => {
           menu.replaceChildren();
-          const back = el("button", "‹ 返回"), entry = el("input", "", "bt-folder-input"), use = el("button", "使用此文件夹");
+          const back = el("button", "返回", "dri-folder-back"), entry = el("input", "", "bt-folder-input"), use = el("button", "使用此文件夹");
+          back.prepend(icon("ChevronLeftIcon"));
           back.type = use.type = "button";
           entry.value = field5.value;
           entry.setAttribute("aria-label", "完整文件夹路径");
@@ -7800,7 +7801,8 @@
     input3.setAttribute("aria-label", "收件人");
     const create = el("button", "新建群聊", "bt-send bt-to-create");
     create.type = "button";
-    const dismiss = el("button", "×", "bt-x");
+    const dismiss = el("button", "", "bt-x");
+    dismiss.append(icon("CloseIcon"));
     dismiss.type = "button";
     dismiss.setAttribute("aria-label", "关闭新建聊天");
     to.append(label5, tokens, input3, create, dismiss);
@@ -7922,7 +7924,8 @@
           star.append(icon("StarLineIcon"));
           chip.append(star);
         }
-        const remove = el("button", "×");
+        const remove = el("button");
+        remove.append(icon("CloseIcon"));
         remove.type = "button";
         remove.setAttribute("aria-label", "移除 " + bot.name);
         remove.onclick = () => {
@@ -10420,7 +10423,7 @@
         const first = workers[0];
         copy2.append(el("span", (room ? first.bot.name : "在 " + first.room.name) + " · " + activityLabel(first.job) + (workers.length > 1 ? " +" + (workers.length - 1) : "")));
       }
-      dock.append(faces, copy2, el("span", "›"));
+      dock.append(faces, copy2, icon("ChevronRightIcon"));
       morphWidth(dock, () => {
       }, previousWidth);
       dock.setAttribute("aria-label", room ? "查看群聊工作状态" : "查看正在执行的群聊");
@@ -10464,7 +10467,7 @@
   ${card("工作文件夹", folder("room", "群聊工作目录"))}
   ${card("工具与权限", link2("room-tools", "成员工具", "每位成员使用自己的工具设置，本机操作、联网和 MCP 调用均需确认。"))}
   ${card("执行方式", row2("运行方式", '<select id="room-execution" class="bt-bs-input" aria-label="执行方式"><option value="parallel">并行 · 多 Bot 独立执行</option><option value="serial">串行 · 依次读取前面的结果</option></select>', "并行同时执行；串行等待前一位完成，再读取结果。", true))}
-  ${card('成员 · <span id="room-member-count">0</span>', '<div id="room-members"></div><div id="room-add-picker" hidden></div><button type="button" id="room-add-member" class="bt-set-row bt-bs-row bt-gs-add">＋ 添加成员</button><div class="bt-set-row bt-gs-note"><span id="room-admin-hint" class="bt-set-hint"></span></div>')}
+  ${card('成员 · <span id="room-member-count">0</span>', '<div id="room-members"></div><div id="room-add-picker" hidden></div><button type="button" id="room-add-member" class="bt-set-row bt-bs-row bt-gs-add">添加成员</button><div class="bt-set-row bt-gs-note"><span id="room-admin-hint" class="bt-set-hint"></span></div>')}
   ${card("侧栏", toggle("room-pinned", "置顶", "保持在其他会话上方。") + toggle("room-hidden", "从侧栏隐藏", "搜索仍然可以找到这个群聊。"), "room-sidebar-section")}
   ${card("管理", link2("room-delete", "删除群聊", "只移除这个群聊，机器人保留。", true), "room-manage-section")}
   ${footer("room")}
@@ -11193,9 +11196,9 @@
   var markup = [
     '<div class="pi-bot-app"><aside class="sidebar"><div class="bt-side-top"><button id="sidebar-hide" class="bt-round" title="收起侧栏" aria-label="收起侧栏"></button><span class="bt-brand" id="brand"><span style="font-weight:600;font-size:14px">Bot</span></span><button id="search-toggle" class="bt-round" title="搜索会话" aria-label="搜索会话"></button><button id="new" class="bt-round" title="新建" aria-label="新建"></button></div><div id="new-menu" class="bt-menu" role="menu" hidden><button id="add-bot" role="menuitem"><span class="bt-menu-label">创建机器人</span></button><button id="add-room" role="menuitem"><span class="bt-menu-label">创建群聊</span></button></div><label class="sidebar-search" id="search-wrap" hidden><input id="search" placeholder="搜索机器人和群聊" aria-label="搜索机器人和群聊"></label><div class="bt-side"><div class="bt-list" id="list" aria-label="机器人和群聊"></div><div id="settings-menu" class="bt-menu bt-menu-up bt-account-menu" role="menu" aria-label="设置" hidden><button id="usage-item" class="bt-menu-item" role="menuitem"></button><button id="connectors-item" class="bt-menu-item" role="menuitem"></button><button id="automation-item" class="bt-menu-item" role="menuitem"></button><button id="bot-settings-item" class="bt-menu-item" role="menuitem"></button><button id="general-item" class="bt-menu-item" role="menuitem">外观与记忆设置</button><button id="history-item" class="bt-menu-item" role="menuitem">搜索聊天记录</button><button id="capabilities-item" class="bt-menu-item" role="menuitem">能力库</button><button id="recovery-item" class="bt-menu-item" role="menuitem">任务恢复中心</button><button id="secrets-item" class="bt-menu-item" role="menuitem">Bot 密钥管理</button><button id="backup-item" class="bt-menu-item" role="menuitem">备份与恢复</button><button id="extensions-item" class="bt-menu-item" role="menuitem">扩展功能</button><button id="about-item" class="bt-menu-item" role="menuitem">关于 DriFox Bot</button></div><div class="bt-side-foot"><button id="account" class="bt-round" title="设置" aria-label="设置"></button><button id="native" class="bt-return" title="连接插件"><span>连接插件</span></button></div></div></aside>',
     '<section class="conversation"><header class="conversation-header"><button id="sidebar-show" class="bt-round pi-sidebar-show" aria-label="展开侧栏" title="展开侧栏" hidden></button><div class="bt-head"><button id="title" class="bt-pill" aria-label="查看会话详情" aria-expanded="false"></button></div><div class="pi-header-actions" role="group" aria-label="聊天工具"></div></header><div id="permission-context" class="pi-permission-context" role="status" hidden></div><div id="chat" class="chat"><div id="transcript" class="transcript" aria-live="polite"></div></div><div class="composer-wrap"><form id="send" class="composer" data-composer-card><button type="button" id="plus" class="bt-plus" aria-label="添加" title="添加" aria-expanded="false"></button><div id="attachments-draft" class="attachments-draft" hidden></div><textarea id="content" placeholder="发送消息" aria-label="消息" required rows="1"></textarea><button type="button" id="dictate" class="bt-round pi-composer-voice bt-mic" aria-label="语音输入" title="语音输入"></button><button type="button" id="continuous-voice" class="bt-round pi-composer-voice pi-call-button bt-voice" aria-label="语音对话" title="语音对话"></button><button type="submit" class="send-button _primary" id="submit" disabled aria-label="发送消息"></button></form><div class="bt-menu bt-menu-up bt-plus-menu" id="plus-menu" role="menu" aria-label="添加" hidden><button id="attach" role="menuitem"><span class="bt-menu-label">添加文件</span></button><button id="reference" role="menuitem"><span class="bt-menu-label">引用对话</span></button><button id="schedule" role="menuitem"><span class="bt-menu-label">定时任务</span></button></div></div><aside class="details-drawer bt-panel-view" id="details-drawer" hidden><div class="bt-drawer-top" id="detail-top"><button id="share" class="bt-round" title="复制会话" aria-label="复制会话"></button><button id="edit" class="bt-round" title="编辑会话" aria-label="编辑会话" data-info-row="settings"></button><button id="close-details" class="bt-round" aria-label="关闭详情"></button></div><div class="bt-drawer-id" id="detail-id"></div><div id="detail-tabs" class="bt-tabs"></div><div class="bt-drawer-body" id="detail-body"></div><div id="settings-body" class="bt-drawer-body bt-set-body" hidden></div></aside><aside class="task-drawer" id="task-drawer" hidden><div class="bt-drawer-top"><button id="close-tasks" class="bt-round" aria-label="关闭任务"></button></div><h2>执行任务</h2><div id="jobs"></div></aside></section>',
-    '<div id="notice" class="notice" role="status" hidden><span id="notice-text"></span><button id="dismiss" aria-label="关闭提示">×</button></div>',
+    '<div id="notice" class="notice" role="status" hidden><span id="notice-text"></span><button id="dismiss" aria-label="关闭提示"></button></div>',
     botSettingsMarkup,
-    '<dialog id="memory-dialog"><form method="dialog" class="memory-form"><header><button id="memory-close" type="button" aria-label="返回设置">‹</button><h2>长期记忆</h2></header><div id="memory-list"></div><textarea id="memory-new" placeholder="告诉机器人要长期记住什么…" aria-label="新增记忆"></textarea><footer><button type="button" id="memory-add">添加记忆</button><button value="cancel">关闭</button></footer></form></dialog>',
+    '<dialog id="memory-dialog"><form method="dialog" class="memory-form"><header><button id="memory-close" type="button" aria-label="返回设置"></button><h2>长期记忆</h2></header><div id="memory-list"></div><textarea id="memory-new" placeholder="告诉机器人要长期记住什么…" aria-label="新增记忆"></textarea><footer><button type="button" id="memory-add">添加记忆</button><button value="cancel">关闭</button></footer></form></dialog>',
     roomSettingsMarkup
   ].join("");
   async function mount(target, invoke, onNative, embedded = false) {
@@ -12669,7 +12672,8 @@
         });
         row4.append(lead);
         if (members.length > 2) {
-          const remove = el("button", "×", "bt-x");
+          const remove = el("button", "", "bt-x");
+          remove.append(icon("CloseIcon"));
           remove.type = "button";
           remove.setAttribute("aria-label", "从群聊移除 " + member.name);
           remove.onclick = () => saveRoomPatch({ members: value.members.filter((id) => id !== member.id), ...leads ? { adminId: null } : {} }).catch(() => {
@@ -12710,6 +12714,7 @@
         picker.append(add);
       }
     }
+    $("room-add-member").prepend(icon("PlusIcon"));
     $("room-add-member").onclick = () => {
       $("room-add-picker").hidden = !$("room-add-picker").hidden;
     };
@@ -12723,6 +12728,8 @@
     $("brand").prepend(brand);
     $("native").hidden = true;
     $("search-wrap").prepend(icon("SearchIcon"));
+    $("dismiss").append(icon("CloseIcon"));
+    $("memory-close").append(icon("ChevronLeftIcon"));
     $("dismiss").onclick = () => notice("");
     $("add-bot").onclick = () => {
       $("new-menu").hidden = true;
@@ -13339,7 +13346,9 @@
         renderDraft();
       }, retry: () => attachmentComposer.retry(file) }));
       referencesDraft.forEach((value, index) => {
-        const chip = el("button", value.name + " ×", "draft-chip");
+        const chip = el("button", value.name, "draft-chip dri-reference-chip");
+        chip.append(icon("CloseIcon"));
+        chip.setAttribute("aria-label", "移除引用 " + value.name);
         chip.type = "button";
         chip.onclick = () => {
           referencesDraft.splice(index, 1);

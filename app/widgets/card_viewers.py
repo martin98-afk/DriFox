@@ -3496,7 +3496,7 @@ class CodeWebViewer(ServoView):
         # WebEngine 的 CORS 策略拦掉，图标整片不绘制，见 _code_icon_mask_uri）
         from app.utils.theme_refresh import welcome_icon_css
 
-        icon_files = {"save": "导入.svg", "copy": "复制.svg", "max": "最大化.svg", "think": "思考过程.svg"}
+        icon_files = {"save": "导入.svg", "copy": "复制.svg", "max": "最大化.svg", "think": "思考过程.svg", "down": "展开.svg"}
         def icon_variables(color):
             declarations = []
             for key, filename in icon_files.items():
@@ -4168,18 +4168,14 @@ class CodeWebViewer(ServoView):
                 }}
                 .cm-collapsible__chevron {{
                     flex: 0 0 auto;
-                    width: 6px;
-                    height: 6px;
-                    border-right: 1.5px solid currentColor;
-                    border-bottom: 1.5px solid currentColor;
-                    transform: rotate(45deg);
-                    transform-origin: center;
+                    width: 14px;
+                    height: 14px;
+                    background: var(--dfx-icon-down) center / contain no-repeat;
                     transition: transform 180ms ease;
                     margin-left: 2px;
-                    opacity: 0.85;
                 }}
                 .cm-collapsible[data-expanded="true"] .cm-collapsible__chevron {{
-                    transform: rotate(225deg);
+                    transform: rotate(180deg);
                 }}
                 .cm-collapsible__body {{
                     height: 0;
@@ -5232,11 +5228,10 @@ class CodeWebViewer(ServoView):
                 }}
                 #tool-separator .chevron {{
                     display: inline-block;
-                    width: 10px;
-                    text-align: center;
+                    width: 14px;
+                    height: 14px;
+                    background: var(--dfx-icon-down) center / contain no-repeat;
                     transition: transform 160ms ease;
-                    font-size: 10px;
-                    opacity: 1;
                 }}
 
                 #tool-content {{
@@ -5335,7 +5330,7 @@ class CodeWebViewer(ServoView):
         <body class="{'welcome-page' if self._light_skeleton else ''}">
             <div id="tool-section" style="display: none;" data-collapsed="false">
               <div id="tool-separator" role="button" tabindex="0" aria-expanded="true">
-                <span class="chevron">▾</span>
+                <span class="chevron" aria-hidden="true"></span>
                 <span class="ts-label">工具与思考</span>
                 <span class="ts-count" style="display: none;"></span>
                 <span class="tool-separator-tooltip">点击折叠/展开工具与思考区</span>

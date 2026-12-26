@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from html import escape
 from typing import cast
 
-from PyQt5.QtCore import QEvent, QPoint, Qt, QTimer
+from PyQt5.QtCore import QEvent, QPoint, QSize, Qt, QTimer
 from PyQt5.QtGui import QColor, QFont, QFontMetrics, QKeySequence, QPalette
 from PyQt5.QtWidgets import (
     QAbstractItemView,
@@ -24,7 +24,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from app.plugins.sdk import Colors, caps_for, font_size_css, global_font_family, scale_font_size
+from app.plugins.sdk import AppIcon, Colors, caps_for, font_size_css, global_font_family, scale_font_size
 
 from .appearance import BoardColors, BoardDelegate, BoardHeader, LaneView, ThinScrollBar
 from .flow import MAIL_STATES, STATES, FlowModel, TimelineReader, clock_text
@@ -146,7 +146,8 @@ class TeamBoard(QWidget):
         self.detail.setVerticalScrollBar(ThinScrollBar(self, Qt.Orientation.Vertical, self.detail))
         self.detail.setHorizontalScrollBar(ThinScrollBar(self, Qt.Orientation.Horizontal, self.detail))
         self.detail.installEventFilter(self)
-        self.detail_close = QPushButton("×", self)
+        self.detail_close = QPushButton(AppIcon.CLOSE.qicon(), "", self)
+        self.detail_close.setIconSize(QSize(16, 16))
         self.detail_close.setObjectName("detailClose")
         self.detail_close.setAccessibleName("关闭详情")
         self.detail_close.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -375,7 +376,7 @@ class TeamBoard(QWidget):
     def set_return_action(self, action):
         self._return_action = action
         if action and self.return_button is None:
-            self.return_button = QPushButton("‹ 发起会话", self)
+            self.return_button = QPushButton(AppIcon.LEFT_ARROW.qicon(), "发起会话", self)
             self.return_button.setCursor(Qt.CursorShape.PointingHandCursor)
             self.return_button.clicked.connect(self._return_to_source)
             self.heading.insertWidget(0, self.return_button)

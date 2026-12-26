@@ -186,6 +186,34 @@ def test_snapshot_credit_tracks_decode_and_release(page, monkeypatch, enough):
     assert control in watch.resident and view._image == original
 
 
+@pytest.mark.parametrize("reason", ("verified", "stale", "budget", "chart", "old"))
+def test_reverse_scroll_preserves_large_verified_page(page, monkeypatch, reason):
+    view, control, _ = page
+    view._sparse_canvas = reason != "old"
+    view._history_frame_verified = True
+    view._has_charts = reason == "chart"
+    view.settled = True
+    ratio = view.devicePixelRatioF()
+    view.resize(round(1416 / ratio), round(602 / ratio))
+    original = QImage(round(view.width() * ratio), round(view.height() * ratio), QImage.Format_RGBA8888_Premultiplied)
+    original.setDevicePixelRatio(ratio)
+    original.fill(0xFF112233)
+    view._image = original
+    if reason == "stale":
+        view._image_generation = -1
+    if reason == "budget":
+        monkeypatch.setattr(servo_canvas, "_CACHE_BYTES", 0)
+    control._scroll._idle.start(90)
+    control._settled()
+    assert control.has_snapshot() == (reason == "verified")
+    if reason != "old":
+        assert view._image == original
+    control._scroll._idle.stop()
+    control._settled()
+    assert view._frames_paused
+    assert (view._image == original) == (reason == "verified")
+
+
 def test_growth_waits_for_matching_frame(page):
     view, control, _ = page
     watch = control._scroll

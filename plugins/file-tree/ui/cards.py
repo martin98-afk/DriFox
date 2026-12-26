@@ -82,7 +82,6 @@ from .preview import (
     QuickPreviewPanel,
     _ElidedLabel,
     _SplitButton,
-    _wrap_icon,
     detect_kind,
 )
 from .scanner import _DirEntry, _TreeScanner, build_name_index, match_name_index, scan_directory
@@ -2513,7 +2512,7 @@ class FileTreeCard(QWidget):
         menu.addSeparator()
 
         wrap_act = menu.addAction(
-            _wrap_icon(self._colors.get("accent", icon_color) if page.wrap_enabled() else icon_color),
+            icons.WRAP_TEXT.icon(color=self._colors.get("accent", icon_color) if page.wrap_enabled() else icon_color),
             f"自动换行：{'开' if page.wrap_enabled() else '关'}",
         )
         wrap_act.triggered.connect(page.toggle_wrap)

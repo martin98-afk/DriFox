@@ -167,7 +167,12 @@ from app.widgets.cards import (
     ContainerType,
     TopCardContainer,
 )
-from app.widgets.question_edge_navigator import QuestionEdgeNavigator, locate_question_batch, question_previews
+from app.widgets.question_edge_navigator import (
+    QuestionBatchIndex,
+    QuestionEdgeNavigator,
+    locate_question_batch,
+    question_previews,
+)
 
 # [PERF] 设置卡导入纪律：顶层仅保留 __init__/setup_ui 直线构造的卡片；
 # 延迟构建（_ensure_*）与运行时回调使用的卡片全部在使用点函数内导入，
@@ -16396,6 +16401,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             timer.start(keep * 1000)
         self._kept_session_tabs[sid] = {
             "sid": sid, "widgets": widgets, "snap": snap, "timer": timer,
+            "question_batch_index": self.__dict__.get("_question_batch_index"),
             "placeholders": dict(self.__dict__.get("_batch_placeholders", {}) or {}),
             "overheads": dict(self.__dict__.get("_batch_placeholder_overhead", {}) or {}),
             "full_range": self.__dict__.get("_history_drag_full", False),
@@ -16464,6 +16470,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         self._batch_cards = _batch_cards
         self._message_batch = _message_batch
         self._user_prefix_cache = prefix
+        self._question_batch_index = kept.get("question_batch_index")
         self._node_batch_map_cache = node_cache
         self._batch_placeholders = kept["placeholders"]
         self._batch_placeholder_overhead = kept["overheads"]
@@ -16977,10 +16984,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         prepared = self.__dict__.get("_prepared_history")
         if prepared is not None and prepared.batches is not self._message_batch:
             self._prepared_history = None
-        self._user_prefix_cache = [0]
-        for batch in self._message_batch:
-            is_user = batch and batch[0].get("role") == "user"
-            self._user_prefix_cache.append(self._user_prefix_cache[-1] + (1 if is_user else 0))
+        self._question_batch_index = QuestionBatchIndex(self._message_batch)
+        self._user_prefix_cache = self._question_batch_index.prefix
 
     def _refresh_all_cards_round_index(self):
         """
@@ -19819,7 +19824,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         question_key = self.__dict__.pop("_pending_question_key", None)
         if question_key is not None:
-            target_batch_index = locate_question_batch(self._message_batch, question_key)
+            target_batch_index = locate_question_batch(
+                self._message_batch, question_key, batch_index=self.__dict__.get("_question_batch_index")
+            )
             if target_batch_index is None:
                 return
             if target_batch_index < self._visible_batch_start:
@@ -20429,7 +20436,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         def locate() -> bool:
             if target_key is not None:
-                batch_idx = locate_question_batch(self._message_batch, target_key)
+                batch_idx = locate_question_batch(
+                    self._message_batch, target_key, batch_index=self.__dict__.get("_question_batch_index")
+                )
             else:
                 users = (i for i, b in enumerate(self._message_batch) if b and b[0].get("role") == "user")
                 batch_idx = next((i for row, i in enumerate(users) if row == index), None)

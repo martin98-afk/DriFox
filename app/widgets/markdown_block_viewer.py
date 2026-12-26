@@ -73,7 +73,7 @@ except Exception:  # pragma: no cover
 
 import html as _html_mod
 
-from app.ui import ScrollArea
+from app.ui import IconWidget, ScrollArea
 from app.utils.design_tokens import (
     Animations,
     Colors,
@@ -1678,9 +1678,6 @@ class _CollapsibleHeightAnimMixin:
     约定宿主已具备：_expanded/_anim 状态与 _body_wrap/_chevron 控件。
     """
 
-    CHEVRON_DOWN = "▾"
-    CHEVRON_RIGHT = "▸"
-
     def _toggle_expanded(self) -> None:
         # 两头都从"当前实际渲染高度"起步：展开完成时限高已放开(16777215)，
         # 直接拿 maximumHeight 当起点会导致大半动画时长无视觉变化、末尾骤缩；
@@ -1694,7 +1691,7 @@ class _CollapsibleHeightAnimMixin:
             self._body_wrap.setMaximumHeight(start)  # 先钳到实际高度再动画
             target = 0
             self._expanded = False
-        self._chevron.setText(self.CHEVRON_DOWN if self._expanded else self.CHEVRON_RIGHT)
+        self._chevron.setIcon(get_icon("展开" if self._expanded else "chevron-right"))
         if self._anim is not None:
             self._anim.stop()
         if not Animations.motion_enabled():
@@ -1765,10 +1762,8 @@ class ThinkCard(_CollapsibleHeightAnimMixin, QFrame):
             f"{get_font_family_css()} color:{Colors.ASSISTANT_CARD_MUTED};"
             f" font-size:{scale_font_size(11)}px; background:transparent;"
         )
-        self._chevron = QLabel(self.CHEVRON_RIGHT, header)
-        self._chevron.setStyleSheet(
-            f"color:{Colors.ASSISTANT_CARD_MUTED}; font-size:{scale_font_size(12)}px; background:transparent;"
-        )
+        self._chevron = IconWidget(get_icon("chevron-right"), header)
+        self._chevron.setFixedSize(14, 14)
         for w in (self._icon_label, self._title_label, self._preview_label):
             hl.addWidget(w)
         hl.addStretch()
@@ -2141,7 +2136,7 @@ class ToolProgressRow(QFrame):
         if icon is not None:
             self._icon.setPixmap(icon)
         else:
-            self._icon.setText("⚙")
+            self._icon.setPixmap(get_icon("工具").pixmap(16, 16))
         self._name.setText(_tool_cn_name_safe(name) or name)
         font = get_font_family_css()
         set_style_sheet_if_changed(
@@ -2264,13 +2259,13 @@ class ToolCardWidget(_CollapsibleHeightAnimMixin, QFrame):
         )
         hl = QHBoxLayout(header)
         hl.setContentsMargins(2, 0, 6, 0)
-        # 工具自定义图标（registry/qrc 驱动，QSvgRenderer 直渲，对齐 WebEngine 版），失败回退 ⚙
+        # 工具自定义图标（registry/qrc 驱动，QSvgRenderer 直渲，对齐 WebEngine 版），失败回退系统工具图标
         gear = QLabel(header)
         self._icon_pm = _tool_icon_pixmap(block.get("name") or "", block.get("args_raw") or "")
         if self._icon_pm is not None:
             gear.setPixmap(self._icon_pm)
         else:
-            gear.setText("⚙")
+            gear.setPixmap(get_icon("工具").pixmap(16, 16))
         self._icon_is_pixmap = self._icon_pm is not None  # 兼容 update_content 判断（语义：img 可用）
         gear.setFixedSize(18, 18)
         gear.setAlignment(Qt.AlignCenter)
@@ -2299,10 +2294,8 @@ class ToolCardWidget(_CollapsibleHeightAnimMixin, QFrame):
         self._name_label.setTextFormat(Qt.PlainText)
         self._name_label.linkActivated.connect(self._open_preview)
         self._preview_label.linkActivated.connect(self._open_preview)
-        self._chevron = QLabel(self.CHEVRON_RIGHT, header)
-        self._chevron.setStyleSheet(
-            f"color:{Colors.ASSISTANT_CARD_MUTED}; font-size:{scale_font_size(12)}px; background:transparent;"
-        )
+        self._chevron = IconWidget(get_icon("chevron-right"), header)
+        self._chevron.setFixedSize(14, 14)
         self._name_label.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Preferred)
         self._preview_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         hl.addWidget(gear)
@@ -2571,7 +2564,8 @@ class _SeparatorRow(QFrame):
         lay.setContentsMargins(2, 4, 8, 4)
         lay.setSpacing(6)
 
-        self._chevron = QLabel("▾", self)
+        self._chevron = IconWidget(get_icon("展开"), self)
+        self._chevron.setFixedSize(14, 14)
         label = QLabel(text, self)
         label.setStyleSheet(
             f"{get_font_family_css()} color:{Colors.ASSISTANT_CARD_MUTED};"
@@ -2605,7 +2599,7 @@ class _SeparatorRow(QFrame):
         super().mousePressEvent(event)
 
     def set_collapsed(self, collapsed: bool) -> None:
-        self._chevron.setText("▸" if collapsed else "▾")
+        self._chevron.setIcon(get_icon("chevron-right" if collapsed else "展开"))
 
     def set_extra(self, text: str) -> None:
         self._extra.setText(text)

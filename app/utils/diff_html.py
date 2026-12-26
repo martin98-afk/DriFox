@@ -28,7 +28,7 @@ from app.utils.diff_highlight import (
     _get_diff_lexer,
     set_diff_highlight_style,
 )
-from app.utils.diff_review_html import PAYLOAD_CONTROLS, REVIEW_PANELS, REVIEW_STYLE, review_toolbar
+from app.utils.diff_review_html import PAYLOAD_CONTROLS, REVIEW_PANELS, review_style, review_toolbar
 from app.utils.diff_review_script import REVIEW_CONTROLS
 
 _HUNK_HEADER_PATTERN = re.compile(r"@@ -(\d+),?\d* \+(\d+),?\d* @@")
@@ -588,7 +588,7 @@ class DiffHtmlGenerator:
 
         toolbar = ""
         if not files:
-            blocks_html = """<div class="empty-state"><div class="icon">&#10003;</div>
+            blocks_html = """<div class="empty-state"><div class="icon" aria-hidden="true"></div>
                 <h2>没有可显示的文件差异</h2></div>"""
         else:
             # 与导航索引一致，连续的增删行算作一处改动。
@@ -602,7 +602,7 @@ class DiffHtmlGenerator:
 
         return f"""<!DOCTYPE html>
 <html lang="zh-CN" data-theme="{theme}">
-<head><meta charset="UTF-8"><title>文件差异对比</title>{theme_css}{REVIEW_STYLE}</head>
+<head><meta charset="UTF-8"><title>文件差异对比</title>{theme_css}{review_style(light)}</head>
 <body>
 <div class="app">
 <div class="file-menu">

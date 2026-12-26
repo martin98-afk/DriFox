@@ -14,6 +14,7 @@ except ImportError:
 
 
 # 不在会话对象中保留图片。占位消失后自动释放，跨窗口共享一个压缩字节上限。
+MAX_HISTORY_IMAGE_BYTES = 6 * 1024 * 1024
 _LIMIT = 8 * 1024 * 1024
 _frames = WeakKeyDictionary()
 
@@ -55,7 +56,7 @@ class HistoryFrame:
         ratio = view.devicePixelRatioF()
         height = round(view.height() * ratio)
         if (
-            image.isNull() or image.sizeInBytes() > 6 * 1024 * 1024
+            image.isNull() or image.sizeInBytes() > MAX_HISTORY_IMAGE_BYTES
             or image.format() not in (QImage.Format_RGBA8888_Premultiplied, QImage.Format_ARGB32_Premultiplied)
             or image.devicePixelRatioF() != ratio
             or image.width() != round(view.width() * ratio)

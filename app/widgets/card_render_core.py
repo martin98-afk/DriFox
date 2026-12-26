@@ -4117,7 +4117,7 @@ _SKELETON_CACHE_MAX = 48
 # v171：流式正文和思考按到包节奏逐帧显示。
 # v172：折叠分组与后续正文的间距在流式排版和最终排版中保持一致。
 # v173：绘制带样式与图表接收状态随页面复用清理。
-_SKELETON_CACHE_VERSION = 174
+_SKELETON_CACHE_VERSION = 175
 
 
 def _js_literal(value) -> str:

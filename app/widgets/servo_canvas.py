@@ -343,6 +343,20 @@ class CanvasVisibility(QObject):
             self._frozen = frozen
             view._image = QImage()
 
+    @staticmethod
+    def _snapshot_limit(view):
+        # 历史交接与停放共同持有同一张已核验原图。两条路径必须认可相同的正文尺寸。
+        if (
+            view.__dict__.get("_sparse_canvas") and view.__dict__.get("_history_frame_verified")
+            and not view.__dict__.get("_has_charts") and not view.__dict__.get("_image_y")
+            and not view.__dict__.get("_paint_y") and not view.__dict__.get("_plane_active")
+            and view._image.devicePixelRatioF() == view.devicePixelRatioF()
+        ):
+            from app.widgets.history_frame import MAX_HISTORY_IMAGE_BYTES
+
+            return MAX_HISTORY_IMAGE_BYTES
+        return 3 * 1024 * 1024
+
     def _can_cache_frame(self, view):
         image = view._image
         ratio = view.devicePixelRatioF()
@@ -352,7 +366,7 @@ class CanvasVisibility(QObject):
             or image.height() != round(view.height() * ratio)
             or view.__dict__.get("_history_frame_verified") is False
             or view._image_generation != view._frame_generation
-            or image.sizeInBytes() > 3 * 1024 * 1024
+            or image.sizeInBytes() > self._snapshot_limit(view)
         ):
             return False
         if sum(_SNAPSHOTS.values()) + image.sizeInBytes() > _CACHE_BYTES:
@@ -374,7 +388,7 @@ class CanvasVisibility(QObject):
             if (
                 0 < rows < image.height() and image.devicePixelRatioF() == ratio
                 and image.width() == round(view.width() * ratio)
-                and rows * image.bytesPerLine() <= 3 * 1024 * 1024
+                and rows * image.bytesPerLine() <= self._snapshot_limit(view)
             ):
                 view._image = image.copy(0, 0, image.width(), rows)
         if not self._can_cache_frame(view):
@@ -457,9 +471,17 @@ class CanvasVisibility(QObject):
             ):
                 self._idle.start(120)
                 return
-            self._parked = True
             preserve = view._preserve_hidden_frame
-            view._preserve_hidden_frame = preserve or self._cache_frame(view)
+            keep = preserve or self._cache_frame(view)
+            if (
+                not keep and view.__dict__.get("_sparse_canvas") and view.__dict__.get("_history_frame_verified")
+                and not view._image.isNull() and self._scroll is not None and self._scroll._idle.isActive()
+            ):
+                # 旧映射还在交接或快照余额不足时，不在手势内清掉唯一的已验收图像。
+                # 停滚的全量校验会重试，仍不合格的页面按原流程释放。
+                return
+            self._parked = True
+            view._preserve_hidden_frame = keep
             try:
                 view.setFramesPaused(True)
                 self._freeze(view)

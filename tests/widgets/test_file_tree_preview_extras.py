@@ -188,6 +188,16 @@ class TestPreviewControls:
         finally:
             page.deleteLater()
 
+    def test_preview_toolbar_icons_are_painted(self, qtbot):
+        page = self._page()
+        qtbot.addWidget(page)
+        bar = page._find_bar
+        for button in (page._wrap_btn, page._diff_btn, bar._prev_btn, bar._next_btn, bar._close_btn):
+            assert not button.text()
+            image = button.icon().pixmap(16, 16).toImage()
+            assert not image.isNull()
+            assert any(image.pixelColor(x, y).alpha() for x in range(image.width()) for y in range(image.height()))
+
     def test_text_shows_view_controls(self, tmp_path):
         p = tmp_path / "c.txt"
         p.write_text("hello\n", encoding="utf-8")

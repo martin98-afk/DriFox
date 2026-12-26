@@ -196,7 +196,8 @@ class PluginHubCard(QWidget):
         head.setContentsMargins(0, 0, 0, 8)
         head.setSpacing(4)
 
-        self._create_btn = QPushButton("＋   创建自己的插件", self)
+        self._create_btn = QPushButton(AppIcon.ADD.qicon(), "创建自己的插件", self)
+        self._create_btn.setIconSize(QSize(16, 16))
         self._create_btn.setObjectName("hubCreate")
         self._create_btn.setCursor(Qt.PointingHandCursor)
         self._create_btn.setMinimumHeight(28)

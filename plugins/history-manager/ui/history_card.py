@@ -31,7 +31,7 @@ from app.plugins.sdk import (
     SimpleCardWidget,
     TransparentToolButton,
 )
-from app.plugins.sdk import AppIcon
+from app.plugins.sdk import AppIcon, IconWidget
 from app.plugins.sdk import caps_for
 
 from app.plugins.sdk import ElidedLabel as _ElidedLabel
@@ -693,12 +693,8 @@ class _TeamGroupCard(QFrame):
         # 标题行：展开箭头 + 👥 团队任务名 + 成员/轮数小标签
         title_row = QHBoxLayout()
         title_row.setSpacing(4)
-        self._arrow_label = QLabel("▸", self)
-        self._arrow_label.setStyleSheet(
-            f"color: {Colors.TEXT_MUTED}; font-size: {self._caption_size}px; background: transparent;"
-            f" {self._font_family}"
-        )
-        self._arrow_label.setFixedWidth(12)
+        self._arrow_label = IconWidget(icons.CHEVRON_RIGHT_MED, self)
+        self._arrow_label.setFixedSize(14, 14)
         title_row.addWidget(self._arrow_label, 0)
 
         self.title_label = _ElidedLabel("", self)
@@ -812,7 +808,7 @@ class _TeamGroupCard(QFrame):
     def _toggle_members(self):
         """切换成员展开/收起"""
         self._members_visible = not self._members_visible
-        self._arrow_label.setText("▾" if self._members_visible else "▸")
+        self._arrow_label.setIcon(icons.CHEVRON_DOWN_MED if self._members_visible else icons.CHEVRON_RIGHT_MED)
         if not self._members_visible:
             if self._members_container is not None:
                 self._members_container.hide()
@@ -942,10 +938,7 @@ class _TeamGroupCard(QFrame):
         """主题切换后重刷行样式（颜色在构造时已固化，需在此重建）"""
         Colors.refresh()
         self._apply_style()
-        self._arrow_label.setStyleSheet(
-            f"color: {Colors.TEXT_MUTED}; font-size: {self._caption_size}px; background: transparent;"
-            f" {self._font_family}"
-        )
+        self._arrow_label.update()
         self._apply_title_style()  # 当前会话加粗在此维护，主题刷新不得抹掉
         self.meta_label.setStyleSheet(
             f"color: {Colors.TEXT_MUTED}; background-color: {Colors.HOVER_BG};"

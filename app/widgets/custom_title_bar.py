@@ -854,7 +854,9 @@ class _PageGridMenu(RoundedMenu):
             cell.setCursor(Qt.PointingHandCursor)
             cell.clicked.connect(lambda _checked=False, p=page: self._pick(p.tab_id))
             if getattr(page, "_closable", False):
-                close = QPushButton("×", cell)
+                close = QPushButton(get_icon("关闭"), "", cell)
+                close.setIconSize(QSize(12, 12))
+                close.setAccessibleName("关闭" + page.toolTip())
                 close.setObjectName("pageGridClose")
                 close.setFixedSize(16, 16)
                 close.setCursor(Qt.PointingHandCursor)

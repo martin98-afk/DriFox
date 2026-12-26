@@ -12,7 +12,7 @@ try { localStorage.getItem("test"); } catch {
 }
 window.connectDriFox = function ({app, shadow, icon, openRowMenu, sidebarSections, drawer, chatSearch, newChat, markdown, mentionMarkup, readable, transcriptNavigation, select, refresh, render, invoke, contextAction, notice, getState, getSelection, ready}) {
   const side = window.driSide;
-  if (!side) installBotSelects(app, shadow);
+  if (!side) installBotSelects(app, shadow, icon);
   const byId = id => shadow.getElementById(id);
   const css = document.createElement("style");
   css.textContent = [
@@ -433,7 +433,7 @@ window.connectDriFox = function ({app, shadow, icon, openRowMenu, sidebarSection
 
 // Keep the actual select for form values and change handlers. Servo's native
 // popup uses window coordinates, which are wrong in a split, scrolled WebView.
-function installBotSelects(app, shadow) {
+function installBotSelects(app, shadow, icon) {
   let current;
   function close(focus = false) {
     if (!current) return;
@@ -471,6 +471,7 @@ function installBotSelects(app, shadow) {
       item.setAttribute("aria-selected", String(option.selected));
       item.textContent = option.label || option.textContent;
       item.title = option.title || item.textContent;
+      if (option.selected) item.append(icon("CheckIcon"));
       item.disabled = option.disabled || option.parentElement.disabled;
       item.tabIndex = -1;
       item.onmousedown = e => e.preventDefault();

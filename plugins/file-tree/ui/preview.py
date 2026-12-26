@@ -52,7 +52,6 @@ from PyQt5.QtGui import (
     QKeySequence,
     QPainter,
     QPalette,
-    QPen,
     QPixmap,
     QTextBlockFormat,
     QTextCursor,
@@ -348,28 +347,6 @@ def _mono_font(pixel_size: int) -> QFont:
     font.setPixelSize(max(11, int(pixel_size)))
     return font
 
-def _wrap_icon(color: QColor) -> QIcon:
-    """自绘「自动换行」图标（折返箭头）—— AppIcon 里没有对应资源"""
-    pixmap = QPixmap(32, 32)
-    pixmap.fill(Qt.transparent)
-    painter = QPainter(pixmap)
-    painter.setRenderHint(QPainter.Antialiasing, True)
-    pen = QPen(color)
-    pen.setWidthF(2.0)
-    pen.setCapStyle(Qt.RoundCap)
-    pen.setJoinStyle(Qt.RoundJoin)
-    painter.setPen(pen)
-    painter.scale(2.0, 2.0)  # 以 16×16 逻辑坐标绘制，物理 2 倍更清晰
-    painter.drawLine(QPointF(2.5, 4.0), QPointF(13.0, 4.0))
-    painter.drawLine(QPointF(2.5, 7.5), QPointF(11.0, 7.5))
-    painter.drawLine(QPointF(11.0, 7.5), QPointF(11.0, 11.5))
-    painter.drawLine(QPointF(11.0, 11.5), QPointF(6.0, 11.5))
-    painter.drawLine(QPointF(6.0, 11.5), QPointF(8.0, 9.6))
-    painter.drawLine(QPointF(6.0, 11.5), QPointF(8.0, 13.4))
-    painter.end()
-    pixmap.setDevicePixelRatio(2.0)
-    return QIcon(pixmap)
-
 
 class _SplitButton(QWidget):
     """「默认程序图标 + 下拉箭头」分裂按钮（两个独立按钮拼成）
@@ -512,24 +489,6 @@ class _LineNumberArea(QWidget):
 
     def mousePressEvent(self, event):  # noqa: N802
         self._editor.gutter_clicked(event)
-
-def _diff_mark_icon(color: QColor) -> QIcon:
-    """自绘「差异」图标（加减两横）—— AppIcon 里没有对应资源"""
-    pixmap = QPixmap(32, 32)
-    pixmap.fill(Qt.transparent)
-    painter = QPainter(pixmap)
-    painter.setRenderHint(QPainter.Antialiasing, True)
-    pen = QPen(color)
-    pen.setWidthF(2.0)
-    pen.setCapStyle(Qt.RoundCap)
-    painter.setPen(pen)
-    painter.scale(2.0, 2.0)  # 以 16×16 逻辑坐标绘制，物理 2 倍更清晰
-    painter.drawLine(QPointF(3.0, 5.0), QPointF(13.0, 5.0))   # 减号
-    painter.drawLine(QPointF(3.0, 11.0), QPointF(13.0, 11.0))  # 加号横
-    painter.drawLine(QPointF(8.0, 8.0), QPointF(8.0, 14.0))   # 加号竖
-    painter.end()
-    pixmap.setDevicePixelRatio(2.0)
-    return QIcon(pixmap)
 
 
 class _CodeView(QPlainTextEdit):
@@ -1277,13 +1236,13 @@ class _FindBar(QFrame):
 
         self._prev_btn = TransparentToolButton(self)
         self._prev_btn.setFixedSize(24, 24)
-        self._prev_btn.setText("↑")
+        self._prev_btn.setAccessibleName("上一个匹配项")
         self._prev_btn.setToolTip("上一个（Shift+Enter）")
         self._prev_btn.clicked.connect(lambda *_: self.step_requested.emit(-1))
 
         self._next_btn = TransparentToolButton(self)
         self._next_btn.setFixedSize(24, 24)
-        self._next_btn.setText("↓")
+        self._next_btn.setAccessibleName("下一个匹配项")
         self._next_btn.setToolTip("下一个（Enter）")
         self._next_btn.clicked.connect(lambda *_: self.step_requested.emit(1))
 
@@ -1347,7 +1306,13 @@ class _FindBar(QFrame):
             f"#file-preview-findbar QToolButton {{ color: {secondary.name()}; background: transparent;"
             f"  border: none; }}"
         )
-        self._close_btn.setIcon(icons.CLOSE.icon(color=secondary))
+        for btn, icon in (
+            (self._prev_btn, icons.CHEVRON_UP_MED),
+            (self._next_btn, icons.CHEVRON_DOWN_MED),
+            (self._close_btn, icons.CLOSE),
+        ):
+            btn.setIconSize(QSize(16, 16))
+            btn.setIcon(icon.icon(color=secondary))
 
 
 # ── markdown 渲染态（插件 WebView / Servo）────────────────
@@ -2873,7 +2838,7 @@ class FilePreviewPage(QWidget):
         if not available:
             return
         on = self._code_view.diff_mode()
-        btn.setIcon(_diff_mark_icon(self._accent_color if on else self._secondary_color))
+        btn.setIcon(icons.DIFF.icon(color=self._accent_color if on else self._secondary_color))
         btn.setToolTip("差异视图：开（点击回源码）" if on else "差异视图：关（点击看差异）")
 
     def load(self, path: str) -> bool:
@@ -3512,7 +3477,7 @@ class FilePreviewPage(QWidget):
         accent = self._accent_color
         inactive = self._secondary_color
         try:
-            self._wrap_btn.setIcon(_wrap_icon(accent if self._code_view.wrap_enabled() else inactive))
+            self._wrap_btn.setIcon(icons.WRAP_TEXT.icon(color=accent if self._code_view.wrap_enabled() else inactive))
         except Exception:
             pass
         try:
@@ -3595,7 +3560,7 @@ class FilePreviewPage(QWidget):
         # ── 文本视图控件（图片态隐藏）──
         self._wrap_btn = TransparentToolButton(self._header)
         self._wrap_btn.setFixedSize(26, 26)
-        self._wrap_btn.setIcon(_wrap_icon(QColor(150, 150, 150)))
+        self._wrap_btn.setIcon(icons.WRAP_TEXT.icon(color=QColor(150, 150, 150)))
         self._wrap_btn.setToolTip("自动换行：关（点击切换）")
         self._wrap_btn.clicked.connect(self._on_toggle_wrap)
 
@@ -3607,7 +3572,7 @@ class FilePreviewPage(QWidget):
         # 差异视图开关：仅在当前文件有差异（编辑类工具投递）时出现
         self._diff_btn = TransparentToolButton(self._header)
         self._diff_btn.setFixedSize(26, 26)
-        self._diff_btn.setIcon(_diff_mark_icon(QColor(150, 150, 150)))
+        self._diff_btn.setIcon(icons.DIFF.icon(color=QColor(150, 150, 150)))
         self._diff_btn.setToolTip("差异视图：关（点击看差异）")
         self._diff_btn.clicked.connect(self._on_toggle_diff)
         self._diff_btn.setVisible(False)
