@@ -209,3 +209,20 @@ def test_tool_publish_detects_concurrent_removal():
     assert reg.unregister("sample")
     with pytest.raises(RuntimeError, match="重载期间"):
         reg.replace_plugin_tools("probe", before, {}, None)
+
+
+@pytest.mark.parametrize("target", [None, "ab", (123, {}), ("mcp__test__demo", "invalid")])
+def test_bad_tool_forwarding_result_stays_with_its_entry(target):
+    from app.tools.registry import ToolRegistry
+
+    reg = ToolRegistry()
+    reg.register(
+        "relay",
+        {"description": "relay", "parameters": {}},
+        impl=lambda: 1,
+        metadata={"resolve_call": lambda args: target},
+        source="plugin:probe",
+        danger="safe",
+    )
+    call = {"function": {"name": "relay", "arguments": "{}"}}
+    assert reg.resolve_forwarded_call(call) is call

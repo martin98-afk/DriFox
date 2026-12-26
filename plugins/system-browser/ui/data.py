@@ -23,6 +23,7 @@ import threading
 from pathlib import Path
 from typing import Callable, List, Tuple
 
+from PyQt5 import sip
 from PyQt5.QtCore import QObject, QRunnable, QThreadPool, Qt, pyqtSignal
 from loguru import logger
 
@@ -451,19 +452,29 @@ class _QueryResult(QObject):
 
 
 class _ReadQuery(QRunnable):
-    def __init__(self, request_id, query, result):
+    def __init__(self, request_id, query, result, retired):
         super().__init__()
         self.request_id = request_id
         self.query = query
         self.result = result
+        self.retired = retired
 
     def run(self):
+        if self.retired.is_set():
+            return
         try:
-            value = self.query()
+            value, error = self.query(), ""
         except Exception as exc:
-            self.result.finished.emit(self.request_id, None, str(exc))
-        else:
-            self.result.finished.emit(self.request_id, value, "")
+            value, error = None, str(exc)
+        # 旧插件的查询可能晚于卡片卸载或 QApplication 退出。不要等待慢查询结束。
+        if self.retired.is_set() or sip.isdeleted(self.result):
+            return
+        try:
+            self.result.finished.emit(self.request_id, value, error)
+        except RuntimeError:
+            # 退出恰好发生在判断与 emit 之间，QRunnable 内的未捕获异常会导致进程中止。
+            if not self.retired.is_set() and not sip.isdeleted(self.result):
+                logger.exception("[browser] 查询结果投递失败")
 
 
 class AsyncDataLoader(QObject):
@@ -473,10 +484,14 @@ class AsyncDataLoader(QObject):
         super().__init__(parent)
         self._pending = {}
         self._next_id = 0
+        self._retired = threading.Event()
+        self.destroyed.connect(self._retired.set)
         self._result = _QueryResult()
         self._result.finished.connect(self._deliver, Qt.QueuedConnection)
 
     def load(self, query_name: str, on_done: Callable, *args, on_error: Callable | None = None, **kwargs):
+        if self._retired.is_set():
+            return
         query = {
             "history": query_history,
             "recent_web_pages": _recent_web_pages,
@@ -487,7 +502,7 @@ class AsyncDataLoader(QObject):
         }[query_name]
         self._next_id += 1
         self._pending[self._next_id] = (on_done, on_error)
-        job = _ReadQuery(self._next_id, partial(query, *args, **kwargs), self._result)
+        job = _ReadQuery(self._next_id, partial(query, *args, **kwargs), self._result, self._retired)
         QThreadPool.globalInstance().start(job)
 
     def _deliver(self, request_id, value, error):
@@ -504,4 +519,5 @@ class AsyncDataLoader(QObject):
             on_done(value)
 
     def cleanup(self):
+        self._retired.set()
         self._pending.clear()

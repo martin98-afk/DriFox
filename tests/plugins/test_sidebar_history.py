@@ -102,8 +102,13 @@ def test_embedded_history_owns_expanded_sidebar(panel, fresh_registry, qtbot, mo
     records = [
         {"session_id": f"s{i}", "project": "DriFox", "title": title, "pinned": i == 0, "last_time": when}
         for i, (title, when) in enumerate(
-            [("会话搜索", "刚刚"), ("工作台布局与快捷键", "12 分钟前"), ("聊聊本周的进度", "昨天"),
-             ("模型参数设置", "周一"), ("更新项目日志", "上周")]
+            [
+                ("会话搜索", "刚刚"),
+                ("工作台布局与快捷键", "12 分钟前"),
+                ("聊聊本周的进度", "昨天"),
+                ("模型参数设置", "周一"),
+                ("更新项目日志", "上周"),
+            ]
         )
     ]
     apis = {
@@ -135,3 +140,53 @@ def test_embedded_history_owns_expanded_sidebar(panel, fresh_registry, qtbot, mo
     assert panel._history_page is page and page.isVisible()
     assert not row.isVisible()
     assert not panel._anim_timer or not panel._anim_timer.isActive()
+
+
+def test_history_unload_restores_latest_rows_and_animation(panel, fresh_registry):
+    """同样数量的活动会话被替换后，卸载服务也要恢复正确的行和计数。"""
+    panel.resize(310, 560)
+    panel.show()
+    with patch("app.widgets.tab_panel.Animations.motion_enabled", return_value=True):
+        panel.add_tab("旧会话", session_id="old")
+        panel.update_tab_streaming(0, True)
+        assert panel._anim_timer.isActive()
+        _register_history(fresh_registry)
+        panel.refresh_ui_plugins()
+        assert not panel._anim_timer.isActive()
+        with patch.object(panel, "_rebuild_team_layout", wraps=panel._rebuild_team_layout) as layout:
+            panel.remove_tab(0)
+            panel.add_tab("会话", session_id="new")
+            panel.update_tab_title(0, "新会话")
+            panel.update_tab_project(0, "DF", "#123456", "#ffffff")
+            panel.update_tab_question(0, True)
+            panel.set_tab_team(0, "team")
+            panel.update_tab_capsule(0, "leader")
+            panel.set_tab_team(0, "")
+            assert not isinstance(panel._items[0], TabItem)
+            _register_history(fresh_registry)
+            panel.refresh_ui_plugins()
+            layout.assert_not_called()
+            fresh_registry.unload_plugin("test-history")
+            panel.refresh_ui_plugins()
+            layout.assert_called_once()
+        row = panel._items[0]
+        assert isinstance(row, TabItem) and row.isVisible() and not row._compact
+        assert row._question and row._selected and not row._role_text and not row._team_mode
+        assert row._title == "新会话" and row._project_initials == "DF" and row._project_text_color == "#ffffff"
+        assert panel._anim_timer.isActive()
+        panel.remove_tab(0)
+        assert not panel._anim_timer.isActive()
+
+
+def test_history_to_native_tree_restores_independent_rows(panel, fresh_registry):
+    _register_history(fresh_registry)
+    panel.refresh_ui_plugins()
+    panel.add_tab("会话", session_id="session")
+    panel.update_tab_unread(0, True)
+    with patch.object(panel, "_warn_tree_mode_in_dev"):
+        panel.set_mode(PANEL_MODE_TREE, persist=False)
+    row = panel._items[0]
+    assert isinstance(row, TabItem) and row._tree_row and row._unread
+    panel.set_mode(PANEL_MODE_LIST, persist=False)
+    panel.set_collapsed(True)
+    assert panel._items[0] is row and row._compact and not row._tree_row

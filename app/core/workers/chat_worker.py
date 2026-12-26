@@ -5431,13 +5431,19 @@ class OpenAIChatWorker(QThread):
         denied = []
         review = getattr(getattr(self, "_session_events", None), "review", None)
         resuming = review and review.resume and not self._stop_hook_active
+        readback = getattr(review, "readback", False) and not self._stop_hook_active
         for call in tool_calls:
             resolved = registry.resolve_forwarded_call(call)
-            if resolved is not call or resuming:
+            if resolved is not call or resuming or readback:
                 from app.tools.tool_loading import can_discover
                 from app.tools.tool_name_mapper import ToolNameMapper
 
                 target = ToolNameMapper.to_native(resolved["function"]["name"])
+                # 单项回读不能沿用历史写入授权。展开中转后、任何实际派发前检查整批。
+                if readback:
+                    entry = registry.get(target)
+                    if not entry or entry.danger != "safe" or entry.metadata.get("nested_tools"):
+                        return self._skip_tool_calls_for_interject("本轮只读，已跳过额外操作。请按当前要求核对已有结果。")
                 # 限定补步目标后，仍走原有的角色、可见性检查和审批。
                 if resuming and (len(tool_calls) != 1 or not review.allow_resume(target, registry)):
                     return self._skip_tool_calls_for_interject("补步仅允许查询定义或按顺序调用尚未执行的目标。")

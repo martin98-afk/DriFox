@@ -137,3 +137,135 @@ def test_large_batch_skips_revision_cache_without_losing_reload(monkeypatch):
         revision = reload_events.file_revision([(2, str(i)) for i in range(5000)])
     assert revision is None
     assert not reload_events.RecentChanges().duplicate(("demo", "ui"), revision, time.time())
+
+
+def test_watcher_switches_sources_only_if_override_is_allowed(plugin_reload_host, monkeypatch):
+    from app.plugins.capabilities.registry import CapabilityRegistry
+    from app.plugins.kernel import get_reloader_registry
+
+    pm, svc = plugin_reload_host
+    name = "switch-probe"
+    built_in = pm._SYSTEM_PLUGIN_DIR / name
+    user = pm._app_data_dir / pm._USER_PLUGIN_DIR_NAME / name
+    manifest = ".drifox-plugin/plugin.json"
+    for root in (built_in, user):
+        (root / manifest).parent.mkdir(parents=True)
+        (root / "skills").mkdir()
+    monkeypatch.setattr(pm, "_allow_user_override", lambda: False)
+    write_text_keep_eol(built_in / manifest, '{"name":"switch-probe"}')
+    assert pm.rescan_plugin(name)
+    reg = CapabilityRegistry()
+    monkeypatch.setattr(CapabilityRegistry, "_instance", reg)
+    old = reg.build_pool(surface="tool", host=None, plugin=name)
+    retired = []
+    old.on_dispose(lambda: retired.append("system"))
+    emitted, loads = [], []
+    svc._hot_reload_requested.connect(lambda n, c: emitted.append((n, c)))
+    get_reloader_registry().register("skills", lambda ctx: loads.append(ctx.plugin and ctx.plugin.path) or True)
+    write_text_keep_eol(user / manifest, '{"name":"switch-probe"}')
+    new_event = [(1, str(user / manifest))]
+    svc._emit_precise_known_changes(new_event, svc._build_plugin_path_index())
+    assert not emitted and not retired
+    monkeypatch.setattr(pm, "_allow_user_override", lambda: True)
+    svc._emit_precise_known_changes(new_event, svc._build_plugin_path_index())
+    assert emitted == [(name, "__manifest__")]
+    assert svc._do_single_reload(*emitted.pop())["skills"]
+    assert loads == [None, user] and retired == ["system"]
+    assert pm.get_plugin(name).path == user
+    svc._emit_precise_known_changes([(2, str(built_in / manifest))], svc._build_plugin_path_index())
+    assert not emitted
+    (user / manifest).unlink()
+    svc._emit_precise_known_changes([(3, str(user / manifest))], svc._build_plugin_path_index())
+    assert svc._do_single_reload(*emitted.pop())["skills"]
+    assert loads == [None, user, None, built_in]
+
+
+def test_watcher_binds_tool_and_pool_to_manifest_name(plugin_reload_host, monkeypatch):
+    from app.plugins.capabilities.registry import CapabilityRegistry
+
+    pm, svc = plugin_reload_host
+    svc._agent_manager = None
+    root = pm._app_data_dir / pm._USER_PLUGIN_DIR_NAME / "folder-copy"
+    manifest = root / ".drifox-plugin/plugin.json"
+    manifest.parent.mkdir(parents=True)
+    (root / "tools").mkdir()
+    write_text_keep_eol(manifest, '{"name":"named-plugin","api_version":2,"capabilities":["session.read"]}')
+    write_text_keep_eol(
+        root / "tools" / "entry.py",
+        (
+            "def probe():\n"
+            "    from app.plugins.sdk import caps_for\n"
+            "    return caps_for('session.read')\n"
+            "def register(registry):\n"
+            "    registry.register('alias_probe', {'description':'probe','parameters': {'type':'object', 'properties':{}}}, "
+            "impl=probe, danger='safe')\n"
+        ),
+    )
+    caps = CapabilityRegistry()
+    caps.register("session.read", lambda _: "matched", surface="tool")
+    monkeypatch.setattr(CapabilityRegistry, "_instance", caps)
+    monkeypatch.setattr("app.plugins.capabilities.bootstrap.ensure_registered", lambda _: None)
+    watcher = plugin_tool_loader.PluginToolWatcher(ToolRegistry(), roots=[root.parent])
+    monkeypatch.setattr(plugin_tool_loader, "ensure_plugin_tool_watcher", lambda: watcher)
+    seen = []
+    svc._hot_reload_requested.connect(lambda n, c: seen.append((n, c)))
+    svc._emit_precise_known_changes([(1, str(manifest))], {})
+    assert seen == [("__NEW__", "named-plugin")]
+    assert not pm.has_plugin("named-plugin")
+    try:
+        assert svc._do_single_reload(*seen.pop())["tools"]
+        assert pm.get_plugin("named-plugin").path == root
+        entry = watcher._registry.get("alias_probe")
+        assert entry.source == "plugin:named-plugin"
+        assert entry.impl() == "matched"
+        assert watcher.reload_plugin("named-plugin")
+        assert watcher._registry.get("alias_probe").impl() == "matched"
+    finally:
+        watcher.unload_plugin("named-plugin")
+
+
+def test_required_dependency_and_disposers_follow_two_lifetimes(plugin_reload_host, monkeypatch, qtbot):
+    """以 Cordis 3.18.1 的依赖移除、恢复、重复释放顺序为行为参照。"""
+    from app.plugins.capabilities.registry import CapabilityRegistry
+    from app.plugins.kernel import get_reloader_registry
+
+    pm, svc = plugin_reload_host
+    caps = CapabilityRegistry()
+    monkeypatch.setattr(CapabilityRegistry, "_instance", caps)
+    monkeypatch.setattr(svc, "emit_plugin_changed", lambda *args: None)
+    root = pm._SYSTEM_PLUGIN_DIR
+    consumer = root / "consumer" / ".drifox-plugin" / "plugin.json"
+    provider = root / "provider" / ".drifox-plugin" / "plugin.json"
+    consumer.parent.mkdir(parents=True)
+    provider.parent.mkdir(parents=True)
+    (consumer.parent.parent / "skills").mkdir()
+    write_text_keep_eol(consumer, '{"name":"consumer","dependencies":{"plugins":{"provider":"*"}}}')
+    events = []
+
+    def activate(ctx):
+        if ctx.plugin_name == "consumer" and ctx.plugin is not None:
+            events.append("start")
+            pool = caps.build_pool(surface="ui", host=None, plugin="consumer")
+            release = pool.on_dispose(lambda: events.append("early"))
+            pool.on_dispose(lambda: events.append("stop"))
+            release()
+            release()
+        return True
+
+    get_reloader_registry().register("skills", activate)
+    svc._reload_single_plugin("consumer", "__manifest__")
+    assert pm.get_plugin("consumer").load_blocked and not events
+    for i in range(2):
+        write_text_keep_eol(provider, '{"name":"provider","version":"1.0.0"}')
+        svc._reload_single_plugin("provider", "__manifest__")
+        qtbot.waitUntil(lambda: len(events) >= 3 * i + 2, timeout=3000)
+        if i == 0:
+            provider.unlink()
+            svc._reload_single_plugin("provider", "__manifest__")
+        else:
+            consumer.unlink()
+            svc._reload_single_plugin("consumer", "__manifest__")
+            caps.release_plugin("consumer")
+            provider.unlink()
+            svc._reload_single_plugin("provider", "__manifest__")
+        assert events == ["start", "early", "stop"] * (i + 1)

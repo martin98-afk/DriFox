@@ -65,8 +65,21 @@ def _iter_tool_modules(plugin_root: Path, only: str = ""):
     """遍历插件目录下所有 tools/*.py（含 <name>/tools/ 与 <name>/<name>.py 结构）"""
     if not plugin_root.is_dir():
         return
-    dirs = (plugin_root / only,) if only else _ordered_plugin_dirs(plugin_root)
-    for plugin_dir in dirs:
+    from app.plugins.managers.plugin_manager import PluginManager
+
+    pm = PluginManager.get_instance()
+    if only:
+        selected = pm.get_plugin(only) if pm.is_initialized() else None
+        directory = plugin_root / only
+        if selected and selected.path.name != only:
+            if selected.path.parent.resolve() != plugin_root.resolve():
+                return
+            directory = selected.path
+        candidates = ((directory, only),)
+    else:
+        aliases = {p.path: p.name for p in pm.list_plugins() if p.path.name != p.name} if pm.is_initialized() else {}
+        candidates = ((d, aliases.get(d, d.name)) for d in _ordered_plugin_dirs(plugin_root))
+    for plugin_dir, plugin_name in candidates:
         if not plugin_dir.is_dir() or not _is_selected_plugin_dir(plugin_dir):
             continue
         tools_dir = plugin_dir / "tools"
@@ -74,12 +87,12 @@ def _iter_tool_modules(plugin_root: Path, only: str = ""):
             for py in sorted(tools_dir.glob("*.py")):
                 if py.name.startswith("_"):
                     continue
-                yield plugin_dir.name, py
+                yield plugin_name, py
         else:
             # 单文件插件：<name>/<name>.py 带 register 入口
             single = plugin_dir / f"{plugin_dir.name}.py"
             if single.exists():
-                yield plugin_dir.name, single
+                yield plugin_name, single
 
 
 class _PluginRegistryProxy:
@@ -271,7 +284,7 @@ def _load_module(plugin_name: str, path: Path, root_kind: str = "", *, strict=Fa
     except Exception:
         sys.modules.pop(mod_name, None)
         raise
-    module.__drifox_tool_owner__ = plugin_name
+    module.__dict__["__drifox_tool_owner__"] = plugin_name
     return module
 
 

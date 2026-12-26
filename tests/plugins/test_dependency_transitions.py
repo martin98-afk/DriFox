@@ -161,3 +161,31 @@ def test_full_scan_does_not_remove_or_cache_a_half_written_manifest(plugin_reloa
     svc.reload_plugin_subsystems()
     assert pm.get_plugin("base").version == "2.0.0"
     assert actions == [("base", True)]
+
+
+def test_component_only_edits_skip_graph_evaluation_but_recheck_external_disable(plugin_reload_host, monkeypatch):
+    from app.plugins import plugin_deps
+
+    pm, svc = plugin_reload_host
+    disabled = set()
+    monkeypatch.setattr(pm, "_get_disabled_set", disabled.copy)
+    manifest, actions = _chain(pm, svc, monkeypatch)
+    evaluations = []
+    evaluate = plugin_deps.evaluate
+
+    def track(*args, **kwargs):
+        evaluations.append(1)
+        return evaluate(*args, **kwargs)
+
+    monkeypatch.setattr(plugin_deps, "evaluate", track)
+    svc._reload_single_plugin("base", "skills")
+    svc._reload_single_plugin("middle", "skills")
+    assert evaluations == []
+    disabled.add("base")
+    svc._reload_single_plugin("base", "skills")
+    assert evaluations == [1]
+    assert actions == [("base", True), ("middle", True), ("leaf", False), ("middle", False)]
+    assert pm.get_plugin("base").disabled_by_user
+    write(manifest, '{"name":"base","version":"2.0.0"}')
+    svc._reload_single_plugin("base", "__manifest__")
+    assert evaluations == [1, 1]

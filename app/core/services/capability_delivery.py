@@ -81,6 +81,18 @@ _FIELD = re.compile(
 _UNVERIFIED = "本轮没有足够的工具执行证据，无法确认任务已完成。请以实际工具返回为准。"
 
 
+# 明确的单项回读。仅允许可选的答复格式要求，额外操作或不确定意图走正常审批。
+_READBACK = re.compile(
+    r"(?:请|麻烦|帮我|再|重新|仅|只|核对|回读|一下|\s)*"
+    r"(?:(?:读取|查看|列出|查询|回读|检查)(?:一下|下)?(?:当前|现有|我的|本次|会话|本轮|这个|的|\s)*待办(?:事项|列表|清单)?"
+    r"|(?:读取|查看|回读)\s*[\w./-]+\.[a-z0-9]{1,10}"
+    r"|(?:read|list|show) (?:the )?(?:current )?todos?)"
+    r"(?:[，,。\s]+(?:按实际内容|按实际结果|按要求)?(?:仅|只)(?:返回|输出|回复|给出)[\w .-]{0,20}原值)?"
+    r"[。.!！\s]*",
+    re.I,
+)
+
+
 _RAW_WRAPPERS = (
     ("**", "**"),
     ("`", "`"),
@@ -107,6 +119,7 @@ class DeliveryReview:
     strong: bool = False
     field: str = ""
     raw: bool = False
+    readback: bool = False
     value: str | int | float | None = None
     rewrite: bool = False
     corrected: bool = False
@@ -331,7 +344,8 @@ def bind_review(events, worker):
     if not can_defer(ToolNameMapper.to_native(t["function"]["name"]) for t in worker.tools):
         return
     text = content_to_text(message["content"], include_image_placeholder=False).strip()
-    if action_request(text):
+    readback = len(text) <= 512 and bool(_READBACK.fullmatch(text))
+    if readback or action_request(text):
         field = _FIELD.search(text)
         raw = not field and bool(
             re.search(r"(?:只|仅)(?:回复|返回|输出|给出?).{0,16}原值|return only (?:the )?raw value", text, re.I)
@@ -341,4 +355,5 @@ def bind_review(events, worker):
             strong=bool(field or raw or re.search("实时|最新|实际调用|调用工具", text)),
             field=field[1] if field else "",
             raw=raw,
+            readback=readback,
         )

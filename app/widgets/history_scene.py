@@ -137,6 +137,7 @@ def can_reserve(message):
     return (
         message.get("role") == "assistant" and isinstance(text, str) and 0 < len(text) < 2048
         and not message.get("tool_calls") and not message.get("reasoning_content") and not message.get("_output_phase")
+        and not message.get("_image_attachments")
         and not any(tag in text for tag in ("<", "](", "![", "://", "```", "~~~", "$", "|"))
     )
 

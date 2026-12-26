@@ -122,6 +122,7 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
         samples = empty = blank_ticks = 0
         comparisons = []
         checked_scenes = set()
+        exposed_scenes = set()
         session_checks = {}
         waiting_steps = []
         visible_samples = visible_blank = 0
@@ -198,6 +199,26 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
 
             monkeypatch.setattr(CodeWebViewer, "_flush_history_scripts", count_batch)
 
+        def check_scene(cover, frame, *, exposed):
+            from app.widgets.history_scene import RasterScene
+
+            if (probe != "all" or frame is None or not isinstance(frame.data, RasterScene)
+                    or not frame.matches(cover)):
+                return
+            if exposed:
+                exposed_scenes.add(cover.token)
+            if cover.token in checked_scenes:
+                return
+            image = QImage(frame.size, frame.image_format)
+            image.setDevicePixelRatio(frame.ratio)
+            image.fill(0)
+            painter = QPainter(image)
+            painter.setCompositionMode(QPainter.CompositionMode_Source)
+            frame.data.paint(painter, cover.rect(), frame.size.width(), frame.ratio)
+            painter.end()
+            assert image == frame.decode(cover)
+            checked_scenes.add(cover.token)
+
         if probe:
             dismiss = HistoryCardCover.dismiss
 
@@ -212,6 +233,8 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
                             current = viewer._image
                             if viewer.__dict__.get("_reserve_rows") and current.height() > old.height():
                                 current = current.copy(0, 0, current.width(), round(viewer.height() * viewer.devicePixelRatioF()))
+                            # 会话回放可能在两次采样之间完成交接。移交前仍须核验整张命令图。
+                            check_scene(cover, frame, exposed=not cover.visibleRegion().isEmpty())
                             comparisons.append(old == current)
                             if not comparisons[-1] and probe == "trace":
                                 print("交接像素不同", old.size(), viewer._image.size(), cover.visibleRegion().boundingRect(), flush=True)
@@ -313,8 +336,6 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
                     waiting_steps.append(len(gaps))
                     blank_ticks += 1
             if probe == "all":
-                from app.widgets.history_scene import RasterScene
-
                 if scene := body.__dict__.get("_session_scene"):
                     for index, handle in list(scene.active.items()):
                         slot = handle()
@@ -334,21 +355,8 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
                             print("会话像素不同", index, actual.size(), expected.size(), hex(actual.pixel(0, 0)),
                                   hex(expected.pixel(0, 0)), flush=True)
                 for cover in covers:
-                    frame = cover._frame
-                    if (
-                        frame is None or not isinstance(frame.data, RasterScene) or cover.token in checked_scenes
-                        or cover.visibleRegion().isEmpty() or not frame.matches(cover)
-                    ):
-                        continue
-                    image = QImage(frame.size, frame.image_format)
-                    image.setDevicePixelRatio(frame.ratio)
-                    image.fill(0)
-                    painter = QPainter(image)
-                    painter.setCompositionMode(QPainter.CompositionMode_Source)
-                    frame.data.paint(painter, cover.rect(), frame.size.width(), frame.ratio)
-                    painter.end()
-                    assert image == frame.decode(cover)
-                    checked_scenes.add(cover.token)
+                    if not cover.visibleRegion().isEmpty():
+                        check_scene(cover, cover._frame, exposed=True)
                 # 独立检查已挂载网页的实际视口像素。抓屏有成本，单列这档测试。
                 for viewer in visible_viewers():
                     previous = samples
@@ -373,6 +381,7 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
             waiting_steps=waiting_steps if probe else None,
             blank_ticks=blank_ticks if probe else None,
             scene_checks=len(checked_scenes) if probe == "all" else None,
+            exposed_scene_checks=len(exposed_scenes) if probe == "all" else None,
             session_compared=len(session_checks), session_different=list(session_checks.values()).count(False),
             script_batches=[len(script_batches), sum(script_batches)] if probe == "all" else None,
             anchor_samples=len(shifts) if probe == "all" else None,
@@ -456,6 +465,8 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
             shared_body=sum(len(item.body) - 128 * len(item.body.commands) for item in scene.store.items.values()),
         )
     print("画布分组", initial_canvas, "滚动后", canvas_stats(), flush=True)
+    before_creation = usage()
+    creation_start = time.perf_counter()
     card = chat._append_assistant_message()
     card.start_streaming_anim()
     card.append_text("开始。")
@@ -466,6 +477,11 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
             and bool(card.viewer._run_js_sync("document.body.innerText.includes('开始。')"))
         ),
         timeout=10000,
+    )
+    creation = dict(
+        elapsed_ms=round((time.perf_counter() - creation_start) * 1000, 2),
+        cpu_ms=elapsed(before_creation),
+        mib=footprint(),
     )
     view = card.viewer
     assert view._shared_canvas == enabled and int(view._process.processId()) == host.pid
@@ -481,6 +497,8 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
     qtbot.wait(300)
     assert len(frames) > 1 and not view._image.isNull()
     stream = dict(
+        creation=creation,
+        separate=bool(view.__dict__.get("_separate_stream")),
         seconds=round(time.perf_counter() - start, 3),
         cpu_ms=elapsed(initial),
         mib=footprint(),

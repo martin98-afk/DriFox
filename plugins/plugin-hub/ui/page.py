@@ -1,14 +1,17 @@
 # -*- coding: utf-8 -*-
 """Web UI for the plugin entry selector."""
+
 from __future__ import annotations
 
 import base64
 import mimetypes
 from pathlib import Path
 
-from PyQt5.QtCore import pyqtSignal
+from PyQt5.QtCore import QEvent, Qt, pyqtSignal
+from PyQt5.QtWidgets import QApplication, QWidget
 
 from app.plugins.sdk import EV_PLUGIN_ENTRIES_CHANGED, EV_THEME_CHANGED, caps_for
+
 from .webui import WebUIPage
 
 _PLUGIN = "plugin-hub"
@@ -18,33 +21,83 @@ _CREATE_PROMPT = (
     "（侧栏项/浮动卡/设置页）和需要哪些配置项，再按项目插件规范"
     "生成完整插件目录，并验证能正常加载。"
 )
-_POSITIONS = (("bottom", "下方"), ("left", "左侧"), ("right", "右侧"), ("full", "替换"))
+_POSITIONS = ("bottom", "left", "right", "full")
 
 
 class PluginHubPage(WebUIPage):
-    """插件入口网格，保留原来的激活、位置迁移和固定功能。"""
+    """侧栏插件选择器。"""
 
     closed = pyqtSignal()
 
     def __init__(self, parent=None):
         self._events = None
+        self._watching = False
         super().__init__(parent)
         self._subscribe_events()
 
-    def _api(self):
+    def _create_view(self) -> None:
+        super()._create_view()
+        # 右键由文档处理，不再向侧栏冒泡。挂起重建后也要给新视图绑定。
+        view = self.view
+        if view is None:
+            return
+        target = view.focusProxy() or view
+        target.setContextMenuPolicy(Qt.ContextMenuPolicy.PreventContextMenu)
+        target.installEventFilter(self)
+        set_hover_safe = getattr(target, "setHoverSafePoint", None)
+        if callable(set_hover_safe):
+            set_hover_safe(0.5, 0.5)
+
+    def eventFilter(self, a0, a1) -> bool:  # noqa: N802
+        if a1 is None:
+            return False
+        obj, kind = a0, a1.type()
+        if not self._watching:
+            # 仅在 Web 正在交互时观察外部点击，平时不挂全应用过滤器。
+            if kind in (QEvent.Type.FocusIn, QEvent.Type.MouseButtonPress) and self.isVisible():
+                app = QApplication.instance()
+                if app is not None:
+                    self._watching = True
+                    app.installEventFilter(self)
+        elif kind == QEvent.Type.MouseButtonPress and isinstance(obj, QWidget):
+            # 空白区域等 NoFocus 控件不会触发 FocusOut，且原始点击仍要交给它。
+            if obj is not self and not self.isAncestorOf(obj):
+                self._dismiss_interaction()
+                if self.view is not None and self.view.hasFocus():
+                    self.view.clearFocus()
+        elif kind == QEvent.Type.FocusOut and self.view is not None and obj is self.view.focusProxy():
+            self._dismiss_interaction()
+        elif kind == QEvent.Type.WindowDeactivate and obj is self.window():
+            self._dismiss_interaction()
+        return False
+
+    def _dismiss_interaction(self) -> None:
+        if self._watching:
+            self._watching = False
+            app = QApplication.instance()
+            if app is not None:
+                app.removeEventFilter(self)
+            self.run_js("window.dismissHubInteraction && window.dismissHubInteraction()")
+
+    def hideEvent(self, event):  # noqa: N802
+        self._dismiss_interaction()
+        super().hideEvent(event)
+
+    def _api(self) -> dict:
         try:
             factory = caps_for("plugin.entries", plugin=_PLUGIN, surface="ui")
-            return factory() if callable(factory) else {}
+            api = factory() if callable(factory) else None
+            return api if isinstance(api, dict) else {}
         except Exception:
             return {}
 
-    def _entries(self) -> list[dict]:
-        grouped = self._api().get("grouped")
+    def _entries(self, api: dict) -> list[dict]:
+        grouped = api.get("grouped")
         if not callable(grouped):
             return []
         try:
             snapshot = grouped() or {}
-            return list(snapshot.get("custom") or [])
+            return list(snapshot.get("custom") or []) if isinstance(snapshot, dict) else []
         except Exception:
             return []
 
@@ -62,26 +115,31 @@ class PluginHubPage(WebUIPage):
                 return ""
             mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
             return f"data:{mime};base64," + base64.b64encode(raw).decode("ascii")
-        except (OSError, ValueError, TypeError):
+        except OSError, ValueError, TypeError:
             return ""
 
     def _payload(self) -> dict:
         api = self._api()
         rows = []
-        for entry in self._entries():
+        for entry in self._entries(api):
             key = str(entry.get("key") or "")
             if not key or key == _CARD_ID:
                 continue
-            rows.append({
-                "id": key,
-                "key": key,
-                "kind": str(entry.get("kind") or ""),
-                "plugin": str(entry.get("plugin_name") or ""),
-                "title": str(entry.get("title") or key),
-                "badge": str(entry.get("badge") or ""),
-                "pinned": bool(entry.get("pinned")),
-                "icon": self._icon_data(entry, api),
-            })
+            kind = str(entry.get("kind") or "")
+            badge = entry.get("badge")
+            rows.append(
+                {
+                    "id": f"{kind}:{key}",
+                    "key": key,
+                    "kind": kind,
+                    "container": entry.get("container") or "",
+                    "plugin": str(entry.get("plugin_name") or ""),
+                    "title": str(entry.get("title") or key),
+                    "badge": "•" if getattr(badge, "dot", False) else str(getattr(badge, "text", badge) or ""),
+                    "pinned": bool(entry.get("pinned")),
+                    "icon": self._icon_data(entry, api),
+                }
+            )
         return {"entries": rows, "count": len(rows)}
 
     def build(self) -> None:
@@ -102,7 +160,7 @@ class PluginHubPage(WebUIPage):
         try:
             factory = caps_for("ui.events", plugin=_PLUGIN, surface="ui")
             events = factory() if callable(factory) else None
-            subscribe = (events or {}).get("subscribe")
+            subscribe = events.get("subscribe") if isinstance(events, dict) else None
             if callable(subscribe):
                 subscribe(EV_PLUGIN_ENTRIES_CHANGED, self._on_entries_changed)
                 subscribe(EV_THEME_CHANGED, self._on_theme_changed)
@@ -116,39 +174,45 @@ class PluginHubPage(WebUIPage):
     def _on_theme_changed(self, **_payload) -> None:
         self.refresh_style()
 
-    def _find_entry(self, key: str) -> dict | None:
-        return next((entry for entry in self._entries() if str(entry.get("key") or "") == key), None)
+    def _find_entry(self, api: dict, key: str, kind: str) -> dict | None:
+        # 菜单打开期间可能热重载或被移到常驻区。只操作仍在列表里的同类条目。
+        if not key or key == _CARD_ID:
+            return None
+        return next(
+            (e for e in self._entries(api) if e.get("key") == key and (not kind or e.get("kind") == kind)),
+            None,
+        )
 
     def rpc_entries(self) -> dict:
         return self._payload()
 
-    def rpc_activate(self, key: str = "") -> dict:
-        entry = self._find_entry(key)
-        if not entry:
+    def _open_entry(self, action: str, key: str, kind: str, *args: str) -> dict:
+        api = self._api()
+        entry = self._find_entry(api, key, kind)
+        dispatch = api.get(action)
+        if not entry or not callable(dispatch):
             return {"ok": False}
-        activate = self._api().get("activate")
-        if not callable(activate):
+        if action == "popout" and entry["kind"] not in ("card", "window"):
             return {"ok": False}
-        if not activate(entry.get("kind"), key):
+        if not dispatch(entry["kind"], key, *args):
             return {"ok": False}
-        self.closed.emit()
-        self.hide()
-        return {"ok": True}
+        return self.rpc_close()
+
+    def rpc_activate(self, key: str = "", kind: str = "") -> dict:
+        return self._open_entry("activate", key, kind)
+
+    def rpc_popout(self, key: str = "", kind: str = "") -> dict:
+        return self._open_entry("popout", key, kind)
 
     def rpc_move(self, key: str = "", container: str = "") -> dict:
-        if container not in {value for value, _ in _POSITIONS}:
+        if container not in _POSITIONS:
             return {"ok": False}
-        entry = self._find_entry(key)
-        move = self._api().get("move")
-        if not entry or entry.get("kind") != "card" or not callable(move):
-            return {"ok": False}
-        result = move(entry.get("kind"), key, container)
-        self.refresh()
-        return {"ok": result is not False}
+        return self._open_entry("move", key, "card", container)
 
-    def rpc_pin(self, key: str = "", pinned: bool = False) -> dict:
-        entry = self._find_entry(key)
-        set_pinned = self._api().get("set_pinned")
+    def rpc_pin(self, key: str = "", pinned: bool = False, kind: str = "") -> dict:
+        api = self._api()
+        entry = self._find_entry(api, key, kind)
+        set_pinned = api.get("set_pinned")
         if not entry or not entry.get("plugin_name") or not callable(set_pinned):
             return {"ok": False}
         result = set_pinned(entry["plugin_name"], bool(pinned))
@@ -163,9 +227,7 @@ class PluginHubPage(WebUIPage):
             writer(_CREATE_PROMPT, append=True, focus=True)
         except Exception:
             return {"ok": False}
-        self.closed.emit()
-        self.hide()
-        return {"ok": True}
+        return self.rpc_close()
 
     def rpc_close(self) -> dict:
         self.closed.emit()

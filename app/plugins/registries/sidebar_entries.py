@@ -111,6 +111,7 @@ def _make_entry(
     icon_path: str,
     badge: Any,
     pinned: bool,
+    container: str = "",
 ) -> Dict[str, Any]:
     return {
         "kind": kind,
@@ -122,6 +123,7 @@ def _make_entry(
         "icon_path": icon_path,
         "badge": badge,
         "pinned": pinned,
+        "container": container,
     }
 
 
@@ -133,7 +135,7 @@ def collect_sidebar_entries(pm: Any = None) -> Dict[str, Any]:
     entries 为全量（常驻在前、各自组内已排序），system/custom 为分组切片，
     replacements 为声明接管内置入口的条目（按入口 ID 索引，不进上述分组）。
     条目字段：kind / key / title / plugin_name / group / priority /
-    icon_path / badge / pinned。
+    icon_path / badge / pinned / container（仅卡片有方位）。
     """
     from app.plugins.contracts.ui_slots import parse_sidebar_badge
     from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
@@ -237,6 +239,7 @@ def collect_sidebar_entries(pm: Any = None) -> Dict[str, Any]:
                     "",
                     parse_sidebar_badge(info.metadata),
                     plugin_name in pinned,
+                    str(getattr(info, "container", "") or ""),
                 )
             )
         except Exception as e:  # noqa: BLE001

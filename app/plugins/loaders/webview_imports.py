@@ -24,10 +24,10 @@ class WebViewImports:
         from app.widgets.plugin_webview import WebView
 
         widgets = ModuleType(_WIDGETS)
-        widgets.QWebEngineView = WebView
+        widgets.__dict__["QWebEngineView"] = WebView
         package = ModuleType("PyQt5")
-        package.QtWebEngineWidgets = widgets
-        package.__getattr__ = lambda attr: getattr(PyQt5, attr)
+        package.__dict__["QtWebEngineWidgets"] = widgets
+        package.__getattr__ = lambda name: getattr(PyQt5, name)
         return package
 
     def import_module(self, name, globals=None, locals=None, fromlist=(), level=0):

@@ -123,6 +123,9 @@ class _Player(QWidget):
         super().__init__(None, Qt.SplashScreen | Qt.FramelessWindowHint | Qt.WindowDoesNotAcceptFocus)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setAttribute(Qt.WA_ShowWithoutActivating)
+        if sys.platform == "darwin":
+            # Cocoa 把启动窗口建成 NSPanel。主进程取得前台时，默认会隐藏失焦的面板并停止重绘。
+            self.setAttribute(Qt.WA_MacAlwaysShowToolWindow)
         self._animation = animation
         self._clock = QElapsedTimer()
         self._timer = QTimer(self)

@@ -44,6 +44,53 @@ def scene_data(qtbot):
     return SimpleNamespace(**locals())
 
 
+def test_stream_surface_requires_history_and_expires(scene_data, monkeypatch):
+    from PyQt5 import sip
+
+    data = scene_data
+    scene = SessionScene(data.chat)
+    data.body._session_replay = data.body._servo_paired_surface = True
+    monkeypatch.setenv("DRIFOX_STAGE17", "1")
+    monkeypatch.delenv("DRIFOX_SEPARATE_STREAM", raising=False)
+    card = SimpleNamespace(viewer=None)
+    requests = []
+
+    def render():
+        requests.append(card.__dict__.get("_separate_stream", False))
+        card.viewer = QWidget(data.body)
+        card.viewer._separate_stream = requests[-1]
+
+    card.ensure_rendered = render
+    scene.render_stream(card)
+    monkeypatch.setenv("DRIFOX_SEPARATE_STREAM", "1")
+    scene.render_stream(card)
+    scene.remember(data.slot, data.capture())
+    monkeypatch.setenv("DRIFOX_STAGE17", "0")
+    scene.render_stream(card)
+    monkeypatch.setenv("DRIFOX_STAGE17", "1")
+    scene.render_stream(card)
+    first = card.viewer
+    assert "_separate_stream" not in card.__dict__
+    scene.render_stream(card)
+    assert requests == [False, False, False, True, False]
+    sip.delete(first)
+    scene.render_stream(card)
+    assert requests[-1]
+
+
+def test_hidden_card_releases_stream_hint(scene_data, monkeypatch):
+    data = scene_data
+    scene = SessionScene(data.chat)
+    scene.remember(data.slot, data.capture())
+    data.body._session_replay = data.body._servo_paired_surface = True
+    monkeypatch.setenv("DRIFOX_STAGE17", "1")
+    monkeypatch.setenv("DRIFOX_SEPARATE_STREAM", "1")
+    card = SimpleNamespace(viewer=None, ensure_rendered=lambda: None)
+    scene.render_stream(card)
+    assert "_separate_stream" not in card.__dict__
+    assert "_live_surface" not in scene.__dict__
+
+
 def test_duplicate_resources_billed_once_and_evicted(scene_data):
     data = scene_data
     item = data.capture()
@@ -117,8 +164,9 @@ def test_exact_border_and_transient_row_cache(scene_data, monkeypatch):
     scene.restore()
     assert not scene.cache.rows and not scene.cache.used
     cache = RowCache(scene.store.users, budget=64)
-    stripe = next(item.resources())
-    size = len(stripe.borrowed_rows(-1)[1])
+    _, layer, width = item.layers[0]
+    top, end, stripe = layer.commands[0]
+    size = (end - top) * width * 4
     cache.read(stripe, size)
     assert not cache.rows and not cache.used
 
@@ -181,6 +229,12 @@ def test_initial_run_respects_quota_and_complex_cards(scene_data, monkeypatch):
     chat._message_batch[-2][0]["_image_attachments"] = ["图"]
     assert not initial_run(chat)
     del chat._message_batch[-2][0]["_image_attachments"]
+    chat._message_batch[-1][0]["_image_attachments"] = ["图"]
+    assert not initial_run(chat)
+    del chat._message_batch[-1][0]["_image_attachments"]
+    chat._effective_max_rendered_cards = lambda: 0
+    assert not initial_run(chat)
+    chat._effective_max_rendered_cards = lambda: 5
     monkeypatch.setenv("DRIFOX_FIRST_PAINT_BATCHES", "2")
     assert not initial_run(chat)
 

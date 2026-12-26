@@ -159,6 +159,28 @@ class SessionScene(QObject):
         body.installEventFilter(self)
         body.setAttribute(Qt.WA_Hover)
 
+    def render_stream(self, card):
+        """有历史回放时，可给一个高频刷新的正文单独分配物理表面。"""
+        body = self.parent()
+        current = self.__dict__.get("_live_surface")
+        viewer = current() if current else None
+        if (
+            os.getenv("DRIFOX_STAGE17") != "1" or os.getenv("DRIFOX_SEPARATE_STREAM") != "1"
+            or body is None or not body.__dict__.get("_servo_paired_surface")
+            or not body.__dict__.get("_session_replay") or not self.store.items
+            or (viewer is not None and not sip.isdeleted(viewer))
+        ):
+            card.ensure_rendered()
+            return
+        # 隐藏窗口内延迟创建时放弃分配，避免占用名额。历史复用不继承此提示。
+        card._separate_stream = True
+        try:
+            card.ensure_rendered()
+            if card.viewer is not None and card.viewer.__dict__.get("_separate_stream"):
+                self._live_surface = ref(card.viewer)
+        finally:
+            card.__dict__.pop("_separate_stream", None)
+
     def remember(self, slot, item):
         self.store.put(slot, item)
         self.saved += 1

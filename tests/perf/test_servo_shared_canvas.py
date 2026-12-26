@@ -350,7 +350,10 @@ def test_history_scroll_and_stream(qtbot):
             const n=document.querySelector('.v2-live-text')?.textContent.length;
             if(n && n!==sizes.at(-1)?.[1]) sizes.push([performance.now(),n])});
             observer.observe(document.body,{subtree:true,characterData:true,childList:true});""")
-        chunks = [chr(0x4E00 + i) * 4 for i in range(80)]
+        # 默认 80 个短包。长组用 400 个短包跨过多行，保留相同的到达间隔与揭示策略。
+        packets = int(os.getenv("DRIFOX_CANVAS_CHUNKS", "80"))
+        assert 1 <= packets <= 1024
+        chunks = [chr(0x4E00 + i) * 4 for i in range(packets)]
         frames.clear()
         reads.clear()
         areas.clear()
@@ -370,8 +373,10 @@ def test_history_scroll_and_stream(qtbot):
         if os.getenv("DRIFOX_CANVAS_TRACE"):
             print("正文时序", json.dumps(sizes), flush=True)
         paints = [t for v, t in frames if v is view]
-        assert len(paints) > 1 and sizes[-1][1] == 320
+        assert len(paints) > 1 and sizes[-1][1] == packets * 4
+        assert all(0 < b[1] - a[1] for a, b in zip(sizes, sizes[1:]))
         stream = {
+            "packets": packets,
             "seconds": round(time.perf_counter() - start, 3),
             "cpu_ms": [cpu_ms(p) - t for p, t in zip((host, parent), cpu)],
             "host_mib": round(footprint_mb(host.pid), 2),

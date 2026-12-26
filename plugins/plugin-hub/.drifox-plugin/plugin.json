@@ -7,7 +7,7 @@
     "display_name": {
         "zh": "插件扩展"
     },
-    "description": "侧栏「插件扩展」入口：集中列出用户安装的插件，点击直接打开，支持固定到常驻区与切换卡片方位",
+    "description": "侧栏「插件扩展」入口：集中列出用户安装的插件，左键打开，悬停或右键选择位置、弹出独立窗口，支持固定到常驻区",
     "version": "0.1.0",
     "author": {
         "name": "DriFox Contributors"

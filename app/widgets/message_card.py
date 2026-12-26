@@ -4767,7 +4767,7 @@ class MessageCard(SimpleCardWidget):
         # 回到「未渲染」态。消息数据仍留在 _message_batch / _content_data，
         # 批次重建时由上层重新灌入，这里不需要暂存。
         self._lazy_rendered = False
-        if WebViewPool.get_instance().release(
+        if not viewer.__dict__.get("_separate_stream") and WebViewPool.get_instance().release(
             viewer, light=light, chat_owner=chat_servo_owner(self)
         ):
             return True
@@ -4888,7 +4888,10 @@ class MessageCard(SimpleCardWidget):
             from app.widgets.webview_pool import WebViewPool
 
             owner = chat_servo_owner(self)
-            pooled = WebViewPool.get_instance().acquire(light=is_welcome, chat_owner=owner)
+            # 独立表面不与历史页面互换，回收时按未入池的路径释放。
+            pooled = None
+            if not self.__dict__.get("_separate_stream"):
+                pooled = WebViewPool.get_instance().acquire(light=is_welcome, chat_owner=owner)
             if pooled is not None:
                 try:
                     pooled._output_mode = self._output_mode

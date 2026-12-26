@@ -102,7 +102,11 @@ def test_debounced_manifest_and_sentinel_collapse_by_real_name(plugin_reload_hos
     monkeypatch.setattr(svc, "_do_single_reload", lambda p, c: seen.append((p, c)) or {"skills": True})
     monkeypatch.setattr(svc, "emit_plugin_changed", lambda result, name: changes.append(name))
     svc._pending_reload_targets = {
-        ("b", "ui"), ("b", "__manifest__"), ("a", "commands"), ("__NEW__", "a"), ("__NEW__", "c")
+        ("b", "ui"),
+        ("b", "__manifest__"),
+        ("a", "commands"),
+        ("__NEW__", "a"),
+        ("__NEW__", "c"),
     }
     svc._do_debounced_reload()
     assert seen == [("__NEW__", "a"), ("b", "__manifest__"), ("__NEW__", "c")]
@@ -119,7 +123,9 @@ def test_process_retirement_only_terminates_the_previous_generation(monkeypatch)
     reg._records["a"] = ["old"]
     monkeypatch.setattr(reg, "_terminate", lambda record: calls.append(record) or True)
     monkeypatch.setattr(
-        threading, "Thread", lambda target, args, **kw: SimpleNamespace(start=lambda: jobs.append(lambda: target(*args)))
+        threading,
+        "Thread",
+        lambda target, args, **kw: SimpleNamespace(start=lambda: jobs.append(lambda: target(*args))),
     )
     reg.retire_plugin("a")
     reg.retire_plugin("a")

@@ -198,10 +198,25 @@ class TestPluginEntriesProvider:
             "grouped",
             "activate",
             "move",
+            "popout",
             "icon_path",
             "pinned",
             "set_pinned",
         }
+
+    def test_popout_uses_explicit_open_and_rejects_non_window_entries(self, isolated_app_state):
+        from app.plugins.capabilities.providers.ui_core import _plugin_entries
+
+        reg, _pm = _fake_env()
+        with patch("app.plugins.registries.ui_plugin_registry.UIPluginRegistry.get_instance", return_value=reg):
+            popout = _plugin_entries(host=MagicMock(_window_id="w1"))()["popout"]
+            assert popout("card", "preview") is True
+            assert popout("window", "preview") is True
+            assert popout("sidebar", "preview") is False
+            assert popout("card", "") is False
+        reg.popout_card.assert_called_once_with("preview")
+        reg.open_window.assert_called_once_with("preview")
+        reg.toggle_window.assert_not_called()
 
     def test_move_only_applies_to_cards(self, isolated_app_state):
         from app.plugins.capabilities.providers.ui_core import _plugin_entries

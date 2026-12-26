@@ -160,8 +160,10 @@ class TurnEvents:
             if note := take_correction(self):
                 self.steering.extend(context_messages("capability-quality", note))
         if self.steering:
-            messages.extend(self.steering)
-            worker._append_to_api_cache(self.steering)
+            # 仅本轮发送的提示不能成为新用户轮次，也不能写入长期压缩检查点。
+            notes = [{**item, "_turn_steering": True} for item in self.steering]
+            messages.extend(notes)
+            worker._append_to_api_cache(notes)
             self.steering = []
             if self.allowed_tools is not None:
                 worker.tools = [t for t in worker.tools if t.get("function", {}).get("name") in self.allowed_tools]

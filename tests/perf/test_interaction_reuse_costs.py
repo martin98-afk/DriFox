@@ -112,7 +112,10 @@ def test_open_tab_hover(qapp, qtbot, monkeypatch, tree):
         qapp.processEvents()
         if i >= 4:
             samples.append((perf_counter() - start) * 1000)
-    print(f"树模式={tree} 标题宽与时间位移 {delta} px P50 {median(samples):.3f} ms P95 {sorted(samples)[37]:.3f} ms")
+    print(
+        f"原生 Qt TabItem 树行={tree} 标题宽与时间位移 {delta} px "
+        f"P50 {median(samples):.3f} ms P95 {sorted(samples)[37]:.3f} ms"
+    )
 
 
 def test_pin_plugin(qapp, qtbot, monkeypatch):

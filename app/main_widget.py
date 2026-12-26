@@ -14208,11 +14208,27 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 尾屏直接建卡，未经过上方批次的占位流程。让短段落在网页首报前也
         # 预留相同的高度，避免超时揭示后整屏再往上跳。已测量过的卡片不重钉。
         if initial and tail_n:
+            reserve = 0
+            if first_run:
+                from app.widgets.history_scene import mixed_rows
+
+                run = visible_batches[head_count:]
+                if mixed_rows(run):
+                    # 仅给混排首组申请同一行数的画布，消息布局继续使用各自的真实高度。
+                    reserve = min(448, max(self._estimate_batch_height(batch) for batch in run))
             for offset in range(head_count, len(visible_batches)):
                 cards = self._batch_cards[self._visible_batch_start + offset]
                 if not cards or len(cards) != 1 or type(cards[0]) is not MessageCard:
                     continue
                 card = cards[0]
+                if reserve and card.role == "assistant" and card.viewer is None and not card._streaming:
+                    gate = self._history_first_paint_gate()
+                    card._initial_rows = reserve, (weakref.ref(gate), gate.session_id)
+                    # 同尺寸骨架与正文可以共用映射代次。首组也要由真实内容帧签收。
+                    if card.__dict__.get("_history_cover") is None:
+                        card.show_history_cover()
+                    card._history_cover._reserve_rows = reserve
+                    card._opening_cover = weakref.ref(card._history_cover)
                 if card.viewer is None and not card._layout_height_pinned and not card._streaming:
                     if height := _short_reply_height(visible_batches[offset], self.chat_scroll_area):
                         card.pin_layout_height(height)

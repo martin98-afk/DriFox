@@ -865,7 +865,10 @@ class CodeWebViewer(ServoView):
         # 常驻卡片仍采用八页组。两条路径遵守相同的物理面积上限。
         chat = getattr(parent, "_parent", None)
         self._compact_canvas = not callable(getattr(chat, "_recycle_out_of_view_batches", None))
-        self._paired_canvas = not self._compact_canvas
+        self._separate_stream = bool(
+            not self._compact_canvas and self._canvas_candidate and parent.__dict__.get("_separate_stream")
+        )
+        self._paired_canvas = not self._compact_canvas and not self._separate_stream
         # 紧凑小卡可与第二个脚本组共享物理画布。只改变预绘带，不改变网页逻辑高度。
         # 已连接的宽屏若可能让预绘带短于可见区，沿用八页组。
         self._dense_canvas = self._compact_canvas and all(

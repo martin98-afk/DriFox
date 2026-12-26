@@ -10,22 +10,16 @@ UI 组件保持卸载态，直到重启或手动禁用再启用才恢复。
 显式重载 UI（rescan 刷新元数据 + load_plugin 加载）。
 """
 
-import sys
 import types
-from pathlib import Path
-
-ROOT = Path(__file__).resolve().parent.parent.parent
-PLUGIN_MARKETPLACE = ROOT / "plugins" / "plugin-marketplace"
-if str(PLUGIN_MARKETPLACE) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_MARKETPLACE))
+from importlib import import_module
 
 from app.plugins.managers import plugin_manager as pm_mod  # noqa: E402
 
 
 def test_update_reload_reloads_plugin_ui(monkeypatch):
     """更新完成后必须重载 UI：rescan 元数据 + load_plugin 加载新版"""
-    import ui.controller as controller_mod
-    from ui.controller import MarketplaceController
+    controller_mod = import_module("plugins.plugin-marketplace.ui.controller")
+    MarketplaceController = controller_mod.MarketplaceController
 
     calls = []
 
@@ -62,8 +56,8 @@ def test_update_reload_reloads_plugin_ui(monkeypatch):
 
 def test_update_reload_skips_ui_without_ui_component(monkeypatch):
     """无 ui 组件的插件：只 rescan 元数据，不调用 load_plugin"""
-    import ui.controller as controller_mod
-    from ui.controller import MarketplaceController
+    controller_mod = import_module("plugins.plugin-marketplace.ui.controller")
+    MarketplaceController = controller_mod.MarketplaceController
 
     calls = []
 
@@ -98,8 +92,8 @@ def test_update_reload_skips_ui_without_ui_component(monkeypatch):
 
 def test_update_reload_tolerates_failure(monkeypatch):
     """rescan/load 抛异常不得上抛（更新主流程不受影响）"""
-    import ui.controller as controller_mod
-    from ui.controller import MarketplaceController
+    controller_mod = import_module("plugins.plugin-marketplace.ui.controller")
+    MarketplaceController = controller_mod.MarketplaceController
 
     class BrokenPM:
         def rescan_plugin(self, name):
@@ -116,7 +110,7 @@ def test_update_reload_tolerates_failure(monkeypatch):
 
 
 def _bare_controller():
-    from ui.controller import MarketplaceController
+    MarketplaceController = import_module("plugins.plugin-marketplace.ui.controller").MarketplaceController
 
     card = MarketplaceController.__new__(MarketplaceController)
     card.toast = types.SimpleNamespace(emit=lambda *a, **k: None)

@@ -26,11 +26,14 @@ def initial_run(window):
         return 0
     # 不提高原配额，也不提前建工具、图片或链接卡。最多触及一个共享表面。
     limit = min(8, window._effective_max_rendered_cards())
+    if limit < 2:
+        return 0
     pairs = 0
     for i in range(len(batches) - 1, 0, -2):
         user, reply = batches[i - 1], batches[i]
         if (
-            len(user) != 1 or len(reply) != 1 or user[0].get("role") != "user"
+            len(user) != 1 or len(reply) != 1 or not isinstance(user[0], dict) or not isinstance(reply[0], dict)
+            or user[0].get("role") != "user" or not isinstance(user[0].get("content"), str)
             or user[0].get("_image_attachments") or not can_reserve(reply[0])
         ):
             break
@@ -60,6 +63,8 @@ def _bank_page(window, viewport, start, depth):
             view is None or sip.isdeleted(view) or view.__dict__.get("_history_frame_verified") is False
             or not card.visibleRegion().isEmpty() or not window._batch_fully_rendered(cards)
             or not view._is_js_ready or view._band_pending is not None or card.underMouse() or card.hasFocus()
+            or view.__dict__.get("_has_charts") or view.__dict__.get("_exporting_image")
+            or view.page().__dict__.get("_history_cover") is not None
             or card.error or not view.__dict__.get("_settled_canvas")
             or view._image_y or view.hasFocus() or view.page().selectedText()
         ):

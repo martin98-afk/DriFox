@@ -234,18 +234,29 @@ def _caller_target(plugin: str, surface: str) -> tuple[str, str]:
     授权退化成「兼容期全量放行」（声明裁剪静默失效）。
     """
     caller_plugin, caller_surface = _caller_info(3)
-    if caller_plugin and plugin and caller_plugin != plugin:
-        # 显式指定 surface 合法，但插件不能借另一份 manifest 取能力。
-        # 目录名和插件名可以不同，须由宿主确认该别名确实指向调用者。
+    if caller_plugin:
+        import os
         import sys
 
         from app.plugins.managers.plugin_manager import PluginManager
 
-        info = PluginManager.get_instance().get_plugin(plugin)
-        root = getattr(info, "path", None)
-        source = pathlib.Path(sys._getframe(2).f_code.co_filename)
-        if not root or not source.resolve().is_relative_to(pathlib.Path(root).resolve()):
-            raise PermissionError(f"插件 {caller_plugin} 无法使用 {plugin} 的能力清单")
+        pm = PluginManager.get_instance()
+        info = pm.get_plugin(plugin or caller_plugin)
+        active = pm.is_initialized() is True
+        explicit_alias = bool(plugin and caller_plugin != plugin)
+        if explicit_alias or active:
+            filename = sys._getframe(2).f_code.co_filename
+            # 目录与清单名不同的插件按已选中的真实来源归属；常规调用不做磁盘查询。
+            if info is None and not plugin and active:
+                for candidate in pm.list_plugins():
+                    if candidate.path.name == caller_plugin and filename.startswith(str(candidate.path) + os.sep):
+                        info = candidate
+                        plugin = candidate.name
+                        break
+            root = getattr(info, "path", None)
+            if explicit_alias or (root and not filename.startswith(str(root) + os.sep)):
+                if not root or not pathlib.Path(filename).resolve().is_relative_to(pathlib.Path(root).resolve()):
+                    raise PermissionError(f"插件 {caller_plugin} 无法使用 {plugin or caller_plugin} 的能力清单")
     return plugin or caller_plugin, surface or caller_surface
 
 

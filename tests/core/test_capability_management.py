@@ -175,10 +175,20 @@ def test_switch_removes_registration_search_alias_and_forwarding(monkeypatch, qa
     entry = registry.get("manage_capabilities")
     assert entry.source == "plugin:capability-manager" and entry.danger == "dangerous"
     pool = pool_registry.build_pool(surface="tool", host=None, plugin="capability-manager")
-    assert pool["capability.manage"] is service.manage
+    from app.plugins.capabilities.pool import CapabilityDenied
+
+    # 无宿主直接返回函数，绑定执行器时提供者会返回 partial。两种引用都必须随停用失效。
+    bound = pool_registry.build_pool(surface="tool", host=object(), plugin="capability-manager")
+    saved = [view["capability.manage"] for view in (pool, bound)]
+    for manage in saved:
+        assert "AI 接管未授权" in manage({"action": "list"}, denied={"manage_capabilities"}).error
     other = pool_registry.build_pool(surface="tool", host=None, plugin="other")
     assert other["capability.manage"] is None
     service.set_management_enabled(cfg, False)
+    for manage in saved:
+        with pytest.raises(CapabilityDenied) as exc:
+            manage({"action": "list"})
+        assert exc.value.reason == "disposed"
     assert not registry.has("manage_capabilities")
     assert not any(t.name == "manage_capabilities" for t in registry.list())
     assert not any("ManageCapabilities" in (t.aliases or []) for t in registry.list())

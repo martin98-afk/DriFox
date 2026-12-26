@@ -3,13 +3,14 @@
 
 职责：
 - 注册左侧浮动卡「插件扩展」（``container="left"``）：网格列出 custom 分组条目，
-  点击直接激活，右键切方位 / 固定到常驻区。
+  左键激活，悬停或右键切方位 / 弹出，菜单可固定到常驻区。
 - 注册侧栏条目并声明 ``metadata["replaces_builtin_entry"] = "custom_plugins"``：
   宿主据此把写死的「插件扩展」行交给本插件（位置与样式仍由宿主维护），
   点击开关上面那张卡。插件停用/卸载后该声明随之消失，宿主自动回落内置弹窗。
 
 注册后自动获得 ``/plugin-hub`` 命令（UIPluginRegistry 命令账本联动注册）。
 """
+
 import sys
 
 from loguru import logger

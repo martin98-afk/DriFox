@@ -2284,7 +2284,11 @@ def create_assistant_card_widget(
     card._round_index = round_index
     if immediate_render:
         # 流式输出需要立即渲染，否则内容无处写入
-        card.ensure_rendered()
+        scene = getattr(parent, "__dict__", {}).get("_session_scene")
+        if scene is not None and source_message is None:
+            scene.render_stream(card)
+        else:
+            card.ensure_rendered()
 
     if on_action:
         card.actionRequested.connect(on_action)

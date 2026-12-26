@@ -285,6 +285,30 @@ def test_growth_waits_for_matching_frame(page):
     assert not watch.inflight
 
 
+@pytest.mark.parametrize("exit_reason", ["revealed", "switched", "destroyed"])
+def test_opening_keeps_capacity_only_for_the_waiting_session(page, exit_reason):
+    from weakref import ref
+
+    view, control, _ = page
+    watch = control._scroll
+    gate = QWidget()
+    gate.session_id = "当前"
+    gate.is_waiting = True
+    watch._opening = (ref(gate), gate.session_id)
+    watch._mixed_rows = view._reserve_rows = 300
+    view._resize_page = lambda: None
+    watch._settled()
+    assert watch._idle.isActive() and view._reserve_rows == 300
+    if exit_reason == "revealed":
+        gate.is_waiting = False
+    elif exit_reason == "switched":
+        gate.session_id = "另一个会话"
+    else:
+        del gate
+    watch._settled()
+    assert not watch._mixed_rows and not hasattr(view, "_reserve_rows") and not hasattr(watch, "_opening")
+
+
 def test_compact_canvas_keeps_parked_image_without_decode(page):
     view, control, _ = page
     view.settled = True

@@ -298,3 +298,42 @@ QT_QPA_PLATFORM=offscreen DRIFOX_SELECTION_LIVE=1 .venv/bin/python -m pytest -s 
 QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q tests/core/test_capability_delivery.py tests/perf/test_discovery_delivery.py -k 'not autonomy_live'
 QT_QPA_PLATFORM=offscreen DRIFOX_DISCOVERY_LIVE=1 DRIFOX_DEFERRED_MODEL=DeepSeek-Flash DRIFOX_DISCOVERY_SEED=repeat-v1 .venv/bin/python -m pytest -sq tests/perf/test_discovery_delivery.py -k 'autonomy_live and not labelled'
 ```
+
+## 长会话、压缩与现有插件实测
+
+这组测试通过 DriFox 的工具快照、流式工作线程、上下文插件、Anthropic Messages 传输和工具执行器访问真实模型。临时项目里的目录、线路编号、凭证路径和回执均随机生成。测试加载仓库自带的插件目录，排除团队工具、MCP、技能和子代理后，本次有 37 个候选。允许执行的范围只包括搜索、中转、项目文件查询与临时会话待办。测试隔离了插件钩子和个人配置，不使用个人会话或外部业务系统。
+
+压力配置的上下文窗口为 6,144 token，预留输出 2,048，主请求输入预算 4,096，压缩触发线 55%。近期完整回合和历史用户文本各设 180 token，摘要上限 1,600，最多分两段。这些值仅用于测试。37 个候选中，常驻的 4 项为 `read`、`todoread`、`tool_search`、`tool_execute`，工具定义本地估算 964 token。每轮检查系统消息和工具定义前缀不变。表中主请求输入使用传输层实际返回的计量，含缓存，摘要调用单列。原始历史使用本地估算，两种计量不相除。
+
+### 只给业务目标
+
+先放入 50 轮构造的历史，含一次更正。用户提供索引所在位置和最终待办要求，不给工具名或执行顺序。模型需要从索引找到正确线路和凭证，保存唯一一条高优先级、状态为 pending 的待办，并回读核实。再插入 42 轮历史后只要求查看待办。核验涵盖写入前的实际文件证据、写入次数、待办状态、写后读取、跨轮只读和两次答复原值。每款模型各运行一个两轮会话。
+
+| 模型 | 回答精确匹配 | 检索次数 | 业务调用 | 写入次数 | 主请求 | 主请求输入合计 | 单次输入峰值 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| DeepSeek-Flash | 2/2 | 1 | 9 | 1 | 12 | 34,188 | 3,398 |
+| MiniMax-M3 | 2/2 | 3 | 10 | 1 | 14 | 36,691 | 3,396 |
+| MiniMax-M3.1-Flash | 2/2 | 3 | 18 | 1 | 21 | 59,603 | 3,422 |
+
+三个会话均使用本地摘录压缩，主模型均实际联网调用。47 次主请求都保留当前用户原文，临时提示未进入检查点，无失败调用。最长原始历史估算 15,631 token。MiniMax-M3.1-Flash 仍多次列目录和读取文件，正确交付不代表路径最短。
+
+### 连续对话和指定步骤
+
+DeepSeek-Flash 从空会话开始连续完成 12 轮，每轮读取一份含两条线路和随机回执的新文件。第 5 轮改用另一条线路，第 5、9 轮前各做一次会话 JSON 保存与恢复。12 轮都读到对应文件并精确返回回执。共 26 次主请求，4 个不同的本地压缩边界，单次输入峰值 3,546 token。首轮额外检索并匹配了一次文件名。此处未填充历史，也没有重启桌面进程。
+
+指定步骤组在 92 轮构造历史之间穿插 3 轮真实请求。第一轮扫描仓库并读取索引，第二轮按更正编号匹配、搜索、读取记录和凭证、更新并核实待办，第三轮只回读。严格验证去掉检索后的业务顺序，额外只读也算偏离。MiniMax-M3 用了 15 次主请求、5 次成功的模型摘要请求。3 轮都保留了模型摘要，回执和目录名精确匹配，写入一次且状态正确，主请求输入峰值 3,367 token。模型在写入前多做了一次 `todoread`，严格序列有 2/3 轮符合，整例判失败。
+
+### 失败样本与解释范围
+
+- 在早期测试中，MiniMax-M3 第三轮虽然回答正确，却重复写入待办。现在核对整条记录，明确的单项回读还会在执行前检查整个批次。测试覆盖直接调用、中转、混合批次和后来明确要求编辑的情况。
+- 扩大目录后的指定步骤测试中，MiniMax-M3.1-Flash 曾把文件中提到的目录当成索引所在目录。之后一次取到了正确名称但附加了内容。MiniMax-M3 曾多做一次文件名匹配。较早的 DeepSeek-Flash 摘要请求曾因输出上限回退到本地摘录，调整摘要篇幅提示后一次三轮测试采用了模型摘要，其中 8 次摘要请求有 4 次触及输出上限后重试。
+- 只给目标的早期测试中，DeepSeek-Flash 曾用 30 次主请求，出现 2 次失败调用且追问答复多了内容。中途试验有一次 MiniMax-M3.1-Flash 在输出达到上限后中断，未写入待办。上述记录单独保留。版本、随机数据和模型采样会变化，表格只描述本组结果，不能据此承诺成功率或归因单项改动。
+
+### 复查方法
+
+第一行只跑离线检查。真实模型测试需要环境中已有 `ANTHROPIC_BASE_URL` 和 `ANTHROPIC_API_KEY`，会产生模型调用费用。下例运行自主规划任务，换成 `continuous_live` 可检查连续对话。用 `test_plugin_long_session and model` 或 `test_plugin_long_session and local` 分别检查模型摘要和本地摘录。省略 `DRIFOX_SYSTEM_CATALOG` 可用 9 个工具做小目录对照。
+
+```bash
+QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q tests/core/test_tool_steering_context.py tests/perf/test_plugin_discovery_context.py -k 'not live and not test_plugin_long_session'
+QT_QPA_PLATFORM=offscreen DRIFOX_DATA_DIR="$(mktemp -d)" DRIFOX_PLUGIN_LIVE=1 DRIFOX_SYSTEM_CATALOG=1 DRIFOX_DEFERRED_MODEL=DeepSeek-Flash .venv/bin/python -m pytest -sq tests/perf/test_plugin_discovery_context.py -k goal_live
+```

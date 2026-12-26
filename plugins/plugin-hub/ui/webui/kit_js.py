@@ -40,6 +40,10 @@ const ICONS = {
     folder: '<path d="M2.5 4.5h4l1.5 1.5h5.5v6.5h-11z"/>',
     file: '<path d="M4 2.5h5l3 3v8H4zM9 2.5v3h3"/>',
     more: '<circle cx="4" cy="8" r="1"/><circle cx="8" cy="8" r="1"/><circle cx="12" cy="8" r="1"/>',
+    bottom: '<rect x="1.5" y="2" width="13" height="12" rx="2"/><path d="M2.5 11h11" stroke-width="4" stroke-linecap="butt"/>',
+    left: '<rect x="1.5" y="2" width="13" height="12" rx="2"/><path d="M4 3v10" stroke-width="4" stroke-linecap="butt"/>',
+    right: '<rect x="1.5" y="2" width="13" height="12" rx="2"/><path d="M12 3v10" stroke-width="4" stroke-linecap="butt"/>',
+    full: '<rect x="1.5" y="2" width="13" height="12" rx="2"/><path d="M4 8h8" stroke-width="7" stroke-linecap="butt"/>',
     external: '<path d="M9.5 3h3.5v3.5M13 3L7.5 8.5M12 9.5v3.5H3.5V4.5H7"/>',
     filter: '<path d="M2.5 3.5h11l-4.2 5v4l-2.6 1v-5z"/>',
     archive: '<path d="M2.5 3.5h11v2.5h-11zM3.5 6v6.5h9V6M6.5 8.5h3"/>',
@@ -600,15 +604,18 @@ kit.list = function (host, opts) {
 
 /* ── 浮层：右键菜单 ───────────────────────────────── */
 let openMenu = null;
-function closeMenu() {
+function closeMenu(restoreFocus = true) {
     if (!openMenu) return;
-    const { node, restore } = openMenu;
+    const { node, trigger } = openMenu;
     openMenu = null;
     node.remove();
-    if (restore) restore();
+    if (trigger) {
+        trigger.setAttribute('aria-expanded', 'false');
+        if (restoreFocus && trigger.isConnected) trigger.focus();
+    }
 }
-kit.menu = function (x, y, items) {
-    closeMenu();
+kit.menu = function (x, y, items, trigger) {
+    closeMenu(false);
     const node = el('ul', 'menu');
     node.setAttribute('role', 'menu');
     for (const item of items || []) {
@@ -619,7 +626,11 @@ kit.menu = function (x, y, items) {
         li.appendChild(el('span', '', item.label));
         if (item.kbd) li.appendChild(el('span', 'kbd', item.kbd));
         if (item.danger) li.className = 'danger';
-        if (item.checked) li.setAttribute('aria-selected', 'true');
+        if (item.checked) {
+            li.setAttribute('aria-selected', 'true');
+            li.appendChild(icon('check', 14, '--accent'));
+        }
+        li.tabIndex = -1;
         if (item.disabled) { li.setAttribute('aria-disabled', 'true'); continue; }
         li.addEventListener('click', (e) => {
             e.stopPropagation();
@@ -630,19 +641,32 @@ kit.menu = function (x, y, items) {
     }
     document.body.appendChild(node);
     const box = node.getBoundingClientRect();
-    const left = Math.max(4, Math.min(x, window.innerWidth - box.width - 4));
-    const top = Math.max(4, Math.min(y, window.innerHeight - box.height - 4));
+    const inset = 10;
+    const left = Math.max(inset, Math.min(x, window.innerWidth - box.width - inset));
+    const top = Math.max(inset, Math.min(y, window.innerHeight - box.height - inset));
     node.style.left = left + 'px';
     node.style.top = top + 'px';
-    const previous = document.activeElement;
-    openMenu = { node, restore: () => { if (previous && previous.focus) previous.focus(); } };
+    openMenu = { node, trigger };
+    if (trigger) trigger.setAttribute('aria-expanded', 'true');
+    node.tabIndex = -1;
+    node.focus();
     return node;
 };
 document.addEventListener('mousedown', (e) => {
-    if (openMenu && !openMenu.node.contains(e.target)) closeMenu();
+    if (openMenu && !openMenu.node.contains(e.target) && !openMenu.trigger?.contains(e.target)) closeMenu(false);
 }, true);
 document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && openMenu) { e.stopPropagation(); closeMenu(); }
+    if (!openMenu) return;
+    if (e.key === 'Tab') { closeMenu(); return; }
+    const items = Array.from(openMenu.node.querySelectorAll('li:not([aria-disabled])'));
+    const index = items.indexOf(document.activeElement);
+    if (e.key === 'Escape') closeMenu();
+    else if (e.key === 'ArrowDown') items[(index + 1) % items.length]?.focus();
+    else if (e.key === 'ArrowUp') items[index <= 0 ? items.length - 1 : index - 1]?.focus();
+    else if (e.key === 'Enter' || e.key === ' ') items[index]?.click();
+    else return;
+    e.preventDefault();
+    e.stopPropagation();
 }, true);
 
 /* ── 浮层：抽屉 ───────────────────────────────────── */

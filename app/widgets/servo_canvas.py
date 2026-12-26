@@ -112,6 +112,14 @@ class _ScrollWatch(QObject):
                     member._release_decoded()
 
     def _settled(self):
+        # 首屏切换期间的安静间隔不代表用户停滚。避免在揭示前缩回画布、首轮输入再扩容。
+        if opening := self.__dict__.pop("_opening", None):
+            handle, session = opening
+            gate = handle()
+            if gate is not None and not sip.isdeleted(gate) and gate.session_id == session and gate.is_waiting:
+                self._opening = opening
+                self._idle.start(90)
+                return
         self._sweep.stop()
         self._position = self.parent().y()
         self._checked_mix = self._mixed_rows = False
@@ -195,9 +203,21 @@ class CanvasVisibility(QObject):
                     self._scroll.resident.add(self)
                     if self._view().__dict__.get("_sparse_canvas") and self._view().__dict__.get("_compact_canvas"):
                         self._scroll.sparse = True
-                    if self._view().__dict__.get("_shared_script_thread"):
+                    # 流式页面单独绘制，不能改写历史组的配对能力或消费它的就绪通知。
+                    if self._view().__dict__.get("_shared_script_thread") and not self._view().__dict__.get(
+                        "_separate_stream"
+                    ):
                         body._servo_history_frames = True
                         body._session_replay = self._view().__dict__.get("_session_replay", False)
+                        card = self._card() if self._card else None
+                        initial = card.__dict__.pop("_initial_rows", None) if card is not None else None
+                        if initial and body._session_replay:
+                            # 仅在本次首屏使用。停滚或无输入时沿用原有归还路径。
+                            rows, self._scroll._opening = initial
+                            self._view()._reserve_rows = rows
+                            self._scroll._mixed_rows = rows
+                            self._scroll._checked_mix = True
+                            self._scroll._idle.start(90)
                         body._servo_paired_surface = self._view().__dict__.get("_paired_surface", False)
                         body._scene_replay = self._view().__dict__.get("_scene_replay", False)
                         body._frame_budget = self._view().__dict__.get("_frame_budget", False)

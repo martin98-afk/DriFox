@@ -8,12 +8,14 @@ html, body { overflow: hidden; }
 /* 滚动条走宿主默认（与能力管理同款 10px 覆盖式），右侧留出 12px 让位 */
 .hub-body { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 14px 12px 16px 2px; }
 .hub-grid { display: flex; flex-direction: column; min-width: 0; gap: 5px; }
-.hub-grid.list-virtual { position: relative; overflow: auto; min-height: 120px; }
+.hub-grid.list-virtual { display: block; height: 100%; min-height: 0; }
 .hub-grid .hub-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; min-width: 0; min-height: 58px; }
-.hub-grid .hub-row.virtual { position: absolute; left: 0; right: 0; }
+.hub-grid .hub-row.virtual { position: absolute; top: 0; left: 0; right: 0; }
 .hub-card { position: relative; display: flex; align-items: center; gap: 8px; min-width: 0; height: 56px; padding: 0 8px; border: 1px solid transparent; border-radius: var(--r-control); background: transparent; color: var(--text); text-align: left; transition: background var(--dur-hover), transform var(--dur-press) var(--ease-press); }
 .hub-card:hover, .hub-card:focus-within { background: var(--hover); }
-.hub-card:active { transform: scale(.985); }
+.hub-card:not(.hub-create) { padding: 0 4px 0 0; gap: 0; }
+.hub-open { display: flex; align-items: center; gap: 8px; flex: 1; height: 100%; padding: 0 4px 0 8px; border: 0; border-radius: inherit; background: transparent; text-align: left; }
+.hub-open:active, .hub-create:active { transform: scale(.985); }
 .hub-create { border-style: dashed; border-color: var(--border-strong); background: color-mix(in srgb, var(--accent) 6%, var(--sunken)); cursor: pointer; }
 .hub-create:hover { background: color-mix(in srgb, var(--accent) 12%, var(--sunken)); }
 .hub-create-icon { flex: none; display: grid; place-items: center; width: 25px; height: 25px; border-radius: 50%; background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent); font-size: 1.25em; line-height: 1; }
@@ -21,10 +23,31 @@ html, body { overflow: hidden; }
 .hub-icon img { display: block; width: 23px; height: 23px; object-fit: contain; }
 .hub-title { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: .96em; font-weight: var(--fw-medium); }
 .hub-badge, .hub-pin { flex: none; max-width: 48px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; padding: 1px 6px; border-radius: 6px; background: var(--sunken); color: var(--text-secondary); font-size: .68em; }
-.hub-more { position: absolute; right: 3px; top: 50%; transform: translateY(-50%); width: 25px; min-width: 25px !important; height: 26px; min-height: 26px !important; padding: 0 !important; opacity: 0; }
-.hub-more:active:not(:disabled) { transform: translateY(-50%) scale(.97); }
+/* 名称和左键热区保持不动。第二行平时显示方位，悬停时原地换成快捷操作。 */
+.hub-label { display: flex; flex-direction: column; min-width: 0; gap: 2px; flex: 1; }
+.hub-name { display: flex; align-items: center; gap: 5px; min-width: 0; }
+.hub-place { display: flex; align-items: center; height: 20px; font-size: .88em; color: var(--text-secondary); }
+.hub-actions { display: none; position: absolute; bottom: 1px; left: 36px; right: 30px; max-width: 135px; }
+.hub-card .btn { padding: 0; min-height: 24px; color: var(--text-secondary); }
+.hub-actions .btn { flex: 1; }
+.hub-card .btn:hover, .hub-card .btn[aria-expanded="true"] { background: var(--hover-strong); }
+.hub-actions .current { background: var(--selected); }
+.hub-more { width: 26px; height: 28px; opacity: .65; }
 .hub-card:hover .hub-more, .hub-card:focus-within .hub-more { opacity: 1; }
-.hub-card:hover .hub-title, .hub-card:focus-within .hub-title { padding-right: 24px; }
+@media (min-width: 220px) {
+    .hub-card:hover .hub-actions, .hub-card:focus-within .hub-actions { display: flex; }
+    .hub-card:hover .hub-place, .hub-card:focus-within .hub-place { visibility: hidden; }
+}
+.hub-actions .hub-popout:only-child { flex: none; width: 27px; }
+@media (min-width: 300px) and (max-width: 400px), (min-width: 564px) {
+    .hub-actions { max-width: 125px; }
+    .hub-actions .btn:active { transform: none; }
+    .hub-actions .btn:hover::after { content: attr(title); position: absolute; left: 100%; padding-left: 4px; font-size: min(.97em, 12px); color: var(--text-secondary); pointer-events: none; }
+}
+.menu { background: var(--panel); min-width: min(164px, calc(100vw - 20px)); max-width: calc(100vw - 20px); max-height: calc(100vh - 20px); }
+.menu:focus { outline: none; }
+.menu li:focus { background: var(--hover); outline: none; }
+.menu li [data-kit-icon="check"] { margin-left: auto; }
 .hub-empty { min-height: 160px; display: grid; place-items: center; text-align: center; color: var(--text-muted); font-size: .92em; padding: 20px; }
 .hub-error { color: var(--danger); padding: 16px; }
-@media (max-width: 360px) { .hub-grid .hub-row { grid-template-columns: minmax(0, 1fr); } }
+@media (max-width: 400px) { .hub-grid .hub-row { grid-template-columns: minmax(0, 1fr); } }

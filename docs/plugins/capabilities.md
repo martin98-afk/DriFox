@@ -132,7 +132,7 @@ def watch_session(ctx, on_session_event):
 
 - 清单收紧后，旧池下次访问会重新检查权限。新增权限需从宿主重新取池。替换能力实现后，受影响的池会在访问时更新，未变的实例继续复用。
 - 卸载使旧池失效。同名重装会拿到新的作用域。工具候选版本注册失败时只释放本次试载的资源，成功发布后才释放旧版资源。
-- 高风险能力返回的 Python 函数和绑定方法在调用时也会检查作用域、授权与实现是否仍有效。不要把它当作进程隔离。已返回的数据、嵌套对象里的方法、已启动的任务以及插件自行创建的资源无法统一撤回。只加载可信插件，并为自建资源登记清理函数。
+- 高风险能力直接返回的 Python 函数、绑定方法、内建函数和 `functools.partial` 在调用时也会检查作用域、授权与实现是否仍有效。不要把它当作进程隔离。已返回的数据、嵌套对象里的方法、已启动的任务以及插件自行创建的资源无法统一撤回。只加载可信插件，并为自建资源登记清理函数。
 
 重载触发、依赖顺序和测试方法见[插件热重载](plugin-reload.md)。
 
@@ -363,7 +363,9 @@ handle["close"]()
 | `mcp.register` | medium | 注册进程内 MCP server 工具处理器（见下） |
 | `lsp.query` | medium | LSP 查询 |
 | `net.http` | **high** | 通用 HTTP(S) 请求（数据外发）。宿主统一超时 / 重定向 / 系统证书链，仅 `http(s)`，响应体上限 10MB |
-| `task.background` | medium | 在宿主线程池跑插件后台任务，返回 handle（`cancelled()` / `progress()`），`on_done`/`on_error` 词回主线程 |
+| `task.background` | medium | 在宿主线程池运行任务，返回提供 `cancelled()` 和 `progress()` 的句柄。完成和异常回调派回主线程 |
+
+`task.background` 的任务属于创建它的 UI 或工具作用域。作用域关闭时，宿主尝试取消排队任务，向运行中任务发出协作取消请求，并在主线程执行前丢弃失效回调。同名插件重装后请重新获取能力。计算循环、分段读写等长任务应定期检查 `handle.cancelled()`，及时结束并释放自己的资源。已经执行的外部操作不会自动回滚。
 
 `mcp.register` 是注册型能力，池值是一个注册函数，插件经 `caps_for("mcp.register", surface="ui")` 取来调用，把工具 handler 登记进宿主进程内的 `LocalMcpGateway`：
 
@@ -494,7 +496,7 @@ caps["stream.subscribe"]({
 | ID | level | 说明 |
 |---|---|---|
 | `plugin.read` | low | 已安装插件列表 / 元数据 |
-| `plugin.entries` | low | 侧栏插件条目快照（已按常驻区 / 插件扩展弹窗分组，含 `pinned` 标记）、按条目激活、卡片方位迁移（仅 `card` 类）、读插件主题图标、固定标记读写。分组口径与主程序侧栏同源，插件不得自行重算 `is_system`。接管内置入口：在 `register_sidebar_item` 的 `metadata["replaces_builtin_entry"]="custom_plugins"` 即可替换写死的「插件扩展」行（位置与样式仍由宿主维护，条目不进常驻/自定义分组） |
+| `plugin.entries` | low | 侧栏插件条目快照（已按常驻区 / 插件扩展弹窗分组，含 `pinned` 标记和卡片当前方位 `container`）、按条目激活、卡片方位迁移（仅 `card` 类）、`popout(kind, key)` 弹出卡片或前置独立窗口（`card` / `window`，成功返回 `True`）、读插件主题图标、固定标记读写。分组口径与主程序侧栏同源，插件不得自行重算 `is_system`。接管内置入口：在 `register_sidebar_item` 的 `metadata["replaces_builtin_entry"]="custom_plugins"` 即可替换写死的「插件扩展」行（位置与样式仍由宿主维护，条目不进常驻/自定义分组） |
 | `plugin.config.read` | low | 读本插件自己的配置（env → 存储值 → `config_schema` 默认） |
 | `plugin.config.write` | medium | 写本插件自己的配置（仅 `config_schema` 已声明字段） |
 | `plugin.deps` | low | 查询本插件依赖安装状态（缺失清单 / 环境问题；安装仍由市场流程负责） |

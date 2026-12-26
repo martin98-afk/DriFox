@@ -1125,61 +1125,40 @@ def register_ui(registry):
 # ═══════════════════════════════════════════════════════════════
 
 
-def test_reload_plugin_clears_and_recreates_pycache(tmp_path):
-    """reload_plugin 应清除旧的 __pycache__，Python 重新编译后重新创建
+def test_reload_plugin_ignores_stale_pycache_without_mutating_it(tmp_path):
+    """连续等长改写且 mtime 不变，旧 pyc 留在原位，正式 renderer 每轮都应读到新代码。"""
+    import os
+    import py_compile
+    from pathlib import Path
 
-    验证 watchfiles 在 __pycache__ 被删除时不会错误触发热重载：
-    - watchfiles 的过滤规则会过滤含 __pycache__ 的路径
-    - reload_plugin 幂等，多次重载后插件仍正常工作
-    """
-    reg = UIPluginRegistry.get_instance()
-    reg.reset()
+    from tools.eol_guard import write_text_keep_eol
 
+    reg = UIPluginRegistry()
     plugin_dir = tmp_path / "pycache-test"
     ui_dir = plugin_dir / "ui"
     ui_dir.mkdir(parents=True)
-    (ui_dir / "cards.py").write_text('VERSION = "v1"\n', encoding="utf-8")
-    (ui_dir / "__init__.py").write_text(
+    source = ui_dir / "cards.py"
+    write_text_keep_eol(source, 'VERSION = "v1"\n')
+    write_text_keep_eol(
+        ui_dir / "__init__.py",
         "from .cards import VERSION\n"
         "def register_ui(registry):\n"
         '    registry.register_content_renderer("pycache-test", "t1", lambda d, c: VERSION, 0)\n',
-        encoding="utf-8",
     )
-
-    # 首次加载 → 创建 __pycache__
-    assert reg.load_plugin("pycache-test", plugin_dir)
-    pycache = ui_dir / "__pycache__"
-    assert pycache.exists(), "首次加载后应有 __pycache__"
-    initial_pyc_files = list(pycache.iterdir())
-    assert len(initial_pyc_files) > 0, "__pycache__ 中应有 .pyc 文件"
-
-    # 连续多次重载（模拟 watchfiles 触发的热重载）
-    for i in range(3):
-        # 每次修改 cards.py（模拟开发中不断改代码）
-        version = f"v{i + 2}"
-        (ui_dir / "cards.py").write_text(f'VERSION = "{version}"\n', encoding="utf-8")
-
-        assert reg.reload_plugin("pycache-test", plugin_dir), f"第 {i + 1} 次重载失败"
-
-        # 验证 __pycache__ 被重新创建
-        assert pycache.exists(), f"重载后 __pycache__ 应被重新创建 (第 {i + 1} 次)"
-        pyc_files = list(pycache.iterdir())
-        assert len(pyc_files) > 0, f"重载后 __pycache__ 中应有 .pyc 文件 (第 {i + 1} 次)"
-
-        # 验证新代码生效
-        info = reg.get_content_renderer("t1")
-        assert info is not None
-        assert info.render_func(None, None) == version, (
-            f"第 {i + 1} 次重载后 renderer 应返回 {version}，实际: {info.render_func(None, None)}"
-        )
-
-    # 清理
-    import shutil
-
-    for k in list(sys.modules.keys()):
-        if k.startswith("ui_plugin_pycache_test"):
-            del sys.modules[k]
-    reg.reset()
+    pyc = Path(py_compile.compile(str(source), doraise=True, invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP))
+    original = pyc.read_bytes()
+    stamp = source.stat()
+    try:
+        assert reg.load_plugin("pycache-test", plugin_dir)
+        assert reg.get_content_renderer("t1").render_func(None, None) == "v1"
+        for version in ("v2", "v3", "v4"):
+            write_text_keep_eol(source, f'VERSION = "{version}"\n')
+            os.utime(source, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            assert reg.reload_plugin("pycache-test", plugin_dir)
+            assert pyc.read_bytes() == original
+            assert reg.get_content_renderer("t1").render_func(None, None) == version
+    finally:
+        reg.unload_plugin("pycache-test")
 
 
 def test_watchfiles_filter_ignores_pycache_paths():

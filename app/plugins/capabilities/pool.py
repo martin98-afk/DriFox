@@ -13,7 +13,7 @@ from __future__ import annotations
 import inspect
 from collections.abc import Set as AbstractSet
 from contextlib import nullcontext
-from functools import wraps
+from functools import partial, wraps
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Set
 
 from loguru import logger
@@ -141,7 +141,13 @@ class CapabilityPool(Mapping):
                     current = current[1] if current[0] == cap_id else None
             if current is not provider:
                 raise CapabilityDenied(self._plugin, cap_id, self._declared, reason="replaced")
-            if self._scope is not None and (inspect.isfunction(value) or inspect.ismethod(value)):
+            # 绑定工具执行器的能力通常返回 partial，同样需要随作用域失效。
+            if self._scope is not None and (
+                inspect.isfunction(value)
+                or inspect.ismethod(value)
+                or inspect.isbuiltin(value)
+                or isinstance(value, partial)
+            ):
                 spec = catalog.get(cap_id)
                 if spec is not None and spec.level is CapabilityLevel.HIGH:
                     value = self._guard_function(key, cap_id, provider, value)

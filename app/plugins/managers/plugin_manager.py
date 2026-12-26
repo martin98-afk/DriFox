@@ -474,6 +474,7 @@ class PluginManager:
     def __init__(self):
         self._plugins: Dict[str, PluginInfo] = {}
         self._discovery_candidates: dict[str, dict[str, PluginInfo]] = {}
+        self._discovery_paths: dict[tuple[str, str], Path] = {}
         self._initialized = False
         self._app_data_dir: Optional[Path] = None
         # 安全模式：托盘「安全模式重启」注入 --safe-mode，只加载系统插件
@@ -824,6 +825,7 @@ class PluginManager:
         """重置（主要用于测试）"""
         self._plugins.clear()
         self._discovery_candidates = {}
+        self._discovery_paths = {}
         self._initialized = False
 
     def is_initialized(self) -> bool:
@@ -1293,6 +1295,25 @@ class PluginManager:
             if live is not None and live is not p:
                 live.plugin_deps_reason = reason
             logger.warning(f"[PluginManager] {name} 因前置插件不满足被拦截（组件不加载）: {reason}")
+        self._gate_snapshot = (frozenset(plugins), frozenset(disabled))
+
+    def _reuse_component_gates(self, old: PluginInfo, new: PluginInfo) -> bool:
+        """目录、有效清单和启停集合都未变时，源码编辑不必重算整张依赖图。"""
+        snapshot = getattr(self, "_gate_snapshot", None)
+        if (
+            snapshot is None
+            or old.path != new.path
+            or old.plugin_type != new.plugin_type
+            or old.manifest != new.manifest
+            or _hard_gate_blocked(old) != _hard_gate_blocked(new)
+            or self._plugins.keys() != snapshot[0]
+            or self._get_disabled_set() != snapshot[1]
+        ):
+            return False
+        new.deps_conflict_reason = old.deps_conflict_reason
+        new.plugin_deps_reason = old.plugin_deps_reason
+        new.disabled_by_user = old.disabled_by_user
+        return True
 
     def rescan(self, force: bool = False, *, load_ui: bool = True) -> dict:
         """运行时重新扫描插件目录，检测新增/移除的插件
@@ -1450,13 +1471,22 @@ class PluginManager:
             self._apply_deps_conflict_gate(self._plugins)
             self._apply_plugin_deps_gate(self._plugins)
         self._record_gate_changes(before, name)
-        if old is None or selected is None or old.path != selected.path or old.load_blocked != selected.load_blocked or any(
-            old.manifest.get(field) != selected.manifest.get(field) for field in ("api_version", "capabilities")
+        if (
+            old is None
+            or selected is None
+            or old.path != selected.path
+            or old.load_blocked != selected.load_blocked
+            or old.disabled_by_user != selected.disabled_by_user
+            or any(old.manifest.get(field) != selected.manifest.get(field) for field in ("api_version", "capabilities"))
         ):
             self.invalidate_capability_declared(name)
         self.invalidate_mcp_cache()
         self._invalidate_discovery_cache()
         return True
+
+    def note_discovery_path(self, kind: str, name: str, directory: Path) -> None:
+        """监听器对目录名与清单名不同的新插件只传线索，不执行加载。"""
+        self._discovery_paths[kind, name] = directory
 
     def _discover_and_register(self, name: str) -> Optional[PluginInfo]:
         """对目标名称的各来源复用全量扫描的覆盖规则。"""
@@ -1465,12 +1495,17 @@ class PluginManager:
         groups: dict[str, dict[str, PluginInfo]] = {"system": {}, "claude": {}, "user": {}}
         old = self._plugins.get(name)
         known = getattr(self, "_discovery_candidates", {})
+        hints = getattr(self, "_discovery_paths", {})
         paths = {}
         for kind, root in self._discovery_roots():
             previous = known.get(kind, {}).get(name)
             if previous and previous.path.parent == root:
                 paths[previous.path] = kind
             paths[root / name] = kind
+            hinted = hints.get((kind, name))
+            if hinted and hinted.parent.resolve() == root.resolve() and hinted.name not in ("", ".", ".."):
+                paths[root / hinted.name] = kind
+                hints.pop((kind, name), None)
         if old and old.plugin_type in groups and (not self._safe_mode or old.plugin_type == "system"):
             paths.setdefault(old.path, old.plugin_type)
         for path, kind in paths.items():
@@ -1497,6 +1532,9 @@ class PluginManager:
             from app.plugins.deps_loader import resolve_pip_deps
 
             self._plugins[name] = plugin
+            if old is not None and self._reuse_component_gates(old, plugin):
+                self._activate_discovery(plugin)
+                return plugin
             old_specs = resolve_pip_deps(old.manifest) if old else []
             new_specs = resolve_pip_deps(plugin.manifest)
             if (old_specs or new_specs) and (
@@ -1669,7 +1707,8 @@ class PluginManager:
         「卸载」两条路径的清理面完全一致，不再各自维护一份子集。
         """
         plugin = self._plugins.get(name)
-        components = dict(plugin.components) if isinstance(getattr(plugin, "components", None), dict) else {}
+        raw_components = getattr(plugin, "components", None)
+        components = dict(raw_components) if isinstance(raw_components, dict) else {}
         manifest = (
             dict(plugin.manifest)
             if plugin is not None and isinstance(getattr(plugin, "manifest", None), dict)
@@ -2844,7 +2883,7 @@ class PluginManager:
         manifest_dir.mkdir(exist_ok=True)
         manifest_path = manifest_dir / "plugin.json"
 
-        manifest = {"type": "user", "components": {}}
+        manifest: dict[str, Any]
         if manifest_path.exists():
             try:
                 manifest = json.loads(manifest_path.read_text(encoding="utf-8"))

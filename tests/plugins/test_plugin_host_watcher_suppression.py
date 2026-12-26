@@ -20,16 +20,11 @@
 运行: python -m pytest tests/test_plugin_host_watcher_suppression.py -v
 """
 import shutil
-import sys
 import time
+from importlib import import_module
 from pathlib import Path
 
 import pytest
-
-ROOT = Path(__file__).resolve().parent.parent.parent
-PLUGIN_MARKETPLACE = ROOT / "plugins" / "plugin-marketplace"
-if str(PLUGIN_MARKETPLACE) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_MARKETPLACE))
 
 from app.core.services.plugin_host_service import (  # noqa: E402
     PluginHostService,
@@ -109,7 +104,7 @@ def _make_installer(tmp_path: Path):
     disabled_dir = tmp_path / "plugins-disabled"
     plugins_dir.mkdir()
     disabled_dir.mkdir()
-    installer = object.__new__(__import__("ui.installer", fromlist=["PluginInstaller"]).PluginInstaller)
+    installer = object.__new__(import_module("plugins.plugin-marketplace.ui.installer").PluginInstaller)
     installer._plugins_dir = plugins_dir
     installer._disabled_dir = disabled_dir
     installer._cache_dir = tmp_path / "cache"
@@ -175,8 +170,6 @@ class TestDedupStamp:
 class TestInstallerRemoveSuppression:
     def test_uninstall_removes_under_suppression_and_reloads_once(self, tmp_path, monkeypatch):
         """卸载：整树删除期间持抑制引用；结束后精准重载目标插件一次，引用归零"""
-        from ui.installer import PluginInstaller
-
         installer = _make_installer(tmp_path)
         _build_fake_plugin(installer._plugins_dir, "some-plug")
 
@@ -210,8 +203,6 @@ class TestInstallerRemoveSuppression:
 
     def test_uninstall_remove_returns_true_cleanup_safe(self, tmp_path, monkeypatch):
         """卸载不存在的插件：不重载（removed=False），引用仍归零（finally 兜底）"""
-        from ui.installer import PluginInstaller
-
         installer = _make_installer(tmp_path)
         targeted: list = []
 

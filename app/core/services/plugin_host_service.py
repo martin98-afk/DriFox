@@ -931,7 +931,7 @@ class PluginHostService(QObject):
         from app.plugins.managers.plugin_manager import PluginManager, _load_manifest_file, _normalize_plugin_name
 
         pm = PluginManager.get_instance()
-        roots = {self._normalize_watch_path(root) for _, root in pm._discovery_roots()}
+        roots = {self._normalize_watch_path(root): kind for kind, root in pm._discovery_roots()}
         candidates = set()
         for _, change_path in changes:
             path = Path(change_path)
@@ -948,8 +948,21 @@ class PluginHostService(QObject):
             if parsed is None:
                 continue
             name = _normalize_plugin_name(parsed[0].get("name"), parent.name)
-            if name and not pm.has_plugin(name):
-                names.add(name)
+            if not name:
+                continue
+            kind = roots[self._normalize_watch_path(parent.parent)]
+            active = pm.get_plugin(name)
+            if active is not None:
+                # 当前生效目录已被索引命中。未知目录只在它可能取代生效副本时触发重扫。
+                if kind == "user":
+                    if active.plugin_type == "user" or not pm._allow_user_override():
+                        continue
+                elif kind != "claude" or active.plugin_type != "system":
+                    continue
+            if name != parent.name:
+                # 仅传路径线索。主线程再次按有效根、最新清单和覆盖策略核实。
+                pm.note_discovery_path(kind, name, parent)
+            names.add(name)
         return names
 
     def finish_watcher_baseline(self) -> None:
@@ -1107,7 +1120,7 @@ class PluginHostService(QObject):
         plugin = PluginManager.get_instance().get_plugin(plugin_name)
         if not plugin:
             return []
-        components = self._identify_all_components_from_changes(changes, {plugin.path: plugin_name}, plugin_name)
+        components = self._identify_all_components_from_changes(changes, {str(plugin.path): plugin_name}, plugin_name)
         return sorted(components, key=lambda c: self._COMPONENT_ORDER.get(c, 99))
 
     @staticmethod
@@ -1154,8 +1167,15 @@ class PluginHostService(QObject):
             for component in sorted(components, key=lambda c: self._COMPONENT_ORDER.get(c, 99)):
                 self._hot_reload_requested.emit(name, component)
         new_names = self._identify_new_plugin_names(unknown) if unknown else set()
-        for name in sorted(new_names):
-            self._hot_reload_requested.emit(self._NEW_PLUGIN_SENTINEL, name)
+        if new_names:
+            from app.plugins.managers.plugin_manager import PluginManager
+
+            pm = PluginManager.get_instance()
+            for name in sorted(new_names):
+                if pm.has_plugin(name):
+                    self._hot_reload_requested.emit(name, "__manifest__")
+                else:
+                    self._hot_reload_requested.emit(self._NEW_PLUGIN_SENTINEL, name)
         return bool(groups or new_names)
 
     def _is_watcher_duplicate(self, plugin_name: str, component: str, events) -> bool:
@@ -1331,14 +1351,12 @@ class PluginHostService(QObject):
             from app.core.hooks.hook_manager import _compute_plugin_snapshot_diff, _sub_actions_from_diff
 
             diff = _compute_plugin_snapshot_diff()
-        except Exception:
-            diff = None
-        if diff:
-            context["diff"] = diff
-            context["sub_actions"] = _sub_actions_from_diff(diff)
-            # 工具快照不因插件工具增删改而换代：tools 定义会话内冻结（prompt 缓存保护），
-            # 新增工具经 PluginChanged hook 注入 schema + tool_execute 中转调用，
-            # 移除工具调用时由 ToolExecutor 返 Unknown tool。
+            if diff:
+                # 会话内工具定义冻结，新增工具通过 PluginChanged hook 通知。
+                context["diff"] = diff
+                context["sub_actions"] = _sub_actions_from_diff(diff)
+        except Exception as exc:
+            logger.debug(f"[PluginHost] 计算插件差异失败，继续广播组件状态: {exc}")
         # 广播：全部活跃 backend 的 hook_manager 各自触发（hook 输出进各自队列）。
         # 服务自身的 _host_hook_manager 仅作 AgentManager 重载时的注册目标
         # （_hooks 类级共享，注册即全局可见），无对话队列、不作为触发目标。
@@ -1457,6 +1475,8 @@ class PluginHostService(QObject):
                 # 降级为空组件（""）会全 False 跳过，导致重装后的插件组件
                 # 永不生效。_reload_new_plugin 对已注册插件幂等（组件错重载，
                 # UI/LSP 先卸载后加载），可直接复用。
+                if not isinstance(component, str):
+                    raise TypeError("新增插件事件只能携带一个插件名")
                 return self._reload_new_plugin(component)
             elif plugin_name:
                 return self._reload_single_plugin(plugin_name, component)
@@ -1485,15 +1505,15 @@ class PluginHostService(QObject):
         blocked, resumed = pm.take_gate_changes(target)
         for plugin in blocked:
             try:
-                result = self._deactivate_blocked(plugin)
+                result = self._deactivate_instance(plugin)
                 self._emit_targeted_plugin_changed(result, plugin.name)
             except Exception:
                 logger.exception(f"[PluginHost] 依赖变更后卸载 {plugin.name} 失败")
         for plugin in resumed:
             self._schedule_debounced_reload(plugin.name, "__manifest__", delay=1)
 
-    def _deactivate_blocked(self, plugin) -> dict:
-        """已运行的插件被拦截时，卸载旧组件，保留管理器里的清单和门禁原因。"""
+    def _deactivate_instance(self, plugin) -> dict:
+        """门禁或来源切换时卸载旧实例，保留管理器里的当前发现结果。"""
         from app.plugins.deps_loader import remove_deps_from_path
 
         remove_deps_from_path(plugin.path)
@@ -1563,7 +1583,7 @@ class PluginHostService(QObject):
             # P1/P2：版本/平台门禁闸口——被拦截的插件不进任何组件分派
             if not self._load_gate(plugin):
                 if _legacy is not None and getattr(_legacy, "load_blocked", None) is False:
-                    result = self._deactivate_blocked(_legacy)
+                    result = self._deactivate_instance(_legacy)
                 # 主题是纯文件数据（YAML + 资源），不执行插件代码，ThemeManager 的
                 # 目录直扫本就不过门禁。此处直接 return 会让 themes reloader 不跑 →
                 # UI 收不到 on_reload → 装纯主题插件时主题列表不刷新（要等下一次
@@ -2166,7 +2186,15 @@ class PluginHostService(QObject):
             # 延迟中的编辑事件可能晚于停用操作送达。仍接受磁盘状态，禁止重挂已停用的代码。
             if getattr(plugin_rescanned, "disabled_by_user", False) is True:
                 return result
-            if plugin_before and plugin_rescanned and getattr(plugin_before, "path", None) != getattr(plugin_rescanned, "path", None):
+            switched = (
+                plugin_before is not None
+                and plugin_rescanned is not None
+                and getattr(plugin_before, "path", None) != getattr(plugin_rescanned, "path", None)
+            )
+            if switched:
+                # 同名跨来源不能延用旧实例的能力或失败时回滚到另一份代码。
+                self._deactivate_instance(plugin_before)
+                removed_components.clear()
                 component = "__manifest__"
             declared_prefixes = (getattr(plugin_rescanned, "manifest", None) or {}).get("module_prefixes") or []
             purge_prefixes = self._resolve_purge_prefixes(plugin_name, declared_prefixes)
@@ -2197,8 +2225,8 @@ class PluginHostService(QObject):
             # P1/P2：版本/平台门禁闸口——被拦截的插件不进任何组件分派；
             # 清理路径已在上方处理完毕，本处只挡「插件对象存在但不该加载」情形。
             if not self._load_gate(plugin):
-                if plugin_before is not None and getattr(plugin_before, "load_blocked", None) is False:
-                    result = self._deactivate_blocked(plugin_before)
+                if not switched and plugin_before is not None and getattr(plugin_before, "load_blocked", None) is False:
+                    result = self._deactivate_instance(plugin_before)
                 # 同 _reload_new_plugin：主题是纯数据组件，拦截后仍须刷新主题源，
                 # 否则列表停留在旧快照（详见上方同款注释）。
                 if self._refresh_gated_plugin_theme_sources(plugin):
@@ -2442,10 +2470,15 @@ class PluginHostService(QObject):
             }
             stopping = {p.name: p for p in removed}
             stopping.update((name, previous[name]) for name in newly_blocked)
+            for item in changed:
+                old = previous.get(item.name)
+                if old is not None and getattr(old, "path", None) != getattr(item, "path", None):
+                    stopping[item.name] = old
+                    before_components.pop(item.name, None)
             for name in reversed(topo_order(sorted(stopping), {n: declared_of(p) for n, p in stopping.items()})):
                 plugin = stopping[name]
                 if name in newly_blocked:
-                    self._merge_reload_result(result, self._deactivate_blocked(plugin), result_keys)
+                    self._merge_reload_result(result, self._deactivate_instance(plugin), result_keys)
                     if self._refresh_gated_plugin_theme_sources(pm.get_plugin(name)):
                         result["themes"] = True
                     continue
@@ -2613,9 +2646,9 @@ class PluginHostService(QObject):
             workdir = os.getcwd()
             from app.tools.mcp_tools import MCPClientManager
 
-            workdir_src = MCPClientManager.get_instance()
-            if workdir_src and getattr(workdir_src, "_workdir", None):
-                workdir = str(workdir_src._workdir)
+            mcp_workdir = getattr(MCPClientManager.get_instance(), "_workdir", None)
+            if mcp_workdir:
+                workdir = str(mcp_workdir)
             lsp_mgr.initialize(workdir, lsp_configs)
             lsp_mgr.start_all_background()
             result["lsp"] = True

@@ -73,6 +73,7 @@ def test_ui_pool_error_does_not_expose_host_services(monkeypatch):
     ctx = ui.callback_context("demo", host, {"capabilities": "stale", "services": {"secret": 1}})
     assert "capabilities" not in ctx and ctx["services"] == {}
 
+
 def test_only_the_reloaded_surface_releases_resources():
     reg = CapabilityRegistry()
     calls = []

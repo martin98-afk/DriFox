@@ -142,11 +142,11 @@ def suggest(worker, events):
         return ""
     axes = CapabilityIndex.purposes(short)
     parts = CapabilityIndex.intents([short])[:8]
-    coding = [(part, purpose) for part in parts if (purpose := coding_intent(part))]
+    coding = [(part, purpose) for part in parts if not _OUTPUT.match(part) and (purpose := coding_intent(part))]
     if not coding and non_action(short):
         return ""
     generic = not coding and not action and action_request(short)
-    if generic:
+    if generic or coding:
         parts = [part for part in parts if not _OUTPUT.match(part)]
     if not extra and not axes and not coding and action != "connect" and not generic:
         return ""
@@ -250,6 +250,10 @@ def suggest(worker, events):
             + "。未匹配或有歧义就询问用户。不要用 shell 翻查本地配置、历史或会话库。"
         )
     if not candidates:
+        review = getattr(events, "review", None)
+        if getattr(review, "readback", False) and (getattr(worker, "_compaction_cache", None) or {}).get("active"):
+            output = "仅输出所问原值，省略列表序号、格式标记和说明。" if review.raw else "按本次要求答复。"
+            return "本轮仅回读，用可用的读取工具核实，不重做历史任务。" + output
         return ""
     # 只有每一步都有唯一可见的对应工具时才学习顺序，避免把备选或残缺链条当成组合。
     serial = sequence and list(candidates) == unique_steps
@@ -279,9 +283,24 @@ def suggest(worker, events):
         if generic and "bash" in tools and not re.search(r"终端|命令行|\b(?:bash|shell|python)\b", short, re.I)
         else ""
     )
+    if coding and not serial and not (advice and advice.reflection):
+        # 多于三步时仍只给候选，不把局部匹配当成完整的计划或执行授权。
+        listed = ",".join(f'"{name}"' for name in candidates)
+        return (
+            f"按需候选用一次 tool_search(tool_names=[{listed}]) 核对，已列工具直接用。"
+            "按用户要求逐步使用真实返回，前一步已得到的数据直接沿用，不重复搜索，完成即停。"
+        )
     if serial:
         deferred_names = [n for n in candidates if n not in tools]
         how = "常驻项直接用，其余" if len(deferred_names) < len(candidates) else ""
+        if coding and len(deferred_names) == 1:
+            return (
+                (advice.reflection if advice else "")
+                + "依次核对 "
+                + " → ".join(candidates)
+                + f'。常驻项直接用，按需项用一次 tool_search(tool_names=["{deferred_names[0]}"]) 查定义。'
+                + "只执行用户指定步骤，完成即停。"
+            )
         return (
             prefer
             + (advice.reflection if advice else "")

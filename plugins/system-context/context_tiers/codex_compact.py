@@ -197,6 +197,25 @@ def _clip_edges(text: str, limit: int, marker: str, measure=estimate_tokens) -> 
             hi = size
     return best
 
+def _completed_calls(messages: list[dict], task: list[int], cutoff: int) -> str:
+    """只记当前任务被压缩掉的最近成功调用。保留顺序和重名，不复述参数、工具正文或旧任务。"""
+    if not task:
+        return ""
+    recent = []
+    for index in range(cutoff - 1, task[-1], -1):
+        message = messages[index]
+        if message.get("role") != "tool" or message.get("success") is not True or not message.get("tool_call_id"):
+            continue
+        name = message.get("name")
+        if isinstance(name, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,60}", name):
+            recent.append(name)
+            if len(recent) == 8:
+                break
+    if not recent:
+        return ""
+    return "\n压缩前最近成功调用（勿重复写入）：" + " → ".join(reversed(recent))
+
+
 def _summary_body(msg: dict) -> str:
     """再次压缩时只带上上轮归纳。原文证据由当前历史重新选取，避免多轮嵌套。"""
     content = _visible(msg)
@@ -310,7 +329,9 @@ def _plan_summary(
     if limit <= 0:
         return None
     # 摘要请求和发送给下一轮的摘要各有预算。额外保留的原文不能挤占推理模型的生成空间。
-    system = {"role": "system", "content": _PROMPT}
+    # 摘要正文还要与原文证据共用投影空间。给出简短写作目标，仍按配置为推理保留生成预算。
+    brief = f"正文尽量控制在 {max(1, limit // 2)} 字内，重复内容合并为一句，直接写要点。"
+    system = {"role": "system", "content": _PROMPT + brief}
     # 摘要请求不发送原会话的工具、系统提示或主请求的输出预留。
     available = window - count_messages_tokens([system, {"role": "user", "content": ""}])
     room = available - limit
@@ -342,9 +363,24 @@ def _boundary(messages: list[dict], target: int, previous: int, recent_tokens: i
     tail = start
     current = count_messages_tokens(messages[start:])
     if current >= target or start < previous:
-        for i in reversed(range(last + 1, len(messages))):
-            if messages[i].get("role") == "assistant" and messages[i].get("tool_calls"):
-                tail = i
+        # 一条长任务可能在检索定义后又依赖多个短结果。最新组必留，其余组在剩余空间的 1/3 内
+        # 从近到远整组保留，给历史更正和摘要留出空间。不越过已经压缩的边界。
+        remaining = max(0, target - count_messages_tokens(messages[start:last + 1]))
+        end = len(messages)
+        # 最近三个组可以覆盖查找、读入和核验。限制组数，避免挤占下一次追加的空间。
+        groups = 0
+        for i in reversed(range(max(last + 1, previous), end)):
+            if messages[i].get("role") != "assistant" or not messages[i].get("tool_calls"):
+                continue
+            cost = count_messages_tokens(messages[i:end])
+            if end < len(messages) and cost > remaining:
+                break
+            tail = end = i
+            groups += 1
+            remaining -= cost
+            if groups == 1:
+                remaining //= 3
+            if remaining <= 0 or groups >= 3:
                 break
     else:
         remaining = min(recent_tokens, (target - current) // 2)
@@ -590,13 +626,26 @@ class CodexCompactTier:
         # 若当前输入自身就占用了预留区，优先保留它，再用剩余空间的一部分放摘要。
         available = max(0, (target if cost < target else view.budget) - cost - 1)
         space = max(keep - cost, available // 2)
-        limit = min(max(1, config.get_int("codex_summary_tokens", 2048)), space // 2)
+        # 多留的工具原文要抵扣一部分摘要额度，保持压缩后的前缀规模和续轮余量。
+        extra = 0
+        if task:
+            latest = next((i for i in reversed(range(len(tail))) if tail[i].get("tool_calls")), 0)
+            extra = count_messages_tokens(tail[:latest])
+        limit = min(max(1, config.get_int("codex_summary_tokens", 2048)), max(0, space - extra) // 2)
         prefix = _PREFIX if view.summary_text else _LOCAL_PREFIX
         summary = {"role": "user", "content": prefix, "_compaction_summary": True}
         evidence = _evidence(raw[:cutoff], protected, (limit - count_messages_tokens([summary])) // 3)
         # 将直接证据紧邻保留的当前任务，避免旧摘要覆盖新更正。
         if evidence:
             evidence = "\n" + evidence
+        original_evidence = evidence
+        progress = _completed_calls(raw, task, cutoff)
+        if progress and estimate_tokens(progress) <= limit // 6:
+            evidence += progress
+        # 同角色消息可能被协议合并。明确结束历史，避免把上一轮用户请求当成本轮操作。
+        end = "\n【历史结束。以下为当前对话，勿重放历史操作。】"
+        if count_messages_tokens([{**summary, "content": prefix + evidence + end}]) + 64 <= limit:
+            evidence += end
         summary["_excerpt_length"] = len(prefix)
         summary["_evidence_length"] = len(evidence)
         body_limit = limit - count_messages_tokens([{**summary, "content": prefix + evidence}])
@@ -633,7 +682,7 @@ class CodexCompactTier:
             "summarized_count": cutoff - len(protected),
             "kept_count": len(tail) + len(fixed) + len(users),
             "summary_count": int(bool(body or evidence)),
-            "evidence_tokens": estimate_tokens(evidence) if evidence else 0,
+            "evidence_tokens": estimate_tokens(original_evidence) if original_evidence else 0,
             "summary_method": ("model" if view.summary_text else "local") if body else "window",
             "note": f"会话压缩 · {kind}",
         }
@@ -657,7 +706,7 @@ class CodexCompactTier:
             output = limit - count_messages_tokens([{"role": "user", "content": _PREFIX + evidence}])
             window = view.hard_limit * min(100, max(1, config.get_int("codex_effective_percent", 95))) // 100
             # 旧摘要带来的误差不能成为下一次摘要的唯一依据。只追加本次从原文独立提取的事实。
-            request = _summary_request(transcript + evidence, window, output, config)
+            request = _summary_request(transcript + original_evidence, window, output, config)
         return TierOutcome(result, note=state["note"], checkpoint=checkpoint, summary_request=request)
 
 def register(registry):

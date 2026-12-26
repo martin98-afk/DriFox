@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 from loguru import logger
+from PyQt5 import sip
 from PyQt5.QtGui import QPixmap
 
 from app.widgets.conversation.constants import STREAM_BOTTOM_EVENT_DRIVEN
@@ -149,6 +150,7 @@ class HistoryFirstPaintMixin:
         visible_cards = 0
         pending_cards = 0
         offscreen_pending = False
+        opening_pending = False
         unrendered_cards = 0
         signature = []
         card_cls = _message_card_cls()
@@ -167,6 +169,12 @@ class HistoryFirstPaintMixin:
                     continue
                 top = int(widget.y())
                 height = int(widget.height())
+                # 首组共享同一表面，尺寸到达与正文提交可以相隔多拍。只让在途的首组
+                # 退出两拍快揭路径，不延长原有安静窗口或硬超时，也不拦截滚轮。
+                handle = widget.__dict__.get("_opening_cover")
+                cover = handle() if handle else None
+                awaiting = cover is not None and not sip.isdeleted(cover) and not cover.isHidden()
+                opening_pending |= awaiting
                 if top + height < viewport_top or top > viewport_bottom:
                     if not offscreen_pending:
                         offscreen_pending = not widget.is_layout_height_settled()
@@ -177,7 +185,7 @@ class HistoryFirstPaintMixin:
                 # 原地不动 —— 只有屏幕位置才是用户真正看到的「稳定」。
                 signature.append((id(widget), height, top - viewport_top))
                 try:
-                    settled = bool(widget.is_layout_height_settled())
+                    settled = not awaiting and bool(widget.is_layout_height_settled())
                 except (AttributeError, RuntimeError):
                     settled = False
                 if settled:
@@ -244,7 +252,7 @@ class HistoryFirstPaintMixin:
             "visible_cards": visible_cards,
             "pending_cards": pending_cards,
             "offscreen_pending": offscreen_pending,
-            "settled_bottom_viewport": fills_bottom,
+            "settled_bottom_viewport": fills_bottom and not opening_pending,
             "unrendered_cards": unrendered_cards,
             "at_bottom": at_bottom,
             # 恢复阅读位置也会设置 away。用户主动滚动会解除定位锁，届时才应立即撤罩。

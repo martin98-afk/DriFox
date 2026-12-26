@@ -2072,7 +2072,7 @@ def _plugin_read(host: Any):
 
 
 def _plugin_entries(host: Any):
-    """侧栏插件条目快照（已分组）+ 激活 + 固定标记读写。
+    """侧栏插件条目快照（已分组）+ 激活 / 迁移 / 弹出 + 固定标记读写。
 
     分组口径与 TabPanel 侧栏同源（registries/sidebar_entries），插件据此自行
     渲染「插件扩展」入口时不得重算 is_system / pin。
@@ -2123,6 +2123,20 @@ def _plugin_entries(host: Any):
         def pinned() -> list:
             return sorted(get_pinned_plugins())
 
+        def popout(kind: str, key: str) -> bool:
+            """浮动卡弹出独立窗口，已有窗口前置，重复调用不会把窗口关掉。"""
+            if kind not in ("card", "window") or not key:
+                return False
+            try:
+                from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+                registry = UIPluginRegistry.get_instance()
+                window = registry.popout_card(key) if kind == "card" else registry.open_window(key)
+                return window is not None
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[plugin.entries] 条目 {key} 弹出失败：{e}")
+                return False
+
         def move(kind: str, key: str, container: str) -> bool:
             """按条目迁移卡片方位（仅 card 类；container=top/bottom/left/right/full）
 
@@ -2138,6 +2152,12 @@ def _plugin_entries(host: Any):
                 if not registry.move_floating_card(key, container):
                     return False
                 host_win = _resolve_tab_window() or host
+                # 右侧页签不在 CardManager 中。迁移已展示的卡片后再 toggle 会把它关掉。
+                panel = getattr(host_win, "workbench_panel", None)
+                if container == "right" and panel is not None:
+                    if not (panel.has_card_tab(key) and panel.current_tab_id() == key and host_win.is_workbench_shown()):
+                        registry.toggle_floating_card(key)
+                    return True
                 cm = getattr(host_win, "_card_manager", None)
                 wid = getattr(host_win, "_window_id", None)
                 if cm is not None and wid is not None and not cm.is_card_visible(key, wid):
@@ -2163,6 +2183,7 @@ def _plugin_entries(host: Any):
             "grouped": grouped,
             "activate": activate,
             "move": move,
+            "popout": popout,
             "icon_path": icon_path,
             "pinned": pinned,
             "set_pinned": set_pinned,

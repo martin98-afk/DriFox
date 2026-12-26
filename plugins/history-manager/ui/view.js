@@ -1088,24 +1088,20 @@ function syncRunStateOverlay() {
     }).catch(() => { runStateOverlaySig = ''; });
 }
 window.addEventListener('resize', scheduleRunStateOverlay);
-// 鼠标移入/移出行时 .chat-actions/.time 显隐会把 .run-state 挤左/回右，不经过
-// draw()；仅当悬停行真正变化时重算覆盖层坐标（pointerover 会在子元素间反复
-// 冒泡，按 closest 行去重，避免每次移动都 getBoundingClientRect 强制回流）。
-let overlayHoverRow = null;
-host.addEventListener('pointerover', e => {
-    const row = e.target && e.target.closest ? e.target.closest('.list-item') : null;
-    if (row === overlayHoverRow) return;
-    overlayHoverRow = row;
+// 会话行的操作和时间共用同一列，状态点固定。只在项目或分组的工具栏显隐时重新量列宽。
+let hoveredToolbarRow = null;
+function trackHoveredToolbar(row) {
+    if (row === hoveredToolbarRow) return;
+    hoveredToolbarRow = row;
     scheduleResizeColumns(0);
-    scheduleRunStateOverlay();
+}
+host.addEventListener('pointerover', e => {
+    trackHoveredToolbar(e.target.closest?.('.list-item.project, .list-item.label') || null);
 }, {passive:true});
 host.addEventListener('pointerleave', () => {
     pointerAt = null;
     clearPointerHover();
-    scheduleResizeColumns(0);
-    if (overlayHoverRow === null) return;
-    overlayHoverRow = null;
-    scheduleRunStateOverlay();
+    trackHoveredToolbar(null);
 }, {passive:true});
 // 宿主（HistoryPage.showEvent）重新可见时调用：覆盖层可能在隐藏期丢过坐标，
 // 而普通同步会被 runStateOverlaySig 短路拦下，这里清 sig 强制重报一次。

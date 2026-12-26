@@ -535,6 +535,27 @@ def test_browser_boot_does_not_count_as_quiet_frames(qtbot, clock):
     assert host.reveals == []
 
 
+def test_shared_opening_requires_visible_content_without_charging_distant_cards(qtbot):
+    from weakref import ref
+
+    from PyQt5.QtWidgets import QWidget
+
+    card = _FakeCard(y=0, height=136, settled=True)
+    owner = QWidget()
+    qtbot.addWidget(owner)
+    cover = QWidget(owner)
+    cover.show()
+    card._opening_cover = ref(cover)
+    win = _collector_host([card], value=0)
+    with mock.patch.object(mw, "MessageCard", _FakeCard):
+        assert win._history_first_paint_state()["pending_cards"] == 1
+        card._y = 1200
+        assert win._history_first_paint_state()["pending_cards"] == 0
+        card._y = 0
+        cover.hide()
+        assert win._history_first_paint_state()["pending_cards"] == 0
+
+
 def test_skeleton_ready_is_not_first_body_measurement():
     card = _FakeCard(y=0, height=136, settled=False)
     card.viewer = types.SimpleNamespace(_is_js_ready=True)

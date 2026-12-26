@@ -406,7 +406,12 @@ class ToolRegistry:
                 payload = json.loads(payload)
             if not isinstance(payload, dict):
                 return call
-            name, args = resolver(payload)
+            resolved = resolver(payload)
+            if not isinstance(resolved, (tuple, list)) or len(resolved) != 2:
+                return call
+            name, args = resolved
+            if not isinstance(name, str) or not isinstance(args, dict):
+                return call
             name = ToolNameMapper.to_native(name)
             target = self.get(name)
             if target is None and not name.startswith("mcp__"):

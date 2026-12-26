@@ -1,5 +1,6 @@
 """独立绘制、首尾一致、插件选择与启动交接。"""
 
+import sys
 from importlib import import_module
 from types import SimpleNamespace
 
@@ -294,6 +295,16 @@ def test_appearance_selection_is_persisted(settings, monkeypatch):
     assert row["options"] == choices
     LLMSettingsCard._appearance_writers(card)["startup_animation"]("user/sample")
     settings.set.assert_called_once_with(settings.ui_startup_animation, "user/sample", save=True)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS 的启动面板默认在应用失焦时隐藏")
+def test_macos_player_keeps_showing_when_main_process_takes_focus(qtbot):
+    player = _Player(fox)
+    qtbot.addWidget(player)
+    # 离屏平台没有 NSPanel，检查创建原生窗口之前交给 Cocoa 的属性。
+    assert player.testAttribute(Qt.WA_MacAlwaysShowToolWindow)
+    assert player.testAttribute(Qt.WA_ShowWithoutActivating)
+    assert player.windowFlags() & Qt.WindowDoesNotAcceptFocus
 
 
 def test_skip_and_render_error_close_the_player(qtbot):

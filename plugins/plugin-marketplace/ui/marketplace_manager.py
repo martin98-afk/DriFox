@@ -162,7 +162,7 @@ def _validate_git_url_field(raw: Any, *, allow_shorthand: bool) -> Tuple[bool, s
 
 
 def validate_marketplace_source(source: Any) -> Tuple[bool, str]:
-    """C1：市场源白名单校验（新增/修改与下载前二次校验共用）。
+    r"""C1：市场源白名单校验（新增/修改与下载前二次校验共用）。
 
     - github → repo 必须匹配 ^[\w.-]+/[\w.-]+$
     - url → scheme 必须 https 且 hostname 在允许表（内置五家 + Settings 扩展）
