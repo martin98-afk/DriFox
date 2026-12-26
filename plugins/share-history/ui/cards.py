@@ -829,12 +829,13 @@ class ShareHistoryCard(QWidget):
                     QLineEdit {{
                         background: {t["card_bg_dim"]};
                         border: 1px solid {t["border_c"]};
-                        border-radius: 4px;
+                        border-radius: 8px;
                         padding: 4px 8px;
                         color: {tc};
                         font-size: 12px;
                         font-family: '{ff}';
-                        selection-background-color: {tc};
+                        selection-background-color: rgba(96, 142, 235, .35);
+                        selection-color: {tc};
                     }}
                 """)
         except RuntimeError:
@@ -897,12 +898,10 @@ class ShareHistoryCard(QWidget):
 
         # ── 分隔线 ──
         self._sep = QFrame(self)
-        self._sep.setFrameShape(QFrame.HLine)
+        self._sep.setFixedHeight(1)
         self._sep.setStyleSheet("background: rgba(128,128,128,0.15); max-height: 1px;")
         root.addWidget(self._sep)
 
-        # ── 搜索条 ──
-        self._build_search_bar(root)
 
         # ── 滚动内容区 ──
         self._scroll = ScrollArea(self)
@@ -937,12 +936,17 @@ class ShareHistoryCard(QWidget):
         """记录条数 + 清空/刷新。页签已标明页面名，这里不再重复标题。"""
         header = QWidget(self)
         header.setStyleSheet("background: transparent;")
-        hly = QHBoxLayout(header)
-        hly.setContentsMargins(12, 8, 12, 2)
+        self._toolbar = QHBoxLayout(header)
+        self._toolbar.setContentsMargins(12, 7, 12, 7)
+        self._toolbar.setSpacing(6)
+        self._build_search_bar(self._toolbar)
+        hly = QHBoxLayout()
+        self._toolbar.addLayout(hly)
         hly.setSpacing(8)
 
         # 状态/计数（页签已提供页面名，头部只留计数）
         self._status_lb = QLabel("", header)
+        self._status_lb.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Preferred)
         self._status_lb.setStyleSheet(
             f"color: {_text_color(secondary=True)}; font-size: 12px; background: transparent;"
         )
@@ -964,12 +968,19 @@ class ShareHistoryCard(QWidget):
 
         root.addWidget(header)
 
-    def _build_search_bar(self, root: QVBoxLayout):
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        width = event.size().width()
+        direction = QHBoxLayout.TopToBottom if width < 360 else QHBoxLayout.LeftToRight
+        if self._toolbar.direction() != direction:
+            self._toolbar.setDirection(direction)
+
+    def _build_search_bar(self, root: QHBoxLayout):
         """搜索输入条"""
         container = QWidget(self)
         container.setStyleSheet("background: transparent;")
         layout = QHBoxLayout(container)
-        layout.setContentsMargins(12, 4, 12, 2)
+        layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(6)
 
         self._search_icon = IconWidget(AppIcon.SEARCH, container)
@@ -979,11 +990,11 @@ class ShareHistoryCard(QWidget):
         self._search_input = QLineEdit(container)
         self._search_input.setPlaceholderText("搜索标题…")
         self._search_input.setClearButtonEnabled(True)
-        self._search_input.setFixedHeight(28)
+        self._search_input.setMinimumHeight(32)
         self._search_input.textChanged.connect(self._on_search_changed)
         layout.addWidget(self._search_input, 1)
 
-        root.addWidget(container)
+        root.addWidget(container, 1)
 
     # ── 搜索 ────────────────────────────────────────────
 
@@ -1089,7 +1100,7 @@ class ShareHistoryCard(QWidget):
         """显示空状态"""
         self._clear_content()
         t = self._theme
-        empty_lb = QLabel("暂无分享记录\n分享会话或导出项目后，记录将出现在这里")
+        empty_lb = QLabel("没有匹配的分享记录" if self._all_records else "暂无分享记录\n分享会话或导出项目后，记录将出现在这里")
         empty_lb.setAlignment(Qt.AlignCenter)
         empty_lb.setWordWrap(True)
         empty_lb.setStyleSheet(

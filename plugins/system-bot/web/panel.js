@@ -11922,7 +11922,7 @@
         if (emptyChat) {
           const empty = el("div", "", "empty-state");
           empty.append(item?.members ? cluster(item, 40) : avatar(item, 44), el("h1", item?.name || "Bot"));
-          if (item?.roleLabel) empty.append(el("p",item.roleLabel));
+          empty.append(el("p", item?.roleLabel || (item?.members ? "发送消息，或用 @ 指定成员" : "在下方输入消息开始对话")));
           rows.append(empty);
         }
         if (lines.length) rows.time(el("div", new Date(lines[0].at).toLocaleString("zh-CN", {year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",hour12:false}), "bt-time-sep"));

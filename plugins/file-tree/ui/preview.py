@@ -449,6 +449,7 @@ class _ElidedLabel(QLabel):
 
     def __init__(self, text: str = "", parent: Optional[QWidget] = None):
         super().__init__(parent)
+        self.elide_mode = Qt.ElideMiddle
         self._full_text = text or ""
         # Ignored 宽度策略：省略后的文本不参与布局宽度计算，否则名字短时
         # 标签自己先缩窄，省略结果来回跳（stretch 区由布局分配后 resizeEvent 重算）
@@ -469,7 +470,7 @@ class _ElidedLabel(QLabel):
 
     def _update_elide(self):
         avail = max(0, self.width() - 2)
-        elided = self.fontMetrics().elidedText(self._full_text, Qt.ElideMiddle, avail)
+        elided = self.fontMetrics().elidedText(self._full_text, self.elide_mode, avail)
         super().setText(elided)
 
 

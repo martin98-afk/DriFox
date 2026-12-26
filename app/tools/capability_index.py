@@ -210,7 +210,8 @@ class CapabilityIndex:
             # 新插件可声明领域用语。只用于检索，不放进调用别名或请求前缀。
             terms = (getattr(entry, "metadata", None) or {}).get("discovery_terms")
             if isinstance(terms, (tuple, list)):
-                description += " " + " ".join(t[:48] for t in terms[:8] if isinstance(t, str))
+                labels = " ".join(t[:48] for t in terms[:8] if isinstance(t, str))
+                description = f"{labels} {description}"
             aliases = (entry.cn_name, *(entry.aliases or ()))
             yield "tool", entry.name, aliases, entry.group or "", description[:512]
 
@@ -251,12 +252,33 @@ class CapabilityIndex:
                     break
                 yield word
 
-    def specific(self, query: str):
+    def specific(self, query: str, *, use_dense=True):
         """首轮找领域词命中，按倒排表长度限流。通用动作、数字或孤立双字不够。"""
         scores = Counter()
         terms = _terms(query)
-        excluded = {"当前", "实时", "状态", "结果", "内容", "信息", "获取", "查看", "完成", "处理", "工具",
-                    "使用", "返回", "列出", "最新", "get", "show", "latest", "current", "status", "list"}
+        excluded = {
+            "当前",
+            "实时",
+            "状态",
+            "结果",
+            "内容",
+            "信息",
+            "获取",
+            "查看",
+            "完成",
+            "处理",
+            "工具",
+            "使用",
+            "返回",
+            "列出",
+            "最新",
+            "get",
+            "show",
+            "latest",
+            "current",
+            "status",
+            "list",
+        }
         for term, weight in terms.items():
             root = _SYNONYMS.get(term, (term,))[0]
             if root in _ACTIONS or term in excluded or len(term) < 2 or term.isdecimal():
@@ -271,7 +293,7 @@ class CapabilityIndex:
             for prefix in ("!", "="):
                 for packed in self.postings.get(prefix + word, ())[:32]:
                     scores[self.keys[packed >> 8]] += 12
-        if self.dense.texts is not None or self.dense.matrix is not None:
+        if use_dense and (self.dense.texts is not None or self.dense.matrix is not None):
             for key, similarity in neighbors(query, (self,)).items():
                 if similarity >= 0.68:
                     scores[key] += 3 * similarity
@@ -283,13 +305,13 @@ class CapabilityIndex:
 
         words = list(dict.fromkeys(_tokens(query)))[:12]
         compact = re.sub(r"(?<=[\u3400-\u9fff])[\s_-]+(?=[\u3400-\u9fff])", "", query)
-        yield from self.specific(compact)
+        yield from self.specific(compact, use_dense=False)
         for word in words:
             if word.isascii() and word.isalpha() and 6 <= len(word) <= 48 and word not in self.postings:
                 start = bisect_left(self.words, word)
-                for close in get_close_matches(word, self.words[max(0, start - 48):start + 48], n=2, cutoff=0.82):
+                for close in get_close_matches(word, self.words[max(0, start - 48) : start + 48], n=2, cutoff=0.82):
                     if close not in _SYNONYMS:
-                        yield from self.specific(close)
+                        yield from self.specific(close, use_dense=False)
 
     def rank(
         self, query: str, other: CapabilityIndex, *, strict=False, feedback=None, use_dense=True, relevance=None

@@ -35,6 +35,11 @@ STYLE = """/* 供应商统一页：列表 / 供应商墙 / 表单共用同一搜
 .pr-toolbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .pr-toolbar > .action { margin-left: auto; display: inline-flex; align-items: center; justify-content: center; gap: 5px; }
 .pr-toolbar[hidden] { display: none; }
+@media (max-width: 550px) {
+    .pr-toolbar .pr-search { flex: 1 1 100%; min-width: 0; }
+    .pr-toolbar .pr-summary { margin-right: auto; }
+}
+.pr-empty .action { display: block; margin: 12px auto 0; color: var(--accent); }
 .pr-search { position: relative; flex: 0 1 360px; min-width: 190px; }
 .pr-search .input { width: 100%; flex: none; height: 34px; padding-left: 32px; padding-right: 30px; border-radius: var(--r-sm); }
 .pr-summary { flex: 0 0 auto; font-size: .8em; color: var(--text-muted); white-space: nowrap; }
@@ -506,9 +511,16 @@ function makeProviders(row) {
             summary.textContent = totalText || ('共 ' + total + ' 个供应商');
         }
         if (!listRoot.children.length) {
-            listRoot.appendChild(el('div', 'pr-empty', q
+            const empty = el('div', 'pr-empty', q
                 ? '没有找到匹配「' + keyword.trim() + '」的供应商'
-                : emptyText));
+                : emptyText);
+            if (!q && total === 0) {
+                const add = el('button', 'action small', row.add_label || '添加供应商');
+                add.type = 'button';
+                add.addEventListener('click', () => actionBtn.click());
+                empty.appendChild(add);
+            }
+            listRoot.appendChild(empty);
         }
         fitAll(listRoot);
         reportHeight();

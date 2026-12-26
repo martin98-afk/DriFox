@@ -1,5 +1,7 @@
 """用真实离屏消息卡记录连续小包的可见文字更新间隔和最后一包的追赶耗时。"""
 
+import hashlib
+import json
 import statistics
 
 import pytest
@@ -67,6 +69,48 @@ def test_stream_cadence(qtbot, stream_card, size, interval, reasoning):
         f"drain={samples[-1][0] - arrivals[-1]:.1f}ms"
     )
     card.finish_streaming()
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_incremental_layout_growth(qtbot, stream_card, mixed):
+    """单独测追加后的同步排版。记录每一步高度与末字符位置，便于跨构建比对。"""
+    card, js = stream_card
+    qtbot.waitUntil(lambda: not card.viewer._image.isNull(), timeout=10000)
+    js("""
+        window.layoutReady = false;
+        requestAnimationFrame(() => requestAnimationFrame(() => { window.layoutReady = true; }));
+    """)
+    qtbot.waitUntil(lambda: js("window.layoutReady") is True, timeout=10000)
+    result = js("""
+        (() => {
+            const box = document.createElement('div');
+            box.style.cssText = 'position:fixed;left:0;top:0;width:421px;font-size:17px;line-height:24px;'
+                + 'word-break:normal;visibility:visible';
+            const node = document.createTextNode('');
+            box.appendChild(node);
+            document.body.appendChild(box);
+            const range = document.createRange();
+            const records = [];
+            const from = performance.now();
+            try {
+                for (let n = 0; n < 400; n++) {
+                    const part = MIXED && n % 7 === 0 ? ' A，。' : String.fromCharCode(0x4e00 + n).repeat(4);
+                    node.appendData(part);
+                    range.setStart(node, node.length - 1);
+                    range.setEnd(node, node.length);
+                    const last = range.getBoundingClientRect();
+                    records.push([box.offsetHeight, last.left, last.top, last.width]);
+                }
+                return JSON.stringify([performance.now() - from, records]);
+            } finally { box.remove(); delete window.layoutReady; }
+        })()
+    """.replace("MIXED", json.dumps(mixed)), timeout_ms=30000)
+    elapsed, records = json.loads(result)
+    assert len(records) == 400 and records[-1][0] > records[0][0]
+    missing = [(i, row) for i, row in enumerate(records) if row[-1] <= 0]
+    assert not missing, (len(missing), missing[:10])
+    digest = hashlib.sha256(json.dumps(records).encode()).hexdigest()
+    print("LAYOUT_RESULT", json.dumps(dict(mixed=mixed, ms=elapsed, geometry=digest)), flush=True)
 
 
 def test_progress_reflows_on_wrap(qtbot, stream_card):

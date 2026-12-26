@@ -679,9 +679,7 @@ class ShortcutManagerCard(QWidget):
 
         # 分隔线
         try:
-            for sep in self.findChildren(QFrame):
-                if sep.frameShape() == QFrame.HLine:
-                    sep.setStyleSheet(f"background: {border_c}; max-height: 1px;")
+            self._separator.setStyleSheet(f"background: {border_c}; border: none;")
         except RuntimeError:
             pass
 
@@ -711,7 +709,9 @@ class ShortcutManagerCard(QWidget):
                 if not ss:
                     continue
 
-                new_ss = re.sub(r"color:\s*[^;]+;", f"color: {tc};", ss)
+                muted = child.objectName() == "cmdRowDesc" or child.text() == "—"
+                ink = getattr(self, "_cached_tcs", tc) if muted else tc
+                new_ss = re.sub(r"(?<!-)color:\s*[^;]+;", f"color: {ink};", ss)
                 if target_fs:
                     if "font-size:" in new_ss:
                         new_ss = re.sub(r"font-size:\s*[^;]+;", f"font-size: {target_fs}px;", new_ss)
@@ -720,7 +720,8 @@ class ShortcutManagerCard(QWidget):
                         new_ss = new_ss.rstrip() + f"\n    font-size: {target_fs}px;"
                 if ff and f"font-family: '{ff}'" not in new_ss:
                     new_ss += f" font-family: '{ff}';"
-                child.setStyleSheet(new_ss)
+                if new_ss != ss:
+                    child.setStyleSheet(new_ss)
             except RuntimeError:
                 pass
 
@@ -792,7 +793,8 @@ class ShortcutManagerCard(QWidget):
 
         # 分隔线
         sep = QFrame(self)
-        sep.setFrameShape(QFrame.HLine)
+        self._separator = sep
+        sep.setFixedHeight(1)
         sep.setStyleSheet("background: rgba(128,128,128,0.15); max-height: 1px;")
         root.addWidget(sep)
 

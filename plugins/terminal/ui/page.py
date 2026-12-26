@@ -380,7 +380,7 @@ class TerminalGroup(QWidget):
         ):
             button.setFont(font)
             button.setIcon(icon.icon(color=accent if button is self.selector else QColor(muted)))
-            button.setIconSize(QSize(15, 15))
+            button.setIconSize(QSize(16, 16))
             button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setStyleSheet(f"""
             QWidget#terminalGroup {{ background: transparent; }}
@@ -397,13 +397,13 @@ class TerminalGroup(QWidget):
             }}
             QLabel#terminalDirectory {{ color: {muted}; background: transparent; }}
             QToolButton {{ border: 1px solid transparent; background: transparent; color: {ink};
-                           padding: 5px; border-radius: 5px; }}
+                           padding: 5px; border-radius: 8px; }}
             QToolButton#shellSelector {{ padding: 4px 16px 4px 7px; background: transparent; border-color: {edge}; }}
             QToolButton::menu-indicator {{ subcontrol-position: right center; subcontrol-origin: padding; }}
             QToolButton:hover, QToolButton:pressed, QToolButton#shellSelector:hover {{ background: {hover}; }}
             QToolButton:focus {{ border-color: {muted}; }}
             QMenu {{ background: {header}; color: {ink}; border: 1px solid {edge}; padding: 4px; }}
-            QMenu::item {{ padding: 5px 16px; border-radius: 4px; }}
+            QMenu::item {{ padding: 6px 12px; border-radius: 6px; }}
             QMenu::item:selected {{ background: {hover}; }}
         """)
         for bridge in self.findChildren(_ViewBridge):

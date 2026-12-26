@@ -31,8 +31,11 @@ def run(lab, monkeypatch, tmp_path, qapp):
         prepared, _ = _worker(lab, task)
         session = ChatSession(messages=prepared.session_messages)
         worker = OpenAIChatWorker(
-            messages=session.get_context_messages(), session_messages=session.get_context_messages(),
-            session_id=session.session_id, tool_executor=lab.ex, tools=prepared.tools,
+            messages=session.get_context_messages(),
+            session_messages=session.get_context_messages(),
+            session_id=session.session_id,
+            tool_executor=lab.ex,
+            tools=prepared.tools,
             llm_config={"模型名称": "gpt-4", "context_limit": 8192},
         )
         before = json.dumps(worker.tools)
@@ -41,7 +44,7 @@ def run(lab, monkeypatch, tmp_path, qapp):
 
         def model(messages, **kwargs):
             requests.append(str(messages))
-            item = sequence[len(requests)-1]
+            item = sequence[len(requests) - 1]
             if isinstance(item, str):
                 worker._response_chunks.append(item)
                 worker._response_content_blocks.append({"type": "text", "text": item})
@@ -49,7 +52,8 @@ def run(lab, monkeypatch, tmp_path, qapp):
                 return False, False
             name, args = item
             worker._current_tool_calls["0"] = {
-                "id": f"c{len(requests)}", "type": "function",
+                "id": f"c{len(requests)}",
+                "type": "function",
                 "function": {"name": name, "arguments": json.dumps(args)},
             }
             return True, False
@@ -66,7 +70,8 @@ def run(lab, monkeypatch, tmp_path, qapp):
         assert "".join(streamed) == session.messages[-1]["content"] == final[0]
         assert "capability-delivery" not in str(session.messages)
         assert before == json.dumps(worker.tools)
-        return SimpleNamespace(requests=requests, answer=final[0], saved=str(session.messages))
+        saved = [m.get("content") for m in session.messages if m.get("role") == "assistant"]
+        return SimpleNamespace(requests=requests, answer=final[0], saved=str(saved))
 
     return execute
 
@@ -96,7 +101,7 @@ def test_search_alone_is_not_execution(lab, run):
 
 
 def test_unrelated_success_is_not_proof(lab, run):
-    result = run([("tool_execute", {"tool_name":"aaa_1"}), "已查询成功"])
+    result = run([("tool_execute", {"tool_name": "aaa_1"}), "已查询成功"])
     assert len(result.requests) == 2 and "无法确认" in result.answer
     assert lab.calls == ["aaa_1"]
 
@@ -116,7 +121,19 @@ def test_clarification_is_not_replayed(run, response):
     assert result.answer == response and len(result.requests) == 1
 
 
-@pytest.mark.parametrize("text", ["不要查询辰砂仓", "如何连接设备", "解释如何运行任务", "do not send anything", "你好"])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "不要查询辰砂仓",
+        "如何连接设备",
+        "解释如何运行任务",
+        "do not send anything",
+        "你好",
+        "工具调用能保证成功吗？",
+        "write a poem",
+        "解释调用原理",
+    ],
+)
 def test_non_action(text):
     assert not action_request(text)
 
@@ -125,7 +142,7 @@ def test_no_cross_turn_or_restricted_review(lab):
     worker, events = _worker(lab, TASK)
     events.before_request(worker, [])
     assert events.review
-    worker.session_messages.append({"role":"user", "content":"你好", "_turn_id":"other"})
+    worker.session_messages.append({"role": "user", "content": "你好", "_turn_id": "other"})
     events.before_request(worker, [])
     assert events.review is None
     for events in [TurnEvents("s", child=True), TurnEvents("s")]:
@@ -175,3 +192,42 @@ def test_extension_terms_and_bounded_fallback(lab):
     lab.denied.add("z_custom")
     assert "z_custom" not in lab.search("星 环 粉 末")
     assert "z_custom" not in lab.call("tool_search", queries=["spectromter missing"]).content
+
+
+def test_multi_step_hint_requires_both_observations(lab):
+    lab.add("vendor_alpha", "查询星沙履历")
+    lab.add("vendor_beta", "获取松林密度")
+    worker, events = _worker(lab, "查询星沙履历然后获取松林密度")
+    notes = []
+    events.before_request(worker, notes)
+    review = events.review
+    assert "vendor_alpha → vendor_beta" in str(notes)
+    assert review.expected == ("vendor_alpha", "vendor_beta")
+    review.observe([dict(name="vendor_alpha", tool_call_id="a", success=True)])
+    assert "无法确认" in review.check(events, "任务完成")
+    review.observe([dict(name="vendor_beta", tool_call_id="b", success=True)])
+    assert not review.needs_proof(events)
+
+
+def test_wrong_raw_answer_gets_one_text_only_correction(lab, run):
+    result = run([EXEC, "错误答复", "sensitive-result"], TASK + "，只回复余量原值")
+    assert result.answer == "sensitive-result"
+    assert "错误答复" not in result.saved
+    assert lab.calls == [TARGET]
+
+
+def test_uncertain_query_after_permission_denial(lab, run):
+    lab.denied.add(TARGET)
+    result = run([EXEC, "78203"])
+    assert "无法确认" in result.answer and not lab.calls
+
+
+def test_repeated_loss_and_failure_in_same_batch():
+    review = DeliveryReview("t", strong=True)
+    events = TurnEvents("s")
+    review.observe([dict(name="a", tool_call_id="1", success=True), dict(tool_call_id="2")])
+    assert review.needs_proof(events)
+    assert "无法确认" in review.check(events, "已经完成")
+    assert review.check(events, "权限被拒绝") == "权限被拒绝"
+    review.observe([dict(name="b", tool_call_id="3", success=True)])
+    assert not review.needs_proof(events)

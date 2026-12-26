@@ -243,7 +243,7 @@ class TeamBoard(QWidget):
         }
 
     _COLUMN_WIDTHS = (90, 64, 88, 88, 122)
-    _LANE_WIDTHS = (76, 200)
+    _LANE_WIDTHS = (84, 252)
     _LANE_MIN = 120  # 成员再多也不把泳道压到读不出名字，塞不下就横向滚动
 
     def _apply_font(self):
@@ -325,6 +325,9 @@ class TeamBoard(QWidget):
         palette = self.palette()
         palette.setColor(QPalette.Base, QColor(0, 0, 0, 0))
         palette.setColor(QPalette.Text, QColor(c.ink))
+        # 选中行由 BoardDelegate 绘制，避免系统高亮色与委托重复叠加。
+        palette.setColor(QPalette.Highlight, QColor(0, 0, 0, 0))
+        palette.setColor(QPalette.HighlightedText, QColor(c.ink))
         self.setPalette(palette)
         self._apply_font()
         self._apply_metrics()
@@ -337,7 +340,7 @@ class TeamBoard(QWidget):
             f"padding: {scale_font_size(6)}px {scale_font_size(10)}px;"
             f"color: {c.muted}; background: transparent; }}"
             f"QPushButton:hover {{ background: {c.tint}; color: {c.ink}; }}"
-            f"QPushButton#nav:checked {{ background: {c.ink}; color: {c.surface}; font-weight: 600; }}"
+            f"QPushButton#nav:checked {{ background: {c.selected}; color: {c.roles[0]}; font-weight: 600; }}"
             f"QPushButton#filter:checked {{ color: {c.roles[0]}; background: {c.selected}; font-weight: 600; }}"
             f"QWidget#viewFrame {{ background: {c.surface_rgba}; border: 1px solid {c.line};"
             "border-radius: 10px; }"

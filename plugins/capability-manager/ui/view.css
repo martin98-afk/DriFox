@@ -11,12 +11,12 @@ html,body,#root,#root>.section,#root>.section>.section-body,.caps{height:100%;mi
 .ca-top{padding:12px 0 9px}
 .ca-top>strong{font-size:1.286em;letter-spacing:.03em}
 .ca-search{position:relative;flex:1;min-width:0;max-width:390px;margin-left:auto}
-.caps .ca-query{display:block;width:100%;padding:7px 11px;border-radius:10px;border:1px solid var(--border);background:var(--sunken);color:var(--text)}
+.caps .ca-query{display:block;width:100%;padding:7px 11px;border-radius:var(--r-control,8px);border:1px solid var(--border);background:var(--sunken);color:var(--text)}
 .ca-hint{position:absolute;left:12px;right:12px;top:50%;transform:translateY(-50%);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--text-secondary);font-size:.929em;pointer-events:none}
 .ca-top>strong::before{content:'';display:inline-block;width:10px;height:10px;border-radius:3px;transform:rotate(45deg);margin:0 10px 2px 3px;background:var(--accent);box-shadow:0 0 12px color-mix(in srgb,var(--accent) 55%,transparent)}
-.ca-search:focus-within{border-radius:10px;box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 14%,transparent)}
+.ca-search:focus-within{border-radius:var(--r-control,8px);box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 14%,transparent)}
 .ca-nav{border-bottom:1px solid var(--border);gap:2px}
-.caps .ca-tab,.caps .ca-btn,.caps .ca-tile,.caps .ca-name{background:none;border:0;text-align:left;border-radius:7px;padding:6px 10px}
+.caps .ca-tab,.caps .ca-btn,.caps .ca-tile,.caps .ca-name{background:none;border:0;text-align:left;border-radius:var(--r-control,8px);padding:6px 10px}
 .caps .ca-tab{color:var(--text-secondary);padding:8px 12px;border-radius:6px 6px 0 0;border-bottom:3px solid transparent}
 .caps .ca-tab[aria-pressed=true]{color:var(--accent);border-bottom-color:var(--accent);font-weight:650}
 .caps .ca-btn{border:1px solid var(--border);font-size:.929em;overflow-wrap:anywhere}
@@ -75,7 +75,7 @@ html,body,#root,#root>.section,#root>.section>.section-body,.caps{height:100%;mi
 .ca-main.panes .ca-list,.ca-main.panes .ca-detail{overscroll-behavior:contain}
 .ca-option{display:flex;align-items:center;gap:6px;margin:0 4px}
 .ca-list .ca-meta{flex-wrap:wrap;gap:3px 8px;margin-top:3px}
-.ca-status{font-size:.857em;color:var(--text-secondary)}
+.ca-status{font-variant-numeric:tabular-nums;font-size:.9em;color:var(--text-secondary)}
 .ca-status[data-tone=ok]{color:var(--accent)}
 .ca-actions{margin-top:12px}
 .ca-actions .danger{color:var(--danger,#dd6259)}

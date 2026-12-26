@@ -702,6 +702,10 @@ class FileTreeCard(QWidget):
         _ph_layout = QVBoxLayout(self._ph_page)
         _ph_layout.setAlignment(Qt.AlignCenter)
         _ph_layout.addWidget(self._placeholder)
+        self._new_file = TransparentPushButton(icons.DOCUMENT, "新建文件", self._ph_page)
+        self._new_file.clicked.connect(lambda: self._create_new_file(self._project_root))
+        self._new_file.hide()
+        _ph_layout.addWidget(self._new_file, 0, Qt.AlignCenter)
         # 先挂初始页。Qt 会保留当前 widget，避免启动时切页触发布局与字体计算。
         self._stack.addWidget(self._ph_page)
         self._stack.insertWidget(_PAGE_TREE, self._scroll_area)
@@ -721,6 +725,7 @@ class FileTreeCard(QWidget):
 
         self._root_label = _ElidedLabel("", self._tree_header)
         self._root_label.setMinimumWidth(36)
+        self._root_label.elide_mode = Qt.ElideLeft
 
         # 按文件名筛选（⌘F 或点按钮展开输入行）
         self._search_btn = TransparentToolButton(icons.SEARCH, self._tree_header)
@@ -1262,7 +1267,7 @@ class FileTreeCard(QWidget):
             self._pending_reveal_path = ""
             self._pending_reveal_scanned.clear()
             if self._stack.currentIndex() != _PAGE_PREVIEW:
-                self._placeholder.setText("正在加载文件树...")
+                self._show_placeholder("正在加载文件树...")
                 self._stack.setCurrentIndex(1)
         self._project_root = root
         self._root_label.setText(root)
@@ -1629,8 +1634,12 @@ class FileTreeCard(QWidget):
                 return
         self._stack.setCurrentIndex(0 if entries else 1)
         if not entries:
-            self._placeholder.setText("项目目录为空")
+            self._show_placeholder("项目目录为空", allow_create=True)
         self._flush_pending_reveal()
+
+    def _show_placeholder(self, message: str, *, allow_create: bool = False) -> None:
+        self._placeholder.setText(message)
+        self._new_file.setVisible(allow_create and bool(self._project_root))
 
     def _flush_pending_reveal(self) -> None:
         """根条目落地后补一次树内定位（外部投递预览早于根扫描的场景）
@@ -1644,7 +1653,7 @@ class FileTreeCard(QWidget):
     def _show_error(self, message: str):
         if self._stack.currentIndex() == _PAGE_PREVIEW:
             return  # 预览态不抢页面
-        self._placeholder.setText(f"⚠️ {message}")
+        self._show_placeholder(message)
         self._stack.setCurrentIndex(1)
 
     # ── 懒加载（展开触发扫描） ──
@@ -1732,7 +1741,7 @@ class FileTreeCard(QWidget):
             if entries:
                 self._stack.setCurrentIndex(0)
             else:
-                self._placeholder.setText("项目目录为空")
+                self._show_placeholder("项目目录为空", allow_create=True)
                 self._stack.setCurrentIndex(1)
         else:
             self._source_model.refresh_children(dir_path, entries)

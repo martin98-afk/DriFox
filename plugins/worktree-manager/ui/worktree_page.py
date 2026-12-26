@@ -164,7 +164,7 @@ class WorkdirCard(QWidget):
             f" {get_font_family_css()} {font_size_css(13)}"
         )
         head.addWidget(title)
-        self._git_tag = QLabel("非 git", self)
+        self._git_tag = QLabel("非 Git", self)
         self._git_tag.setToolTip("该目录不是 git 仓库，因此不提供工作树管理")
         self._git_tag.setStyleSheet(
             f"color: {Colors.TEXT_MUTED}; background: {Colors.HOVER_BG};"
@@ -174,14 +174,10 @@ class WorkdirCard(QWidget):
         head.addWidget(self._git_tag)
         head.addStretch()
 
-        change = QLabel("更换", self)
-        change.setCursor(Qt.PointingHandCursor)
-        change.setStyleSheet(
-            f"color: {Colors.TEXT_ACCENT}; font-weight: 600;"
-            f" {get_font_family_css()} {font_size_css(11)}"
-        )
+        change = TransparentPushButton("更换", self)
+        change.setMinimumHeight(28)
         change.setToolTip("选择其它文件夹作为工作目录")
-        change.mousePressEvent = lambda e: self._on_change()
+        change.clicked.connect(self._on_change)
         self._turns = TransparentPushButton(AppIcon.HISTORY, "回合改动", self)
         self._turns.setFixedHeight(28)
         self._turns.setVisible(self._is_git)
@@ -190,7 +186,9 @@ class WorkdirCard(QWidget):
         head.addWidget(change)
         layout.addLayout(head)
 
-        self._path_label = QLabel(self._workdir or "（未设置）", self)
+        self._path_label = QLabel(self)
+        self._path_label.setTextFormat(Qt.PlainText)
+        self.set_workdir(self._workdir)
         self._path_label.setWordWrap(True)
         self._path_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self._path_label.setStyleSheet(
@@ -210,6 +208,8 @@ class WorkdirCard(QWidget):
     def set_workdir(self, workdir: str):
         self._workdir = workdir or ""
         self._path_label.setText(self._workdir or "（未设置）")
+        self._path_label.setToolTip(self._workdir)
+        self._path_label.setAccessibleName(os.path.basename(os.path.normpath(self._workdir)) if self._workdir else "工作目录")
 
     def set_is_git(self, is_git: bool):
         """更新 git 归属标记（探测结果回来后调用）"""
@@ -520,8 +520,7 @@ class SystemWorktreePage(QWidget):
             self._remount_workdir_card(workdir, is_git=is_git)
             if reason == "not_git":
                 self._show_empty(
-                    "该目录不是 git 仓库，无法管理工作树。\n"
-                    "工作目录已生效，可正常使用；如需工作树管理，请「更换」到 git 仓库目录。"
+                    "工作目录已生效。要管理工作树，请更换到 Git 仓库目录。"
                 )
             elif reason == "no_info":
                 self._show_empty(f"读取仓库信息失败：\n{payload.get('git_root', workdir)}")

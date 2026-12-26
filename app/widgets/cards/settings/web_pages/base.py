@@ -535,7 +535,7 @@ body {
     white-space: pre-wrap;
     word-break: break-word;
 }
-.row[data-row="render_options"]:has(.status:empty) { display: none; }
+
 .status.mono {
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     font-size: .82em;
@@ -1677,6 +1677,7 @@ function makeRow(row) {
         const wrap = el('div', 'row stacked plain');
         const node = el('div', row.mono ? 'status mono' : 'status', state.values[row.key] || row.text || '');
         node.dataset.status = row.key || '';
+        if (row.hideWhenEmpty && !node.textContent) wrap.style.display = 'none';
         wrap.appendChild(node);
         wrap.dataset.row = row.key || '';
         return wrap;

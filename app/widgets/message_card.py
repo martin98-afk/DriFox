@@ -1868,7 +1868,7 @@ class MessageCard(SimpleCardWidget):
         # （见 _sync_welcome_tab_host_height）。
         _sp = QSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         host.setSizePolicy(_sp)
-        bar = FlowLayout(host, spacing=4, alignment=Qt.AlignHCenter, margins=(4, 4, 4, 0))
+        bar = FlowLayout(host, spacing=6, alignment=Qt.AlignHCenter, margins=(4, 4, 4, 0))
         self._welcome_tabs_bar_layout = bar
         parent_layout.addWidget(host)
 

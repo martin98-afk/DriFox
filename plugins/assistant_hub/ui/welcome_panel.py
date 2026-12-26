@@ -509,10 +509,10 @@ def _render_picker(mgr, assistants, sel) -> tuple[str, str]:
 
 
 _CSS = """<style>
-.ah2{max-width:100%;color:var(--text);font-family:inherit;font-size:var(--ah-fss);line-height:1.55;border:1px solid var(--border);border-radius:16px;background:var(--panel)}
+.ah2{max-width:100%;color:var(--text);font-family:inherit;font-size:var(--ah-fss);line-height:1.55;border:1px solid var(--border);border-radius:12px;background:var(--panel)}
 .ah2 button,.ah2 summary{font-family:inherit;box-sizing:border-box}
 .ah2 button:focus-visible,.ah2 summary:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
-.ah2-top{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px 16px;padding:13px 15px;border-bottom:1px solid var(--border);border-radius:15px 15px 0 0;background:var(--accent-soft)}
+.ah2-top{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px 16px;padding:13px 15px;border-bottom:1px solid var(--border);border-radius:11px 11px 0 0;background:transparent}
 .ah2-current,.ah2-picker{min-width:0;max-width:100%}
 .ah2-caption{display:block;color:var(--text-muted);font-size:var(--ah-fsn);margin:0 0 3px 1px}
 .ah2-picker{position:relative}
@@ -537,7 +537,7 @@ _CSS = """<style>
 .ah2-b.ah2-go:hover{background:var(--accent-soft);color:var(--accent-text)}
 .ah2-b.ah2-link{background:transparent;border-color:transparent;color:var(--accent-text);font-weight:600}
 .ah2-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,270px),1fr));align-items:start;gap:10px;padding:10px}
-.ah2-pn{display:flex;min-width:0;flex-direction:column;gap:6px;padding:10px 12px;border:1px solid var(--border);border-radius:11px;background:var(--panel-soft)}
+.ah2-pn{display:flex;min-width:0;flex-direction:column;gap:6px;padding:11px 13px;border-radius:10px;background:var(--panel-soft)}
 .ah2-ph{display:flex;align-items:center;justify-content:space-between;gap:8px}
 .ah2-pt{font-size:calc(var(--ah-fs) + 1px);font-weight:650}
 .ah2-seg{display:flex;align-self:flex-start;flex-wrap:wrap;gap:3px;padding:2px;border-radius:8px;background:var(--accent-soft)}

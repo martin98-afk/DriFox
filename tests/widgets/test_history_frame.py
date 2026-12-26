@@ -64,6 +64,28 @@ def test_shared_rows_require_unchanged_live_image(sample, monkeypatch):
     assert twin.decode(target, share_rows=True) == image and calls
 
 
+def test_warm_frontier_requires_all_slots_and_does_not_consume_images(sample):
+    from types import SimpleNamespace
+
+    from app.widgets.history_scene import _covered_ahead
+
+    widget, image, _ = sample
+    slots = [QWidget(widget) for _ in range(3)]
+    msg = {"content": "原文", "role": "assistant"}
+    chat = SimpleNamespace(
+        _history_motion=(1, 2000), _batch_placeholders=dict(enumerate(slots)), _message_batch=[[msg]] * 3,
+    )
+    frame = history_frame.HistoryFrame(image, "原文", replay=True, incremental=True)
+    frame.store(slots[1])
+    assert not _covered_ahead(chat, (2, 2), widget)
+    frame.store(slots[0])
+    assert _covered_ahead(chat, (2, 2), widget)
+    widget.resize(widget.width() + 1, widget.height())
+    assert not _covered_ahead(chat, (2, 2), widget)
+    assert history_frame.HistoryFrame.take(slots[0], msg) is frame
+    assert history_frame.HistoryFrame.take(slots[1], msg) is frame
+
+
 def test_incremental_strips_replay_before_and_after_source_mutation(sample):
     from PyQt5.QtGui import QPainter
 

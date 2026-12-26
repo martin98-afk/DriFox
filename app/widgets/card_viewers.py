@@ -3904,11 +3904,12 @@ class CodeWebViewer(ServoView):
                     text-align: left;
                     font-weight: 600;
                     color: var(--text) !important;
-                    border-bottom: 1px solid var(--border-strong);
+                    border-bottom: 1px solid var(--border);
                 }}
                 .table-scroll-wrapper > table td {{
                     padding: 8px 12px;
                     border-bottom: 1px solid var(--border);
+                    border-bottom-color: color-mix(in srgb, var(--border) 70%, transparent);
                     color: var(--text-secondary) !important;
                     max-height: 3.8em;
                     overflow-y: auto;

@@ -132,6 +132,7 @@ html, body { overflow: hidden; }
 .tree-body .draft-note { color: var(--text-secondary); font-size: .85em; padding-right: 4px; }
 #root .tree-body .more button { color: inherit; }
 .tree-body .label, .tree-body .empty { color: var(--text-secondary); font-size: .84em; padding-left: 6px; font-weight: 500; }
+.tree-body .empty-message { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-secondary); }
 .tree-body .label:hover, .tree-body .empty:hover { background: transparent; }
 .tree-body .label:not(:first-child) { padding-top: 0; }
 /* 分组标题（置顶 / 最近 / 项目）可折叠：整行标题是按钮，CSS 箭头指示展开态 */

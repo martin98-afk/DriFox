@@ -3606,6 +3606,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             {
                 "type": "status",
                 "key": "render_options",
+                "hideWhenEmpty": True,
                 "text": "",
                 "mono": True,
             },

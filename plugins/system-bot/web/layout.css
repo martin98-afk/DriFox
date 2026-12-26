@@ -309,7 +309,13 @@
 [data-dri=chat][data-small] .dri-dialog footer[data-hint]::before{display:none}
 
 /* 壁纸由 Qt 绘制，两块 WebView 的边缘直接透出同一画面。 */
-.pi-bot-app[data-dri=chat][data-art] #transcript .empty-state{display:none}
+.pi-bot-app[data-dri=chat][data-art] #transcript .empty-state{
+  width:fit-content;max-width:100%;text-align:center;overflow-wrap:anywhere;
+  min-height:max(110px,calc(100vh - 260px))
+}
+@media(max-height:360px){
+  .pi-bot-app[data-dri=chat][data-art] #transcript .empty-state{display:none}
+}
 .pi-bot-app[data-dri=chat][data-art] .conversation>.conversation-header{
   padding:0 12px;background:transparent;border:none;height:54px
 }

@@ -552,7 +552,7 @@ class TraceCardWidget(QWidget):
             f"#traceWorkbench {{background: {canvas};}} QWidget {{font-family: '{pal.font_family}';}}"
             f"QFrame#traceSurface, QWidget#traceList, QWidget#traceDetails {{background: {surface}; "
             f"border: 1px solid {pal.q('line', 25)}; border-radius: 10px;}}"
-            f"QLabel#traceHeading {{color: {pal.q('text')}; font-size: {fs + 7}px; font-weight: 650;}}"
+            f"QLabel#traceHeading {{color: {pal.q('text')}; font-size: {fs + 5}px; font-weight: 650;}}"
             f"QLabel#traceSectionTitle {{color: {pal.q('text')}; font-size: {fs + 1}px; font-weight: 600;}}"
             f"QFrame#traceViewSwitch {{background: {surface}; border: 1px solid {pal.q('line', 28)}; border-radius: 9px;}}"
             f"QFrame#traceViewSwitch QPushButton, QFrame#traceSurface QPushButton {{color: {pal.q('text_muted')}; "
@@ -563,7 +563,7 @@ class TraceCardWidget(QWidget):
         )
         self._search_box.setStyleSheet(
             f"SearchLineEdit {{ background: {surface}; border: 1px solid {pal.q('line', 30)};"
-            f"  border-radius: 5px; color: {pal.q('text')};"
+            f"  border-radius: 8px; color: {pal.q('text')};"
             f"  font-family: '{pal.font_family}'; font-size: {max(10, fs - 1)}px; }}"
         )
         bottom = self.findChild(QFrame, "agentTraceBottomBar")

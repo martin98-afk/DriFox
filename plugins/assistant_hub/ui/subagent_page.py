@@ -531,7 +531,7 @@ class SubAgentPage(QWidget):
 
         head = QHBoxLayout()
         self.hint = QLabel(
-            "子代理可以被反复派发、续聊、关闭；这里建好的会出现在模型的可用清单里。"
+            "可重复派发任务、继续对话或关闭子代理。"
         )
         self.hint.setWordWrap(True)
         self.hint.setStyleSheet(
@@ -539,6 +539,7 @@ class SubAgentPage(QWidget):
             f"{get_font_family_css()} {font_size_css(12)};"
         )
         head.addWidget(self.hint, 1)
+        head.addStretch()
 
         self.btn_new = QPushButton("+ 新建")
         self.btn_new.setFixedHeight(30)
@@ -559,7 +560,7 @@ class SubAgentPage(QWidget):
         self.list_box.setSpacing(8)
         v.addLayout(self.list_box)
 
-        self.empty = QLabel("还没有子代理。点「+ 新建」建一个，或让主代理在对话里用 subagent_create 建。")
+        self.empty = QLabel()
         self.empty.setWordWrap(True)
         self.empty.setAlignment(Qt.AlignCenter)
         self.empty.setStyleSheet(
@@ -580,6 +581,7 @@ class SubAgentPage(QWidget):
             item = self.list_box.takeAt(0)
             w = item.widget()
             if w is not None:
+                w.hide()
                 w.deleteLater()
 
         store, core = _store()
@@ -589,6 +591,9 @@ class SubAgentPage(QWidget):
             return
 
         items = store.list()
+        self.hint.setVisible(bool(items))
+        if not items:
+            self.empty.setText("点击右上角「新建」，或在对话中让助手创建子代理。")
         self.empty.setVisible(not items)
         for sa in items:
             row = _Row(store, core, sa, self)

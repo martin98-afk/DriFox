@@ -802,6 +802,10 @@ function pushProjectRows(result, project, rows, counts) {
         runCount: counts ? counts.running : 0, waitCount: counts ? counts.waiting : 0,
         errCount: counts ? counts.error : 0});
     if (folded && !folds.has(projectKey(project))) return;
+    if (!rows.length) {
+        result.push({id:'empty:'+project, kind:'empty', title:'点击 ＋ 在这个项目中新建会话'});
+        return;
+    }
     const limit = Math.max(4, expanded.get(project) || 4);
     const full = limit >= rows.length;
     const visible = rows.slice(0, limit);

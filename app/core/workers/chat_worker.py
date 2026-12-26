@@ -3263,8 +3263,12 @@ class OpenAIChatWorker(QThread):
                     draft = "".join(self._response_chunks)
                     answer = draft
                     if (
-                        not tool_calls_found and not self._has_pending_interject() and not events.steering
-                        and events.allowed_tools is None and not reason and not events.closed
+                        not tool_calls_found
+                        and not self._has_pending_interject()
+                        and not events.steering
+                        and events.allowed_tools is None
+                        and not reason
+                        and not events.closed
                     ):
                         answer = review.check(events, draft)
                         if answer is None:

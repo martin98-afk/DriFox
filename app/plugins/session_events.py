@@ -118,9 +118,8 @@ class TurnEvents:
         prior = ""
         if getattr(worker, "tools", None):
             try:
-                from app.core.services.capability_learning import bind_task
-
                 from app.core.services.capability_delivery import bind_review
+                from app.core.services.capability_learning import bind_task
 
                 bind_review(self, worker)
                 prior = bind_task(self, worker)

@@ -91,6 +91,7 @@ header { display:grid; align-items:center; height:2.6em; border-bottom:1px solid
   grid-template-columns:minmax(0,1fr) repeat(3,var(--cost)) var(--features) var(--tail) }
 .model[aria-selected=true] { background:var(--picked); color:var(--blue) }
 .model[aria-selected=true] .name { font-weight:650 }
+.model .price.missing { opacity:.58; }
 .model[aria-selected=true] .price,.model[aria-selected=true] .badge { color:var(--blue) }
 .name { padding-right:6px; font-size:1em; overflow:hidden; white-space:nowrap }
 .name .text { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
@@ -440,7 +441,7 @@ function build(provider) {
     if (m.selected) icon(tick,'check');
     add(name, 'span', 'text', m.name);
     m.prices.forEach((price,i) => {
-      add(row, 'span', 'price', price).dataset.label = ['入','出','读'][i];
+      add(row, 'span', price === '—' ? 'price missing' : 'price', price).dataset.label = ['入','出','读'][i];
     });
     const caps = add(row, 'span', 'caps');
     ['思考','强度','多模态'].forEach((text,i) => {

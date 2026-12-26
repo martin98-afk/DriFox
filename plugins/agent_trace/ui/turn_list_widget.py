@@ -298,7 +298,7 @@ class _RowDelegate(QStyledItemDelegate):
 
             # 行背景
             if selected:
-                painter.fillRect(rect, with_alpha(pal.accent, 26))
+                painter.fillRect(rect, with_alpha(pal.accent, 36))
                 painter.fillRect(QRect(rect.x(), rect.y() + 8, 3, rect.height() - 16), pal.accent)
             elif hovered:
                 painter.fillRect(rect, pal.line_at(12))
@@ -347,7 +347,7 @@ class _RowDelegate(QStyledItemDelegate):
             bw = min(type_rect.width() - 6, bfm.horizontalAdvance(rec.kind.label) + 14)
             badge = QRect(type_rect.x(), rect.y() + (rect.height() - 17) // 2, bw, 17)
             painter.setPen(Qt.NoPen)
-            painter.setBrush(with_alpha(color, 34))
+            painter.setBrush(with_alpha(color, 42))
             painter.drawRoundedRect(QRectF(badge), 3, 3)
             painter.setPen(color if pal.is_dark else color.darker(175))
             painter.drawText(badge, Qt.AlignCenter, rec.kind.label)

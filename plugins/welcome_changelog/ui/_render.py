@@ -91,7 +91,7 @@ def _render_body(releases: list) -> str:
         )
         css_rules.append(
             f'#cl-r{i}:checked ~ .changelog-versions label[for="cl-r{i}"] '
-            f'{{ background: var(--accent-soft-strong); }}'
+            f'{{ background: var(--accent-soft-strong); border-left-color: var(--accent-text); }}'
         )
         css_rules.append(
             f'#cl-r{i}:checked ~ .changelog-detail .cl-b{i} {{ display: block; }}'
@@ -131,10 +131,11 @@ _CHANGELOG_CSS = f"""
 }}
 .changelog-version label {{
     display: block;
-    padding: 6px 10px;
+    padding: 6px 10px 6px 8px;
+    border-left: 2px solid transparent;
     cursor: pointer;
     border-radius: 6px;
-    transition: 0.15s ease;
+    transition: background-color 0.15s ease;
 }}
 .changelog-version label:hover {{
     background: var(--accent-soft);
@@ -146,7 +147,7 @@ _CHANGELOG_CSS = f"""
 }}
 .changelog-version .ver-date {{
     font-size: {_TINY_FONT_PX}px;
-    opacity: 0.6;
+    opacity: 0.78;
     margin-top: 2px;
 }}
 .changelog-detail {{

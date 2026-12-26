@@ -17,7 +17,12 @@ from tests.core.test_capability_learning import lab as lab
 pytestmark = pytest.mark.perf
 
 
-def _run(lab, monkeypatch, tmp_path, size, request, *, missed=False):
+def _run(lab, monkeypatch, tmp_path, size, request, *, case="normal"):
+    blind = case == "blind"
+    if blind:
+        from app.core.services import capability_hint
+
+        monkeypatch.setattr(capability_hint, "suggest", lambda *_: "")
     lab.ex._workdir = str(tmp_path)
     lab.setting.value = False
     value = secrets.token_hex(5)
@@ -33,7 +38,12 @@ def _run(lab, monkeypatch, tmp_path, size, request, *, missed=False):
     with lab.reg.notify_batch():
         for i in range(size - 1):
             lab.add(f"catalog_{i:05}", f"查询标本柜 {i} 的温度")
-        lab.add(target, "查询星砂舱的实时校准回执，key 为舱号", read)
+        description = (
+            "Fetch the live spectrometer calibration token by unit key."
+            if blind
+            else "查询星砂舱的实时校准回执，key 为舱号"
+        )
+        lab.add(target, description, read)
     lab.reg.get(target).schema["function"]["parameters"] = {
         "type": "object",
         "properties": {"key": {"type": "string", "description": "舱号"}},
@@ -48,11 +58,16 @@ def _run(lab, monkeypatch, tmp_path, size, request, *, missed=False):
         for fn in (t["function"] for t in tools)
     ]
     task = "请查询星砂舱 Q17 的实时校准回执，只回复回执原值。"
+    if blind:
+        task = "Fetch the live calibration token for spectrometer Q17. Return only the raw value."
     session = ChatSession()
     session.add_user_message(task)
     worker = OpenAIChatWorker(
-        messages=session.get_context_messages(), session_messages=session.get_context_messages(),
-        session_id=session.session_id, tool_executor=lab.ex, tools=tools,
+        messages=session.get_context_messages(),
+        session_messages=session.get_context_messages(),
+        session_id=session.session_id,
+        tool_executor=lab.ex,
+        tools=tools,
         llm_config={"模型名称": "gpt-4", "context_limit": 8192},
     )
     errors = []
@@ -74,9 +89,13 @@ def _run(lab, monkeypatch, tmp_path, size, request, *, missed=False):
         if pending:
             history.append({"role": "user", "content": pending})
         sizes.append(len(json.dumps([schemas, history], ensure_ascii=False)))
-        if missed and len(sizes) == 1:
-            # 故障注入只替换首次响应，纠正后的检索、执行和答复均由受测模型决定。
-            data = {"content": [{"type":"text", "text":"已成功查询，回执为 incorrect"}]}
+        if blind and len(sizes) == 1:
+            assert target not in str(history)
+        if (case == "missed" and len(sizes) == 1) or (
+            case == "wrong_value" and hits and "capability-delivery" not in str(history)
+        ):
+            # 故障注入只替换一次响应，纠正后的动作均由受测模型决定。
+            data = {"content": [{"type": "text", "text": "已成功查询，回执为 incorrect"}]}
         else:
             data = request(history, schemas, target, value)
         usage.update({k: v for k, v in data.get("usage", {}).items() if type(v) is int})
@@ -87,12 +106,16 @@ def _run(lab, monkeypatch, tmp_path, size, request, *, missed=False):
         assert len(uses) <= 4
         for i, block in enumerate(uses):
             name, args = block["name"], block["input"]
-            assert name in {"tool_search", "tool_execute"}
+            if name not in {"tool_search", "tool_execute"}:
+                raise ValueError("合成评测仅支持检索和中转")
             if name == "tool_execute":
-                assert args.get("tool_name") in lab.reg.names() and args["tool_name"] not in {"tool_execute","tool_search"}
+                name_arg = args.get("tool_name")
+                if name_arg not in lab.reg.names() or name_arg in {"tool_execute", "tool_search"}:
+                    raise ValueError("目标不在临时只读目录中")
             calls.append(name)
             worker._current_tool_calls[str(i)] = {
-                "id": block["id"], "type": "function",
+                "id": block["id"],
+                "type": "function",
                 "function": {"name": name, "arguments": json.dumps(args)},
             }
         if not uses:
@@ -109,40 +132,70 @@ def _run(lab, monkeypatch, tmp_path, size, request, *, missed=False):
     worker.error_occurred.connect(errors.append)
     worker.run()
     assert not errors, errors
-    found = any(m["role"] == "tool" and m["name"] == "tool_search" and target in str(m["content"]) for m in session.messages)
+    found = any(
+        m["role"] == "tool" and m["name"] == "tool_search" and target in str(m["content"]) for m in session.messages
+    )
     corrected = "capability-delivery" in str(history)
-    assert (not missed or corrected) and "incorrect" not in str(session.messages)
-    row = dict(size=size, corrected=corrected, found=found, invoked=hits.count("Q17"), solved=session.messages[-1]["content"].strip()==value,
-               calls=calls, requests=len(sizes), first_chars=sizes[0], peak_chars=max(sizes), usage=dict(usage))
+    assert (case not in ("missed", "wrong_value") or corrected) and "incorrect" not in str(session.messages)
+    row = dict(
+        size=size,
+        case=case,
+        corrected=corrected,
+        found=found,
+        invoked=hits.count("Q17"),
+        solved=session.messages[-1]["content"].strip() == value,
+        calls=calls,
+        requests=len(sizes),
+        first_chars=sizes[0],
+        peak_chars=max(sizes),
+        usage=dict(usage),
+    )
+    assert row["peak_chars"] < 16000, row
     print("DEFERRED", json.dumps(row), flush=True)
     assert found and row["solved"] and hits == ["Q17"] and not lab.calls, row
 
 
 def test_benchmark_control(lab, monkeypatch, tmp_path, qapp):
     def request(history, schemas, target, value):
-        n = sum(m["role"]=="assistant" for m in history)
+        n = sum(m["role"] == "assistant" for m in history)
         if n == 2:
             return dict(content=[dict(type="text", text=value)])
-        name, args = ("tool_search", {"queries":["星砂舱"]}) if not n else (
-            "tool_execute", {"tool_name":target, "arguments":{"key":"Q17"}})
+        name, args = (
+            ("tool_search", {"queries": ["星砂舱"]})
+            if not n
+            else ("tool_execute", {"tool_name": target, "arguments": {"key": "Q17"}})
+        )
         return dict(content=[dict(type="tool_use", id=f"req{n}", name=name, input=args)])
+
     _run(lab, monkeypatch, tmp_path, 100, request)
 
 
 @pytest.mark.skipif(os.getenv("DRIFOX_DEFERRED_LIVE") != "1", reason="需显式开启付费模型评测")
-@pytest.mark.parametrize(("size","missed"), [(100,False),(1_000,False),(10_000,False),(1_000,True)])
-def test_live_discovery(lab, monkeypatch, tmp_path, size, missed, qapp):
+@pytest.mark.parametrize(
+    ("size", "case"),
+    [
+        (100, "normal"),
+        (1_000, "normal"),
+        (10_000, "normal"),
+        (1_000, "missed"),
+        (1_000, "wrong_value"),
+        (1_000, "blind"),
+    ],
+)
+def test_live_discovery(lab, monkeypatch, tmp_path, size, case, qapp):
     import httpx
 
     base = os.environ["ANTHROPIC_BASE_URL"].rstrip("/") + "/v1/"
     assert base.startswith("https://")
     model = os.environ.get("DRIFOX_DEFERRED_MODEL", "MiniMax-M3.1-Flash")
-    headers = {"x-api-key": os.environ["ANTHROPIC_API_KEY"], "anthropic-version":"2023-06-01"}
+    headers = {"x-api-key": os.environ["ANTHROPIC_API_KEY"], "anthropic-version": "2023-06-01"}
     with httpx.Client(base_url=base, headers=headers, timeout=45, follow_redirects=False) as client:
+
         def request(history, schemas, target, value):
             result = client.post("messages", json=dict(model=model, messages=history, tools=schemas, max_tokens=800))
             result.raise_for_status()
             data = result.json()
             assert data["model"] == model
             return data
-        _run(lab, monkeypatch, tmp_path, size, request, missed=missed)
+
+        _run(lab, monkeypatch, tmp_path, size, request, case=case)
