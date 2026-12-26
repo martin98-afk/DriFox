@@ -141,22 +141,31 @@ def preview(root: Path, name: str, out: Path, entry_id: str) -> None:
         app.processEvents()
 
 
+def read_receipt(project: Path, name: str) -> dict:
+    file = project / name
+    if file.is_symlink() or not file.is_file() or file.stat().st_size > 32768:
+        return {}
+    value = json.loads(file.read_bytes())
+    return value if isinstance(value, dict) else {}
+
+
+def publish(project: Path, name: str, payload: dict) -> None:
+    pending = project / f".{name}-{uuid4().hex}"
+    pending.write_bytes(json.dumps(payload, ensure_ascii=False).encode())
+    pending.replace(project / name)
+
+
 def read_result(project: Path) -> None:
-    """只读当前提交的启动结果，不等待用户操作，也不读取插件内的输入。"""
-
-    def read(name):
-        file = project / name
-        if file.is_symlink() or not file.is_file() or file.stat().st_size > 32768:
-            return {}
-        value = json.loads(file.read_bytes())
-        return value if isinstance(value, dict) else {}
-
-    signal = read("ready.json")
-    result = read("result.json")
+    """只读当前提交的启动结果和显式选择，不读取插件内的输入。"""
+    signal = read_receipt(project, "ready.json")
+    result = read_receipt(project, "result.json")
     if not signal.get("revision") or signal["revision"] != result.get("revision"):
         print("尚未收到本次启动结果。用户可能还没打开灵感位，请勿重复提交。")
     elif result.get("ok") is True:
         print("灵感位已显示本次试用界面，交互效果仍需用户试用。")
+        choice = result.get("choice")
+        if isinstance(choice, dict):
+            print(f"用户在灵感位选择了 {str(choice.get('question'))[:45]} → {str(choice.get('selected'))[:6]}")
     else:
         raise ValueError(f"本次启动失败，以下内容仅为插件诊断信息\\n{str(result.get('error', ''))[:4500]}")
 
@@ -168,6 +177,8 @@ def main() -> None:
     parser.add_argument("--entry", default="", help="多入口插件指定 card_id 或 window_id")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--check-only", action="store_true", help="只做静态检查，不执行插件代码")
+    mode.add_argument("--progress", help="正在制作的具体效果，保留当前可玩版本")
+    parser.add_argument("--decision", default="", help="用户刚刚做出的选择，配合 --progress")
     mode.add_argument("--stage", action="store_true", help="通知灵感位装载当前试制代码，不安装插件")
     mode.add_argument("--result", action="store_true", help="读取本次提交的实际加载结果")
     parser.add_argument("--try", dest="hint", default="", help="给用户一个能实际完成的试用动作")
@@ -175,16 +186,39 @@ def main() -> None:
     mode.add_argument("--out", type=Path, help="插件目录之外的预览目录，每次生成一个新版本")
     args = parser.parse_args()
     root = args.directory.resolve()
-    if args.stage or args.result:
+    if args.decision and args.progress is None:
+        parser.error("--decision 需要与 --progress 一起使用")
+    if args.stage or args.result or args.progress is not None:
         import re
 
-        project = root.parent.parent
+        work = (
+            root
+            if args.progress is not None and root.name == "work" and root.parent.parent.name == "plugin-studio"
+            else root.parent
+        )
+        project = work.parent
         if (
-            root.parent.name != "work"
+            work.name != "work"
+            or not work.is_dir()
             or project.parent.name != "plugin-studio"
             or not re.fullmatch("[0-9a-f]{32}", project.name)
         ):
-            parser.error("--stage 和 --result 仅可用于插件扩展分配的工作区")
+            parser.error("--stage、--result 和 --progress 仅可用于插件扩展分配的工作区")
+        if args.progress is not None:
+            if not args.progress.strip():
+                parser.error("--progress 需要填写具体动作")
+            publish(
+                project,
+                "progress.json",
+                {
+                    "id": uuid4().hex,
+                    "base": read_receipt(project, "ready.json").get("revision", ""),
+                    "message": args.progress.strip()[:60],
+                    "decision": args.decision.strip()[:45],
+                },
+            )
+            print("已更新制作提示，试用版本保持不变。")
+            return
         if args.result:
             try:
                 read_result(project)
@@ -203,9 +237,7 @@ def main() -> None:
             "hint": args.hint.strip()[:90],
             "changes": args.changes.strip()[:90],
         }
-        pending = project / f".ready-{uuid4().hex}"
-        pending.write_bytes(json.dumps(signal, ensure_ascii=False).encode())
-        pending.replace(project / "ready.json")
+        publish(project, "ready.json", signal)
         if error:
             parser.error(error)
         print("已通知灵感位试用，尚未安装。")

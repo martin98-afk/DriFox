@@ -118,6 +118,40 @@ class _Entries:
         return collect
 
 
+_CHOICE = Path("ui/studio-choice.json")
+
+
+@dataclass
+class StudioChoice:
+    question: str
+    options: list[str]
+    selected: str
+
+    @classmethod
+    def parse(cls, raw: bytes) -> StudioChoice:
+        if len(raw) > 4096:
+            raise ValueError("ui/studio-choice.json 超过 4 KB")
+        try:
+            data = json.loads(raw)
+        except (ValueError, RecursionError) as exc:
+            raise ValueError(f"ui/studio-choice.json 格式有误，{exc}") from exc
+        if not isinstance(data, dict):
+            raise ValueError("ui/studio-choice.json 需要一个对象")
+        question, options, selected = data.get("question"), data.get("options"), data.get("selected")
+        if not isinstance(question, str) or not question.strip() or len(question) > 45 or not question.isprintable():
+            raise ValueError("ui/studio-choice.json 的 question 需要 1 到 45 个可见字符")
+        if (
+            not isinstance(options, list)
+            or not 2 <= len(options) <= 3
+            or not all(isinstance(s, str) and 0 < len(s) <= 6 and s.isprintable() and s.strip() == s for s in options)
+            or len(set(options)) != len(options)
+            or not isinstance(selected, str)
+            or selected not in options
+        ):
+            raise ValueError("ui/studio-choice.json 需要 2 到 3 个不同的短选项，每项最多 6 字，selected 须在其中")
+        return cls(question, options, selected)
+
+
 @dataclass
 class Revision:
     root: Path
@@ -126,6 +160,7 @@ class Revision:
     capabilities: list[str]
     title: str = ""
     placement: str = ""
+    choice: StudioChoice | None = None
 
     def describe_access(self) -> str:
         labels = []
@@ -152,6 +187,7 @@ class UITrial:
         self.revisions: list[Path] = []
         self.ready: Revision | None = None
         self._pending: Revision | None = None
+        self._chosen: dict[str, str] = {}
         self.installed = False
         self.liked = 0
         self._module = ""
@@ -208,7 +244,8 @@ class UITrial:
         if set(info.components) != {"ui"}:
             raise ValueError("灵感位只安装 UI 插件，不能连带启用其他组件")
         self.plugin = source.name
-        return Revision(root, files, entry, capabilities)
+        choice = StudioChoice.parse(files[_CHOICE]) if _CHOICE in files else None
+        return Revision(root, files, entry, capabilities, choice=choice)
 
     def load(self, parent: QWidget, entry: str = "") -> QWidget:
         self.close()
@@ -244,6 +281,14 @@ class UITrial:
             widget = registry.pages[revision.entry](parent=parent)
             if not isinstance(widget, QWidget):
                 raise TypeError("试用页面必须是 QWidget")
+            choice = revision.choice
+            if choice:
+                if not callable(getattr(widget, "apply_studio_choice", None)):
+                    raise ValueError("ui/studio-choice.json 需要页面实现 apply_studio_choice(value)")
+                previous = self._chosen.get(choice.question)
+                if previous and previous in choice.options and previous != choice.selected:
+                    widget.apply_studio_choice(previous)
+                    choice.selected = previous
             provider = getattr(widget, "set_context_provider", None)
             if callable(provider):
                 provider(lambda: {"colors": {}, "preview": True})
@@ -256,6 +301,16 @@ class UITrial:
         except Exception, SystemExit:
             self.close()
             raise
+
+    def choose(self, widget: QWidget, value: str) -> None:
+        """只在活跃实例切换效果。用户确认安装前不改工作区和快照。"""
+        choice = self.ready.choice if self.ready else None
+        if not choice or self.installed or value not in choice.options:
+            raise ValueError("当前版本没有此选项")
+        if value != choice.selected:
+            widget.apply_studio_choice(value)
+            choice.selected = value
+        self._chosen[choice.question] = value
 
     def mark_ready(self) -> None:
         """Web 页面握手并展示内容后才计入版本，失败的尝试不能安装。"""
@@ -321,6 +376,11 @@ class UITrial:
         backup = self.folder / ("backup-" + uuid4().hex)
         pending = self.folder / ("install-" + uuid4().hex)
         install_files = dict(revision.files)
+        if choice := revision.choice:
+            settings = json.loads(install_files[_CHOICE])
+            if settings["selected"] != choice.selected:
+                settings["selected"] = choice.selected
+                install_files[_CHOICE] = (json.dumps(settings, ensure_ascii=False, indent=2) + "\n").encode()
         config = Path("config.json")
         if config in originals:
             install_files[config] = originals[config]

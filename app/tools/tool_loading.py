@@ -13,6 +13,7 @@ _DIRECT = _DISCOVERY | {
     "write",
     "edit",
     "bash",
+    "programmatic",
     "question",
     "skill",
     "mcp_manage",

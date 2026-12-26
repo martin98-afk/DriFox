@@ -30,7 +30,7 @@ from PyQt5.QtCore import (
     QVariantAnimation,
     pyqtSignal,
 )
-from PyQt5.QtGui import QCloseEvent, QIcon, QPainterPath, QPixmap, QResizeEvent
+from PyQt5.QtGui import QCloseEvent, QIcon, QPainterPath, QPixmap, QRegion, QResizeEvent
 from PyQt5.QtWidgets import (
     QAbstractScrollArea,
     QApplication,
@@ -8232,10 +8232,23 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             return
         tb = getattr(self, "titleBar", None)
         btn = getattr(tb, "_sidebar_btn", None) if tb is not None else None
-        if btn is None or not getattr(tb, "sidebar_pages", False):
+        if tb is None or btn is None or not getattr(tb, "sidebar_pages", False):
             return
         btn_rect = QRect(btn.mapToGlobal(QPoint(0, 0)), btn.size())
-        should_hide = any(r.intersects(btn_rect) for r in self._front_card_rects())
+        cards = self._front_card_rects()
+        should_hide = any(r.intersects(btn_rect) for r in cards)
+        # 透明禁用的按钮及其父标题栏仍会截获点击。只裁掉与卡片重叠的部分，
+        # 保留交通灯、其余拖动区和按钮原有布局，卡片移开后恢复完整命中区域。
+        origin = tb.mapToGlobal(QPoint())
+        full = QRegion(tb.rect())
+        visible = full
+        for rect in cards:
+            visible = visible.subtracted(QRegion(rect.translated(-origin)))
+        if visible == full:
+            if not tb.mask().isEmpty():
+                tb.clearMask()
+        elif visible != tb.mask():
+            tb.setMask(visible)
         sync_occlusion = getattr(tb, "set_sidebar_toggle_occluded", None)
         if callable(sync_occlusion):
             was_occluded = bool(getattr(tb, "_sidebar_toggle_occluded", False))

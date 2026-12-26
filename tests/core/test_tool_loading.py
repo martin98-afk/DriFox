@@ -160,7 +160,7 @@ def test_auto_defers_specialists_without_losing_pins_or_team():
     def names(schemas, **kwargs):
         return [s["function"]["name"] for s in project_tools(schemas, cfg, **kwargs)]
 
-    direct = ["read", "grep", "edit", "write", "bash", "tool_search", "tool_execute", "multi_edit"]
+    direct = ["read", "grep", "edit", "write", "bash", "tool_search", "tool_execute", "programmatic", "multi_edit"]
     assert names(tools) == direct
     assert names(tools + _schemas("team_task")) == direct + ["team_manage", "team_send_message", "team_task"]
     explicit = {"tool_execute", "tool_search", "programmatic"}

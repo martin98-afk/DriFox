@@ -23,7 +23,18 @@ TITLE = {title!r}
 
 
 def register_ui(registry):
-    from .page import PluginPage
+    import json
+    from pathlib import Path
+    from .page import PluginPage as Page
+
+    settings = Path(__file__).with_name("studio-choice.json")
+    if settings.is_file():
+        class PluginPage(Page):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.apply_studio_choice(json.loads(settings.read_bytes())["selected"])
+    else:
+        PluginPage = Page
 
     PluginPage.title = TITLE
     {call}

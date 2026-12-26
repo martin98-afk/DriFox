@@ -9,6 +9,49 @@ import pytest
 pytestmark = pytest.mark.ui
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS 全尺寸标题栏")
+def test_left_plugin_receives_clicks_through_occluded_window_controls(ui_app, qtbot):
+    from PyQt5.QtCore import QPoint, Qt
+    from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+    from app.widgets.servo_view import servo_host_path
+
+    if servo_host_path() is None:
+        pytest.skip("需要本地 Servo 宿主")
+    tm = ui_app["tm"]
+    qtbot.waitUntil(lambda: not ui_app["chat_window"]._initialization_in_progress, timeout=30000)
+    registry = UIPluginRegistry.get_instance()
+    loaded = "plugin-hub" not in registry.get_floating_cards()
+    if loaded:
+        assert registry.load_plugin("plugin-hub", Path(__file__).resolve().parents[2] / "plugins/plugin-hub")
+    tb = tm.titleBar
+    try:
+        registry.toggle_floating_card("plugin-hub")
+        page = registry.get_floating_card_widget("plugin-hub")
+        assert page is not None
+        qtbot.waitUntil(lambda: page.isVisible() and page._ready and tb._sidebar_toggle_occluded, timeout=10000)
+        page.run_js("document.querySelector('.hub-create').click()")
+        qtbot.waitUntil(lambda: bool(page._studio_draft))
+        # 同时覆盖透明按钮中心和按钮外侧的标题栏边缘。必须通过父窗口做真正的命中测试。
+        for pos in (
+            tb._sidebar_btn.mapTo(tm, tb._sidebar_btn.rect().center()),
+            tb.mapTo(tm, QPoint(tb.width() - 3, 20)),
+        ):
+            assert page.isAncestorOf(tm.childAt(pos))
+        pos = page.mapTo(tm, QPoint(25, 24))
+        receiver = tm.childAt(pos)
+        assert receiver is not None and page.isAncestorOf(receiver)
+        qtbot.mouseClick(receiver, Qt.MouseButton.LeftButton, pos=receiver.mapFrom(tm, pos))
+        qtbot.waitUntil(lambda: not page._studio_draft["active"])
+        registry.toggle_floating_card("plugin-hub")
+        qtbot.waitUntil(lambda: tb.mask().isEmpty() and tb._sidebar_btn.isEnabled())
+        qtbot.waitUntil(
+            lambda: tm.childAt(tb._sidebar_btn.mapTo(tm, tb._sidebar_btn.rect().center())) is tb._sidebar_btn
+        )
+    finally:
+        if loaded:
+            registry.unload_plugin("plugin-hub")
+
+
 @pytest.mark.parametrize("dock", ["left", "full"])
 def test_plugin_creation_keeps_draft_and_removable_reference(ui_app, qtbot, dock):
     from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
@@ -33,7 +76,12 @@ def test_plugin_creation_keeps_draft_and_removable_reference(ui_app, qtbot, dock
     try:
         page.run_js("document.querySelector('.hub-create').click()")
         qtbot.waitUntil(lambda: bool(page._studio_draft))
-        page.run_js("document.querySelector('.studio-examples button:last-child').click()")
+        page.run_js("""
+            document.querySelector('#studio-brief').value = '帮我润色草稿';
+            document.querySelector('#studio-brief').dispatchEvent(new Event('input'));
+            document.querySelector('.studio-where').click();
+            document.querySelector('.studio-choices [data-dock=completion]').click();
+        """)
         qtbot.waitUntil(lambda: page._studio_draft["position"] == "completion")
         page.run_js("document.querySelector('.studio-footer button').click()")
         qtbot.waitUntil(lambda: len(chat._attachments) == 1)

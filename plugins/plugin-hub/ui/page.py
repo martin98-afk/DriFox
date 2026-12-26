@@ -14,7 +14,6 @@ from PyQt5.QtWidgets import QApplication, QWidget
 from app.plugins.sdk import EV_PLUGIN_ENTRIES_CHANGED, EV_THEME_CHANGED, caps_for
 
 from .preview import PreviewTrack, TrialPanel
-from .starter import COLORS, STARTERS, create_starter
 from .studio import PLACEMENTS, editable_entries, make_request
 from .webui import WebUIPage
 
@@ -215,9 +214,18 @@ class PluginHubPage(WebUIPage):
         track = self._track
         if not track:
             return
-        changed = track.scan()
+        announced = track.scan()
+        progress = track.scan_progress()
+        changed = announced or progress
         started = track.started
         track.check_work()
+        # 挂起时也同步试用区的纯文本提示，避免重新打开后仍显示过期的步骤。
+        if (
+            progress
+            and self.trial.track is track
+            and not (self.trial.reviewing or self.trial.error or track.session.installed)
+        ):
+            self.trial.show_hint()
         if self.isVisible():
             changed |= started != track.started
             # 隐藏期间文件通知可能已经消费。重新显示时只替换尚未试过的版本。
@@ -226,7 +234,7 @@ class PluginHubPage(WebUIPage):
                 changed = True
             if changed:
                 self.refresh()
-        elif changed:
+        elif announced:
             # 静默更新时不抢焦点，也不唤醒挂起的 WebView。
             with suppress(Exception):
                 notify = caps_for("ui.notify", plugin=_PLUGIN, surface="ui")
@@ -243,24 +251,6 @@ class PluginHubPage(WebUIPage):
             self.trial.show()
         else:
             self.trial.load(track, announced=announced)
-        return {"ok": True}
-
-    def rpc_start_template(self, key: str, position: str, title: str, color: str) -> dict:
-        if not self.isVisible() or not all(isinstance(s, str) for s in (key, position, title, color)):
-            return {"ok": False}
-        try:
-            create = caps_for("plugin.trial", plugin=_PLUGIN, surface="ui")
-            if not callable(create):
-                raise RuntimeError("试制区不可用，请检查插件权限。")
-            track = PreviewTrack(create())
-            track.brief, track.hint = create_starter(track.session, key, position, title, color)
-            track.placement = PLACEMENTS[position]
-        except (OSError, RuntimeError, ValueError) as exc:
-            return {"ok": False, "error": str(exc)}
-        self._studio_draft = None
-        self._watch_track(track)
-        self.trial.load(track)
-        self.refresh()
         return {"ok": True}
 
     def rpc_switch_project(self, track_id: str) -> dict:
@@ -371,24 +361,16 @@ class PluginHubPage(WebUIPage):
     def rpc_draft(
         self,
         brief: str = "",
-        position: str = "",
+        position: str = "auto",
         plugin: str = "",
         active: bool = True,
         together: bool = True,
         revising: bool = False,
-        instant: bool = False,
-        starter: str = "checklist",
-        name: str = "",
-        tint: str = "",
     ) -> None:
         # 隐藏 8 秒后 Web 文档会销毁，未交给输入框的需求仅留在本卡内存中。
-        if position in (*PLACEMENTS, "keep") and isinstance(brief, str) and isinstance(plugin, str):
+        if position in (*PLACEMENTS, "keep", "auto") and isinstance(brief, str) and isinstance(plugin, str):
             self._studio_draft = {
                 "brief": brief[:2000],
-                "instant": bool(instant),
-                "starter": starter if isinstance(starter, str) and starter in STARTERS else "checklist",
-                "name": str(name)[:24],
-                "tint": tint if tint in COLORS else COLORS[0],
                 "position": position,
                 "plugin": plugin,
                 "active": bool(active),
@@ -399,7 +381,7 @@ class PluginHubPage(WebUIPage):
     def rpc_create(
         self,
         brief: str | None = None,
-        position: str = "",
+        position: str = "auto",
         plugin: str = "",
         together: bool = True,
         revising: bool = False,
@@ -407,7 +389,7 @@ class PluginHubPage(WebUIPage):
         track = None
         if brief is not None and (not isinstance(brief, str) or not 1 <= len(brief.strip()) <= 2000):
             return {"ok": False, "error": "请用 1 到 2000 个字描述想做的功能。"}
-        if brief is not None and position not in PLACEMENTS and not (position == "keep" and (plugin or revising)):
+        if brief is not None and position not in PLACEMENTS and position != ("keep" if plugin or revising else "auto"):
             return {"ok": False, "error": "请选择可用的显示位置。"}
         if brief is None:  # 通用插件仍可直接从原入口开始。
             prompt, title, context = _CREATE_PROMPT, "", ""
@@ -432,6 +414,10 @@ class PluginHubPage(WebUIPage):
                 if revising:
                     context += f"\n当前作品为 {track.title or track.brief}，上一轮需求为 {track.brief}。"
                     context += "只改用户点出的地方，并用一次实际操作判断修改是否生效。"
+                if revising and track.selection:
+                    context += (
+                        f"\n我在灵感位选择了 {track.selection['question']} → {track.selection['selected']}，继续保留。"
+                    )
                 if session.liked:
                     folder = session.revisions[session.liked - 1]
                     context += f"\n我喜欢第 {session.liked} 版。只读参考 {folder} 的外观，在工作副本中继续修改。"
@@ -454,9 +440,12 @@ class PluginHubPage(WebUIPage):
             return self.rpc_close()
         self._studio_draft = None
         track.brief = brief.strip()[:160] if brief else ""
-        track.placement = PLACEMENTS.get(position, track.placement or "保持原位")
+        track.placement = PLACEMENTS.get(
+            position, track.placement or ("AI 自动选择" if position == "auto" else "保持原位")
+        )
         track.together = together
         track.waiting = True
+        track.progress = ""
         if revising:
             # 等待下一次交付时仍可回到当前版本，保留用户试用中的状态。
             track.error = ""

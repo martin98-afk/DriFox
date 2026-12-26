@@ -231,6 +231,22 @@ class ChatSession:
                         continue
                 previous_user = len(owned)
             owned.append(msg)
+        handoff_content = ""
+        for msg in owned:
+            if msg.get("_handoff_received") and msg.get("_hook_event") == "SessionStart":
+                from app.core.context.activity import handoff_content_from_message
+
+                handoff_content = handoff_content_from_message(msg)
+                if handoff_content:
+                    break
+        if handoff_content:
+            for msg in owned:
+                events = msg.get("_context_activity")
+                if not isinstance(events, list):
+                    continue
+                for event in events:
+                    if isinstance(event, dict) and event.get("kind") == "handoff" and not event.get("content"):
+                        event["content"] = handoff_content
         return owned
 
     def get_context_messages(self) -> List[Dict[str, str]]:

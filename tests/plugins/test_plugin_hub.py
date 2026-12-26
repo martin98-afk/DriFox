@@ -314,12 +314,19 @@ def studio(hub, monkeypatch, tmp_path, qtbot):
     return hub
 
 
-def test_studio_sample_preserves_position_and_mode_across_suspension(studio, qtbot):
+def _idea(js, text="我想做个随手记"):
+    js(f"document.querySelector('#studio-brief').value = {json.dumps(text)}")
+    js("document.querySelector('#studio-brief').dispatchEvent(new Event('input'))")
+
+
+def test_studio_preserves_position_and_mode_across_suspension(studio, qtbot):
     page, js = studio.page, studio.js
     studio.point(".hub-create", Qt.MouseButton.LeftButton)
     qtbot.waitUntil(lambda: js("!studio.panel.hidden"))
     assert js("document.querySelector('.studio-footer button').disabled")
-    studio.point(".studio-examples button:last-child", Qt.MouseButton.LeftButton)
+    _idea(js, "帮我润色输入框的内容")
+    studio.point(".studio-where", Qt.MouseButton.LeftButton)
+    js("document.querySelector('.studio-choices [data-dock=completion]').click()")
     studio.point(".studio-mode button:last-child", Qt.MouseButton.LeftButton)
     qtbot.waitUntil(lambda: page._studio_draft.get("together") is False)
     assert page._studio_draft["position"] == "completion"
@@ -444,7 +451,7 @@ def test_studio_keeps_inspiration_open_and_large_text_subtitles_on_one_line(stud
     qtbot.waitUntil(lambda: js("document.querySelectorAll('.hub-open').length") == 18)
     studio.point(".hub-create", Qt.MouseButton.LeftButton)
     qtbot.waitUntil(lambda: js("!studio.panel.hidden"))
-    js("document.querySelector('.studio-examples button').click()")
+    _idea(js)
     studio.point(".studio-footer button", Qt.MouseButton.LeftButton)
     qtbot.waitUntil(lambda: js("!!document.querySelector('.track.waiting.open')"))
     assert studio.page.isVisible()
@@ -474,7 +481,7 @@ def test_web_studio_on_stage_renders_live_editor_and_reports_script_failure(stud
     page = studio.page
     scripts = Path(__file__).resolve().parents[2] / "plugins/system-skills/skills/ui-plugin-creator/scripts"
     studio.js("document.querySelector('.hub-create').click()")
-    studio.js("document.querySelector('.studio-examples button').click()")
+    _idea(studio.js)
     studio.js("document.querySelector('.studio-footer button').click()")
     qtbot.waitUntil(lambda: studio.js("!!document.querySelector('.track.open')"))
     root = page._track.session.work / "draft-web"
@@ -483,6 +490,18 @@ def test_web_studio_on_stage_renders_live_editor_and_reports_script_failure(stud
         subprocess.run([sys.executable, str(scripts / script), str(root), *args], check=True, timeout=30)
 
     run("scaffold_ui.py", "--title", "真实界面", "--ui", "web", "--position", "right")
+    source = root / "ui/page.py"
+    write(
+        source,
+        source.read_text()
+        + """
+    def apply_studio_choice(self, value):
+        self.title = value
+        if self._ready:
+            self.build()
+""",
+    )
+    write(root / "ui/studio-choice.json", '{"question":"选个标题","options":["笔记","灵感"],"selected":"笔记"}')
     run("preview_ui.py", "--stage")
     trial = page.trial
     qtbot.waitUntil(lambda: trial.isVisible() and (trial.install.isEnabled() or bool(trial.error)), timeout=10000)
@@ -494,6 +513,19 @@ def test_web_studio_on_stage_renders_live_editor_and_reports_script_failure(stud
         node.dispatchEvent(new Event('input'));
     })()""")
     qtbot.waitUntil(lambda: widget._draft == "我在试用")
+    trial.options[1].click()
+    assert trial.widget is widget and widget.title == "灵感"
+
+    def applied():
+        result = []
+        widget.view.page().runJavaScript(
+            "[document.querySelector('strong').textContent, document.querySelector('textarea').value]", result.append
+        )
+        qtbot.waitUntil(lambda: bool(result))
+        return result[0] == ["灵感", "我在试用"]
+
+    # WebChannel 异步投递，要等到实际 DOM 完成这次更新。
+    qtbot.waitUntil(applied, timeout=2000)
     widget.run_js("document.querySelector('button').click()")
     qtbot.waitUntil(lambda: widget._draft == "")
     assert "draft-web" not in studio.reg.get_floating_cards()
@@ -506,7 +538,6 @@ def test_web_studio_on_stage_renders_live_editor_and_reports_script_failure(stud
     assert not trial.install.isVisible()
     assert len(page._track.session.revisions) == 1 and page._track.session.ready is None
     write(jsfile, original)
-    source = root / "ui/page.py"
     original_page = source.read_text()
     write(source, original_page.replace('self.emit("state",', 'raise ValueError("初始化失败")  # '))
     trial.retry.click()
@@ -520,82 +551,63 @@ def test_web_studio_on_stage_renders_live_editor_and_reports_script_failure(stud
     assert len(page._track.session.revisions) == 2
 
 
-def test_quick_templates_retain_widgets_feedback_and_draft(studio, qtbot):
+def test_sentence_with_optional_placement_and_inline_edit(studio, qtbot):
     page, js = studio.page, studio.js
     js("document.querySelector('.hub-create').click()")
-    js("document.querySelector('.studio-routes button:last-child').click()")
-    js("document.querySelector('.studio-title').value = '收工清单'")
-    js("document.querySelector('.studio-palette button:nth-of-type(2)').click()")
-    qtbot.waitUntil(lambda: page._studio_draft.get("tint") == "#087864")
-    js("document.querySelector('.studio-footer button').click()")
-    qtbot.waitUntil(lambda: page.trial.isVisible())
-    first = page._track
-    card = page.trial.widget
-    assert card.heading.text() == "收工清单" and card.accent == "#087864"
-    assert card.path is None and not page.trial.error
-    card.input.setText("工作记录")
-    qtbot.keyClick(card.input, Qt.Key.Key_Return)
-    card.tasks.item(0).setCheckState(Qt.CheckState.Checked)
-    assert "全部完成" in card.status.text()
-    card.tasks.setCurrentRow(0)
-    card.remove.click()
-    assert card.undo.isVisible() and not card.tasks.count()
-    card.undo.click()
-    assert card.tasks.item(0).text() == "工作记录" and "全部完成" in card.status.text()
-    assert first.session.plugin not in studio.reg.get_floating_cards()
-    studio.writer.assert_not_called()
-    page.trial.back.click()
-    assert page.rpc_start_template("focus", "window", "", "#285ecb")["ok"]
-    focus = page.trial.widget
-    focus.lengths[0].click()
-    focus.action.click()
-    assert focus.timer.isActive()
-    focus.action.click()
-    assert focus.action.text() == "继续"
-    focus.action.click()
-    focus.end = 0
-    focus._tick()
-    assert focus.rounds == 1 and not focus.timer.isActive()
-    page.trial.back.click()
-    assert page.rpc_start_template("lines", "left", "", "#8042b6")["ok"]
-    lines = page.trial.widget
-    lines.example.click()
-    assert lines.result.toPlainText().splitlines() == ["苹果", "梨", "橙子"]
-    lines.unique.click()
-    assert len(lines.result.toPlainText().splitlines()) == 4
-    page.trial.back.click()
-    assert page.rpc_switch_project(first.folder.name)["ok"]
-    assert page.rpc_trial(first.folder.name)["ok"]
-    assert page.trial.widget is card and "全部完成" in card.status.text()
-    assert len(first.session.revisions) == 1
-    page.trial.edit.click()
     qtbot.waitUntil(lambda: js("!studio.panel.hidden"))
-    js("document.querySelector('.studio-feedback button').click()")
-    qtbot.waitUntil(lambda: js("document.querySelector('#studio-brief').value.includes('常用操作')"))
+    assert not js("!!document.querySelector('.studio-routes,.studio-examples,.studio-templates')")
+    assert js("document.querySelector('.studio-layout').hidden")
+    js("document.body.style.fontSize = '20px'")
+    for width in (440, 350, 248):
+        page.setFixedWidth(width)
+        qtbot.wait(80)
+        assert js("""(() => {
+            const a = document.querySelector('.studio-prompt label').getBoundingClientRect();
+            const b = document.querySelector('.studio-target').getBoundingClientRect();
+            return a.right <= b.left && a.top < b.bottom && b.top < a.bottom && b.right <= innerWidth;
+        })()""")
+    _idea(js, "我想养只猫")
     js("document.querySelector('.studio-footer button').click()")
     qtbot.waitUntil(lambda: studio.writer.called)
-    assert "常用操作" in studio.writer.call_args.args[0]
-    assert "--result" in studio.writer.call_args.kwargs["context_text"]
-    assert first.waiting
-    assert page.rpc_trial(first.folder.name)["ok"]
-    assert page.trial.widget is card and card.tasks.count() == 1
+    request = studio.writer.call_args
+    assert "我想养只猫" in request.args[0]
+    context = request.kwargs["context_text"]
+    assert "自动选择" in context and "question" in context and "--progress" in context
+    assert "studio-choice.json" in context and "--result" in context
+    assert page.isVisible() and not page._track.session.revisions
 
 
-def test_template_input_is_bounded_and_project_cache_releases_oldest(studio):
+def test_studio_position_expansion_has_no_extra_scroll(studio, qtbot):
+    page, js = studio.page, studio.js
+    page.window().resize(750, 835)
+    page.setFixedWidth(554)
+    js("document.body.style.fontSize = '20px'")
+    js("document.querySelector('.hub-create').click()")
+    qtbot.waitUntil(lambda: js("!studio.panel.hidden"))
+    studio.point(".studio-where", Qt.MouseButton.LeftButton)
+    qtbot.waitUntil(lambda: js("!document.querySelector('.studio-layout').hidden"))
+    for width in (554, 350, 248):
+        page.setFixedWidth(width)
+        qtbot.wait(80)
+        js("document.querySelector('.studio-choices [data-dock=window]').click()")
+        qtbot.wait(240)
+        assert js("""(() => {
+            const scroll = document.querySelector('.studio-scroll');
+            const form = document.querySelector('.studio-form');
+            const last = document.querySelector('.studio-choices button:last-child').getBoundingClientRect();
+            return scroll.scrollHeight <= Math.max(scroll.clientHeight,form.offsetHeight) + 1 &&
+                last.bottom <= scroll.getBoundingClientRect().bottom + 1 && last.right <= innerWidth;
+        })()""")
+    js("document.querySelector('.studio-where').click()")
+    qtbot.waitUntil(lambda: js("document.querySelector('.studio-scroll').scrollTop === 0"))
+
+
+def test_project_cache_releases_oldest(studio):
     page = studio.page
-    for args in (
-        ("../ui", "left", "", "#285ecb"),
-        ("lines", "none", "", "#285ecb"),
-        ("focus", "left", "bad\nname", "#285ecb"),
-        ("lines", "right", "", "unsupported"),
-    ):
-        assert not page.rpc_start_template(*args)["ok"]
-    assert not page._track
     projects = []
     for i in range(4):
-        assert page.rpc_start_template("lines", "right", f"工具 {i}", "#285ecb")["ok"]
+        assert page.rpc_create(f"工具 {i}")["ok"]
         projects.append(page._track)
-        page.trial.back.click()
     assert len(page._panels) == 3 and projects[0].session.ready is None
     assert not page.rpc_switch_project("../")["ok"]
     for _ in range(4):
@@ -612,7 +624,7 @@ def test_stage_reports_current_render_result_and_hides_premature_trial(studio, q
 
     page, js = studio.page, studio.js
     js("document.querySelector('.hub-create').click()")
-    js("document.querySelector('.studio-examples button').click()")
+    _idea(js)
     js("document.querySelector('.studio-footer button').click()")
     qtbot.waitUntil(lambda: js("!!document.querySelector('.track.waiting.open')"))
     assert js("document.querySelector('.track-detail .btn').hidden")
@@ -633,6 +645,9 @@ def test_stage_reports_current_render_result_and_hides_premature_trial(studio, q
             [sys.executable, str(script), str(root), *args], capture_output=True, text=True, timeout=20
         )
 
+    assert run("--progress", "正在加一个输入框", "--decision", "先写便签").returncode == 0
+    qtbot.waitUntil(lambda: js("document.querySelector('.track-path').textContent.includes('先写便签')"))
+    assert "输入框" in track.progress and not track.session.revisions
     assert run("--stage").returncode == 0
     qtbot.waitUntil(lambda: bool(page.trial.error))
     result = run("--result")
@@ -642,8 +657,25 @@ def test_stage_reports_current_render_result_and_hides_premature_trial(studio, q
         """from PyQt5.QtWidgets import QLineEdit
 
 def register_ui(registry):
-    registry.register_floating_card("stage-check", "notes", QLineEdit, "right", title="工作便签")
+    registry.register_floating_card("stage-check", "notes", Editor, "right", title="工作便签")
+
+class Editor(QLineEdit):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.count = 0
+
+    def apply_studio_choice(self, value):
+        self.setPlaceholderText(value)
+
+    def export_studio_state(self):
+        return {"strokes": self.count}
+
+    def restore_studio_state(self, state):
+        self.count = state["strokes"]
 """,
+    )
+    write(
+        root / "ui/studio-choice.json", '{"question":"喜欢哪个提示？","options":["随手记","灵感"],"selected":"随手记"}'
     )
     assert run("--stage", "--try", "输入一个词", "--changes", "修复启动问题").returncode == 0
     assert "尚未收到" in run("--result").stdout
@@ -653,3 +685,43 @@ def register_ui(registry):
     page.trial.widget.setText("仅保留在试用控件")
     assert "已显示" in run("--result").stdout
     assert "仅保留在试用控件" not in (track.folder / "result.json").read_text()
+    card = page.trial.widget
+    assert not track.progress and page.trial.choice_panel.isVisible()
+    page.trial.options[1].click()
+    assert page.trial.widget is card and card.placeholderText() == "灵感"
+    assert card.text() == "仅保留在试用控件"
+    assert "灵感" in run("--result").stdout and "仅保留" not in run("--result").stdout
+    page.hide()
+    assert run("--progress", "正在加搜索").returncode == 0
+    qtbot.waitUntil(lambda: track.progress == "正在加搜索")
+    page.show_card()
+    qtbot.waitUntil(lambda: "正在加搜索" in page.trial.notice.text())
+    assert page.trial.widget is card and len(track.session.revisions) == 1
+    page.trial.install.click()
+    assert page.trial.choice_panel.isHidden() and "灵感" in page.trial.notice.text()
+    page.trial.edit.click()
+    assert page.trial.choice_panel.isVisible()
+    page.trial.back.click()
+    assert page.rpc_create("再做一本新笔记")["ok"]
+    assert page.rpc_switch_project(track.folder.name)["ok"]
+    assert page.rpc_trial(track.folder.name)["ok"]
+    assert page.trial.widget is card and card.text() == "仅保留在试用控件"
+    page.trial.edit.click()
+    qtbot.waitUntil(lambda: js("!studio.panel.hidden"))
+    js("document.querySelector('.studio-feedback button').click()")
+    js("document.querySelector('.studio-footer button').click()")
+    qtbot.waitUntil(lambda: "常用操作" in studio.writer.call_args.args[0])
+    assert "灵感" in studio.writer.call_args.kwargs["context_text"]
+    assert page.rpc_trial(track.folder.name)["ok"]
+    card.count = 42
+    good = path.read_text()
+    write(path, "def register_ui(registry):\n    raise ValueError('新版暂时无法启动')\n")
+    assert run("--stage").returncode == 0
+    qtbot.waitUntil(lambda: bool(page.trial.error))
+    assert page.trial.choice_panel.isHidden() and page.trial.install.isHidden()
+    write(path, good)
+    assert run("--stage").returncode == 0
+    qtbot.waitUntil(lambda: page.trial.widget is not None)
+    assert page.trial.widget is not card and page.trial.widget.count == 42
+    assert page.trial.widget.placeholderText() == "灵感"
+    assert "strokes" not in (track.folder / "result.json").read_text()

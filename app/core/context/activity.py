@@ -34,6 +34,45 @@ TRIGGER_DETAILS = {
     "window": "上下文用量达到自动压缩线。",
 }
 
+_HANDOFF_DOC_START = "<!-- dfx-handoff-start -->"
+_HANDOFF_DOC_END = "<!-- dfx-handoff-end -->"
+_HANDOFF_PREFIX_END = "列表序号仅用于排序。\n\n"
+_HANDOFF_SOURCE_TAIL = "\n\n（源会话 ID："
+
+
+def handoff_content_from_message(message: object) -> str:
+    """读取交接注入消息的交接正文；旧消息缺 _handoff_content 时从钩子正文提取。"""
+    if not isinstance(message, dict):
+        return ""
+    content = message.get("_handoff_content")
+    if isinstance(content, str) and content.strip():
+        return content
+    raw = message.get("content")
+    if not isinstance(raw, str):
+        return ""
+    start = raw.find("<session-start-hook>")
+    end = raw.find("</session-start-hook>")
+    if start < 0 or end < 0 or end <= start:
+        return ""
+    body = raw[start + len("<session-start-hook>") : end].strip("\n")
+    mark_start = body.find(_HANDOFF_DOC_START)
+    if mark_start >= 0:
+        mark_end = body.find(_HANDOFF_DOC_END, mark_start + len(_HANDOFF_DOC_START))
+        if mark_end > mark_start:
+            return body[mark_start + len(_HANDOFF_DOC_START) : mark_end].strip()
+    # 兼容旧版注入：按固定前缀与源会话尾注裁剪；插件改文案时优先依赖上面的标记。
+    idx = body.find(_HANDOFF_PREFIX_END)
+    if idx >= 0:
+        body = body[idx + len(_HANDOFF_PREFIX_END) :]
+    else:
+        heading = body.find("## ")
+        if heading > 0:
+            body = body[heading:]
+    tidx = body.rfind(_HANDOFF_SOURCE_TAIL)
+    if tidx >= 0:
+        body = body[:tidx]
+    return body.strip()
+
 
 def clean_activity(item: object) -> dict:
     if not isinstance(item, dict):
@@ -61,6 +100,7 @@ def clean_activity(item: object) -> dict:
             result[key] = value
     return result
 
+
 def _summary_content(checkpoint: dict) -> str:
     """取出模型摘要正文（去掉内部前缀与原文证据）。"""
     message = checkpoint.get("summary_message")
@@ -71,13 +111,14 @@ def _summary_content(checkpoint: dict) -> str:
         return ""
     start = message.get("_excerpt_length")
     end = message.get("_evidence_length")
-    if (
+    if not (
         isinstance(start, int) and not isinstance(start, bool)
         and isinstance(end, int) and not isinstance(end, bool)
         and 0 <= start <= len(content)
         and 0 <= end <= len(content) - start
     ):
-        content = content[start : len(content) - end if end else len(content)]
+        return ""
+    content = content[start : len(content) - end if end else len(content)]
     return content.strip()
 
 

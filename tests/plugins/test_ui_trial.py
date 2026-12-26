@@ -120,41 +120,59 @@ def test_install_failure_restores_old_files(project, monkeypatch):
 
 
 @pytest.mark.parametrize("position", ["left", "right", "bottom", "full", "completion", "window"])
-def test_starter_uses_real_registry_and_persists_only_after_install(project, fresh_registry, position):
-    from importlib import import_module
+def test_live_choices_persist_only_after_install(project, fresh_registry, position):
+    from pathlib import Path
+    from runpy import run_path
 
-    from PyQt5.QtCore import Qt
+    trial, parent, work, live = project
+    scaffold = (
+        Path(__file__).resolve().parents[2] / "plugins/system-skills/skills/ui-plugin-creator/scripts/scaffold_ui.py"
+    )
+    write(work / "ui/__init__.py", run_path(str(scaffold))["registration"](NAME, "云朵", position))
+    write(
+        work / "ui/page.py",
+        """from PyQt5.QtWidgets import QLineEdit
 
-    _, parent, _, live = project
-    create = import_module("plugins.plugin-hub.ui.starter").create_starter
-    trial = UITrial()
-    title = "下班前的 '清单'"
-    create(trial, "checklist", position, title, "#087864")
-    try:
-        draft = trial.load(parent)
-        assert draft.path is None and trial.ready
-        assert trial.ready.title == title and trial.ready.placement == position
-        assert trial.ready.capabilities == ["storage.data_dir"]
-        draft.input.setText("试用数据")
-        draft.add.click()
+class PluginPage(QLineEdit):
+    def apply_studio_choice(self, value):
+        self.setPlaceholderText(value)
+""",
+    )
+    choice = work / "ui/studio-choice.json"
+    initial = '{"question":"天空？","options":["暖阳","星夜"],"selected":"暖阳"}'
+    write(choice, initial)
+    card = trial.load(parent)
+    assert trial.ready and trial.ready.placement == position and card.placeholderText() == "暖阳"
+    card.setText("试用")
+    trial.choose(card, "星夜")
+    assert card.placeholderText() == "星夜" and card.text() == "试用"
+    assert choice.read_text() == initial and not live.exists()
+    with pytest.raises(ValueError):
+        trial.choose(card, "其他")
+    assert trial.load(parent).placeholderText() == "星夜"
+    write(choice, initial + " ")
+    with pytest.raises(ValueError, match="源码已改变"):
         trial.install()
-        assert fresh_registry.is_loaded(trial.plugin)
-        if position == "window":
-            entry = fresh_registry.get_window_info(trial.plugin)
-        else:
-            entry = fresh_registry.get_floating_cards()[trial.plugin]
-            assert entry.container == position
-        assert entry is not None
-        card = entry.widget_class(parent=parent)
-        assert card.tasks.count() == 0
-        assert card.path and card.path.is_relative_to(live.parent.parent)
-        card.input.setText("正式数据")
-        card.add.click()
-        card.tasks.item(0).setCheckState(Qt.CheckState.Checked)
-        opened = entry.widget_class(parent=parent)
-        assert opened.tasks.item(0).text() == "正式数据"
-        assert opened.tasks.item(0).checkState() == Qt.CheckState.Checked
-    finally:
-        trial.close()
-        if trial.plugin:
-            fresh_registry.unload_plugin(trial.plugin)
+    write(choice, initial)
+    trial.install()
+    assert fresh_registry.is_loaded(NAME) and choice.read_text() == initial
+    entry = fresh_registry.get_window_info(NAME) if position == "window" else fresh_registry.get_floating_cards()[NAME]
+    opened = entry.widget_class(parent=parent)
+    assert opened.placeholderText() == "星夜" and opened.text() == ""
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "{}",
+        "x" * 4097,
+        '{"question":"？","options":["A","A"],"selected":"A"}',
+        '{"question":"？","options":["A","B"],"selected":"C"}',
+    ],
+)
+def test_invalid_choice_rejected_before_install(project, raw):
+    trial, parent, work, live = project
+    write(work / "ui/studio-choice.json", raw)
+    with pytest.raises(ValueError, match="studio-choice.json"):
+        trial.load(parent)
+    assert not trial.ready and not live.exists()

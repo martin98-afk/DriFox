@@ -30,6 +30,10 @@ class PreviewTrack:
         self.changes = ""
         self.title = ""
         self.waiting = True
+        self.progress = ""
+        self.decision = ""
+        self.progress_id = ""
+        self.selection = None
         self.started = False
         self.failed = False
 
@@ -40,6 +44,25 @@ class PreviewTrack:
             self.started = any(p.is_dir() and not p.name.startswith(".") for p in self.session.work.iterdir())
         except OSError:
             pass
+
+    def scan_progress(self) -> bool:
+        path = self.folder / "progress.json"
+        try:
+            if path.is_symlink() or not path.is_file() or path.stat().st_size > 4096:
+                return False
+            data = json.loads(path.read_bytes())
+            if not isinstance(data, dict) or data.get("base") != self.signal:
+                return False
+            key, message = data.get("id"), data.get("message")
+            if not isinstance(key, str) or not key or key == self.progress_id or not isinstance(message, str):
+                return False
+            self.progress_id = key
+            self.progress = message.strip()[:60]
+            self.decision = str(data.get("decision") or "")[:45] or self.decision
+            self.waiting = True
+            return True
+        except OSError, ValueError, RecursionError:
+            return False
 
     def scan(self) -> bool:
         path = self.folder / "ready.json"
@@ -52,6 +75,7 @@ class PreviewTrack:
             signal = data.get("revision")
             if not signal or not isinstance(signal, str) or signal == self.signal:
                 return False
+            self.progress = ""
             self.signal = signal
             self.entry = str(data.get("entry") or "")
             self.error = str(data.get("error") or "")
@@ -62,10 +86,12 @@ class PreviewTrack:
             return False
 
     def report(self, error=""):
-        """只反馈本次界面启动状态，用户在试用控件里的操作和内容不回传。"""
+        """仅反馈启动状态和显式选择，不读取试用插件内的输入。"""
         if not self.loaded_signal or self.loaded_signal != self.signal:
             return
         result = {"revision": self.loaded_signal, "ok": not error, "error": error[:4500]}
+        if self.selection and not error:
+            result["choice"] = self.selection
         try:
             if self.folder.resolve() != self.folder:
                 return
@@ -85,6 +111,8 @@ class PreviewTrack:
             "version": len(self.session.revisions),
             "plugin": self.title or self.session.plugin,
             "waiting": self.waiting,
+            "progress": self.progress,
+            "decision": self.decision,
             "started": self.started,
             "failed": self.failed,
             "installed": self.session.installed,
@@ -111,6 +139,8 @@ class TrialPanel(QWidget):
         self.widget = None
         self.error = ""
         self._attempt = 0
+        self._play_state = None
+        self._state_notice = ""
         self._checking = QTimer(self)
         self._checking.setInterval(150)
         self._checking.timeout.connect(self._check_web)
@@ -129,6 +159,25 @@ class TrialPanel(QWidget):
         row.addWidget(self.retry)
         self.title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._layout.addWidget(self.top)
+        self.choice_panel = QWidget(self)
+        group = QVBoxLayout(self.choice_panel)
+        group.setContentsMargins(0, 0, 0, 0)
+        group.setSpacing(6)
+        self.question = _label()
+        group.addWidget(self.question)
+        options = QHBoxLayout()
+        options.setSpacing(5)
+        self.options = []
+        for i in range(3):
+            button = QPushButton()
+            button.setCheckable(True)
+            button.setMinimumWidth(0)
+            button.clicked.connect(lambda _, index=i: self.choose(index))
+            options.addWidget(button, 1)
+            self.options.append(button)
+        group.addLayout(options)
+        self.choice_panel.hide()
+        self._layout.addWidget(self.choice_panel)
         self.notice = _label()
         self._layout.addWidget(self.notice)
         self.controls = QHBoxLayout()
@@ -160,6 +209,13 @@ class TrialPanel(QWidget):
             "border-radius:8px; padding:6px 9px; font-size:13px;}"
             "QPushButton:hover, QPushButton:focus {background:rgba(255,255,255,55);}"
         )
+        self.choice_panel.setStyleSheet(
+            f"QLabel {{color:{text};font-size:14px;font-weight:600;}}"
+            f"QPushButton {{color:{text}; background:rgba(110,139,220,20); border:1px solid transparent;"
+            "border-radius:9px; padding:7px 1px; font-size:13px;}"
+            f"QPushButton:hover, QPushButton:focus {{border-color:{accent};}}"
+            "QPushButton:checked {color:white;background:#295ed5; font-weight:600;}"
+        )
         self.notice.setStyleSheet(
             f"color:{text}; background:rgba(110,139,220,22); padding:10px; border-radius:10px; font-size:13px;"
         )
@@ -186,6 +242,7 @@ class TrialPanel(QWidget):
         if self.reviewing:
             self.cancel_review()
         self._checking.stop()
+        self.choice_panel.hide()
         self._attempt += 1
         self.widget = None
         if self.content:
@@ -205,7 +262,42 @@ class TrialPanel(QWidget):
             self.hub.view.show()
         self.hub.refresh()
 
+    def _remember_play(self, track):
+        """跨版只传同一任务、同一入口主动导出的少量交互状态，不写入文件或回执。"""
+        if self.track is not track or track.session.installed:
+            self._play_state = None
+            self._state_notice = ""
+            return
+        revision = track.session.ready
+        if not revision:
+            # 中间一版打不开时，保留上一个成功版本留下的进度。
+            return
+        self._play_state = None
+        self._state_notice = ""
+        export = getattr(self.widget, "export_studio_state", None)
+        if callable(export):
+            try:
+                payload = json.dumps(export(), ensure_ascii=False, allow_nan=False).encode()
+                if len(payload) <= 32768:
+                    self._play_state = (track.session.plugin, revision.entry, payload)
+                else:
+                    self._state_notice = "上版试用数据较大，本版从头开始。"
+            except Exception, SystemExit:
+                self._state_notice = "上版试用进度未能保留，本版从头开始。"
+
+    def _resume_play(self, track, revision):
+        state, self._play_state = self._play_state, None
+        if not state or state[:2] != (track.session.plugin, revision.entry):
+            return
+        restore = getattr(self.widget, "restore_studio_state", None)
+        if callable(restore):
+            try:
+                restore(json.loads(state[2]))
+            except Exception, SystemExit:
+                self._state_notice = "本版未能恢复上次试用进度。"
+
     def load(self, track, *, announced=False):
+        self._remember_play(track)
         self.reset()
         self.track = track
         track.loaded_signal = track.signal
@@ -314,6 +406,14 @@ class TrialPanel(QWidget):
         self.track.session.mark_ready()
         track = self.track
         revision = track.session.ready
+        self._resume_play(track, revision)
+        if revision.choice:
+            self.render_choices()
+        if not revision.choice or track.selection != {
+            "question": revision.choice.question,
+            "selected": revision.choice.selected,
+        }:
+            track.selection = None
         track.report()
         track.title = revision.title
         track.placement = PLACEMENTS.get(revision.placement, track.placement)
@@ -322,10 +422,42 @@ class TrialPanel(QWidget):
         self.install.setEnabled(True)
         self.like.setEnabled(True)
 
+    def render_choices(self):
+        if not self.track or not self.track.session.ready or not self.track.session.ready.choice:
+            self.choice_panel.hide()
+            return
+        choice = self.track.session.ready.choice
+        self.question.setText(choice.question)
+        self.choice_panel.show()
+        for i, button in enumerate(self.options):
+            button.setVisible(i < len(choice.options))
+            if i < len(choice.options):
+                text = choice.options[i]
+                button.setText(text.replace("&", "&&"))
+                button.setChecked(text == choice.selected)
+                button.setToolTip(text)
+
+    def choose(self, index):
+        track = self.track
+        if not track or not track.session.ready or self.reviewing or track.session.installed:
+            return
+        choice = track.session.ready.choice
+        try:
+            track.session.choose(self.widget, choice.options[index])
+        except (Exception, SystemExit) as exc:
+            self.fail(self._diagnostic(exc))
+            return
+        track.selection = {"question": choice.question, "selected": choice.selected}
+        track.report()
+        self.render_choices()
+        self.show_hint()
+
     def show_hint(self):
         if self.track is None:
             return
         texts = [
+            self._state_notice,
+            f"制作中  {self.track.progress}" if self.track.progress else "",
             f"这次改了什么  {self.track.changes}" if self.track.changes else "",
             f"试试看  {self.track.hint}" if self.track.hint else "",
         ]
@@ -387,10 +519,12 @@ class TrialPanel(QWidget):
             return
         if not self.reviewing:
             self.reviewing = True
+            self.choice_panel.hide()
             action = "更新" if session.baseline is not None else "安装"
             self.notice.setText(
                 f"{action}「{revision.title}」到{self.track.placement}？\n"
-                f"{revision.describe_access()}\n"
+                + (f"保留效果  {revision.choice.selected}\n" if revision.choice else "")
+                + f"{revision.describe_access()}\n"
                 f"插件标识  {session.plugin}"
             )
             self.notice.setToolTip("、".join(revision.capabilities))
@@ -406,6 +540,7 @@ class TrialPanel(QWidget):
             self.notice.setText(f"安装未完成\n{exc}")
             self.notice.show()
             return
+        self.choice_panel.hide()
         self.title.setText("★★★  已安装")
         can_open = revision.placement in PLACEMENTS or revision.placement == "top"
         self.install.setText("立即打开" if can_open else "已安装")
@@ -418,6 +553,8 @@ class TrialPanel(QWidget):
         if self.track is None:
             return
         self.reviewing = False
+        if self.track.session.ready and self.track.session.ready.choice:
+            self.render_choices()
         self.notice.setToolTip("")
         self.show_hint()
         self.edit.setText("再改改")

@@ -173,7 +173,8 @@ html, body { overflow: hidden; }
 .studio-form { display: grid; grid-template-columns: minmax(0,1fr); gap: 17px; padding: 14px 2px; }
 .studio-idea, .studio-layout { display: flex; flex-direction: column; min-width: 0; gap: 9px; }
 .studio-idea label, .studio-row strong { font-weight: var(--fw-semibold); }
-.studio-idea .studio-target { align-self: flex-start; max-width: 100%; color: var(--accent); background: var(--selected); }
+.studio-prompt { display: flex; justify-content: space-between; align-items: center; gap: 5px; flex-wrap: wrap; }
+.studio-idea .studio-target { margin-left:auto; min-width:0; max-width: 55%; color: var(--accent); background: var(--selected); }
 .studio-target span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .studio-idea textarea {
     width: 100%; min-height: 84px; resize: vertical; padding: 10px 12px; line-height: 1.55;
@@ -182,9 +183,9 @@ html, body { overflow: hidden; }
 }
 .studio-idea textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 2px var(--selected); }
 .studio-idea textarea::placeholder { color: var(--text-muted); }
-.studio-examples { display: flex; flex-wrap: wrap; gap: 5px; }
-.studio-examples .btn { border-radius: 16px; background: var(--sunken); border-color: transparent; padding: 0 10px; }
-.studio-examples .btn:hover { color: var(--accent); border-color: currentColor; }
+.studio-feedback { display: flex; flex-wrap: wrap; gap: 5px; }
+.studio-feedback .btn { border-radius: 16px; background: var(--sunken); border-color: transparent; padding: 0 10px; }
+.studio-feedback .btn:hover { color: var(--accent); border-color: currentColor; }
 .studio-row { justify-content: space-between; }
 .studio-diagram {
     display: grid; place-items: center; height: 116px; padding: 12px 0; border-radius: 13px;
@@ -231,7 +232,8 @@ html, body { overflow: hidden; }
     .studio-footer > span { font-size: min(.9em,14px); }
 }
 @media (min-width: 580px) {
-    .studio-form { grid-template-columns: minmax(0,1fr) minmax(0,1fr); gap: 24px; padding: 22px 4px; }
+    .studio-form:not(.expanded) { max-width: 480px; margin: auto; }
+    .studio-form.expanded { grid-template-columns: minmax(0,1fr) minmax(0,1fr); gap: 24px; padding: 22px 4px; }
     .studio-idea textarea { flex: 1; }
     .studio-diagram { height: 154px; }
     .studio-screen { height: 118px; }
@@ -240,11 +242,11 @@ html, body { overflow: hidden; }
 }
 
 .studio-hint { font-size: .9em; color: var(--text-secondary); }
-.studio-mode, .studio-routes {
+.studio-mode {
     display: flex; padding: 3px; margin-top: 5px; background: var(--sunken); border-radius: 12px;
 }
-.studio-mode .btn, .studio-routes .btn { flex: 1; background: transparent; border-color: transparent; border-radius: 9px; }
-.studio-mode .btn[aria-pressed="true"], .studio-routes .btn[aria-pressed="true"], .track-tools .btn[aria-pressed="true"] {
+.studio-mode .btn { flex: 1; background: transparent; border-color: transparent; border-radius: 9px; }
+.studio-mode .btn[aria-pressed="true"], .track-tools .btn[aria-pressed="true"] {
     background: var(--panel); color: var(--accent); border-color: var(--hairline); box-shadow: var(--shadow-sm);
 }
 .studio-mode + span { text-align: center; }
@@ -320,43 +322,46 @@ html, body { overflow: hidden; }
     }
 }
 
-/* 两条创建路径共享位置控件，模板模式直接由本地代码启动。 */
-.studio-routes { margin: 12px 2px 3px; }
-.studio-routes .btn { min-width: 0; min-height: 34px; padding: 3px 4px; font-size: min(.97em, 16px); }
-.studio-templates { display: flex; flex-direction: column; min-width: 0; gap: 9px; }
-.studio-picks { display: grid; grid-template-columns: minmax(0,1fr); gap: 6px; }
-.studio-pick {
-    display: flex; gap: 10px; align-items: center; padding: 9px 12px; text-align: left;
-    border: 1px solid var(--hairline); border-radius: 12px; background: var(--face); color: var(--text);
-    transition: background var(--dur-hover), border-color var(--dur-hover);
-}
-.studio-pick strong, .studio-pick small { display: block; line-height: 1.45; }
-.studio-pick small { color: var(--text-secondary); font-size: .88em; }
-.studio-pick svg { flex: none; }
-.studio-pick[aria-pressed=false] svg:last-child { visibility: hidden; }
-.studio-pick:hover { border-color: var(--accent); }
-.studio-pick[aria-pressed=true], .studio-feedback .btn[aria-pressed=true] {
+.studio-feedback .btn[aria-pressed=true] {
     background: var(--selected); color: var(--accent); border-color: var(--accent);
 }
-.studio-templates label { font-weight: var(--fw-medium); margin-top: 3px; }
-.studio-title { border: 1px solid var(--hairline); border-radius: 9px; padding: 8px 11px; background: var(--face); width: 100%; }
-.studio-title:focus { outline: 1px solid var(--accent); }
-.studio-palette { display:flex; align-items:center; gap: 9px; padding: 4px 2px; }
-.studio-palette button {
-    background: var(--swatch); border: none; border-radius: 50%; width: 25px; height: 25px; color: white;
-    display: grid; place-items:center; line-height:1; padding:0; font-size:15px;
-}
-.studio-palette button[aria-pressed=true] { outline: 1px solid var(--swatch); outline-offset: 2px; }
-.studio-palette button:hover { transform: scale(1.09); }
 .track-projects { display: flex; flex-direction: column; align-items: stretch; gap: 6px; padding: 10px 0; border-top: 1px solid var(--hairline); }
 .track-projects .btn { justify-content: flex-start; }
 .track-projects span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .track-projects strong { font-size: .9em; color: var(--text-secondary); }
-@media (max-width: 285px) {
-    .studio-routes .btn svg, .studio-pick > svg:first-child { display: none; }
-    .studio-routes .btn { font-size: 13px; }
-    .studio-pick { padding: 6px; }
-    .studio-pick small { font-size: min(.88em,14px); }
-    .studio-palette { gap: 7px; }
-    .studio-palette button { width: 20px; height: 20px; }
+
+.studio-hero {
+    position: relative; overflow: hidden; border-radius: 15px; padding: 14px; color: #fff;
+    background: radial-gradient(ellipse at 87% 120%, #2869be, transparent 70%), linear-gradient(110deg, #162848, #142f5f);
+    display: flex; flex-direction: column; gap: 5px; margin-bottom: 2px;
+}
+.studio-hero strong { font-size: min(1.3em,21px); }
+.studio-hero > span:first-of-type { color: #cfdef8; font-size: min(.92em,14px); }
+/* Servo 会将旋转箭头的变换范围计入外层滚动高度，限制在按钮内。 */
+.studio-idea .studio-where {
+    overflow: hidden; display: flex; justify-content: space-between; padding: 9px 10px; margin-top: 6px; border-radius: 10px;
+    color: var(--text-secondary); border: 1px solid var(--hairline); white-space: normal;
+}
+.studio-where svg { transition: transform var(--dur-hover); }
+.studio-where[aria-expanded=true] svg { transform: rotate(90deg); }
+.studio-prompt .studio-target { padding: 3px 7px; font-size: min(.89em,16px); }
+@media (max-width: 370px) {
+    .studio-prompt label { font-size: min(1em,16px); }
+    .studio-prompt .studio-target { font-size: min(.88em,14px); padding: 3px 5px; }
+}
+@media (max-width: 300px) {
+    .studio-prompt label { font-size: min(1em,14px); }
+    .studio-prompt .studio-target { font-size: 12px; }
+    .studio-prompt .studio-target svg { display: none; }
+}
+@media (max-width: 349px) {
+    .studio-hero .hub-art { width: 108px; }
+    .studio-hero > span:first-of-type { font-size: min(.88em,12px); }
+    .studio-bar strong { font-size: min(1.1em,16px); }
+}
+@media (max-width: 280px) {
+    .studio-hero { padding: 12px 9px; }
+    .studio-hero .hub-art { width: 78px; }
+    .studio-hero > span:first-of-type { display: none; }
+    .studio-idea .studio-where, .studio-mode .btn { font-size: min(.92em,14px); }
 }

@@ -25,7 +25,7 @@ allowed-tools: Read, Glob, Grep, Write, Edit, Bash(python:*), question
 
 ## 从「插件扩展」进入制作
 
-收到制作引用先读 `references/create-and-preview.md`。沿用用户需求和位置。「一起做」让用户选一个影响操作的方向，按选择实现，生成初版预览后邀用户试玩并决定下一步。「交给 AI」直接制作。保留用户指定的视觉版本。
+收到制作引用先读 `references/create-and-preview.md`。按用户的一句话和指定位置制作，未指定位置时按用途决定。「一起做」一次只用 question 问一个问题，第一轮选择后立即实现能玩的核心动作。用 --progress 反馈实际工作，适合对比的效果用 ui/studio-choice.json 和 apply_studio_choice 就地试选。有进度时用 export_studio_state 和 restore_studio_state 跨版保留。试玩后请用户选改一处或就用这版。「交给 AI」直接制作。保留用户指定的视觉版本。
 新卡片或窗口用本技能 `scripts/scaffold_ui.py` 生成原生或 Web 起点，用真正可操作的功能替换示例，再运行 `scripts/preview_ui.py <试制插件目录> --stage --try "具体操作和预期效果"`。改版时加 `--changes` 概括响应的反馈。用 `--result` 检查本次真实启动结果，失败就修复工作副本并重试，用户尚未打开时不可宣称已加载。试制期间只改引用指定的 work 目录。已有插件已由宿主复制，禁止修改正式版本。只有用户在灵感位确认才能安装。
 
 ## 1. 原生界面与迁移规则

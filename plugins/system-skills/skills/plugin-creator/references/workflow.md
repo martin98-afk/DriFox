@@ -10,7 +10,9 @@ description: 插件开发完整流程：从需求澄清到 Scaffold、迭代循�
 
 ## 阶段一：需求澄清
 
-如果需求不明确，先用 `brainstorming` 技能：
+从「插件扩展」进入的 UI 试制直接读 `ui-plugin-creator/references/create-and-preview.md`，跳过通用需求文档。用户只给一句话时用 question 询问一个影响体验的选择，做完首个互动就提交试用。
+
+其他插件需求不明确时，先用 `brainstorming` 技能。
 
 ```
 用户说"做个 xx 插件"

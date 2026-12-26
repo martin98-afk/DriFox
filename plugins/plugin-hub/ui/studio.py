@@ -62,6 +62,8 @@ def make_request(
     prompt += "\n只在灵感位试制，等我确认后再安装。"
     if position == "keep" and (target or revising):
         location = "保留当前入口和默认显示位置。"
+    elif position == "auto" and not target and not revising:
+        location = "按我的描述选择显示位置，没指定时按用途自动选择，不需要我先选位置。"
     elif position in PLACEMENTS:
         registration = "register_window" if position == "window" else f'register_floating_card(container="{position}")'
         location = f"默认位置为{PLACEMENTS[position]}，使用 {registration}。"
@@ -71,9 +73,13 @@ def make_request(
     else:
         raise ValueError("请选择可用的显示位置。")
     mode = (
-        "一起做。先用 question 给我一个影响实际体验的选择，提供 2 到 3 个具体选项并说明区别，"
-        "允许我交给你决定。已有明确答案就跳过。做出可运行的初版并回传预览后，让我选保留还是改一处。"
-        "每次选择都要落实，告诉我它改变了什么。只反馈实际完成的成果，不编进度或分数。"
+        "一起做。先读 ui-plugin-creator/references/create-and-preview.md。"
+        "想法还模糊时先调用 question，每次只问一个会改变成品的问题，给两三个具体选项并说清点了会怎样，允许你来定。"
+        "已说过的不用问。等我回答，第一轮选择后马上实现一个能玩的核心动作并提交试用，别连续提问。"
+        "有适合即时切换的效果就用 ui/studio-choice.json 和 apply_studio_choice 让我在同一页试选。"
+        "有计数、草稿等进度时从第一版就用 export_studio_state 和 restore_studio_state 保留试用进度。"
+        "每版运行后邀请我试一个动作，再用 question 让我选下一处变化或就用这版。"
+        "回答后先用 --result 看我当前的选择，再改一处、提交、验证。选就用这版时停止改动，由我确认安装。"
         if together
         else "直接制作，按我的要求自主选合理的默认值，除非确实受阻，无需逐步提问。"
     )
@@ -88,6 +94,8 @@ def make_request(
                 "使用公开 SDK 和最小能力声明。根据功能选择原生 PyQt5 或 SDK 的 Servo WebView，禁止引入 QFW。"
                 "适配深浅色、窄宽布局和键盘操作。使用宿主抓手，换位不要重置输入、选择和滚动。",
                 f"唯一可写的试制工作区是 {work} 。只生成 UI 组件。不要直接改动、安装或重载正式插件。"
+                f'开始动手后用 ui-plugin-creator 的 scripts/preview_ui.py "{work}" --progress "正在做的具体效果" '
+                '反馈进度。有我的选择时加 --decision "我刚选的方向"。不要编造进度。'
                 "先检查清单和导入。每版完成后用 ui-plugin-creator 技能的 "
                 f'scripts/preview_ui.py "{work}/<插件名>" --stage --try "一个具体的试用动作和预期结果" 提交试用。'
                 '路径中的插件名换成真实目录名。根据反馈修改时加 --changes "这一版改了什么"。'

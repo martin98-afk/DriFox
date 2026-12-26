@@ -3067,9 +3067,11 @@ class OpenAIChatWorker(QThread):
                 if msg.get("role") == "assistant":
                     break
                 if msg.get("_handoff_received") and msg.get("_hook_event") == "SessionStart":
+                    from app.core.context.activity import handoff_content_from_message
+
                     event = {"kind": "handoff"}
-                    handoff_content = msg.get("_handoff_content")
-                    if isinstance(handoff_content, str) and handoff_content.strip():
+                    handoff_content = handoff_content_from_message(msg)
+                    if handoff_content:
                         event["content"] = handoff_content
                     self._publish_context_activity(event)
                     break
