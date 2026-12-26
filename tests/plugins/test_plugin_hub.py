@@ -162,12 +162,45 @@ def test_context_menu_and_search_blur_outside_without_swallowing_click(hub, qtbo
     assert not hub.page._watching
 
 
+def _open_positions(hub, qtbot, row="", *, hover=False):
+    selector = (row + " .hub-dock").strip()
+    qtbot.waitUntil(lambda: hub.js(f"document.querySelector('{selector}').offsetWidth") > 0)
+    hub.point(selector, None if hover else Qt.MouseButton.LeftButton)
+    qtbot.waitUntil(lambda: hub.js("!!document.querySelector('.hub-picker')"))
+
+
+def test_compact_action_gaps_are_inert(studio, qtbot):
+    js = studio.js
+    studio.page.setFixedWidth(401)
+    qtbot.waitUntil(lambda: js("window.innerWidth") == 401)
+    studio.point(".hub-open .hub-title")
+    qtbot.waitUntil(lambda: js("document.querySelector('.hub-actions').offsetWidth") > 0)
+    buttons = js("""Array.from(document.querySelector('.hub-actions').children, b=>{
+        const r=b.getBoundingClientRect();return [r.left,r.right,r.top+r.height/2,b.textContent]
+    })""")
+    assert [b[3] for b in buttons] == ["位置", "固定", "标注"]
+    assert all(b[1] - b[0] >= 34 for b in buttons)
+    studio.api.update(set_pinned=Mock(), move=Mock(), activate=Mock(), begin_drag=Mock())
+    for left, right in zip(buttons, buttons[1:]):
+        assert right[0] - left[1] >= 4
+        point = QPoint(round((left[1] + right[0]) / 2), round(left[2]))
+        assert js(f"document.elementFromPoint({point.x()},{point.y()}).classList.contains('hub-actions')")
+        qtbot.mouseClick(studio.page.view.focusProxy(), Qt.MouseButton.LeftButton, pos=point)
+    studio.point(".hub-dock")
+    studio.point(".hub-pin-action")
+    qtbot.wait(310)
+    assert js("!document.querySelector('.menu')") and studio.page.view.isVisible()
+    for key in ("set_pinned", "move", "activate", "begin_drag"):
+        studio.api[key].assert_not_called()
+    studio.reg.toggle_floating_card.assert_not_called()
+
+
 def test_hover_move_then_left_click_opens_once(hub, qtbot, monkeypatch):
     show = Mock()
     monkeypatch.setattr(hub.reg, "_resolve_global_host", lambda: hub.host)
     monkeypatch.setattr(hub.reg, "_show_floating_card", show)
     hub.point(".hub-open .hub-title")
-    qtbot.waitUntil(lambda: hub.js("document.querySelector('.hub-position').offsetWidth") > 0)
+    _open_positions(hub, qtbot, hover=True)
     hub.point('.hub-position[title="移到右侧"]', Qt.MouseButton.LeftButton)
     qtbot.waitUntil(hub.page.isHidden)
     show.assert_called_once_with("same", main_widget=hub.host)
@@ -192,7 +225,7 @@ def test_quick_popout_opens_real_window_and_only_offers_valid_actions(hub, qtbot
     js = hub.js
     assert js("document.querySelectorAll('.hub-more').length") == 0
     hub.point(".hub-open .hub-title")
-    qtbot.waitUntil(lambda: js("document.querySelector('.hub-popout').offsetWidth") > 0)
+    _open_positions(hub, qtbot)
     hub.point(".hub-popout", Qt.MouseButton.LeftButton)
     qtbot.waitUntil(hub.page.isHidden)
     assert hub.reg.get_open_windows()["popout:same"].isVisible()
@@ -220,8 +253,8 @@ def test_window_hover_uses_window_not_card_with_same_id(hub, qtbot, monkeypatch)
     monkeypatch.setattr(hub.reg, "move_window_to", move)
     row = ".hub-row:nth-child(3)"
     hub.point(row + " .hub-title")
-    qtbot.waitUntil(lambda: hub.js(f"document.querySelector('{row} .hub-position').offsetWidth") > 0)
-    hub.point(row + ' .hub-position[title="移到右侧"]', Qt.MouseButton.LeftButton)
+    _open_positions(hub, qtbot, row)
+    hub.point(' .hub-position[title="移到右侧"]', Qt.MouseButton.LeftButton)
     qtbot.waitUntil(hub.page.isHidden)
     move.assert_called_once_with("same", "right")
     assert hub.reg.get_floating_cards()["same"].container == "left"
@@ -313,8 +346,10 @@ def test_long_list_recycles_rows_and_keeps_actions_on_their_card(hub, qtbot):
     last = ".hub-row:last-child .hub-card:last-child"
     qtbot.waitUntil(lambda: js(f"document.querySelector('{last} .hub-open')?.title") == "工具 209")
     hub.point(f"{last} .hub-icon")
-    qtbot.waitUntil(lambda: js(f"document.querySelector('{last} .hub-popout').offsetWidth") > 0)
-    hub.point(f"{last} .hub-popout", Qt.MouseButton.LeftButton)
+    _open_positions(hub, qtbot, last)
+    assert js(f"""document.querySelector('.hub-picker').getBoundingClientRect().bottom
+                 <= document.querySelector('{last}').getBoundingClientRect().top""")
+    hub.point(".hub-popout", Qt.MouseButton.LeftButton)
     qtbot.waitUntil(hub.page.isHidden)
     hub.api["popout"].assert_called_once_with("card", "209")
 
@@ -391,9 +426,9 @@ def test_position_preview_has_no_side_effect_and_center_click_still_activates(hu
     js = hub.js
     hub.api["move"] = Mock(return_value=True)
     hub.point(".hub-open .hub-title")
-    qtbot.waitUntil(lambda: js("document.querySelector('.hub-position').offsetWidth") > 0)
+    _open_positions(hub, qtbot, hover=True)
     hub.point('.hub-position[title="移到右侧"]')
-    qtbot.waitUntil(lambda: js("document.querySelector('.hub-intent').textContent") == "移到右侧")
+    qtbot.waitUntil(lambda: js("document.querySelector('.hub-intent').textContent") == "右侧")
     assert js("document.querySelector('.previewing').dataset.dock") == "right"
     assert js("document.querySelector('.hub-position.current').title") == "移到左侧"
     assert hub.reg.get_floating_cards()["same"].container == "left"

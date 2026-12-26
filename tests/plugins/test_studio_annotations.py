@@ -9,10 +9,11 @@ from unittest.mock import Mock
 
 from PyQt5.QtCore import QEvent, QPoint, QPointF, Qt
 from PyQt5.QtGui import QMouseEvent, QWheelEvent
-from PyQt5.QtWidgets import QApplication, QListWidget, QWidget
+from PyQt5.QtWidgets import QApplication, QListWidget, QPushButton, QWidget
 import pytest
 
 from app.plugins.capabilities.providers import ui_core
+from app.widgets.plugin_webview import WebView
 from app.widgets.servo_view import servo_host_path
 from tests.plugins.test_plugin_hub import hub, studio  # noqa: F401
 from tools.eol_guard import write_text_keep_eol as write
@@ -229,6 +230,80 @@ def test_select_real_web_control_and_input(studio, qtbot, tmp_path, installed):
     assert "input#pass" in bar.annotation and "secret123" not in bar.annotation
     assert "改图标" in bar.annotation and "加显示开关" in bar.annotation
     assert js("window.clicked") == 0
+
+
+def test_mixed_webviews_pick_and_reposition_in_the_right_document(studio, qtbot):
+    panel = _notes(studio.page, qtbot)
+    card, bar = panel.widget, panel.feedback
+    # 像音乐播放器一样延迟挂载网页，不约定根控件上的属性名。不同文档使用相同的按钮 ID。
+    panes = []
+    for i, title in enumerate(("播放/暂停", "切换音源")):
+        pane = QWidget(card)
+        pane.setGeometry(10, 25 + i * 150, 236, 125)
+        view = WebView(pane)
+        view.setGeometry(10, 5, 216, 115)
+        pane.show()
+        with qtbot.waitSignal(view.loadFinished, timeout=8000):
+            view.setHtml(f"""<!doctype html><meta charset="utf-8">
+              <button id="action" title="{title}" style="position:absolute;inset:10px auto auto 15px;
+                width:80px;height:40px"><svg width="20" height="20"><circle cx="10" cy="10" r="8"/></svg></button>
+              <input id="pass" type="password" value="secret123" style="position:absolute;left:15px;top:66px">
+            """)
+        panes.append(pane)
+
+    native = QPushButton("本地操作", card)
+    native.setGeometry(138, 40, 100, 34)
+    native.show()
+    bar.pin.click()
+    marker = bar.overlay
+
+    def add(point, text):
+        qtbot.mouseClick(marker, LEFT, pos=point)
+        qtbot.waitUntil(marker.editor.isVisible)
+        target = bar.notes[-1].target
+        assert target.rect.contains(point)
+        marker.editor.input.setText(text)
+        marker.editor.save.click()
+        return target
+
+    first, second = panes
+    _move(marker, first.pos() + QPoint(65, 35))
+    qtbot.waitUntil(lambda: marker.hover is not None)
+    assert marker.hover.selector == "button#action"
+    play = add(first.pos() + QPoint(65, 35), "大一点")
+    source = add(second.pos() + QPoint(65, 35), "放到右边")
+    assert play.selector == source.selector == "button#action" and play.path != source.path
+    assert "播放/暂停" in play.name and "切换音源" in source.name
+    local = add(native.geometry().center(), "改成图标")
+    assert not local.selector and "本地操作" in local.name
+    password = add(second.pos() + QPoint(65, 80), "加显示开关")
+    assert password.selector == "input#pass" and "secret123" not in bar.annotation
+    assert bar.annotation.count("网页元素 button#action") == 2
+
+    first.move(first.pos() + QPoint(0, 30))
+    qtbot.waitUntil(lambda: marker.bounds(play) == play.rect.translated(0, 30))
+    assert marker.bounds(source) == source.rect
+    second.setFixedWidth(60)
+    qtbot.waitUntil(lambda: marker.bounds(source).right() == second.geometry().right())
+    second.hide()
+    qtbot.waitUntil(lambda: marker.bounds(source).isEmpty())
+    assert marker.bounds(play) == play.rect.translated(0, 30)
+    second.show()
+    qtbot.waitUntil(lambda: marker.bounds(source).isValid())
+    bar.pin.click()
+    bar.pin.click()
+    qtbot.waitUntil(lambda: bar.overlay.bounds(play) == play.rect.translated(0, 30))
+    qtbot.waitUntil(lambda: bar.overlay.bounds(source).right() == second.geometry().right())
+    view = first.findChild(WebView)
+    assert view is not None
+    with qtbot.waitSignal(view.loadFinished, timeout=8000):
+        view.setHtml('<button id="action" style="position:absolute;left:46px;top:10px">新版</button>')
+    qtbot.waitUntil(lambda: bar.overlay.bounds(play).left() == play.rect.left() + 31)
+    second.setParent(None)
+    second.deleteLater()
+    bar.overlay.reposition()
+    assert bar.overlay.bounds(source).isEmpty()
+    assert bar.overlay.bounds(play).left() == play.rect.left() + 31
 
 
 def test_qt_item_view_scroll_resize_and_resume(studio, qtbot):

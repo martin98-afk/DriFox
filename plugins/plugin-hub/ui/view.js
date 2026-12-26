@@ -27,6 +27,7 @@ function syncWidth() {
     const single = w <= 400;
     root.classList.toggle('one-column',single);
     root.classList.toggle('compact-tiles',w <= 286 || (!single && w <= 552));
+    root.classList.toggle('compact-actions', w <= 321 || (!single && w <= 640));
     root.classList.toggle('small-art',w <= 299);
     root.classList.toggle('mini-art',w <= 253);
     root.classList.toggle('text-only',w <= 200);
@@ -181,7 +182,8 @@ function dockButton(card, options, preview) {
     button.tabIndex = -1;
     button.setAttribute('aria-haspopup','menu');
     button.setAttribute('aria-expanded','false');
-    const choices = options.filter(item => item.dock);
+    const order = ['left', 'full', 'right', 'bottom', 'completion', 'external'];
+    const choices = options.filter(item => item.dock).sort((a,b) => order.indexOf(a.dock) - order.indexOf(b.dock));
     const items = choices.map(item => ({...item, label:item.caption}));
     let leaveDelay;
     function leave() {
@@ -222,6 +224,7 @@ function dockButton(card, options, preview) {
     button.onmouseenter = event => {
         clearTimeout(leaveDelay);
         clearTimeout(dockDelay);
+        if (openMenu?.passive && openMenu.trigger !== button) closeMenu(false);
         if (event.buttons || openMenu) return;
         dockDelay = setTimeout(() => {
             if (button.isConnected && button.matches(':hover') && !openMenu) show(true);
@@ -293,7 +296,10 @@ function appendActions(card, open, tile) {
             };
             card.updatePin(tile.pinned);
         }
-        button.onmouseenter = () => preview(option);
+        button.onmouseenter = () => {
+            if (openMenu?.passive) closeMenu(false);
+            preview(option);
+        };
         button.onmouseleave = () => preview(null);
         controls.append(button);
     }

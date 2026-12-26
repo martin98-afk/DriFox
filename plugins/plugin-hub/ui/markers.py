@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from weakref import WeakSet
 
 from PyQt5 import sip
-from PyQt5.QtCore import QEvent, QPoint, QPointF, QRect, QSize, Qt, QTimer
+from PyQt5.QtCore import QEvent, QPoint, QPointF, QRect, QSize, Qt, QTimer, pyqtBoundSignal
 from PyQt5.QtGui import QColor, QFont, QKeyEvent, QPainter, QPen, QWheelEvent
 from PyQt5.QtWidgets import (
     QAbstractScrollArea,
@@ -20,7 +21,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from .targets import Target, pick, resolve, web_bounds, web_view
+from .targets import Target, node_at_path, pick, resolve, web_bounds, web_view
 from .trial_icons import icon
 
 
@@ -116,6 +117,7 @@ class Marker(QWidget):
         self.pending = False
         self._request = 0
         self._layout_id = 0
+        self._watched = WeakSet()
         self._rects = {}
         self._hover_timer = QTimer(self)
         self._hover_timer.setSingleShot(True)
@@ -135,8 +137,14 @@ class Marker(QWidget):
         self.setFocus()
 
     def eventFilter(self, a0, a1):  # noqa: N802
-        if a1 and a1.type() in (QEvent.Type.Resize, QEvent.Type.Move, QEvent.Type.LayoutRequest):
-            self.setGeometry(self.root.geometry())
+        if (
+            a1
+            and a1.type()
+            in (QEvent.Type.Resize, QEvent.Type.Move, QEvent.Type.LayoutRequest, QEvent.Type.Hide, QEvent.Type.Show)
+            and self._active()
+        ):
+            if a0 is self.root:
+                self.setGeometry(self.root.geometry())
             self._refresh.start(0)
         return False
 
@@ -148,25 +156,44 @@ class Marker(QWidget):
             return
         self._layout_id += 1
         serial = self._layout_id
-        web = []
-        self._rects = {}
+        groups = {}
+        previous, self._rects = self._rects, {}
         for note in self.bar.notes:
             target = note.target
-            if target.path:
+            if target.selector:
+                groups.setdefault(target.path, []).append(target)
+                if id(target) in previous:
+                    self._rects[id(target)] = previous[id(target)]
+            elif target.path:
                 self._rects[id(target)] = resolve(self.root, target)
-            elif target.selector:
-                web.append(target)
         self._place_editor()
         self.update()
-        if web:
+        # 每个 WebView 有独立的文档，同名的 CSS 选择器不能混在一次查询里。
+        for path, targets in groups.items():
+            web = node_at_path(self.root, path)
+            self._watch_web(web)
 
-            def moved(rects):
+            def moved(rects, batch=targets):
                 if self._active() and serial == self._layout_id:
-                    self._rects.update((id(target), rect) for target, rect in zip(web, rects))
+                    self._rects.update((id(target), rect) for target, rect in zip(batch, rects))
                     self._place_editor()
                     self.update()
 
-            web_bounds(self.root, [t.selector for t in web], moved)
+            web_bounds(self.root, web, [t.selector for t in targets], moved)
+
+    def _watch_web(self, node):
+        # 同一视图内重载文档不会触发 Qt 布局事件。
+        if node is not None and node not in self._watched:
+            loaded = getattr(node, "loadFinished", None)
+            if isinstance(loaded, pyqtBoundSignal):
+                loaded.connect(self.reposition)
+        # 分栏和滚动容器可以在预览区尺寸不变时独立移动。
+        while node is not None and node not in self._watched:
+            self._watched.add(node)
+            if node is self.root:
+                break
+            node.installEventFilter(self)
+            node = node.parentWidget()
 
     def bounds(self, target):
         return self._rects.get(id(target), target.scaled(self.size()))
@@ -276,13 +303,13 @@ class Marker(QWidget):
     def wheelEvent(self, a0):  # noqa: N802
         if a0 is None:
             return
-        node = self.root.childAt(a0.pos())
-        web = web_view(self.root)
-        while node and node is not self.root:
+        node = self.root.childAt(a0.pos()) or self.root
+        web = web_view(self.root, a0.pos())
+        while node is not None:
             parent = node.parentWidget()
             if (isinstance(parent, QAbstractScrollArea) and parent.viewport() is node) or node is web:
                 receiver = (node.focusProxy() or node) if node is web else node
-                pos = QPointF(receiver.mapFrom(self.root, a0.pos()))
+                pos = QPointF(receiver.mapFromGlobal(self.root.mapToGlobal(a0.pos())))
                 event = QWheelEvent(
                     pos,
                     a0.globalPosF(),
@@ -299,6 +326,8 @@ class Marker(QWidget):
                 self._refresh.start(100)
                 a0.accept()
                 return
+            if node is self.root:
+                break
             node = parent
 
     def _invalidate(self):
@@ -336,7 +365,8 @@ class Marker(QWidget):
             self.hover_index = self._badge_at(self._point)
             self.setCursor(Qt.CursorShape.PointingHandCursor if self.hover_index >= 0 else Qt.CursorShape.CrossCursor)
             if self.hover_index < 0:
-                if web_view(self.root) is None:
+                if web_view(self.root, self._point) is None:
+                    self._hover_timer.stop()
                     self._hover()
                 elif not self._hover_timer.isActive():
                     self._hover_timer.start(24)
@@ -382,6 +412,8 @@ class Marker(QWidget):
                 self._request += 1
                 self.pending = False
                 self._rects.pop(id(target), None)
+                if target.selector:
+                    self._watch_web(node_at_path(self.root, target.path))
                 self.bar.notes.append(Note(target, ""))
                 self.edit(len(self.bar.notes) - 1)
 
