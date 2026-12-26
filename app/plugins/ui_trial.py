@@ -325,9 +325,7 @@ class UITrial:
             _check_name(plugin)
             live = self._target(plugin)
             info = PluginManager.get_instance().get_plugin(plugin)
-            if not info or info.plugin_type != "user" or info.overridden_by == "system" or info.path.resolve() != live:
-                raise ValueError("只能复制当前启用的用户插件")
-            originals = _tree(live)
+            originals = self._installed_files(info, live)
             self.baseline = _fingerprint(originals)
             # 真实配置只在确认更新时原样带回，不复制进试制区。
             _materialize({k: v for k, v in originals.items() if k != Path("config.json")}, self.work / plugin)
@@ -679,19 +677,35 @@ class UITrial:
             raise ValueError("用户插件根目录不能是链接")
         return root / name
 
+    def _installed_files(self, info, target: Path) -> dict[Path, bytes]:
+        if not info or info.plugin_type != "user" or info.overridden_by == "system" or info.path.resolve() != target:
+            raise ValueError("只能复制当前启用的用户插件")
+        originals = _tree(target)
+        if self.baseline is not None and _fingerprint(originals) != self.baseline:
+            raise ValueError("原插件已改变，请保留当前修改并重新核对")
+        return originals
+
     def matches_installation(self) -> bool:
         """继续标注前核对安装来源，避免把新版插件的意见发给过期副本。"""
         if not self.plugin or self.baseline is None:
             return False
         try:
-            target = self._target(self.plugin)
-            info = PluginManager.get_instance().get_plugin(self.plugin)
-            return bool(
-                info and info.plugin_type == "user" and info.overridden_by != "system"
-                and info.path.resolve() == target and _fingerprint(_tree(target)) == self.baseline
-            )
+            self._installed_files(PluginManager.get_instance().get_plugin(self.plugin), self._target(self.plugin))
+            return True
         except OSError, ValueError:
             return False
+
+    def has_update(self) -> bool:
+        """安装版的原样副本不用重装。用户试选的选项也属于改动。"""
+        if self.ready is None:
+            return False
+        if self.baseline is None:
+            return True
+        files = self.ready.files
+        if _fingerprint(files) != {k: v for k, v in self.baseline.items() if k != Path("config.json")}:
+            return True
+        choice = self.ready.choice
+        return bool(choice and choice.selected != StudioChoice.parse(files[_CHOICE]).selected)
 
     def matches_work(self, entry: str = "") -> bool:
         """相同内容的重复保存或随后到达的交付通知不需要销毁实例。"""
@@ -968,14 +982,7 @@ class UITrial:
         update = self.baseline is not None
         originals = {}
         if update:
-            if (
-                not info
-                or info.plugin_type != "user"
-                or info.overridden_by == "system"
-                or info.path.resolve() != target
-                or _fingerprint(originals := _tree(target)) != self.baseline
-            ):
-                raise ValueError("原插件已改变，请保留当前修改并重新核对")
+            originals = self._installed_files(info, target)
         elif info or target.exists() or target.is_symlink() or (pm._SYSTEM_PLUGIN_DIR / name).exists():
             raise ValueError("已有同名插件，请另取名称")
         if pm.is_safe_mode() or not pm.is_initialized():

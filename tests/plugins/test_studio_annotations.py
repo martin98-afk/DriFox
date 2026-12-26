@@ -2,13 +2,14 @@
 
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from unittest.mock import Mock
 
 from PyQt5.QtCore import QEvent, QPoint, QPointF, Qt
 from PyQt5.QtGui import QMouseEvent, QWheelEvent
-from PyQt5.QtWidgets import QApplication, QListWidget
+from PyQt5.QtWidgets import QApplication, QListWidget, QWidget
 import pytest
 
 from app.plugins.capabilities.providers import ui_core
@@ -161,16 +162,27 @@ def test_review_reload_cancel_and_delete_annotations(studio, qtbot):
     assert panel.widget.clicked == 1
 
 
-def test_select_real_web_control_and_input(studio, qtbot):
+@pytest.mark.parametrize("installed", [False, True])
+def test_select_real_web_control_and_input(studio, qtbot, tmp_path, installed):
     page = studio.page
     scripts = Path(__file__).resolve().parents[2] / "plugins/system-skills/skills/ui-plugin-creator/scripts"
-    assert page.rpc_create("网页控件")["ok"]
-    root = page._track.session.work / "pick-web"
-    for script, args in (
-        ("scaffold_ui.py", ["--title", "网页", "--ui", "web", "--position", "right"]),
-        ("preview_ui.py", ["--stage"]),
-    ):
-        subprocess.run([sys.executable, str(scripts / script), str(root), *args], check=True, timeout=30)
+    if installed:
+        root = tmp_path / "source/test-card"
+    else:
+        assert page.rpc_create("网页控件")["ok"]
+        root = page._track.session.work / "pick-web"
+    subprocess.run(
+        [sys.executable, str(scripts / "scaffold_ui.py"), str(root), "--title", "网页", "--ui", "web", "--position", "right"],
+        check=True, timeout=30,
+    )
+    if installed:
+        shutil.copytree(root, tmp_path / "plugins/test-card", dirs_exist_ok=True)
+        studio.reg.register_floating_card("test-card", "test-card", QWidget, container="right", title="网页")
+        studio.reg.register_sidebar_item("test-card", "shortcut", "网页", group="custom", card_id="test-card")
+        result = page.rpc_annotate("test-card", "shortcut", "sidebar")
+        assert result["ok"], result
+    else:
+        subprocess.run([sys.executable, str(scripts / "preview_ui.py"), str(root), "--stage"], check=True, timeout=30)
     panel = page.trial
     bar = panel.feedback
     qtbot.waitUntil(bar.isVisible, timeout=10000)
@@ -198,8 +210,10 @@ def test_select_real_web_control_and_input(studio, qtbot):
         )
         return web.mapTo(widget, QPoint(round(web.width() * x), round(web.height() * y)))
 
-    bar.pin.click()
+    if not installed:
+        bar.pin.click()
     marker = bar.overlay
+    assert marker and marker.isVisible()
     point = pos("#actions span")
     _move(marker, point)
     qtbot.waitUntil(lambda: marker.hover is not None)

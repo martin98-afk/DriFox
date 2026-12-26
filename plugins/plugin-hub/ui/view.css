@@ -121,24 +121,27 @@ html, body { overflow: hidden; }
 }
 .hub-card .hub-pin.btn:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 80%, #000); transform: scale(1.12); }
 
-/* 悬停操作只占副标题这一行，名称、图标始终可左键启动。 */
+/* 中线以上保留打开和拖动。间距属于操作栏，点击不会穿透到卡片。 */
 .hub-actions {
-    display: none; align-items: center; position: absolute; height: 26px;
-    /* 和卡片中线留出 2px 间隔，鼠标直达卡片中央仍能直接打开。 */
-    bottom: 3px; left: calc(var(--offset) - 5px); right: 59px; max-width: 172px;
-    pointer-events: none;
+    display: none; align-items: center; position: absolute; height: 28px;
+    bottom: 1px; left: calc(var(--offset) - 3px); right: 59px; max-width: 193px; gap: 6px;
 }
-.hub-card:hover .hub-actions, .hub-card:focus-within .hub-actions { display: flex; }
-.hub-card:hover .hub-place, .hub-card:focus-within .hub-place { visibility: hidden; }
-.hub-actions .btn { pointer-events: auto; flex: 1; max-width: 28px; min-height: 26px; padding: 0; border-radius: 7px; }
-.hub-actions .current { background: color-mix(in srgb, var(--tint) 22%, transparent); }
-.hub-actions .btn:hover {
-    background: color-mix(in srgb, var(--tint) 13%, var(--panel));
-    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tint) 55%, transparent);
+.hub-card:hover .hub-actions, .hub-card:focus-within .hub-actions, .hub-card.choosing .hub-actions { display: flex; }
+.hub-card:hover .hub-place, .hub-card:focus-within .hub-place, .hub-card.choosing .hub-place { visibility: hidden; }
+.hub-actions .btn {
+    flex: 1; min-width: 0; max-width: 62px; min-height: 27px; padding: 0; border-radius: 8px; gap: 3px;
+    background: var(--face); border: 1px solid var(--hairline); color: var(--text);
+    font-size: 12px; white-space: nowrap;
 }
-.hub-actions .btn svg { transition: transform var(--dur-hover) var(--ease-hover); }
-.hub-actions .btn:hover svg { transform: translateY(-1px); }
-.hub-actions .hub-position + .hub-popout { margin-left: 6px; }
+.hub-actions .btn > * { pointer-events: none; }
+.hub-actions .btn.ghost:hover:not(:disabled), .hub-actions .btn[aria-expanded=true] {
+    background: var(--selected); color: var(--accent);
+    border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+}
+.hub-actions .hub-dock svg { transform: rotate(90deg); }
+.hub-actions .hub-dock[aria-expanded=true] svg { transform: rotate(-90deg); }
+.hub-actions .pinned { color: var(--accent); }
+.hub-actions .pinned svg { display: none; }
 .previewing .hub-diagram { transform: translateY(-8px); }
 .hub-intent {
     position: absolute; bottom: 5px; right: 1px; width: 61px; text-align: center;
@@ -149,15 +152,34 @@ html, body { overflow: hidden; }
 .menu:focus { outline: none; }
 .menu li:focus { background: var(--hover); outline: none; }
 .menu li [data-kit-icon="check"] { margin-left: auto; }
+.menu.hub-picker {
+    display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 6px;
+    width: min(258px, calc(100vw - 20px)); padding: 7px; border-radius: 14px;
+}
+.hub-picker li {
+    position: relative; flex-direction: column; justify-content: center; gap: 5px;
+    min-height: 54px; padding: 5px 0; border: 1px solid transparent; border-radius: 9px;
+    color: var(--text); font-size: 12px; background: var(--sunken);
+}
+.hub-picker li > svg:first-child { width: 18px; height: 18px; }
+.hub-picker li [data-kit-icon="check"] { position: absolute; top: 4px; right: 4px; width: 11px; height: 11px; }
+.hub-picker li.current { background: var(--selected); }
+.hub-picker li:hover, .hub-picker li:focus { background: var(--selected); border-color: var(--accent); color: var(--accent); }
+@media (max-width: 233px) {
+    .menu.hub-picker { grid-template-columns: repeat(2,minmax(0,1fr)); }
+}
 .hub-empty { min-height: 140px; display: grid; place-items: center; text-align: center; color: var(--text-muted); font-size: .94em; padding: 20px; }
 .hub-error { color: var(--danger); padding: 16px; }
 .one-column .hub-grid .hub-row { grid-template-columns: minmax(0, 1fr); }
 .compact-tiles .hub-card { --icon: 31px; --gap: 6px; --pad: 7px; }
 .compact-tiles .hub-diagram { width: 32px; height: 25px; }
 .compact-tiles .hub-label .hub-title { font-size: min(1.09em, 18px); }
-.compact-tiles .hub-actions .btn { min-width: 0; }
-.compact-tiles .hub-actions { right: 5px; }
-.compact-tiles .hub-card:hover .hub-diagram, .compact-tiles .hub-card:focus-within .hub-diagram { opacity: 0; }
+.compact-tiles .hub-actions { right: 5px; gap: 5px; }
+.compact-tiles .hub-actions .hub-pin-action { flex: 1.35; }
+.compact-tiles .hub-actions .btn { font-size: 11px; gap: 1px; }
+.compact-tiles .hub-actions .btn:not(.hub-dock) svg { display: none; }
+.compact-tiles .hub-card:hover .hub-diagram, .compact-tiles .hub-card:focus-within .hub-diagram,
+.compact-tiles .hub-card.choosing .hub-diagram { opacity: 0; }
 .compact-tiles .hub-card[data-dock="pin"] .hub-diagram, .compact-tiles .hub-card[data-dock="unpin"] .hub-diagram {
     opacity: 1; transform: translateY(-13px);
 }
@@ -168,12 +190,13 @@ html, body { overflow: hidden; }
 .small-art .hub-create .hub-title { font-size: min(1.13em, 15px); }
 .mini-art .hub-art { transform: scale(.62); }
 .mini-art .hub-diagram { width: 36px; height: 26px; }
-.mini-art .hub-actions .btn svg { width: 14px; }
-.mini-art .hub-actions .hub-position + .hub-popout { margin-left: 2px; }
 .text-only .hub-key, .text-only .hub-count, .text-only .hub-diagram { display: none; }
 .text-only .hub-art, .text-only .hub-intent { display: none; }
-.text-only .hub-actions { left: 5px; }
-.text-only .hub-card:hover .hub-icon, .text-only .hub-card:focus-within .hub-icon { visibility: hidden; }
+@media (max-width: 209px) {
+    .hub-card .hub-actions { left: 4px; }
+    .hub-card:hover .hub-icon, .hub-card:focus-within .hub-icon, .hub-card.choosing .hub-icon,
+    .hub-card:hover .hub-pin, .hub-card:focus-within .hub-pin, .hub-card.choosing .hub-pin { visibility: hidden; }
+}
 
 /* 制作页随插件面板换位。底部操作常驻，窄屏仅中间区域滚动。 */
 .studio { display: flex; flex-direction: column; min-height: 0; flex: 0 1 auto; width: 100%; max-width: 760px; margin: 0 auto; }
@@ -339,8 +362,7 @@ html, body { overflow: hidden; }
 .hub-body.composing { flex: 1 1 0; min-height: 0; padding-top: 8px; }
 .composing .hub-grid .hub-row:first-child:not(.virtual),
 .creating:not(.browsing) .hub-grid .hub-row:first-child:not(.virtual) { display:none; }
-.hub-body.composing .hub-card { height:54px; border-radius:11px; }
-.hub-body.composing .hub-grid .hub-row { min-height:54px; }
+.hub-body.composing .hub-card { border-radius:11px; }
 .hub-body.composing .hub-title { font-size: min(1em,16px); }
 .hub-body.composing .hub-place { font-size: min(.9em,14px); }
 .hub-head .draft-toggle { width: auto; padding: 0 8px; color: var(--accent); background: var(--selected); }

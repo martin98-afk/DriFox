@@ -366,6 +366,13 @@ def test_pin_and_unpin_in_place_including_after_reopening(hub, qtbot, monkeypatc
     assert js("document.querySelector('.hub-intent').textContent") == "取消固定"
     assert js("search.input.value") == "窗口"
     assert js("document.querySelector('.hub-count').textContent") == "1 / 3"
+    # 鼠标不挪动，原按钮就能反向操作。
+    js("pinButton.click()")
+    qtbot.waitUntil(lambda: js("pinButton.title") == "固定到常驻区")
+    assert not pinned and js("pinButton.isConnected && pinButton.offsetWidth > 0")
+    js("pinButton.click()")
+    qtbot.waitUntil(lambda: js("pinButton.title") == "取消固定")
+    assert pinned == {"test-window"}
     assert hub.page.isVisible() and not hub.reg.get_open_windows()
     hub.page.hide()
     hub.page.show_card()
@@ -425,7 +432,7 @@ def studio(hub, monkeypatch, tmp_path, qtbot):
     root = tmp_path / "plugins/test-card"
     (root / "ui").mkdir(parents=True)
     write_text_keep_eol(root / "ui/__init__.py", "# 原插件")
-    info = SimpleNamespace(plugin_type="user", path=root, overridden_by="")
+    info = SimpleNamespace(plugin_type="user", path=root, overridden_by="", is_system=False)
     monkeypatch.setitem(PluginManager.get_instance()._plugins, "test-card", info)
     monkeypatch.setattr(preview, "get_app_data_dir", lambda: tmp_path)
     hub.writer = Mock()
@@ -497,6 +504,7 @@ def test_studio_edit_menu_and_revalidation(studio, qtbot):
     studio.point(".menu li:last-child", Qt.MouseButton.LeftButton)
     qtbot.waitUntil(lambda: js("!studio.panel.hidden"))
     assert js("document.querySelector('.studio-diagram').hidden")
+    assert js("document.querySelector('.studio-feedback button').textContent") == "标注修改"
     js("document.querySelector('#studio-brief').value = '保留筛选'; studio.open(''); studio.open('test-card')")
     assert js("document.querySelector('#studio-brief').value") == "保留筛选"
     studio.user_plugins.clear()
@@ -1031,7 +1039,7 @@ def register_ui(registry):
     assert track.entry == "same" and track.session.ready.entry == "same"
     work = track.session.work / "test-card"
     assert not (work / "config.json").exists()
-    assert trial.install.text() == "更新"
+    assert trial.install.text() == "更新" and not trial.install.isEnabled()
     studio.writer.assert_not_called()
     sender.assert_not_called()
     bar = trial.feedback
@@ -1052,6 +1060,7 @@ def register_ui(registry):
     qtbot.waitUntil(lambda: bool(trial.widget and trial.widget.button.text() == "喂小鱼"))
     assert (root / "ui/__init__.py").read_text() == original
     assert UITrial.restore_all()[0].record["entry"] == "same"
+    assert trial.install.isEnabled()
 
     # 模拟正式版已更新，旧记录再改要以新安装内容为准，不能写回已安装记录。
     write(root / "ui/__init__.py", original.replace("喂食", "喂小鱼"))

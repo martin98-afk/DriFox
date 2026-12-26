@@ -608,17 +608,19 @@ kit.list = function (host, opts) {
 let openMenu = null;
 function closeMenu(restoreFocus = true) {
     if (!openMenu) return;
-    const { node, trigger } = openMenu;
+    const { node, trigger, onClose } = openMenu;
     openMenu = null;
     node.remove();
+    if (onClose) onClose();
     if (trigger) {
         trigger.setAttribute('aria-expanded', 'false');
         if (restoreFocus && trigger.isConnected) trigger.focus();
     }
 }
-kit.menu = function (x, y, items, trigger) {
+kit.menu = function (x, y, items, trigger, options = {}) {
     closeMenu(false);
     const node = el('ul', 'menu');
+    if (options.className) node.classList.add(options.className);
     node.setAttribute('role', 'menu');
     for (const item of items || []) {
         if (item === '-') { node.appendChild(el('hr')); continue; }
@@ -648,17 +650,21 @@ kit.menu = function (x, y, items, trigger) {
     const top = Math.max(inset, Math.min(y, window.innerHeight - box.height - inset));
     node.style.left = left + 'px';
     node.style.top = top + 'px';
-    openMenu = { node, trigger };
+    openMenu = { node, trigger, onClose:options.onClose, passive:options.passive, toggle:options.toggle };
     if (trigger) trigger.setAttribute('aria-expanded', 'true');
     node.tabIndex = -1;
-    node.focus();
+    if (!options.passive) node.focus();
     return node;
 };
 document.addEventListener('mousedown', (e) => {
-    if (openMenu && !openMenu.node.contains(e.target)) closeMenu(false);
+    if (!openMenu || openMenu.node.contains(e.target)) return;
+    if (openMenu.toggle && openMenu.trigger?.contains(e.target)) return;
+    closeMenu(false);
 }, true);
 document.addEventListener('keydown', (e) => {
     if (!openMenu) return;
+    // 悬停打开的菜单不抢输入框焦点或按键。
+    if (openMenu.passive) { closeMenu(false); return; }
     if (e.key === 'Tab') { closeMenu(); return; }
     const items = Array.from(openMenu.node.querySelectorAll('li:not([aria-disabled])'));
     const index = items.indexOf(document.activeElement);

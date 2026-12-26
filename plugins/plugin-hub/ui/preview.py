@@ -837,7 +837,7 @@ class TrialPanel(QWidget):
         self._favorite_icon()
         self._heading()
         self.show_hint()
-        self.install.setEnabled(True)
+        self._sync_update()
         self.like.setEnabled(True)
         if not track.live and track.session.liked == len(track.session.revisions):
             self.like.setDisabled(True)
@@ -876,7 +876,13 @@ class TrialPanel(QWidget):
         track.save()
         track.report()
         self.render_choices()
+        self._sync_update()
         self.show_hint()
+
+    def _sync_update(self):
+        changed = self.track.session.has_update()
+        self.install.setEnabled(changed)
+        self.install.setToolTip("" if changed else "和已安装版本相同，有改动后即可更新")
 
     def _style_notice(self):
         fg = "#1b2942" if theme_manager.is_light_theme() else "#eff1f6"
@@ -1035,6 +1041,7 @@ class TrialPanel(QWidget):
         self.edit.show()
         placement = self.track.session.ready.placement
         can_open = placement in PLACEMENTS or placement == "top"
+        self.install.setToolTip("")
         self.install.setText("立即打开" if can_open else "已安装")
         self.install.setEnabled(can_open)
 

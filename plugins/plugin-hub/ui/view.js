@@ -67,7 +67,7 @@ function groupedRows(items) {
     return rows;
 }
 function render() {
-    closeMenu(false);
+    dismissActions();
     const items = tiles();
     const shown = items.length - 1;
     searchHint.textContent = entries.length && window.innerWidth >= 310 ? `搜索 ${entries.length} 个插件` : '搜索插件';
@@ -118,6 +118,9 @@ function placement(tile) {
 function pinLabel(pinned) {
     return pinned ? {icon:'unpin', label:'取消固定', hint:'取消固定'} : {icon:'pin', label:'固定到常驻区', hint:'固定'};
 }
+function canAnnotate(tile) {
+    return tile.editable && !tile.launcher && (tile.kind !== 'sidebar' || !!tile.container);
+}
 function entryActions(tile) {
     const {key, kind} = tile;
     const actions = [];
@@ -125,17 +128,22 @@ function entryActions(tile) {
         for (const [container, label] of positions) {
             actions.push({
                 icon:container, label:container === 'full' ? label : '移到' + label, checked:tile.container === container,
-                hint:container === 'full' ? '替换' : '', action:() => call('move', {key, kind, container}),
+                dock:container, caption:container === 'full' ? '聊天区' : label,
+                action:() => call('move', {key, kind, container}),
             });
         }
         actions.push({
-            icon:'inbox', label:'移到输入框上方', checked:tile.container === 'completion', menuOnly:true,
+            icon:'inbox', label:'移到输入框上方', checked:tile.container === 'completion',
+            dock:'completion', caption:'输入框上方',
             action:() => call('move', {key, kind, container:'completion'}),
         });
         actions.push('-');
     }
     if (kind === 'card' || kind === 'window') {
-        actions.push({icon:'external', label:'弹出', action:() => call('popout', {key, kind})});
+        actions.push({
+            icon:'external', label:'弹出', dock:'external', caption:'弹出',
+            checked:kind === 'window' && !tile.container, action:() => call('popout', {key, kind}),
+        });
     }
     if (tile.plugin) {
         actions.push({
@@ -144,7 +152,7 @@ function entryActions(tile) {
         });
     }
     if (tile.editable) {
-        if (!tile.launcher && (kind !== 'sidebar' || tile.container)) {
+        if (canAnnotate(tile)) {
             actions.push({icon:'mark', label:'标注修改', action:() => call('annotate', {plugin:tile.plugin, key, kind})});
         }
         actions.push({icon:'edit', label:'让 AI 修改', menuOnly:true, action:() => studio.open(tile.plugin)});
@@ -160,6 +168,77 @@ function tileHue(name) {
     return hues[hash % hues.length];
 }
 
+// 位置入口停留后可直接选，点击则立即展开并保持。指针经过其他卡片时不弹菜单。
+let dockDelay;
+function dismissActions() {
+    clearTimeout(dockDelay);
+    closeMenu(false);
+}
+function dockButton(card, options, preview) {
+    const button = kit.button('位置', {variant:'ghost', title:'选择显示位置'});
+    button.classList.add('hub-dock');
+    button.append(icon('chevron',12));
+    button.tabIndex = -1;
+    button.setAttribute('aria-haspopup','menu');
+    button.setAttribute('aria-expanded','false');
+    const choices = options.filter(item => item.dock);
+    const items = choices.map(item => ({...item, label:item.caption}));
+    let leaveDelay;
+    function leave() {
+        clearTimeout(dockDelay);
+        clearTimeout(leaveDelay);
+        leaveDelay = setTimeout(() => {
+            if (openMenu?.trigger === button && openMenu.passive) closeMenu(false);
+        }, 170);
+    }
+    function show(passive) {
+        const rect = card.getBoundingClientRect();
+        const menu = kit.menu(rect.left, rect.bottom + 4, items, button, {
+            className:'hub-picker', passive, toggle:true,
+            onClose:() => {
+                clearTimeout(leaveDelay);
+                card.classList.remove('choosing');
+                preview(null);
+            },
+        });
+        card.classList.add('choosing');
+        menu.setAttribute('aria-label','选择显示位置');
+        const above = rect.top - 8;
+        const below = innerHeight - rect.bottom - 8;
+        const up = below < menu.offsetHeight && above > below;
+        // 不覆盖触发按钮，矮窗口里允许选单独立滚动。
+        menu.style.maxHeight = Math.max(40, up ? above : below) + 'px';
+        menu.style.top = Math.max(4, up ? rect.top - menu.offsetHeight - 4 : rect.bottom + 4) + 'px';
+        menu.onmouseenter = () => clearTimeout(leaveDelay);
+        menu.onmouseleave = () => { preview(null); leave(); };
+        Array.from(menu.children).forEach((item, i) => {
+            const option = choices[i];
+            item.title = option.label;
+            item.classList.add(option.icon === 'external' ? 'hub-popout' : 'hub-position');
+            if (option.checked) item.classList.add('current');
+            item.onmouseenter = item.onfocus = () => preview(option);
+        });
+    }
+    button.onmouseenter = event => {
+        clearTimeout(leaveDelay);
+        clearTimeout(dockDelay);
+        if (event.buttons || openMenu) return;
+        dockDelay = setTimeout(() => {
+            if (button.isConnected && button.matches(':hover') && !openMenu) show(true);
+        }, 260);
+    };
+    button.onmouseleave = leave;
+    button.onclick = () => {
+        clearTimeout(dockDelay);
+        if (openMenu?.trigger !== button) show(false);
+        else if (openMenu.passive) {
+            openMenu.passive = false;
+            openMenu.node.focus();
+        } else closeMenu();
+    };
+    return button;
+}
+
 function appendActions(card, open, tile) {
     const options = entryActions(tile);
     if (!options.length) return;
@@ -173,21 +252,22 @@ function appendActions(card, open, tile) {
     open.append(diagram);
     if (home) card.dataset.dock = home;
     function preview(option) {
-        const dock = option?.icon === 'mark' ? home : option?.icon || home;
+        const dock = option?.dock || (option?.pin ? option.icon : home);
         if (dock) card.dataset.dock = dock;
         else delete card.dataset.dock;
-        hint.textContent = option?.hint || option?.label || '';
+        hint.textContent = option?.hint || option?.caption || option?.label || '';
         card.classList.toggle('previewing', !!option);
     }
+    if (options.some(item => item.dock)) controls.append(dockButton(card, options, preview));
     for (const option of options) {
-        if (option === '-' || option.menuOnly) continue;
+        if (option === '-' || option.dock || option.menuOnly) continue;
         const button = kit.button('', {variant:'ghost', title:option.label, onClick:option.action});
-        if (!option.pin) button.append(icon(option.icon, 15, option.checked ? '--accent' : '--text-secondary'));
         // 每行只留一个 Tab 停靠点，方向键打开同一份菜单。
         button.tabIndex = -1;
-        if (option.icon === 'external') button.classList.add('hub-popout');
-        else if (option.icon === 'mark') button.classList.add('hub-annotate');
-        else if (option.pin) {
+        if (option.icon === 'mark') {
+            button.classList.add('hub-annotate');
+            button.append(icon('mark', 14), el('span', '', '标注'));
+        } else if (option.pin) {
             button.classList.add('hub-pin-action');
             const rail = el('span', 'hub-pin-map');
             diagram.append(rail);
@@ -202,7 +282,8 @@ function appendActions(card, open, tile) {
                 Object.assign(option, pinLabel(pinned));
                 button.title = option.label;
                 button.setAttribute('aria-label', option.label);
-                button.replaceChildren(icon(option.icon, 15, pinned ? '--accent' : '--text-secondary'));
+                button.classList.toggle('pinned', pinned);
+                button.replaceChildren(icon(option.icon, 14), el('span', '', option.hint));
                 rail.replaceChildren(icon(option.icon, 16, '--accent'));
                 if (pinned) card.append(badge);
                 else badge.remove();
@@ -211,12 +292,11 @@ function appendActions(card, open, tile) {
                 }
             };
             card.updatePin(tile.pinned);
-        } else button.classList.add('hub-position');
-        if (option.checked) button.classList.add('current');
-        button.onmouseover = () => preview(option);
+        }
+        button.onmouseenter = () => preview(option);
+        button.onmouseleave = () => preview(null);
         controls.append(button);
     }
-    controls.onmouseout = () => preview(null);
     open.setAttribute('aria-haspopup', 'menu');
     open.setAttribute('aria-expanded', 'false');
     open.setAttribute('aria-keyshortcuts', 'ArrowRight Shift+F10');
@@ -377,18 +457,18 @@ document.addEventListener('keydown', event => {
 
 // Qt 侧空白区点击、切页和窗口切换都可从这里结束交互，不清空搜索词。
 window.dismissHubInteraction = () => {
-    closeMenu(false);
+    dismissActions();
     document.activeElement?.blur();
 };
 window.addEventListener('blur', window.dismissHubInteraction);
 window.addEventListener('resize', () => {
-    closeMenu(false);
+    dismissActions();
     const next = syncWidth();
     searchHint.textContent = entries.length && window.innerWidth >= 310 ? '搜索 '+entries.length+' 个插件' : '搜索插件';
     search.querySelector('.hub-key').hidden = window.innerWidth < 310;
     if (columns !== next) { columns = next; render(); }
 });
-body.addEventListener('scroll', () => closeMenu(false), true);
+body.addEventListener('scroll', dismissActions, true);
 
 // 灵感位只展示制作进度。真正的插件由宿主挂在相邻 Qt 容器里，保留原生输入与焦点。
 function makeGallery() {
@@ -554,8 +634,9 @@ function makeStudio() {
         const editing = plugin || revising;
         start.querySelector('span').textContent = editing ? '发送修改' : '开始制作';
         feedback.hidden = !editing;
-        annotate.hidden = !plugin || revising || !entries.some(t => t.plugin === plugin &&
-            !t.launcher && (t.kind !== 'sidebar' || t.container));
+        if (plugin && !revising && entries.some(t => t.plugin === plugin && canAnnotate(t))) {
+            if (!annotate.parentNode) feedback.prepend(annotate);
+        } else annotate.remove();
         label.textContent = editing ? '改插件' : '创建插件';
         target.hidden = revising || (!plugin && !targets.length);
         target.querySelector('span').textContent = plugin ? (item?.title || plugin) + ' · 换一个' : innerWidth < 326 ? '改已有' : '修改已有插件';
@@ -681,7 +762,6 @@ function makeStudio() {
         persist();
         call('annotate', {plugin});
     }});
-    feedback.append(annotate);
     for (const [name,text] of [['更简洁','常用操作放在最前面，次要选项收起。'],['字大一点','放大文字和按钮，窄屏也能看全。'],['操作有反馈','操作后显示结果，失败时提示我下一步怎么做。']]) {
         feedback.append(kit.button(name, {size:'sm', title:text, onClick:() => {
             const next = brief.value.includes(text) ? brief.value.replace(text,'').trim() : (brief.value.trim() + ' ' + text).trim();
