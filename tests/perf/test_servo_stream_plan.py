@@ -23,7 +23,7 @@ def test_plan_geometry(stream_card, qtbot):
     assert js("!!window._dfxStreamPlan")
     qtbot.waitUntil(lambda: not view._image.isNull(), timeout=10000)
     js("""
-        window.planMeasure = function(prepared, suffix) {
+        window.planMeasure = function(prepared, suffix, mixed=false) {
             const box = document.createElement('div');
             box.style.cssText = 'position:fixed;left:0;top:0;width:421px;font-size:17px;line-height:24px;'
                 + 'word-break:normal;visibility:visible';
@@ -32,7 +32,8 @@ def test_plan_geometry(stream_card, qtbot):
             document.body.appendChild(box);
             const range = document.createRange();
             const records = [];
-            const body = '山川日月天地玄黄'.repeat(200) + suffix;
+            const body = (mixed === 1 ? '开始。' : '')
+                + (mixed === 2 ? '山川日月，天地。' : '山川日月天地玄黄').repeat(200) + suffix;
             const from = performance.now();
             try {
                 if (prepared === 1) box.style.setProperty('--dfx-stream-plan', body);
@@ -76,6 +77,21 @@ def test_plan_geometry(stream_card, qtbot):
         assert hits
         if live:
             assert joins
+    for pattern in ((1, 2) if live else ()):
+        times = []
+        for prepared in (0, 2):
+            elapsed, records = json.loads(js(f"planMeasure({prepared}, '甲', {pattern})", timeout_ms=30000))
+            if prepared == 0:
+                mixed_reference = records
+            else:
+                assert mixed_reference == records
+            times.append(elapsed)
+        qtbot.wait(30)
+        # 进程日志只保留尾部，密集标点不能沿用上一组的命中记录。
+        mixed_hits = _hits(view, "混排断点复用") if pattern == 1 else None
+        print("MIXED_RESULT", json.dumps(dict(pattern=pattern, normal=times[0], tail=times[1], hits=mixed_hits)), flush=True)
+        if pattern == 1 and os.getenv("DRIFOX_STREAM_TRACE") == "1" and view.__dict__.get("_session_rows"):
+            assert mixed_hits
 
 
 def test_plan_reveal(stream_card, qtbot):

@@ -1752,6 +1752,12 @@ class OpenAIChatWorker(QThread):
             if not backend or not backend.hook_manager:
                 return None
 
+            # 普通工具循环每步都会触发这两个事件。没有订阅时无需计算整份会话的用量快照。
+            if event_name in ("PreAssistantMessage", "PostAssistantMessage"):
+                has_rules = getattr(backend.hook_manager, "has_event_rules", None)
+                if callable(has_rules) and has_rules(event_name) is False:
+                    return None
+
             # 获取 session_id：优先本 worker 所属会话（并发下窗口当前会话可能是别的）
             _session_id = worker_session_id
             workdir = None
@@ -3661,6 +3667,11 @@ class OpenAIChatWorker(QThread):
                     self._emit_with_callback("finished_with_content", self.finished_with_content, final_response)
                     return
 
+                # 工具结果已配对并保留。失败走错误终态，不放行待切换的会话动作。
+                if interject_tool_results is None and (reason := progress.failure_limit(tool_results)):
+                    self._fail_limit(current_session_messages, "tool_retry_exhausted", reason)
+                    return
+
                 # ========== 视觉模型注入：截图/read图片 → base64 图片 ==========
                 vision_injected = self._try_inject_vision_content(
                     tool_results,
@@ -3682,8 +3693,12 @@ class OpenAIChatWorker(QThread):
                 if not vision_injected:
                     self._append_to_api_cache(response_sequence)
                     if (
-                        tool_results and interject_tool_results is None and not self._stop_hook_active
-                        and not events.steering and events.allowed_tools is None and not self._has_pending_interject()
+                        tool_results
+                        and interject_tool_results is None
+                        and not self._stop_hook_active
+                        and not events.steering
+                        and events.allowed_tools is None
+                        and not self._has_pending_interject()
                         and current_messages[-1].get("role") == "tool"
                     ):
                         from app.core.services.capability_delivery import tool_feedback

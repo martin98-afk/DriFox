@@ -341,7 +341,10 @@ class _FakeCardManager:
     def on_card_hidden(self, window_id, card_id, callback):
         self.hidden_callbacks.setdefault(card_id, []).append(callback)
 
-    def hide_card(self, card_id, window_id):
+    def hide_card(self, card_id, window_id, *, from_widget=False):
+        pass
+
+    def show_card(self, card_id, window_id, *, resume=False):
         pass
 
     def is_card_visible(self, card_id, window_id):
@@ -425,7 +428,7 @@ def test_show_floating_card_registers_as_system_card():
 
 
 class _VisibleCardManager(_FakeCardManager):
-    """模拟卡片始终可见的 CardManager（触发 move_floating_card 重建路径）"""
+    """模拟卡片始终可见的 CardManager（触发 move_floating_card 迁移路径）"""
 
     def is_card_visible(self, card_id, window_id):
         return True
@@ -723,8 +726,8 @@ def _register_move_card(reg, main_widget):
     )
 
 
-def test_move_floating_card_switches_container_and_rebuilds():
-    """可见卡片 move：更新注册方位 + 销毁旧实例 + 按新方位重建显示"""
+def test_move_floating_card_switches_container_and_reuses_widget():
+    """可见卡片 move 保留已创建的实例"""
     reg = UIPluginRegistry.get_instance()
     reg.reset()
     main_widget = _FakeMainWidgetVisibleCard()
@@ -735,11 +738,13 @@ def test_move_floating_card_switches_container_and_rebuilds():
     assert len(main_widget._top_card_container.added) == 1
     assert main_widget._top_card_container.added[0][0] == "plug-move"
 
-    # 移动到底部 → 注册信息更新 + 重建到 bottom 容器
+    card = reg.get_floating_card_widget("plug-move")
+    # 移动到底部 → 注册信息更新 + 挂到 bottom 容器
     assert reg.move_floating_card("plug-move", "bottom") is True
     assert reg.get_floating_cards()["plug-move"].container == "bottom"
     assert len(main_widget._bottom_card_container.added) == 1
-    assert main_widget._bottom_card_container.added[0][0] == "plug-move"
+    assert main_widget._bottom_card_container.added[0] == ("plug-move", card)
+    assert card is not None and not card.deleted
 
     # 清理
     from app.core.commands.command_manager import CommandManager
@@ -758,6 +763,7 @@ def test_move_floating_card_hidden_card_updates_only_and_bounds():
 
     # 首次显示（is_card_visible 恒 False → 隐藏状态）
     reg._show_floating_card("plug-move")
+    card = reg.get_floating_card_widget("plug-move")
     top_count = len(main_widget._top_card_container.added)
     assert top_count == 1
 
@@ -770,6 +776,10 @@ def test_move_floating_card_hidden_card_updates_only_and_bounds():
     assert reg.move_floating_card("plug-move", "bottom") is True
     assert len(main_widget._top_card_container.added) == top_count
     assert len(main_widget._bottom_card_container.added) == 0
+
+    reg.toggle_floating_card("plug-move")
+    assert main_widget._bottom_card_container.added == [("plug-move", card)]
+    assert card is not None and not card.deleted
 
     # 非法方位 → False
     assert reg.move_floating_card("plug-move", "diagonal") is False

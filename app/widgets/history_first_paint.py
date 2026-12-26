@@ -333,6 +333,7 @@ class HistoryFirstPaintGate(QObject):
         self._last_layout_height = None
         self._layout_quiet_since = self._started_at
         self._launch_wait_ms = None
+        self._opening_launch = False
         self._settled_bottom_viewport = False
         self._visible_stable_samples = 0
         self._hint_visible = False
@@ -505,14 +506,23 @@ class HistoryFirstPaintGate(QObject):
         # 冷启动可能用完布局的整个期限。只给带原图交接标记的混排首组单独计启动期。
         # 进入首个可执行文档后开始算排版时间，卡死时总等待仍有界，手动滚动始终优先。
         opening = state.get("opening_pending", False)
+        # 只对仍在启动的本机进程扩展交接期。已有文档、退出和切换会话均不能续期。
+        launching = opening and state.get("opening_launch") and not state.get("opening_ready")
+        self._opening_launch |= bool(launching)
+        launch_cap = (4 if self._opening_launch else 1) * MAX_WAIT_MS
         if self._launch_wait_ms is None and (not opening or state.get("opening_ready")):
-            self._launch_wait_ms = min(elapsed, MAX_WAIT_MS) if opening else 0
+            # 快到达启动硬期限时首次收到文档，仍给真实首帧完整的一段排版时间。
+            # 只允许一次交接。一直没有文档的进程不会获得这段额外等待。
+            ready_cap = launch_cap + MAX_WAIT_MS if self._opening_launch else launch_cap
+            self._launch_wait_ms = min(elapsed, ready_cap) if opening else 0
         if settled and visible_stable and (bottom_ready or (not opening and quiet_ms >= hold_ms)):
             self.reveal(stick_bottom=not at_reading_position, animate=True)
             return
 
         stagnant = pending > 0 and unrendered == 0 and self._visible_stable_samples >= _QUIET_TICKS
-        launch = self._launch_wait_ms if self._launch_wait_ms is not None else MAX_WAIT_MS
+        launch = self._launch_wait_ms
+        if launch is None:
+            launch = launch_cap if launching else MAX_WAIT_MS
         if (stagnant and not opening) or elapsed >= MAX_WAIT_MS + launch:
             self.reveal(stick_bottom=not at_reading_position)
             return

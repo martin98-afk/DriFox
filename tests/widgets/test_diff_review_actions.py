@@ -283,15 +283,78 @@ def test_rail_spans_whole_change_and_targets_clicked_line(review, qtbot, prefix,
     assert js(f"pick('.rail .{kind}').offsetHeight===pick('.rail').offsetHeight")
 
 
-def test_rail_scales_mixed_changes(review):
+def test_rail_marks_align_with_rendered_rows(review):
     load, view, host, added = review
     patch = "--- a/a.txt\n+++ b/a.txt\n@@ -1,3 +1,5 @@\n-old\n+new\n+added\n+extra\n same\n-removed\n+last\n"
     js = load(DiffHtmlGenerator.generate_html_report(patch))
-    assert js("pick('.rail .add').offsetHeight / pick('.rail').offsetHeight") == pytest.approx(3 / 7, abs=0.01)
-    assert js("pick('.rail .del').offsetHeight / pick('.rail').offsetHeight") == pytest.approx(1 / 7, abs=0.01)
+    # 轨道标记按正文实际像素定位：改动块与对应行上下对齐，而不是按行数均分整条轨道。
+    assert js("""(() => {
+        const rows = document.querySelectorAll('.du-row[data-type=added]');
+        const mark = pick('.rail .add').getBoundingClientRect();
+        const first = rows[0].getBoundingClientRect(), last = rows[rows.length-1].getBoundingClientRect();
+        return Math.abs(mark.top-first.top) < 1.5 && Math.abs(mark.bottom-last.bottom) < 1.5;
+    })()""")
+    assert js("""(() => {
+        const mark = pick('.rail .del').getBoundingClientRect();
+        const row = pick('.du-row[data-type=deleted]').getBoundingClientRect();
+        return Math.abs(mark.top-row.top) < 1.5 && Math.abs(mark.bottom-row.bottom) < 1.5;
+    })()""")
     js("tap('#btn-split')")
-    assert js("pick('.rail .mod').offsetHeight / pick('.rail').offsetHeight") == pytest.approx(1 / 5, abs=0.01)
-    assert js("pick('.rail .add').offsetHeight / pick('.rail').offsetHeight") == pytest.approx(2 / 5, abs=0.01)
+    assert js("""(() => {
+        const rows = document.querySelectorAll('.ds-pair.add');
+        const mark = pick('.rail .add').getBoundingClientRect();
+        const first = rows[0].getBoundingClientRect(), last = rows[rows.length-1].getBoundingClientRect();
+        return Math.abs(mark.top-first.top) < 1.5 && Math.abs(mark.bottom-last.bottom) < 1.5;
+    })()""")
+    assert js("""(() => {
+        const mark = pick('.rail .mod').getBoundingClientRect();
+        const row = pick('.ds-pair.mod').getBoundingClientRect();
+        return Math.abs(mark.top-row.top) < 1.5 && Math.abs(mark.bottom-row.bottom) < 1.5;
+    })()""")
+
+
+def test_rail_marks_follow_wrapped_rows(review):
+    load, view, host, added = review
+    view.resize(330, 620)
+    patch = (
+        "--- a/a.py\n+++ b/a.py\n@@ -169,7 +169,9 @@\n"
+        " def _eligible_directory(root, args):\n"
+        '     if "include" not in args:\n'
+        "+        # Keep the default traversal bounded so generated or vendored trees are not scanned.\n"
+        '+        return "max_entries" in args and os.path.isdir(root)\n'
+        '     suffix = args["include"][1:]\n'
+        "     total = count = 0\n"
+        "     with os.scandir(root) as entries:\n"
+    )
+    js = load(DiffHtmlGenerator.generate_html_report(patch))
+    # 窄宽度下改动行自动换行，轨道标记仍贴合改动块的实际像素范围，不随视口拉伸。
+    assert js("""(() => {
+        const rows = Array.from(document.querySelectorAll('.du-row[data-type=added]'));
+        const mark = pick('.rail .add').getBoundingClientRect();
+        const first = rows[0].getBoundingClientRect(), last = rows[rows.length-1].getBoundingClientRect();
+        const bottom = pick('.rail').getBoundingClientRect().bottom;
+        return rows.length === 2 && last.height > 30 &&
+            Math.abs(mark.top-first.top) < 1.5 && Math.abs(mark.bottom-last.bottom) < 1.5 &&
+            bottom-mark.bottom > 40;
+    })()""")
+
+
+def test_rail_marks_scale_with_scroll_height(review, qtbot):
+    load, view, host, added = review
+    view.resize(482, 500)
+    patch = "--- a/a.py\n+++ b/a.py\n@@ -1,240 +1,240 @@\n"
+    patch += "".join(f"-old_{i}\n+new_{i}\n ctx_{i}_a\n ctx_{i}_b\n ctx_{i}_c\n" for i in range(1, 61))
+    js = load(DiffHtmlGenerator.generate_html_report(patch))
+    # 内容超过视口时，轨道标记与滚动条滑块共用 scrollHeight 坐标；未挂载的远处改动也能点击定位。
+    assert js("""(() => {
+        const scroll = pick('.diff-scroll'), rail = pick('.rail'), mark = document.querySelectorAll('.rail button')[30];
+        const expected = (8 + 30*5*25) * rail.clientHeight / scroll.scrollHeight;
+        return Math.abs(mark.getBoundingClientRect().top - rail.getBoundingClientRect().top - expected) < 2;
+    })()""")
+    js("""const mark = document.querySelectorAll('.rail button')[30], rect = mark.getBoundingClientRect();
+        mark.dispatchEvent(new MouseEvent('click',{bubbles:true,clientY:rect.top+rect.height/2}))""")
+    qtbot.waitUntil(lambda: js("pick('.current-line .du-code')?.textContent === 'old_31'"))
+    assert js("pick('.diff-scroll').scrollTop") > 0
 
 
 @pytest.mark.parametrize("light", [True, False])

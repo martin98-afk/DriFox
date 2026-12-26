@@ -243,6 +243,8 @@ only-in-new-session
 验证 foo.py
 ## 用户偏好与约束
 不要发布"""
+        # 现场首稿 3431 字。长正文从工具入队到新会话接收都不得截断。
+        body = body.replace("版本 1", "版本 1\n" + "完整交接依据。\n" * 800)
         result = _load_tool()._update_handoff_impl(body, switch=True, tool_ctx=ctx)
         assert result.end_turn, result.content
     finally:
@@ -254,7 +256,7 @@ only-in-new-session
     target = mw._current_session_id
     flow["history_sids"].add(target)
     qt.waitUntil(lambda: bool(engines[target].sent))
-    assert len(seen) == 1 and seen[0][0] == target and "only-in-new-session" in seen[0][1]
+    assert len(seen) == 1 and seen[0][0] == target and body in seen[0][1]
     assert len(engines[a].sent) == len(engines[target].sent) == 1
     assert not get_action_queue().peek(mw._window_id)
     engines[target].emit("stream_finished", "done")

@@ -96,7 +96,7 @@ def test_post_tool_hook_uses_current_request_not_stale_ui():
     captured = []
     hooks = SimpleNamespace(trigger_event=lambda event, **kw: captured.append(kw["context"]))
     executor = MagicMock(
-        _backend=SimpleNamespace(session_manager=None, hook_manager=hooks),
+        _backend=SimpleNamespace(session_manager=None, hook_manager=hooks, _window_id="source-window"),
         _resolve_session_workdir=lambda sid: "",
         _get_context_usage_info=lambda sid: (99, 100),
     )
@@ -105,3 +105,4 @@ def test_post_tool_hook_uses_current_request_not_stale_ui():
             executor, "read", {}, session_id="s1", current_message_text="", projected_usage=usage
         )
     assert [entry["token_ratio"] for entry in captured] == [0.30, 0.99]
+    assert all(entry["window_id"] == "source-window" for entry in captured)

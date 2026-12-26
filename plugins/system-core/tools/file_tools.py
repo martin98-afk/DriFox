@@ -492,6 +492,8 @@ def _read_impl(tool_ctx, **kwargs):
                     return ToolResult(False, error="symbols 模式需要非空 symbols 数组；先用 mode=outline 获取符号名")
                 missing = [name for name in names if name not in index]
                 if missing:
+                    if tool_ctx.get("explicit_symbol_limit"):
+                        return ToolResult(False, error="指定的 Python 定义未找到，按需用 grep 或 outline 定位。")
                     available = ", ".join(index) if len(index) <= 20 else ", ".join(list(index)[:20]) + ", …"
                     suffix = f"；可用符号：{available}" if available else "；文件中没有可定位的函数或类"
                     return ToolResult(
@@ -1024,20 +1026,22 @@ _GREP_CHUNK = 64 * 1024
 
 def _grep_literal(pattern: re.Pattern) -> str | None:
     """仅加速普通文本及转义标点；内联标志、字符类、零宽匹配等走原正则。"""
+    if re.search(r"[\ud800-\udfff]", pattern.pattern):
+        return None
     if pattern.flags != re.UNICODE or not re.fullmatch(r"(?:[^\\.^$*+?{}\[\]|()\r\n]|\\[^\w\r\n])+", pattern.pattern):
         return None
     return re.sub(r"\\([^\w])", r"\1", pattern.pattern)
 
 
-def _contains_literal(stream, needle: str) -> bool:
+def _contains_literal(stream, needle: str | bytes) -> bool:
     """只查路径时无需补齐超长行。保留可能跨块的匹配前缀。"""
-    carry = ""
+    carry = needle[:0]
     size = max(_GREP_CHUNK, len(needle))
     while block := stream.read(size):
         block = carry + block
         if needle in block:
             return True
-        carry = block[1 - len(needle) :] if len(needle) > 1 else ""
+        carry = block[1 - len(needle) :] if len(needle) > 1 else needle[:0]
     return False
 
 
@@ -1125,7 +1129,19 @@ def _grep_file(file_path: Path, display: str, pattern: re.Pattern, context: int,
     trailing_end = 0
     omitted = False
     try:
-        with file_path.open(encoding="utf-8-sig", errors="replace") as stream:
+        with file_path.open("rb") as source:
+            # 对稀疏字面量先在字节流中排除未命中文件。命中仍按原来的 BOM、换行和行号
+            # 规则解码；替换字符可能由非法 UTF-8 产生，不能按字节排除。
+            if needle and "\ufffd" not in needle and source.seekable():
+                if not _contains_literal(source, needle.encode("utf-8")):
+                    return 0, "", False
+                # 除开头可能被移除的 BOM 外，UTF-8 的精确字节命中也足以确认路径。
+                if files_only and "\ufeff" not in needle:
+                    return (0, "", True) if limit == 0 else (1, display, False)
+                source.seek(0)
+            if context:
+                needle = None
+            stream = io.TextIOWrapper(source, encoding="utf-8-sig", errors="replace")
             if files_only and needle:
                 if not _contains_literal(stream, needle):
                     return 0, "", False
@@ -1189,7 +1205,7 @@ def _grep_impl(tool_ctx, **kwargs):
         if not search_root.exists():
             return ToolResult(False, error=f"Path not found: {path}")
         pattern = _compile_grep_pattern(pattern_str)
-        needle = None if context else _grep_literal(pattern)
+        needle = _grep_literal(pattern)
         single_file = search_root.is_file()
         files_truncated = False
         skipped = False

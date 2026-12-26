@@ -1,12 +1,13 @@
 """只在同一个历史占位的交接期复用真实 Servo 像素。"""
 
 from copy import copy
-from weakref import WeakKeyDictionary
+from weakref import WeakKeyDictionary, ref
 
 from PyQt5.QtGui import QImage
 
 from app.utils.design_tokens import Colors, chat_font_family, scale_font_size
-from app.widgets.history_scene import RasterScene
+from app.widgets.history_scene import RasterScene, scroll_encoder
+from app.widgets.servo_features import session_rows_enabled
 
 try:
     from compression import zstd as codec
@@ -17,7 +18,42 @@ except ImportError:
 # 不在会话对象中保留图片。占位消失后自动释放，跨窗口共享一个压缩字节上限。
 MAX_HISTORY_IMAGE_BYTES = 6 * 1024 * 1024
 _LIMIT = 8 * 1024 * 1024
-_frames = WeakKeyDictionary()
+
+
+class FrameStore:
+    """按占位生命期结算。替换、取走和对象销毁只归还当前记录的字节。"""
+
+    def __init__(self, budget):
+        self.items = {}
+        self.used = 0
+        self.budget = budget
+
+    def _discard(self, key):
+        frame = self.items.pop(key, None)
+        if frame is not None:
+            self.used -= len(frame.data)
+        return frame
+
+    def put(self, slot, frame):
+        key = ref(slot, self._discard)
+        self._discard(key)
+        charge = len(frame.data)
+        if charge >= self.budget:
+            return
+        while self.used + charge > self.budget:
+            self._discard(next(iter(self.items)))
+        self.items[key] = frame
+        self.used += charge
+
+    def get(self, slot):
+        return self.items.get(ref(slot))
+
+    def pop(self, slot, default=None):
+        frame = self._discard(ref(slot))
+        return default if frame is None else frame
+
+
+_frames = FrameStore(_LIMIT) if session_rows_enabled() else WeakKeyDictionary()
 
 
 def _style():
@@ -80,10 +116,10 @@ class HistoryFrame:
                 return frame
         return cls(
             image, text, replay=view.__dict__.get("_scene_replay", False), rows=height,
-            incremental=view.__dict__.get("_incremental_canvas", False),
+            incremental=view.__dict__.get("_incremental_canvas", False), workspace=scroll_encoder(view),
         )
 
-    def __init__(self, image, text, *, replay=False, rows=None, incremental=False):
+    def __init__(self, image, text, *, replay=False, rows=None, incremental=False, workspace=None):
         self.ratio = image.devicePixelRatioF()
         self.size = image.size()
         self.image_format = image.format()
@@ -97,11 +133,17 @@ class HistoryFrame:
         pixels = image.constBits()
         pixels.setsize(image.bytesPerLine() * self.size.height())
         self.data = (
-            RasterScene(memoryview(pixels), image.width(), self.size.height(), self.image_format, incremental=incremental)
+            RasterScene(
+                memoryview(pixels), image.width(), self.size.height(), self.image_format,
+                incremental=incremental, workspace=workspace,
+            )
             if replay else codec.compress(memoryview(pixels), level=1)
         )
 
     def store(self, slot):
+        if isinstance(_frames, FrameStore):
+            _frames.put(slot, self)
+            return
         if len(self.data) >= _LIMIT:
             return
         total = sum(len(item.data) for item in _frames.values())

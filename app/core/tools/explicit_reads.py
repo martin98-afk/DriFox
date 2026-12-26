@@ -149,7 +149,12 @@ def _request(text, *patterns):
 
 def requested_paths(text):
     # 用完整解析得到的分组，不能按“和”等字拆文件名，也不能只取多重后缀的前半段。
-    names = _request(text, _REQUEST, _READ_FIELDS, _ORDERED, _TRANSFER, _CHANGE, _COMPARE)
+    names = _request(text, _REQUEST, _READ_FIELDS, _ORDERED, _TRANSFER, _CHANGE)
+    if not names and (compared := _request(text, _COMPARE)):
+        if not re.search(
+            "文件名|路径|格式|时间|字节数|哈希|摘要值|校验和|属性|不读|别访问|filename|paths?|hash", text, re.I
+        ):
+            names = compared
     if not names and isinstance(text, str) and len(text) <= 512 and _FIX_SOURCE.match(text.strip()):
         # 仅排除独立的禁用 Shell 条款。内置 read 直接读取文本，原指令仍完整送给模型。
         request = re.sub(r"(?<=[，,。])\s*不要(?:运行|执行)(?:任何)?命令(?=[，,。！!]|$)", "", text)
@@ -174,7 +179,7 @@ def _python_target(text):
         return None
     path, symbol = (v.strip("`") for v in found)
     # 不能把“查找引用/调用方”扩成自动读取定义，后文中的路径不参与预读。
-    if not path.endswith(".py") or re.search("调用方|使用方|引用|调用点|示例|假设|只查|仅查|只搜|仅搜", text):
+    if not path.endswith(".py") or re.search("调用方|使用方|引用|调用点|示例|假设|只查|仅查|只搜|仅搜|别访问", text):
         return None
     return path.removeprefix("./"), symbol
 
@@ -238,6 +243,10 @@ class ReadBatch:
     root: Path
     session_id: str
     calls: dict[str, tuple[dict, int | None]]
+
+    @property
+    def symbol_limit(self):
+        return _MAX_BYTES
 
     def matches(self, reg, ctx, call_id, args):
         """审批和 PreToolUse 后重新核对会话、权限、路径和原始工具，拒绝参数改写。"""
@@ -357,7 +366,14 @@ def queue_reads(worker, messages):
         # 只对明确的源文件修复或替换且要求短答的任务暂存首个答复，普通读文件仍直接流式返回。
         if (
             batch.entry.name == "read"
-            and (_FIX_SOURCE.match(text) or _CHANGE.match(text))
+            and (
+                _FIX_SOURCE.match(text)
+                or _CHANGE.match(text)
+                or (
+                    _PYTHON_TARGET.match(text)
+                    and re.match(r"^(?:请|帮我|请帮我)?\s*(?:修复|修正|修补|优化|修改)", text)
+                )
+            )
             and re.search(r"(?:只|仅)(?:需)?(?:回复|回答|输出|返回)", text)
         ):
             from app.core.services.capability_delivery import DeliveryReview

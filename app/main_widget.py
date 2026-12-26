@@ -19610,6 +19610,10 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         card._round_index = user_round_index
         if live:
             card._question_live_round = user_round_index
+        elif self.chat_container.__dict__.get("_session_rows") and isinstance(content, str) and not image_attachments:
+            # 先按真实视口同步卡片，懒建气泡时直接使用同一宽度。插入后仍按原路径校正。
+            self._sync_single_card_width(card)
+            card._history_width = card._last_synced_width
         # 图片附件预览：正文下方缩略图条（恢复会话时 content 为 multimodal list，
         # 传入作路径失效兑底；发送当下 content 是纯文本，路径必然有效）
         # 不再以 image_attachments 非空为前提：修复前落库的历史消息（插话等）

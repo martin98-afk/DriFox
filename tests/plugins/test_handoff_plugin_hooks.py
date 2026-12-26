@@ -99,7 +99,7 @@ def test_threshold_uses_plugin_capability(monkeypatch, tmp_path):
     ctx = {"token_count": 80, "token_limit": 100, "session_id": "s1", "window_id": "w1"}
     assert not mod.hook("PostToolUse", ctx)
     assert not sent
-    assert mod.hook("PostToolUse", dict(ctx, token_count=91))
+    assert not mod.hook("PostToolUse", dict(ctx, token_count=91))
     assert len(sent) == 1
 
 
@@ -111,8 +111,9 @@ def test_trigger_skips_when_active(monkeypatch, tmp_path):
     monkeypatch.setattr(sdk, "caps_for", caps)
 
     ctx = {"token_count": 95, "token_limit": 100, "session_id": "s1", "window_id": "w1"}
-    assert mod.hook("PostToolUse", ctx) != ""      # 第一次触发并写标记
-    assert mod.hook("PostToolUse", ctx) == ""      # 第二次被标记拦住
+    assert not mod.hook("PostToolUse", ctx)
+    assert len(sent) == 1
+    assert not mod.hook("PostToolUse", ctx)
     assert len(sent) == 1
     assert _active_file(tmp_path, "s1").is_file()
 
@@ -124,8 +125,8 @@ def test_trigger_marker_is_per_session(monkeypatch, tmp_path):
     sdk, caps = _caps_with_data_dir(tmp_path, sent)
     monkeypatch.setattr(sdk, "caps_for", caps)
 
-    assert mod.hook("PostToolUse", {"token_count": 95, "token_limit": 100, "session_id": "s1", "window_id": "w1"}) != ""
-    assert mod.hook("PostToolUse", {"token_count": 95, "token_limit": 100, "session_id": "s2", "window_id": "w2"}) != ""
+    assert not mod.hook("PostToolUse", {"token_count": 95, "token_limit": 100, "session_id": "s1", "window_id": "w1"})
+    assert not mod.hook("PostToolUse", {"token_count": 95, "token_limit": 100, "session_id": "s2", "window_id": "w2"})
     assert len(sent) == 2
 
 
@@ -139,8 +140,10 @@ def test_trigger_enqueues_when_over_threshold(monkeypatch, tmp_path):
         "PostToolUse",
         {"token_count": 95, "token_limit": 100, "session_id": "s1", "window_id": "w1"},
     )
-    assert "上下文交接" in out          # 提示直接进上下文，模型下一轮就能看到
-    assert len(sent) == 1               # 队列里仍留一条兜底
+    assert not out and len(sent) == 1
+    assert "上下文交接" in sent[0][0][0]
+    assert sent[0][1]["mode"] == "hook"
+    assert sent[0][1]["expected_session_id"] == "s1"
     assert sent[0][1].get("ephemeral") is True
     # 定向到本会话所属窗口；不带就落到活跃窗口（串窗根因）
     assert sent[0][1].get("window_id") == "w1"
@@ -209,7 +212,7 @@ def test_parallel_tools_trigger_single_handoff(monkeypatch, tmp_path):
     assert not mod.hook("PostToolUse", dict(ctx, tool_name_native="update_handoff"))
     with ThreadPoolExecutor(max_workers=8) as pool:
         hints = list(pool.map(lambda _: mod.hook("PostToolUse", ctx), range(32)))
-    assert sum(map(bool, hints)) == len(sent) == 1
+    assert not any(hints) and len(sent) == 1
 
 
 def test_no_automatic_transfer_without_marker_storage(monkeypatch, tmp_path):
@@ -220,3 +223,45 @@ def test_no_automatic_transfer_without_marker_storage(monkeypatch, tmp_path):
     monkeypatch.setattr(mod, "_active_dir", lambda: None)
     ctx = {"token_count": 95, "token_limit": 100, "session_id": "s1", "window_id": "w1"}
     assert not mod.hook("PostToolUse", ctx) and not sent
+
+
+def test_unavailable_send_falls_back_to_inline_once(monkeypatch, tmp_path):
+    mod = _load_hook("auto_compact_trigger.py")
+    sent = []
+    sdk, resolve = _caps_with_data_dir(tmp_path, sent)
+    monkeypatch.setattr(sdk, "caps_for", lambda name: (lambda *a, **kw: False) if name == "session.send" else resolve(name))
+    ctx = {"token_count": 95, "token_limit": 100, "session_id": "s1", "window_id": "w1"}
+    assert "update_handoff" in mod.hook("PostToolUse", ctx)
+    assert not mod.hook("PostToolUse", ctx)
+    monkeypatch.setattr(sdk, "caps_for", resolve)
+    assert "update_handoff" in mod.hook("PostToolUse", dict(ctx, session_id="s2", window_id=""))
+    assert not sent
+
+
+def test_busy_session_receives_one_hint_without_a_followup_turn(monkeypatch, tmp_path):
+    from queue import Queue
+    from types import SimpleNamespace
+
+    from app.core.conversation import action_queue
+    from app.plugins.capabilities.providers import tool_core
+
+    queue = action_queue.WindowActionQueue()
+    monkeypatch.setattr(action_queue, "get_action_queue", lambda: queue)
+    backend = SimpleNamespace(
+        _window_id="w1",
+        _hook_message_queue=Queue(),
+        owns_session=lambda sid: sid == "s1",
+        _internal_delivery_is_busy=lambda sid: sid == "s1",
+    )
+    providers = {}
+    tool_core.register(SimpleNamespace(register=lambda name, fn, **kw: providers.update({name: fn})))
+    send = providers["session.send"](SimpleNamespace(_backend=backend))
+    sdk, resolve = _caps_with_data_dir(tmp_path, [])
+    monkeypatch.setattr(sdk, "caps_for", lambda name: send if name == "session.send" else resolve(name))
+    hook = _load_hook("auto_compact_trigger.py").hook
+    ctx = {"token_count": 95, "token_limit": 100, "session_id": "s1", "window_id": "w1"}
+    assert not hook("PostToolUse", ctx)
+    assert not hook("PostToolUse", ctx)
+    message = backend._hook_message_queue.get_nowait()
+    assert message["_delivery_session_id"] == "s1" and "update_handoff" in message["content"]
+    assert backend._hook_message_queue.empty() and not queue.peek("w1")

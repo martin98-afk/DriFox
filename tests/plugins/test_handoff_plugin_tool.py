@@ -232,3 +232,31 @@ def test_invalid_or_failed_transfer_preserves_last_document(tmp_path, monkeypatc
     assert not result.success and not result.end_turn
     assert path.read_bytes() == original and list(path.parent.iterdir()) == [path]
     assert not caps.actions
+
+
+def test_long_transfer_has_no_length_limit_and_keeps_all_constraints(tmp_path):
+    mod = _load_tool()
+    sent = []
+    ctx = {
+        "workdir": str(tmp_path),
+        "session_id": "s1",
+        "capabilities": {
+            "session.read": lambda: {"messages": [{"role": "user", "content": "改为 T-112，回执 R-298"}]},
+            "session.handoff": lambda **kw: sent.append(kw) is None,
+        },
+    }
+    assert "1500" not in str(mod._UPDATE_HANDOFF_SCHEMA)
+    path = tmp_path / ".drifox/handoff/s1.md"
+    for size in (1500, 1501, 3431, 32768, 100000):
+        body = _VALID.replace("X", "T-112") + "，回执 R-298，禁止重复提交"
+        body = body.replace("版本 1", "版本 1" + "详" * (size - len(body)))
+        assert len(body) == size
+        result = mod._update_handoff_impl(body, switch=True, tool_ctx=ctx)
+        assert result.success and result.end_turn
+        assert sent.pop()["content"] == body and not sent
+        assert mod._parse_front(path.read_text(encoding="utf-8"))[1].strip() == body
+
+    before = path.read_bytes()
+    result = mod._update_handoff_impl(body.replace("R-298", "R-299"), switch=True, tool_ctx=ctx)
+    assert not result.success and "提交回执" in result.error
+    assert path.read_bytes() == before and not sent

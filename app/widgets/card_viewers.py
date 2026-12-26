@@ -1653,6 +1653,7 @@ class CodeWebViewer(ServoView):
             self._live_tail = bool(event.get("live_tail") and self._stream_plan)
             self._adaptive_rows = bool(event.get("adaptive_rows") and self._settled_canvas)
             self._scene_rows = bool(self._adaptive_rows and event.get("scene_rows"))
+            self._session_rows = bool(self._scene_rows and event.get("session_rows"))
             self._session_replay = (
                 self._settled_canvas and os.getenv("DRIFOX_SESSION_SCENE", "1" if "stream_plan" in event else "0") == "1"
             )
@@ -14492,13 +14493,13 @@ class PlainTextViewer(QWidget):
     # 擅自抬高它 —— 本轮滚动体验改动只针对 assistant 卡片与自动滚底守卫。
     MAX_HEIGHT = 300
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, initial_cap=None):
         super().__init__(parent)
         self._text = ""
         # 气泡宽度自适应：未换行内容理想宽度（ChatGPT 式紧凑气泡），
         # 由 MessageCard.sync_width 按容器宽度注入上限
         # PyQt5 未导出 QWIDGETSIZE_MAX，16777215 即其值（未 sync 前的不限制初始态）
-        self._width_cap = 16777215
+        self._width_cap = 16777215 if initial_cap is None else max(60, int(initial_cap))
         # [PERF] “超高”单调缓存：全文档实测高度撞上 MAX_HEIGHT 上限时的最大确认宽度（0=未确认）。
         # 文档高度在某宽度撞上限后，宽度变窄只会行数更多、高度更高，故后续宽度 ≤ 该值时
         # 可直接 O(1) 判定 (cap, MAX_HEIGHT)，跳过全文档重排——消除超大用户消息的 resize 卡顿。

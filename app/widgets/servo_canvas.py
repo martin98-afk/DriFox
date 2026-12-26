@@ -219,6 +219,7 @@ class _ScrollWatch(QObject):
             self._lead.stop()
         self._position = self.parent().y()
         self._checked_mix = self._mixed_rows = False
+        self.__dict__.pop("encoder", None)
         self.__dict__.pop("_frame_cost", None)
         for member in list(self.members):
             if not sip.isdeleted(member):
@@ -323,6 +324,7 @@ class CanvasVisibility(QObject):
                             self._scroll._idle.start(90)
                         body._adaptive_rows = self._view().__dict__.get("_adaptive_rows", False)
                         body._scene_rows = self._view().__dict__.get("_scene_rows", False)
+                        body._session_rows = self._view().__dict__.get("_session_rows", False)
                         body._servo_paired_surface = self._view().__dict__.get("_paired_surface", False)
                         body._scene_replay = self._view().__dict__.get("_scene_replay", False)
                         body._frame_budget = self._view().__dict__.get("_frame_budget", False)
@@ -579,10 +581,11 @@ class CanvasVisibility(QObject):
         ):
             return
         from app.widgets.history_frame import HistoryFrame
+        from app.widgets.history_scene import scroll_encoder
 
         frozen = HistoryFrame(
             image, None, replay=view.__dict__.get("_scene_replay", False),
-            incremental=view.__dict__.get("_incremental_canvas", False),
+            incremental=view.__dict__.get("_incremental_canvas", False), workspace=scroll_encoder(view),
         )
         if len(frozen.data) < image.sizeInBytes() // 2:
             # 可按需解码的停放页按压缩源记账，短暂曝光时同时计入原图。

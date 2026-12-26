@@ -523,6 +523,7 @@ class ToolExecutor:
             # Claude Code 兼容字段（字段名已标准化）
             "tool_input": _normalized_input,
             "session_id": local_session_id,
+            "window_id": getattr(self._backend, "_window_id", "") or "",
             # 【新增】让 hook 能识别当前执行角色（与 subagent_worker._build_hook_context 对齐）
             "current_role": "subagent" if hook_messages is not None else "primary",
             "is_subagent_call": hook_messages is not None,
@@ -1437,7 +1438,7 @@ class ToolExecutor:
                 if not batch.matches(reg, ctx, call_id, args):
                     return ToolResult(False, error="读取目标或权限已变更，请重新确认。")
                 if args.get("mode") == "symbols":
-                    ctx["explicit_symbol_limit"] = 4096
+                    ctx["explicit_symbol_limit"] = batch.symbol_limit
             # 主线程守卫：工具 impl 的正常执行面是 worker 线程 / 工具线程池，
             # 落到主线程就是 UI 冻结源（hook、能力池构建也在 _run 外，这里只量
             # impl 本身）。只告警不改行为——存量调用点（如插件自动化工具）会

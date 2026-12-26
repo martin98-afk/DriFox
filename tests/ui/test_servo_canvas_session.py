@@ -42,12 +42,15 @@ def chat(ui_app, qtbot, variable_heights, monkeypatch):
     stability._reset_to_empty_session(mw)
     session = stability._seed_history(mw, stability._make_messages(50, True), "scroll-stability")
     early = os.getenv("DRIFOX_CANVAS_SETTLE_MS") == "0"
-    if os.name == "posix" and os.getenv("DRIFOX_TEST_SLOW_LAUNCH") == "1":
+    launch_ms = min(15000, max(0, int(os.getenv("DRIFOX_TEST_LAUNCH_MS", "0"))))
+    if os.name == "posix" and (launch_ms or os.getenv("DRIFOX_TEST_SLOW_LAUNCH") == "1"):
         from app.widgets.servo_view import _ChatServoProcess
 
         launch = _ChatServoProcess.start
         def delayed(process, exe, args):
-            return launch(process, "/bin/sh", ["-c", 'sleep 1.8; exec "$@"', "servo", exe, *args])
+            return launch(process, "/bin/sh", [
+                "-c", 'sleep "$1"; shift; exec "$@"', "servo", str((launch_ms or 1800) / 1000), exe, *args,
+            ])
         monkeypatch.setattr(_ChatServoProcess, "start", delayed)
     parent = psutil.Process()
     # 切换前不知道哪一个子进程会接管正文，按进程标识和创建时刻保存起点。
@@ -94,6 +97,10 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
     assert view._shared_canvas == enabled
     if os.getenv("DRIFOX_ASSERT_ADAPTIVE") == "1":
         assert view.__dict__.get("_adaptive_rows")
+    if os.getenv("DRIFOX_ASSERT_SCENE") == "1":
+        assert view._scene_rows and view._frame_notice_requested
+    if os.getenv("DRIFOX_ASSERT_SESSION_ROWS") == "1":
+        assert view._session_rows and body._session_rows
     host = psutil.Process(int(view._process.processId()))
     assert Path(host.exe()).samefile(servo_host_path())
     processes = (host, psutil.Process())
@@ -309,13 +316,29 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
         alternate = os.getenv("DRIFOX_CANVAS_ALTERNATE") == "1"
         sequence = ([step] * 35 + [-step] * 35) * 4 if alternate else [step] * 120 + [-step] * 135
         first_outbound = []
+        first_dispatch = []
+        first_paints = []
+        paint_end = []
+        if os.getenv("DRIFOX_CANVAS_PAINT_CLOCK") == "1":
+            # 只记主窗口本会话的网页绘制。截图检查会增加额外绘制，采样窗口在它之前截止。
+            paint = CodeWebViewer.paintEvent
+
+            def stamp(viewer, event):
+                paint(viewer, event)
+                if body.isAncestorOf(viewer):
+                    paint_end.append(time.perf_counter())
+
+            monkeypatch.setattr(CodeWebViewer, "paintEvent", stamp)
         for tick, dy in enumerate(sequence):
+            paint_end.clear()
             direction = "outbound" if dy > 0 else "return"
             previous_y = bar.value()
             before = time.perf_counter()
             _wheel(chat, dy)
+            dispatch = (time.perf_counter() - before) * 1000
             pinned = anchors() if probe == "all" else None
             qtbot.wait(16)
+            last_paint = (paint_end[-1] - before) * 1000 if paint_end else None
             if pinned:
                 # 不计滚轮本身的位移。只看仍然可见且尺寸未变的同一张已验收卡。
                 for index, (identity, height, y) in anchors().items():
@@ -334,6 +357,9 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
             phases[phase].append(gaps[-1])
             if phase == "outbound" and tick < (35 if alternate else 120):
                 first_outbound.append(gaps[-1])
+                first_dispatch.append(dispatch)
+                if last_paint is not None:
+                    first_paints.append(last_paint)
             offsets.append(limit - y)
             if probe in ("all", "trace") and os.getenv("DRIFOX_CANVAS_TIMELINE") and len(gaps) <= 90:
                 print("步进", len(gaps), chat._viewport_batch_range(), len(chat._pending_lazy_cards),
@@ -409,6 +435,10 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
             different=comparisons.count(False) if probe else None,
             tick_p95_ms=p95(gaps),
             first_outbound_p95_ms=p95(first_outbound) if first_outbound else None,
+            first_dispatch_p95_ms=p95(first_dispatch) if first_dispatch else None,
+            first_paint_count=len(first_paints),
+            first_paint_p95_ms=p95(first_paints) if first_paints else None,
+            memory_samples_mib=memory,
             steps_by_motion={
                 key: {"ticks": len(times), "p95_ms": p95(times) if times else None}
                 for key, times in phases.items()
@@ -437,6 +467,7 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
                     assert surfaces == 1
         return dict(
             direct_acks=replies[0].get("direct_acks", 0),
+            allocator_idle=replies[0].get("allocator_idle"),
             replays=body.__dict__.get("_scene_replays", 0),
             groups=replies[0].get("canvas_count"),
             surfaces=replies[0].get("surface_count"),
@@ -487,6 +518,7 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
             shared_body=sum(len(item.body) - 128 * len(item.body.commands) for item in scene.store.items.values()),
         )
     print("画布分组", initial_canvas, "滚动后", canvas_stats(), flush=True)
+    scroll["settled_mib"] = footprint()
     before_creation = usage()
     creation_start = time.perf_counter()
     card = chat._append_assistant_message()
@@ -530,6 +562,10 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
         bottom_gap=bar.maximum() - bar.value(),
     )
     assert stream["bottom_gap"] <= 2
+    if os.getenv("DRIFOX_STREAM_TRACE") == "1":
+        output = getattr(view._process, "stderr", "") + view._stderr
+        stream["mixed_reuse"] = output.count("混排断点复用")
+        print("混排断点复用次数", stream["mixed_reuse"], flush=True)
     final_canvas = canvas_stats()
     stream["direct_acks_total"] = final_canvas["direct_acks"]
     if stream["separate"]:
@@ -541,6 +577,16 @@ def test_long_chat_scroll_stream(chat, qtbot, monkeypatch):
     card.finish_streaming()
     qtbot.wait(300)
     stream["finish_cpu_ms"] = elapsed(before_finish)
+    stream["finish_mib"] = footprint()
+    stream["surfaces"] = final_canvas["surfaces"]
+    stream["allocator_idle"] = final_canvas["allocator_idle"]
+    if os.getenv("DRIFOX_MEASURE_IDLE") == "1":
+        idle = usage()
+        stream["idle"] = []
+        for delay in (300, 1200, 1500):
+            qtbot.wait(delay)
+            stream["idle"].append(dict(cpu_ms=elapsed(idle), mib=footprint()))
+        stream["allocator_after_idle"] = canvas_stats()["allocator_idle"]
     assert not any(handle() and handle().__dict__.get("_loan") for handle in loans)
     assert not view._error
     print("WINDOW_RESULT", json.dumps(dict(shared=enabled, metric=MEMORY_METRIC, scroll=scroll, stream=stream)), flush=True)

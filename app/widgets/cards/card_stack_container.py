@@ -95,6 +95,7 @@ class CardStackContainer(QWidget):
                 self.hide()
         # 先完成交接再摘当前页，避免 QStackedWidget 自动选中一张未打开的卡。
         if old is not None and not sip.isdeleted(old):
+            old.destroyed.disconnect(self._forget_deleted_cards)
             self._stack.removeWidget(old)
 
     def count(self) -> int:

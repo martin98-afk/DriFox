@@ -11,6 +11,23 @@ class ToolProgress:
     def __init__(self):
         self._previous = ()
         self.rounds = 0
+        self._failures = {}
+
+    def failure_limit(self, results):
+        """按工具注册项选择性统计本轮失败。参数变化不能让反复重写的交接绕开防重。"""
+        for result in results or ():
+            if result.get("success") is not False or not (name := result.get("name")):
+                continue
+            from app.tools.registry import ToolRegistry
+
+            entry = ToolRegistry.get_instance().get(name)
+            limit = (entry.metadata or {}).get("max_failures_per_turn") if entry else None
+            if type(limit) is not int or limit <= 0:
+                continue
+            count = self._failures[name] = self._failures.get(name, 0) + 1
+            if count >= limit:
+                return f"{entry.cn_name or name}本轮已失败 {count} 次，已停止自动重试。请查看最后一次工具结果。"
+        return ""
 
     @staticmethod
     def _digest(result):

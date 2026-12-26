@@ -236,6 +236,18 @@ def test_webp_needs_both_signatures():
     assert ft._looks_like_image(b"RIFF1234WEBP", ".webp")
 
 
+@pytest.mark.parametrize("options", [{}, {"context": 1}, {"files_only": True}])
+@pytest.mark.parametrize("term", ["\ufeffstart", "中文", "\ufffd", "start", "end"])
+def test_grep_byte_filter_respects_decoding_and_chunk_boundaries(tmp_path, monkeypatch, term, options):
+    monkeypatch.setattr(ft, "_GREP_CHUNK", 9)
+    ctx = {"workdir": str(tmp_path)}
+    (tmp_path / "log.txt").write_bytes("\ufeffstart中文\r\nnext\r".encode() + b"\xffend")
+    fast = ft._grep_impl(ctx, pattern=term, **options)
+    monkeypatch.setattr(ft, "_grep_literal", lambda _: None)
+    slow = ft._grep_impl(ctx, pattern=term, **options)
+    assert fast.success and slow.success and fast.content == slow.content
+
+
 def test_grep_bom_first_line_matches_read(tmp_path):
     path = tmp_path / "bom.py"
     path.write_bytes(b"\xef\xbb\xbfvalue = 1\r\n")

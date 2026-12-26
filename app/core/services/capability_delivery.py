@@ -122,15 +122,21 @@ def tool_feedback(results, batch):
             if isinstance(text, str) and _DENIAL.search(text[:256]):
                 return (
                     "上一步被拒绝。禁止重试该操作或换方式绕过。已完成的改动不要重做。"
-                    "按已有证据回答用户原问题，说明受限步骤和未验证项。"
+                    "按已有证据交付，遵守用户的答复格式。若影响交付须说明阻塞，未验证的内容不得声称通过。"
                 )
-    if not batch or len(results) != len(batch.calls) or any(
-        item.get("success") is not True or item.get("tool_call_id") not in batch.calls for item in results
+    if (
+        not batch
+        or len(results) != len(batch.calls)
+        or {item.get("tool_call_id") for item in results if item.get("success") is True} != batch.calls.keys()
     ):
         return ""
-    if batch.entry.name == "grep":
-        return "上面是用户指定范围的实际检索结果。先看命中行，所需值已给出就直接按格式作答。仅缺信息时再查。"
+    # grep 已给出检索范围、匹配数与截断信息，无需另附一轮提示。
     if batch.entry.name == "read":
+        if any(args.get("mode") == "symbols" for args, _ in batch.calls.values()):
+            return (
+                "read 已按限定名定位唯一的 Python 定义，返回范围内的原文可直接用于 edit。"
+                "只改该定义时无需再确认位置，按原文精确替换并保留缩进。跨定义依赖缺失时再定点补查。"
+            )
         return (
             "上面是本次请求已取得的原文。信息足够就直接回答，若需修改则直接调用编辑工具。"
             "只有缺少必要上下文才补查，勿重复读取。"

@@ -77,7 +77,7 @@ _UPDATE_HANDOFF_SCHEMA = {
             "保留失败码及文件行号、已提交操作的回执与禁止重复事项、下一步的精确编号和权限限制。"
             "关键上下文中分行标明历史失败位置、错误码和最新验证状态，目标变更不抹去故障记录。"
             "剩余任务用无序列表。用户已指定动作编号时，首行单列「下一步编号：原编号」，禁止改成列表序号。"
-            "未验证的结论注明待核实。只写文档，不复述对话。全文 ≤1500 字。"
+            "未验证的结论注明待核实。只写文档，不复述对话。正文不限字数，保留接手需要的完整信息。"
         ),
         "parameters": {
             "type": "object",
@@ -230,8 +230,6 @@ _SECTIONS = ("任务目标", "已完成", "关键上下文", "未决问题", "�
 
 
 def _validate_transfer(text: str) -> str:
-    if len(text) > 1500:
-        return "交接正文超过 1500 字，请精简后重试"
     sections = {}
     current = ""
     fence = ""
@@ -369,5 +367,11 @@ def register(registry):
         group=GROUP_CONTEXT,
         description="更新会话交接文档，供新会话无缝接手",
         aliases=["UpdateHandoff", "updateHandoff", "handoff"],
-        metadata={"discovery_intent": "handoff", "no_offload": True, "no_prune": True},
+        metadata={
+            "discovery_intent": "handoff",
+            "no_offload": True,
+            "no_prune": True,
+            "ordered_calls": True,
+            "max_failures_per_turn": 2,
+        },
     )

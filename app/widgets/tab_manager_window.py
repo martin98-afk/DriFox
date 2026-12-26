@@ -2640,6 +2640,11 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         panel = getattr(self, "_tab_panel", None)
         if panel is None or not panel._collapsed:
             return
+        if getattr(panel, "_left_card_present", False):
+            # 右侧让位给新打开的左卡时，立即展开会被解释为点击侧栏按钮并关闭左卡。
+            # 仍由左卡占用这段宽度，等它关闭再恢复侧栏。
+            self._left_card_prev_collapsed = False
+            return
         self._on_sidebar_toggled(False, animate=False, auto=True)
 
     def _apply_workbench_visible(self, visible: bool, animate: bool, *, preserve_sidebar: bool = False) -> None:
@@ -5970,19 +5975,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         """点 tab × → 真正关闭对应卡片并从 open 移除 tab 项（同 close_replace_card）"""
         self.close_replace_card(card_id)
 
-    def close_replace_card(self, card_id: str) -> None:
-        """真正关闭一张 replace 卡片并从 open 移除 tab 项（公共关闭入口）
-
-        tab × 与「卡片内部关闭按钮」共用：卡片内部关闭（SystemCardFrame.closed）同样
-        意味着用户关闭该卡片，必须移除 tab；若仅依赖 hide 事件的 120ms 去抖，
-        会因其他 replace 卡片（如 settings）可见而被误判为互斥切换导致 tab 残留。
-
-        内置全局卡（settings/diff_viewer 等）经 CardManager.hide_card(GLOBAL_WINDOW_ID)
-        真正隐藏；full 浮动卡经 registry.hide_floating_card_globally 隐藏（该 API 仅对
-        注册在 UI 插件注册表的浮动卡有效，对内置全局卡返回 False 不生效）。
-        """
-        from app.widgets.cards.card_manager import CardManager, GLOBAL_WINDOW_ID
-
+    def detach_replace_tab(self, card_id: str) -> bool:
+        """只摘除聊天区页签，返回它是否曾激活。卡片换位时保留控件和业务状态。"""
+        self._cancel_replace_timer(card_id)
         # 卡片是全局单例：从所有对话的 open 集合中移除并清 active（避免切回其他对话仍显示已关卡片）
         cur_wid = self._current_scope_key()
         # 仅当关的是当前窗口的激活卡才补位激活剩余卡；后台 tab ×（对话视图
@@ -5998,7 +5993,22 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             if card_id not in self._plugin_titlebar_tab_ids:
                 # 关的是激活卡时不自动激活第一个：高亮由补位激活接管
                 self.titleBar.remove_tab(card_id, reactivate=not was_active_current)
+        return was_active_current
 
+    def close_replace_card(self, card_id: str) -> None:
+        """真正关闭一张 replace 卡片并从 open 移除 tab 项（公共关闭入口）
+
+        tab × 与「卡片内部关闭按钮」共用：卡片内部关闭（SystemCardFrame.closed）同样
+        意味着用户关闭该卡片，必须移除 tab；若仅依赖 hide 事件的 120ms 去抖，
+        会因其他 replace 卡片（如 settings）可见而被误判为互斥切换导致 tab 残留。
+
+        内置全局卡（settings/diff_viewer 等）经 CardManager.hide_card(GLOBAL_WINDOW_ID)
+        真正隐藏；full 浮动卡经 registry.hide_floating_card_globally 隐藏（该 API 仅对
+        注册在 UI 插件注册表的浮动卡有效，对内置全局卡返回 False 不生效）。
+        """
+        from app.widgets.cards.card_manager import CardManager, GLOBAL_WINDOW_ID
+
+        was_active_current = self.detach_replace_tab(card_id)
         # 真正隐藏卡片本身（避免「tab 消失但卡片仍显示」）
         if card_id in KNOWN_GLOBAL_REPLACE_CARDS:
             # 内置全局卡：经 CardManager 隐藏（hide_floating_card_globally 对非浮动卡无效）

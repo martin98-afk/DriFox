@@ -99,21 +99,56 @@ class RowCache:
         painter.drawImage(rect, image)
 
 
+class RowEncoder:
+    """一次滚动共用压缩器，单独结束每条带，解码不依赖前序卡片。"""
+
+    def __init__(self):
+        self.encoder = None
+
+    def compress(self, strip):
+        if self.encoder is None:
+            self.encoder = codec.ZstdCompressor(level=1)
+        try:
+            return self.encoder.compress(strip, self.encoder.FLUSH_FRAME)
+        except Exception:
+            self.clear()
+            raise
+
+    def clear(self):
+        self.encoder = None
+
+
+def scroll_encoder(view):
+    if not view.__dict__.get("_session_rows") or not hasattr(codec, "ZstdCompressor"):
+        return None
+    watch = getattr(view.__dict__.get("_canvas_visibility"), "_scroll", None)
+    if watch is None or not watch._idle.isActive():
+        return None
+    if not hasattr(watch, "encoder"):
+        watch.encoder = RowEncoder()
+    return watch.encoder
+
+
 class RasterScene:
-    def __init__(self, pixels, width, height, image_format=QImage.Format_RGBA8888_Premultiplied, *, incremental=False):
+    def __init__(
+        self, pixels, width, height, image_format=QImage.Format_RGBA8888_Premultiplied, *,
+        incremental=False, workspace=None,
+    ):
         self.image_format = image_format
         self.incremental = incremental
         # 一张原图只申请一次压缩工作区。每个行带单独结束帧，仍可乱序解码。
-        encoder = codec.ZstdCompressor(level=1) if incremental and hasattr(codec, "ZstdCompressor") else None
+        encoder = (workspace or RowEncoder()) if incremental and hasattr(codec, "ZstdCompressor") else None
         stride = width * 4
         self.commands = []
         self.length = 0
         # 行带不跨像素行。按缓存占用限制单次解码的峰值。
-        rows = max(1, min(128, 512 * 1024 // stride))
+        # 窄边在一条指令内完成，正文保留按曝光带解码与旧帧复用的粒度。
+        limit = height if workspace is not None and width <= 64 else 128
+        rows = max(1, min(limit, 512 * 1024 // stride))
         for y in range(0, height, rows):
             end = min(y + rows, height)
             strip = pixels[y * stride : end * stride]
-            data = encoder.compress(strip, encoder.FLUSH_FRAME) if encoder else codec.compress(strip, level=1)
+            data = encoder.compress(strip) if encoder else codec.compress(strip, level=1)
             resource = _strips.get(data)
             if resource is None:
                 resource = _Strip(data)

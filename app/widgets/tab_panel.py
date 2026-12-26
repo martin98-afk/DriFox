@@ -3584,9 +3584,19 @@ class TabPanel(QWidget):
             registry = UIPluginRegistry.get_instance()
             if not registry.move_floating_card(card_id, container, main_widget=current_window):
                 return
-            # move_floating_card 仅在卡片原本可见时自动重建显示；原本隐藏时
-            # 只更新方位注册，这里统一确保卡片显示（已可见则保持不动）
-            host = parent  # TabManagerWindow（Tab 模式全局容器宿主）
+            # 右侧工作台不在 CardManager 中记账，不能再 toggle 已迁入的当前页。
+            host = parent
+            workbench = getattr(host, "workbench_panel", None)
+            if container == "right" and workbench is not None:
+                shown = getattr(host, "is_workbench_shown", None)
+                if not (
+                    workbench.has_card_tab(card_id)
+                    and workbench.current_tab_id() == card_id
+                    and callable(shown)
+                    and shown()
+                ):
+                    registry.toggle_floating_card(card_id, main_widget=current_window)
+                return
             cm = getattr(host, "_card_manager", None)
             wid = getattr(host, "_window_id", None)
             if cm is not None and wid is not None and not cm.is_card_visible(card_id, wid):

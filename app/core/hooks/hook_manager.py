@@ -1917,6 +1917,10 @@ class HookManager:
         except Exception:
             return None
 
+    def has_event_rules(self, event_name: str) -> bool:
+        """只查当前规则表。空事件无需构建上下文，匹配与开关仍由 trigger_event 判断。"""
+        return bool(self._hooks.get(event_name))
+
     def trigger_event(
         self,
         event_name: str,

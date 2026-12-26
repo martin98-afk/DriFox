@@ -895,6 +895,10 @@ class CardContainer(QWidget):
             # 高估影响，见 _follow_content_natural_h 注释）。
             if follow_content:
                 natural_h = self._follow_content_natural_h()
+            elif self._dock_splitter is not None and natural_h <= 0:
+                # 纯 Web 页面没有天然尺寸。继续走下方的停靠比例/记忆尺寸分配，
+                # 避免等待 sizeHint 的重试提前返回，留下可见但高度为零的槽位。
+                natural_h = self._dock_min()
             if natural_h <= 0:
                 # 兜底：layout 没算出高度，尝试强制子控件 adjustSize + 父级布局激活后重测
                 for w in self._cards.values():
@@ -1145,6 +1149,7 @@ class CardContainer(QWidget):
         # 横向停靠区保持卡片自带策略。
         if not self._horizontal:
             sp = card_widget.sizePolicy()
+            card_widget.setProperty("_dockVerticalPolicy", int(sp.verticalPolicy()))
             card_widget.setSizePolicy(sp.horizontalPolicy(), QSizePolicy.Minimum)
         card_widget.setVisible(False)
         card_widget.installEventFilter(self)
@@ -1173,8 +1178,17 @@ class CardContainer(QWidget):
             return
 
         widget = self._cards[card_id]
+        # 补全卡切回或插件换位后会重新 add_card，旧容器不再监听同一控件。
+        widget.destroyed.disconnect(self._forget_deleted_cards)
+        if hasattr(widget, "heightChanged"):
+            widget.heightChanged.disconnect(self._schedule_expand)
         widget.removeEventFilter(self)
         self._layout.removeWidget(widget)
+        if not self._horizontal:
+            policy = widget.property("_dockVerticalPolicy")
+            if policy is not None:
+                widget.setSizePolicy(widget.sizePolicy().horizontalPolicy(), QSizePolicy.Policy(policy))
+                widget.setProperty("_dockVerticalPolicy", None)
         del self._cards[card_id]
 
         # 移除后重算：无可见卡片则折叠（解锁 min 锁），仍有可见卡片则按新内容展开。
@@ -1378,12 +1392,6 @@ class CompletionCardContainer(CardContainer):
     def remove_card(self, card_id):
         if self._plugin_id == card_id:
             self._on_card_hidden(card_id)
-        widget = self._cards.get(card_id)
-        if widget is not None:
-            # 会话切回时会重新 add_card，解绑旧连接，避免重复触发布局刷新。
-            widget.destroyed.disconnect(self._forget_deleted_cards)
-            if hasattr(widget, "heightChanged"):
-                widget.heightChanged.disconnect(self._schedule_expand)
         super().remove_card(card_id)
 
     def _apply_background_style(self):

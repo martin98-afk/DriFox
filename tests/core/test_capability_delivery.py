@@ -152,6 +152,16 @@ def test_no_cross_turn_or_restricted_review(lab):
         assert events.review is None
 
 
+def test_feedback_uses_failed_permission_results_only():
+    from app.core.services.capability_delivery import tool_feedback
+
+    rejected = {"success": False, "content": "Error: Permission denied by user. User feedback: private"}
+    note = tool_feedback([rejected], None)
+    assert "禁止重试" in note and "private" not in note
+    assert not tool_feedback([{**rejected, "success": True}], None)
+    assert not tool_feedback([{"success": False, "content": "File not found"}], None)
+
+
 def test_answer_needs_observed_value():
     events = TurnEvents("s")
     events._quality_latest = SimpleNamespace(answers=[42], completed=[{}], vectors=[{}])

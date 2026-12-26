@@ -357,7 +357,7 @@ class CardManager:
             win_data["suppressed_by_others"] &= still_suppressed
 
     def show_card(self, card_id: str, window_id: str, *, resume: bool = False):
-        """显示指定卡片。切回已打开的补全卡时只恢复可见性，不重新初始化编辑器。"""
+        """显示卡片。切回草稿或迁移已打开的插件时只恢复可见性，跳过业务初始化。"""
         if window_id not in self._window_data:
             return
 
@@ -409,7 +409,9 @@ class CardManager:
                 self._hide_same_container_cards(window_id, container_type, exclude_card_id=card_id)
                 win_data["visible_cards"][container_type] = card_id
             try:
-                if hasattr(card_widget, "show_card"):
+                if resume:
+                    card_widget.setVisible(True)
+                elif hasattr(card_widget, "show_card"):
                     card_widget.show_card()
                     # ★ 契约兜底：容器 add_card 统一 setVisible(False) 藏卡，
                     # 实现 show_card() 的卡由卡片自管可见性——沿用旧弹窗语义
@@ -487,7 +489,7 @@ class CardManager:
         # 显示卡片
         try:
             # 调用卡片的 show_card 方法（由卡片自己管理计时器）
-            if resume and container_type == ContainerType.COMPLETION:
+            if resume:
                 card_widget.setVisible(True)
             elif hasattr(card_widget, "show_card"):
                 card_widget.show_card()

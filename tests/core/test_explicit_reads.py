@@ -141,6 +141,86 @@ def test_fix_prefetch_only_reads_the_requested_source(ready, tmp_path, text):
     assert (tmp_path / "a.py").read_bytes() == original
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "比较 a.py 和 b.py，列出差异",
+        "请对比 a.py、b.py 的实现",
+        "Compare a.py and b.py.",
+    ],
+)
+def test_compare_reads_only_named_files(ready, text):
+    ready.messages[-1]["content"] = text
+    ready._read_batch = queue_reads(ready, ready.messages)
+    calls = []
+    ready.permission_check_callback = lambda name, args: calls.append((name, args["path"])) or "allow"
+    assert ready._read_batch
+    rows = ready._execute_all_tools()
+    assert sorted(calls) == [("read", "a.py"), ("read", "b.py")]
+    assert len(rows) == 2 and all(r["success"] for r in rows)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "对比 a.py 和 b.py，等我同意",
+        "比较 a.py 和 b.py 的修改时间",
+        "比较 a.py 和 ../b.py",
+        "比较 a.py 和 b.py 的文件名",
+        "对比 a.py 和 b.py 的大小",
+        "查看 a.py 中 Service.start 方法，暂缓",
+        "修改 a.py 中 Service.start 的调用方",
+        "修改 a.py 中 Service.start 方法，先问我",
+        "查看 a.py 中 Service.start 方法，只看前 2 行",
+        "检查 a.py 中 Service.start 的实现，别访问文件",
+    ],
+)
+def test_targeted_reads_do_not_expand_scope(ready, text):
+    ready.messages[-1]["content"] = text
+    assert not queue_reads(ready, ready.messages)
+    assert not ready._current_tool_calls
+
+
+@pytest.mark.parametrize("reason", ["ok", "missing", "ambiguous", "huge", "changed", "too_large", "redirect"])
+def test_symbol_read_checks_visible_span_before_editing(ready, tmp_path, reason):
+    path = tmp_path / "a.py"
+    source = "# outside\n" * 550 + "class Service:\n    def start(self):\n        return 731\n"
+    if reason == "ambiguous":
+        source += "    def start(self):\n        return 0\n"
+    if reason == "huge":
+        source += "        more = '" + "中" * 1500 + "'\n"
+    if reason == "too_large":
+        source += "# more\n" * 40000
+    path.write_bytes(source.encode())
+    method = "Service.absent" if reason == "missing" else "Service.start"
+    ready.messages[-1]["content"] = f"修复 a.py 中的 `{method}` 方法，保留其余代码。"
+    ready._read_batch = queue_reads(ready, ready.messages)
+    if reason == "too_large":
+        assert not ready._read_batch
+        return
+    assert ready._read_batch
+    if reason == "changed":
+        path.write_bytes(b"changed")
+    if reason == "redirect":
+        fn = next(iter(ready._current_tool_calls.values()))["function"]
+        fn["arguments"] = json.dumps(dict(path="a.py", mode="symbols", symbols=["Service"]))
+    seen = []
+    ready.permission_check_callback = lambda name, args: seen.append((name, args)) or "allow"
+    rows = ready._execute_all_tools()
+    assert len(rows) == len(seen) == 1
+    row = rows[0]
+    assert "# outside" not in str(row)
+    if reason == "ok":
+        assert seen == [("read", {"path": "a.py", "mode": "symbols", "symbols": [method]})]
+        from app.core.services.capability_delivery import tool_feedback
+
+        assert row["success"] and "return 731" in row["content"] and "[ref=" in row["content"]
+        assert "限定名" in tool_feedback(rows, ready._read_batch)
+        assert not tool_feedback([{**row, "success": False}], ready._read_batch)
+    else:
+        assert not row.get("success") and "return 731" not in str(row)
+
+
 def test_real_worker_first_request_contains_both_results(ready, monkeypatch):
     w = ready
     w.messages[-1]["content"] = "读取 a.py 和 b.py，计算总行数"
@@ -169,6 +249,8 @@ def test_real_worker_first_request_contains_both_results(ready, monkeypatch):
         assert declared == [m["tool_call_id"] for m in tools]
         assert "private-body" in tools[0]["content"] and "x = 42" in tools[1]["content"]
     assert saved[-1][-1]["content"] == "3"
+    assert requests[0][-1]["_turn_steering"] and "tool-feedback" in requests[0][-1]["content"]
+    assert "tool-feedback" not in str(saved)
 
 
 @pytest.mark.parametrize(
@@ -326,6 +408,8 @@ def test_single_file_literal_search_rechecks_tool_and_path(ready, monkeypatch, t
 
 
 def test_config_lookup_dispatches_nonrecursive_grep(ready, tmp_path):
+    from app.core.services.capability_delivery import tool_feedback
+
     (tmp_path / "build.ini").write_bytes(b"mode=release workers=6\nmode=debug workers=1\n")
     child = tmp_path / "child"
     child.mkdir()
@@ -340,6 +424,7 @@ def test_config_lookup_dispatches_nonrecursive_grep(ready, tmp_path):
     assert seen[0][1]["recursive"] is False
     assert "workers=6" in result[0]["content"]
     assert "workers=1" not in result[0]["content"]
+    assert not tool_feedback(result, ready._read_batch)
 
 
 @pytest.mark.parametrize("reason", ["private", "large", "hidden", "metadata", "pattern", "scope", "secret"])
@@ -502,6 +587,10 @@ def test_prefetched_edit_checks_acknowledgement_once(ready, tmp_path, monkeypatc
     assert len(requests) == {"fixed": 3, "already_called": 2, "ignored": 2, "denied": 3, "blocked": 1}[outcome]
     assert calls == (["read"] if outcome in ("ignored", "blocked") else ["read", "edit"])
     assert "capability-delivery" not in str(saved)
+    assert "tool-feedback" not in str(saved)
+    if outcome == "denied":
+        assert "禁止重试" in requests[-1]
+        assert any(m.get("role") == "tool" and m.get("success") is False for m in saved[-1])
     final = saved[-1][-1]["content"]
     assert "".join(streamed) == final
     changed = outcome in ("fixed", "already_called")

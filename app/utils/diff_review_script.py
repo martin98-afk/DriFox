@@ -245,7 +245,7 @@ REVIEW_CONTROLS = r"""
             group.textContent = '';
             view.initialized = true;
         }
-        group.style.paddingTop = (lo*lineHeight)+'px';
+        group.style.paddingTop = (Math.max(0,lo-(list[0]?.type==='header' ? 1 : 0))*lineHeight)+'px';
         group.style.paddingBottom = ((list.length-hi)*lineHeight)+'px';
         const batch = document.createElement('div');
         const missing = rows.filter(row => row.type !== 'fold' && !mounted.has(row) && !view.nodes.has(row));
@@ -346,34 +346,93 @@ REVIEW_CONTROLS = r"""
         thumb.style.height = Math.min(100,100*scroll.clientHeight/height)+'%';
         thumb.style.top = (100*scroll.scrollTop/height)+'%';
     }
+    function rowPos(row) {
+        const view = active.view;
+        const sr = scroll.getBoundingClientRect();
+        const el = view.mounted.get(row);
+        if (el) {
+            const r = el.getBoundingClientRect();
+            return {top:r.top-sr.top+scroll.scrollTop, bottom:r.bottom-sr.top+scroll.scrollTop};
+        }
+        // 虚拟滚动只挂载视口附近的行，其余以已挂载行为锚按行高外推；隐藏的 hunk 头没有高度。
+        const lo = view.lo ?? 0, hi = view.hi ?? 0;
+        if (!view.virtual) {
+            const top = view.group.getBoundingClientRect().top-sr.top+scroll.scrollTop+row.visible*lineHeight;
+            return {top, bottom:top+lineHeight};
+        }
+        if (row.visible < lo) {
+            const anchor = view.mounted.get(view.list[lo]);
+            const base = anchor ? anchor.getBoundingClientRect().top : view.group.getBoundingClientRect().top;
+            const top = base-sr.top+scroll.scrollTop-(lo-row.visible)*lineHeight;
+            return {top, bottom:top+lineHeight};
+        }
+        let bottom = -Infinity;
+        for (const node of view.mounted.values()) {
+            bottom = Math.max(bottom, node.getBoundingClientRect().bottom-sr.top+scroll.scrollTop);
+        }
+        const top = bottom + (row.visible-hi)*lineHeight;
+        return {top, bottom:top+lineHeight};
+    }
+    function spanOf(rows) {
+        let top = Infinity, bottom = -Infinity;
+        for (const row of rows) {
+            if (!row || row.visible < 0) continue;
+            const pos = rowPos(row);
+            top = Math.min(top, pos.top);
+            bottom = Math.max(bottom, pos.bottom);
+        }
+        return isFinite(top) ? {top, height:Math.max(1, bottom-top)} : null;
+    }
+    function rowAtContentY(y) {
+        const view = active.view, list = view.list;
+        if (!list.length) return null;
+        const sr = scroll.getBoundingClientRect();
+        let top = Infinity, bottom = -Infinity, best = null, distance = Infinity;
+        for (const [row, el] of view.mounted) {
+            const r = el.getBoundingClientRect();
+            const a = r.top-sr.top+scroll.scrollTop, b = r.bottom-sr.top+scroll.scrollTop;
+            top = Math.min(top, a); bottom = Math.max(bottom, b);
+            if (y >= a && y < b) return row;
+            const d = y < a ? a-y : y > b ? y-b : 0;
+            if (d < distance) { distance = d; best = row; }
+        }
+        if (!view.virtual || (view.mounted.size && y >= top && y <= bottom)) return best;
+        const lo = view.lo ?? 0, hi = view.hi ?? 0;
+        const index = y < top
+            ? lo - Math.ceil((top-y)/lineHeight)
+            : hi + Math.floor((y-bottom)/lineHeight);
+        return list[clamp(index, 0, list.length-1)];
+    }
     function drawRail() {
-        // 按当前布局实际占用的行段映射到像素。首个 hunk 头没有可见高度。
-        const list = active.view.list;
-        const skip = list[0]?.type==='header' ? 1 : 0;
-        const count = Math.max(1,list.length-skip);
-        const pixels = Math.max(1,rail.clientHeight);
+        // 按改动行在正文中的真实纵向位置映射到轨道，与滚动条滑块共用 scrollHeight 坐标。
+        const pixels = Math.max(1, rail.clientHeight);
+        const height = Math.max(1, scroll.scrollHeight);
+        const scale = Math.min(1, pixels/height);
         const spans = [];
-        function addSpan(change,kind,first,length) {
-            if (!length) return;
-            const start = clamp(Math.floor((first-skip)*pixels/count),0,Math.max(0,pixels-3));
-            const end = Math.min(pixels,Math.max(start+3,Math.ceil((first-skip+length)*pixels/count)));
+        function addSpan(change, kind, span) {
+            if (!span) return;
+            const start = clamp(Math.floor(span.top*scale), 0, Math.max(0, pixels-3));
+            const end = Math.min(pixels, Math.max(start+3, Math.ceil((span.top+span.height)*scale)));
             const last = spans[spans.length-1];
             if (last && last.start===start && last.end===end) {
                 if (kind!==last.kind) last.kind = 'mod';
                 if (change.id===active.current) last.change = change;
                 return;
             }
-            spans.push({start,end,kind,change});
+            spans.push({start, end, kind, change});
         }
         for (const change of active.changes) {
-            const start = change[window._cv].visible;
-            const removed = change.old.length, added = change.new.length;
-            const paired = window._cv==='split' ? Math.min(removed,added) : 0;
-            addSpan(change,'mod',start,paired);
-            addSpan(change,'del',start+paired,removed-paired);
-            addSpan(change,'add',start+removed,added-paired);
+            if (window._cv === 'split') {
+                const paired = Math.min(change.old.length, change.new.length);
+                addSpan(change, 'mod', spanOf(change.old.slice(0, paired).map(c => c.split)));
+                addSpan(change, 'del', spanOf(change.old.slice(paired).map(c => c.split)));
+                addSpan(change, 'add', spanOf(change.new.slice(paired).map(c => c.split)));
+            } else {
+                addSpan(change, 'del', spanOf(change.old.map(c => c.unified)));
+                addSpan(change, 'add', spanOf(change.new.map(c => c.unified)));
+            }
         }
-        marks.innerHTML = spans.map(({start,end,kind,change}) => {
+        marks.innerHTML = spans.map(({start, end, kind, change}) => {
             const first = change.new[0] || change.old[0];
             return '<button tabindex="-1" data-change="'+change.id+'" class="'+kind+
                 (change.id===active.current ? ' current' : '')+'" style="top:'+100*start/pixels+
@@ -383,11 +442,12 @@ REVIEW_CONTROLS = r"""
         updateRail();
     }
     rail.onclick = e => {
-        const {list} = active.view;
         const rect = rail.getBoundingClientRect();
-        const fraction = clamp((e.clientY-rect.top)/rect.height,0,1);
-        const skip = list[0]?.type==='header' ? 1 : 0;
-        const row = list[Math.min(list.length-1, skip+Math.floor(fraction*(list.length-skip)))];
+        const pixels = Math.max(1, rect.height);
+        const height = Math.max(1, scroll.scrollHeight);
+        const scale = Math.min(1, pixels/height);
+        const y = clamp((e.clientY-rect.top)/scale, 0, height);
+        const row = rowAtContentY(y);
         if (e.target.dataset.change !== undefined) {
             const id = Number(e.target.dataset.change);
             if (row?.change?.id!==id || e.target.offsetHeight<=6) { go(id); return; }
@@ -396,7 +456,7 @@ REVIEW_CONTROLS = r"""
             repaint(); updateNav(); drawRail();
         }
         if (row && row.type!=='fold' && (row.right || row.left)) reveal(row.right || row.left);
-        else scroll.scrollTop = fraction*scroll.scrollHeight-scroll.clientHeight/2;
+        else scroll.scrollTop = y - scroll.clientHeight/2;
     };
     scroll.addEventListener('scroll', () => {
         if (pendingScroll) return;
@@ -651,6 +711,7 @@ REVIEW_CONTROLS = r"""
         const anchor = remember();
         e.target.textContent = scroll.classList.toggle('no-wrap') ? '开启自动换行' : '关闭自动换行';
         restore(anchor);
+        drawRail();
     };
     function zoom(value) {
         const anchor = remember();
@@ -677,7 +738,7 @@ REVIEW_CONTROLS = r"""
         query.focus();
         if (!jump) query.select();
         else query.setSelectionRange(1,1);
-        updateRail();
+        drawRail();
     }
     function closeFind() {
         closeChoice();
@@ -685,7 +746,7 @@ REVIEW_CONTROLS = r"""
         find.hidden = true;
         hits = []; match = null; hit = -1;
         $('output',find).textContent = '';
-        repaint(); updateRail();
+        repaint(); drawRail();
     }
     function visit(i) {
         if (!hits.length) return;
@@ -790,7 +851,7 @@ REVIEW_CONTROLS = r"""
         function remove() {
             if (file.range===range) file.range = null;
             file.notes.delete(key);
-            form.remove(); repaint();
+            form.remove(); repaint(); drawRail();
         }
         Object.assign(range,{form,input,cancel:remove});
         file.notes.set(key,range);
@@ -851,11 +912,11 @@ REVIEW_CONTROLS = r"""
                 const p = document.createElement('p');
                 p.className = 'note-body'; p.textContent = body;
                 input.replaceWith(p); tools.remove(); $('.note-actions',form).remove();
-                repaint();
+                repaint(); drawRail();
             });
         }
         form.onsubmit = e => { e.preventDefault(); if (!submit.disabled) send(input.value.trim()); };
-        placeNotes(); repaint(); input.focus();
+        placeNotes(); repaint(); drawRail(); input.focus();
     }
     scroll.addEventListener('mousedown', e => {
         if (e.button!==0 || !e.target._point) return;

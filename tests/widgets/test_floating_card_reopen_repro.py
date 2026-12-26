@@ -5,15 +5,17 @@
 本文件已转为正式回归：记账状态、真卡开关循环、dock 展开链与 gauge 动画回收。
 """
 
+from importlib import import_module
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
-from PyQt5.QtCore import pyqtSignal
+from PyQt5.QtCore import QEvent, QPoint, QPointF, Qt, pyqtSignal
+from PyQt5.QtGui import QHoverEvent, QMouseEvent
 from PyQt5.QtTest import QSignalSpy
-from PyQt5.QtWidgets import QApplication, QWidget
+from PyQt5.QtWidgets import QApplication, QLineEdit, QVBoxLayout, QWidget
 
 from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+from app.widgets.cards.card_dock_handle import CardDockHandle
 from app.widgets.cards.card_manager import GLOBAL_WINDOW_ID, CardManager
 from app.widgets.tab_manager_window import TabManagerWindow
 
@@ -70,7 +72,11 @@ def reset_state(shell):
 
 def _make_env(container: str, card_id: str, card_type=_ClosedStub):
     tm = TabManagerWindow.get_instance()
-    tm._windows = [SimpleNamespace(_window_id="winA")]
+    assert tm is not None
+    # 宿主用 sip.isdeleted 检查当前视图，非 QObject 桩会跳过工作台页签记忆。
+    chat = QWidget()
+    chat._window_id = "winA"
+    tm._windows = [chat]
     tm._tab_panel._active_index = 0
     reg = UIPluginRegistry.get_instance()
     reg._active_tab_scope = "winA"
@@ -143,19 +149,19 @@ def test_real_cleaner_card_close_reopen(qtbot, container, monkeypatch):
 
 @pytest.mark.parametrize("container", ["full", "left"])
 def test_move_then_close_then_reopen(qtbot, container):
-    """右键改位置（move）→ 开 → 关 → 再开：move 销毁重建后的生命周期"""
+    """右键改位置（move）→ 开 → 关 → 再开：move 复用实例后的生命周期"""
     card_id = f"move-reopen-{container}"
     tm, reg = _make_env("top", card_id)
     cm = CardManager.get_instance()
 
-    # 先开一次（top 初始方位），再 move 到目标方位（触发销毁重建）
+    # 先开一次（top 初始方位），再 move 到目标方位（保留实例）
     reg.toggle_floating_card(card_id)
     _pump()
     before = reg.get_floating_card_widget(card_id)
     assert reg.move_floating_card(card_id, container) is True
     _pump()
     widget = reg.get_floating_card_widget(card_id)
-    assert widget is not None and widget is not before, f"[{container}] move 后实例未重建"
+    assert widget is before and widget is not None
     assert widget.isVisible(), f"[{container}] move 后卡片不可见"
 
     # 点 X 关闭
@@ -305,3 +311,222 @@ def test_gauge_ratio_survives_deleted_anim(qtbot):
     card._gauge.set_ratio(0.65)
     assert card._gauge._anim is not old_anim
     assert card._gauge._anim is not None
+
+
+class _EditorCard(_ClosedStub):
+    heightChanged = pyqtSignal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.editor = QLineEdit(self)
+        QVBoxLayout(self).addWidget(self.editor)
+        self.opens = 0
+
+    def show_card(self):
+        self.opens += 1
+        self.editor.clear()
+        self.show()
+
+    def hide_card(self):
+        self.editor.clear()
+        self.hide()
+
+
+def test_move_live_editor_across_docks_and_workbench(qtbot):
+    cid = "live-move"
+    tm, reg = _make_env("left", cid, _EditorCard)
+    reg.toggle_floating_card(cid)
+    card = reg.get_floating_card_widget(cid)
+    assert isinstance(card, _EditorCard)
+    card.editor.setText("尚未保存的内容")
+    card.editor.setSelection(2, 2)
+    for side in ("bottom", "full", "right", "left", "right", "bottom", "left"):
+        assert reg.move_floating_card(cid, side)
+        qtbot.wait(180)
+        assert reg.get_floating_card_widget(cid) is card
+        assert card.isVisible(), side
+        assert card.opens == 1
+        assert card.editor.text() == "尚未保存的内容"
+        assert card.editor.selectedText() == "保存"
+        assert any(cid in items for items in tm._replace_open.values()) == (side == "full")
+        assert tm.workbench_panel.has_card_tab(cid) == (side == "right")
+        assert tm._card_manager.is_card_visible(cid, GLOBAL_WINDOW_ID) == (side != "right")
+        assert card.receivers(card.closed) == 1
+        assert card.receivers(card.heightChanged) == (0 if side == "right" else 1)
+    _close_like_user_x(card)
+    assert not tm._card_manager.is_card_visible(cid, GLOBAL_WINDOW_ID)
+    reg.toggle_floating_card(cid)
+    assert card.opens == 2
+    assert reg.move_floating_card(cid, "right")
+    _close_like_user_x(card)
+    assert not tm.workbench_panel.has_card_tab(cid)
+    tm.set_workbench_visible(False)
+
+
+def _hover(card, y):
+    pos = QPointF(card.width() // 2, y)
+    QApplication.sendEvent(card, QHoverEvent(QEvent.Type.HoverMove, pos, QPointF()))
+
+
+def test_grip_only_appears_near_top_and_above_late_web_content(qtbot):
+    tm, reg = _make_env("full", "hover-grip")
+    reg.toggle_floating_card("hover-grip")
+    card = reg.get_floating_card_widget("hover-grip")
+    assert isinstance(card, QWidget)
+    qtbot.waitUntil(lambda: card.isVisible() and card.width() > 80)
+    grip = card.findChild(CardDockHandle)
+    assert grip is not None
+    center = grip.geometry().center()
+    _hover(card, 90)
+    assert card.childAt(center) is not grip
+    _hover(card, 30)
+    assert card.childAt(center) is grip
+    late_view = QWidget(card)
+    late_view.setGeometry(card.rect())
+    late_view.show()
+    late_view.raise_()
+    _hover(card, 10)
+    assert card.childAt(center) is grip
+    _hover(card, 90)
+    assert card.childAt(center) is late_view
+    _hover(card, 16)
+    QApplication.sendEvent(card, QEvent(QEvent.Type.Leave))
+    assert card.childAt(center) is late_view
+
+
+def _drag_event(handle, kind, global_pos):
+    local = handle.mapFromGlobal(global_pos)
+    button = Qt.MouseButton.NoButton if kind == QEvent.Type.MouseMove else Qt.MouseButton.LeftButton
+    buttons = Qt.MouseButton.NoButton if kind == QEvent.Type.MouseButtonRelease else Qt.MouseButton.LeftButton
+    event = QMouseEvent(kind, QPointF(local), QPointF(global_pos), button, buttons, Qt.KeyboardModifier.NoModifier)
+    QApplication.sendEvent(handle, event)
+
+
+def test_dock_drag_threshold_cancel_and_release(qtbot):
+    cid = "drag-to-dock"
+    tm, reg = _make_env("left", cid, _EditorCard)
+    reg.toggle_floating_card(cid)
+    card = reg.get_floating_card_widget(cid)
+    assert isinstance(card, _EditorCard)
+    card.editor.setText("草稿")
+    grip = card.findChild(CardDockHandle)
+    assert grip is not None
+    qtbot.waitUntil(lambda: grip.isVisible() and card.width() > 80)
+    _hover(card, 18)
+    start = grip.mapToGlobal(grip.rect().center())
+    assert tm.childAt(tm.mapFromGlobal(start)) is grip
+    right = tm.mapToGlobal(QPoint(tm.width() - 50, tm.height() // 2))
+    outside = tm.mapToGlobal(QPoint(-10, 30))
+    _drag_event(grip, QEvent.Type.MouseButtonPress, start)
+    _drag_event(grip, QEvent.Type.MouseMove, start + QPoint(1, 0))
+    assert grip._preview is None
+    _drag_event(grip, QEvent.Type.MouseMove, right)
+    assert grip._preview is not None and grip._preview.target == "right"
+    qtbot.keyClick(card.editor, Qt.Key.Key_Escape)
+    assert grip._preview is None
+    _drag_event(grip, QEvent.Type.MouseButtonRelease, right)
+    assert reg.get_floating_cards()[cid].container == "left"
+
+    for target in (outside, right):
+        _drag_event(grip, QEvent.Type.MouseButtonPress, start)
+        _drag_event(grip, QEvent.Type.MouseMove, right)
+        _drag_event(grip, QEvent.Type.MouseButtonRelease, target)
+        assert grip._preview is None
+        assert reg.get_floating_cards()[cid].container == ("left" if target == outside else "right")
+    qtbot.waitUntil(lambda: tm.workbench_panel.has_card_tab(cid) and grip.isVisible())
+    qtbot.keyClick(grip, Qt.Key.Key_Down)
+    qtbot.waitUntil(lambda: card.isVisible() and card.width() > 80)
+    assert reg.get_floating_cards()[cid].container == "bottom"
+    assert card.editor.text() == "草稿"
+    assert card.findChildren(CardDockHandle) == [grip]
+    tm.set_workbench_visible(False)
+
+
+def test_servo_move_preserves_document_query_and_scroll(qtbot, monkeypatch):
+    from app.widgets.servo_view import servo_host_path
+
+    if servo_host_path() is None:
+        pytest.skip("需要本地 Servo 宿主")
+    web = import_module("plugins.plugin-hub.ui.page")
+    entries = [{"kind": "card", "key": str(i), "title": f"插件 {i}"} for i in range(48)]
+    monkeypatch.setattr(web, "caps_for", lambda *_a, **_kw: lambda: {"grouped": lambda: {"custom": entries}})
+    tm, reg = _make_env("left", "servo-move", web.PluginHubPage)
+    reg.toggle_floating_card("servo-move")
+    page = reg.get_floating_card_widget("servo-move")
+    assert page is not None
+    view = page.view
+
+    def js(script):
+        results = []
+        view.page().runJavaScript(script, results.append)
+        qtbot.waitUntil(lambda: bool(results), timeout=2000)
+        return results[0]
+
+    qtbot.waitUntil(lambda: page._ready, timeout=10000)
+    qtbot.waitUntil(lambda: js("document.querySelectorAll('.hub-open').length") == len(entries))
+    js("window.draft = 'unsaved'; search.input.value = '插件'; search.input.dispatchEvent(new Event('input'))")
+    qtbot.waitUntil(lambda: js("body.scrollHeight - body.clientHeight") > 180)
+    js("body.scrollTop = 168")
+    qtbot.waitUntil(lambda: js("body.scrollTop") == 168)
+    grip = page.findChild(CardDockHandle)
+    assert grip is not None
+    for side, dest in (
+        ("right", QPoint(tm.width() - 50, tm.height() // 2)),
+        ("bottom", QPoint(tm.width() // 2, tm.height() - 50)),
+        ("full", tm.rect().center()),
+        ("left", QPoint(50, tm.height() // 2)),
+    ):
+        _hover(page, 18)
+        start = grip.mapToGlobal(grip.rect().center())
+        target = tm.mapToGlobal(dest)
+        assert tm.childAt(tm.mapFromGlobal(start)) is grip
+        _drag_event(grip, QEvent.Type.MouseButtonPress, start)
+        _drag_event(grip, QEvent.Type.MouseMove, target)
+        assert grip._preview is not None and grip._preview.target == side
+        _drag_event(grip, QEvent.Type.MouseButtonRelease, target)
+        qtbot.wait(320)
+        assert reg.get_floating_cards()["servo-move"].container == side
+        assert page.isVisible() and page.view is view and not page._suspend_timer.isActive()
+        assert js("[window.draft, search.input.value, body.scrollTop]") == ["unsaved", "插件", 168]
+    tm.set_workbench_visible(False)
+
+
+def test_move_stack_keeps_neighbour_and_reuses_card(qtbot):
+    tm, reg = _make_env("left", "ordinary")
+    for cid in ("one", "two"):
+        reg.register_floating_card("test-plugin", cid, _EditorCard, "left", title=cid, metadata={"stack": True})
+        reg.toggle_floating_card(cid)
+    stack = tm._global_left_stack
+    card = reg.get_floating_card_widget("two")
+    assert isinstance(card, _EditorCard)
+    card.editor.setText("第二页")
+    assert stack.count() == 2 and stack.active_card_id() == "two"
+    for _ in range(2):
+        reg.move_floating_card("two", "bottom")
+        assert stack.count() == 1 and stack.active_card_id() == "one"
+        reg.move_floating_card("two", "left")
+        assert stack.count() == 2 and stack.active_card_id() == "two"
+    qtbot.waitUntil(card.isVisible)
+    assert card.editor.text() == "第二页"
+    assert card.opens == 1
+
+
+def test_move_from_manual_fullscreen_workbench_reveals_destination(qtbot):
+    tm, reg = _make_env("right", "from-fullscreen", _EditorCard)
+    tm.set_workbench_visible(True, animate=False, auto=False)
+    reg.toggle_floating_card("from-fullscreen")
+    card = reg.get_floating_card_widget("from-fullscreen")
+    assert isinstance(card, _EditorCard)
+    card.editor.setText("草稿")
+    tm.set_workbench_fullscreen(True)
+    try:
+        assert tm.is_workbench_fullscreen()
+        tm._tab_panel._on_ui_plugin_position_requested("from-fullscreen", "full")
+        assert not tm.is_workbench_fullscreen() and tm.is_workbench_visible()
+        qtbot.waitUntil(lambda: card.isVisible() and card.width() > 80)
+        assert card.editor.text() == "草稿"
+        tm._tab_panel._on_ui_plugin_position_requested("from-fullscreen", "right")
+        assert tm.workbench_panel.current_tab_id() == "from-fullscreen"
+        assert tm.is_workbench_visible() and card.editor.text() == "草稿"
+    finally:
+        tm.set_workbench_visible(False, animate=False)

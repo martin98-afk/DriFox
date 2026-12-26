@@ -10,10 +10,12 @@ from __future__ import annotations
 
 from loguru import logger
 from PyQt5 import sip
+from PyQt5.QtCore import QProcess
 from PyQt5.QtGui import QPixmap
 
 from app.widgets.conversation.constants import STREAM_BOTTOM_EVENT_DRIVEN
 from app.widgets.history_first_paint import HistoryFirstPaintGate, capture_chat_frame
+from app.widgets.servo_features import session_rows_enabled
 
 
 def _message_card_cls():
@@ -155,6 +157,7 @@ class HistoryFirstPaintMixin:
         offscreen_pending = False
         opening_pending = False
         opening_ready = False
+        opening_launch = False
         unrendered_cards = 0
         signature = []
         card_cls = _message_card_cls()
@@ -180,7 +183,15 @@ class HistoryFirstPaintMixin:
                 awaiting = cover is not None and not sip.isdeleted(cover) and not cover.isHidden()
                 opening_pending |= awaiting
                 if handle and not opening_ready:
-                    opening_ready = bool(getattr(widget.__dict__.get("viewer"), "_is_js_ready", False))
+                    viewer = widget.__dict__.get("viewer")
+                    opening_ready = bool(getattr(viewer, "_is_js_ready", False))
+                    if awaiting and not opening_ready and not opening_launch and session_rows_enabled():
+                        process = getattr(viewer, "_process", None)
+                        opening_launch = (
+                            isinstance(process, QProcess) and not sip.isdeleted(process)
+                            and not getattr(process, "remote", False) and not getattr(process, "retiring", False)
+                            and process.state() in (QProcess.Starting, QProcess.Running)
+                        )
                 if top + height < viewport_top or top > viewport_bottom:
                     if not offscreen_pending:
                         offscreen_pending = not widget.is_layout_height_settled()
@@ -261,6 +272,7 @@ class HistoryFirstPaintMixin:
             "settled_bottom_viewport": fills_bottom and not opening_pending,
             "opening_pending": opening_pending,
             "opening_ready": opening_ready,
+            "opening_launch": opening_launch,
             "unrendered_cards": unrendered_cards,
             "at_bottom": at_bottom,
             # 恢复阅读位置也会设置 away。用户主动滚动会解除定位锁，届时才应立即撤罩。

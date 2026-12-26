@@ -12,7 +12,7 @@ from PyQt5.QtWidgets import QApplication, QWidget
 
 from app.widgets.servo_features import history_frames_enabled
 from app.widgets.history_frame import MAX_HISTORY_IMAGE_BYTES, _style
-from app.widgets.history_scene import RasterScene, RowCache, can_reserve
+from app.widgets.history_scene import RasterScene, RowCache, can_reserve, scroll_encoder
 
 
 class SceneStore:
@@ -52,15 +52,15 @@ class SceneStore:
 
 
 class StaticCard:
-    def __init__(self, image, message, card, rect, frame):
+    def __init__(self, image, message, card, rect, frame, *, workspace=None):
         self.rect = rect
         self.body = frame.data
         self.width = frame.size.width()
         self.x = card.x()
         self.body_width = card.parentWidget().width()
         self.style = _style()
-        self.ratio = image.devicePixelRatioF()
-        self.size = image.size()
+        self.ratio = card.devicePixelRatioF() if image is None else image.devicePixelRatioF()
+        self.size = card.size() * self.ratio if image is None else image.size()
         self.identity = id(message)
         self.text = message["content"]
         # 正文由独立的原尺寸行带覆盖。外框不再编码和反复解开整个透明内区。
@@ -71,13 +71,21 @@ class StaticCard:
         self.cost = 512 + 4 * len(self.text) + 128 * len(self.body.commands)
         for area in areas:
             physical = QRect(area.topLeft() * self.ratio, area.size() * self.ratio)
-            # 整行直接读取，左右窄边才需要一次紧凑拷贝。
-            stripe = image if physical.width() == image.width() else image.copy(physical)
-            offset = physical.y() * image.bytesPerLine() if stripe is image else 0
+            if image is None:
+                # 直接把每块外框渲染到紧凑缓冲。正文区域不申请像素，也不唤醒停放页。
+                stripe = QImage(physical.size(), QImage.Format_ARGB32_Premultiplied)
+                stripe.setDevicePixelRatio(self.ratio)
+                stripe.fill(Qt.transparent)
+                card.render(stripe, QPoint(), QRegion(area), QWidget.DrawChildren)
+                offset = 0
+            else:
+                stripe = image if physical.width() == image.width() else image.copy(physical)
+                offset = physical.y() * image.bytesPerLine() if stripe is image else 0
             pixels = stripe.constBits()
             pixels.setsize(stripe.sizeInBytes())
             scene = RasterScene(
-                memoryview(pixels)[offset:], physical.width(), physical.height(), image.format(), incremental=True
+                memoryview(pixels)[offset:], physical.width(), physical.height(), stripe.format(),
+                incremental=True, workspace=workspace,
             )
             self.layers.append((area, scene, physical.width()))
             self.cost += 128 * (1 + len(scene.commands))
@@ -133,6 +141,8 @@ def capture_card(chat, index, cards, frame):
     rect = QRect(view.mapTo(card, QPoint()), view.size())
     if not card.rect().contains(rect) or not frame.matches(view):
         return None
+    if view.__dict__.get("_session_rows") and history_frames_enabled():
+        return StaticCard(None, message, card, rect, frame, workspace=scroll_encoder(view))
     image = QImage(width, height, QImage.Format_ARGB32_Premultiplied)
     image.setDevicePixelRatio(scale)
     image.fill(Qt.transparent)
@@ -171,7 +181,16 @@ class SessionScene(QObject):
         # 已发生会话回放且有历史卡占用表面时，才值得分开高频正文。
         separate = os.getenv("DRIFOX_SEPARATE_STREAM")
         if separate is None and body is not None and body.__dict__.get("_adaptive_rows") and self.hits:
-            separate = "1"
+            # 配对表面还有空位且多数历史已停放时，直接沿用字形缓存和设备。
+            # 历史仍在绘制或已满时沿用独立表面，不挤走现有页面。
+            watch = body.__dict__.get("_servo_scroll_watch")
+            members = list(watch.members) if watch is not None and body.__dict__.get("_session_rows") else ()
+            share = 0 < len(members) < 8 and all(
+                (page := member._view()) is not None and not sip.isdeleted(page)
+                and page.__dict__.get("_paired_surface") and not page.__dict__.get("_streaming")
+                for member in members
+            ) and sum(not member._view()._frames_paused for member in members) <= len(members) // 2
+            separate = "0" if share else "1"
         if (
             not history_frames_enabled() or separate != "1"
             or body is None or not body.__dict__.get("_servo_paired_surface")

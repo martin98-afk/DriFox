@@ -2168,7 +2168,7 @@ def _plugin_entries(host: Any):
         def move(kind: str, key: str, container: str) -> bool:
             """按条目迁移卡片方位（仅 card 类；container=top/bottom/left/right/full）
 
-            移动即打开：move_floating_card 仅在卡片原本可见时自动重建显示，
+            移动即打开：move_floating_card 仅在卡片原本可见时自动恢复显示，
             原本隐藏的卡片只更新方位注册；这里补一次显示，与内置弹窗一致。
             """
             if kind != "card":

@@ -49,12 +49,14 @@ class TestFullCardSurvivesTabSwitch:
     def _make_tabs(qtbot, card_id: str):
         """构造 TabManagerWindow + 两个 fake 标签页（winA/winB），在 A 打开 full 卡"""
         tm = TabManagerWindow.create_instance()
+        tm.complete_construction()
         qtbot.addWidget(tm)
-        tm._windows = [
-            SimpleNamespace(_window_id="winA"),
-            SimpleNamespace(_window_id="winB"),
-        ]
-        tm._tab_panel._active_index = 0  # 当前活跃标签页 A
+        # 当前宿主只保留一个对话视图，按绑定的会话 ID 切换投影。
+        chat = QWidget()
+        chat._window_id = "chat"
+        session = SimpleNamespace(session_id="winA")
+        chat.session_manager = SimpleNamespace(get_current_session=lambda: session)
+        tm._windows = [chat]
         reg = UIPluginRegistry.get_instance()
         # 模拟真实场景：此前已 sync 过标签页 A（_on_tab_selected 中 sync_floating_cards_to_tab
         # 先于下一次切换更新 _active_tab_scope——切换投影 hide 发生时它仍是旧标签页）
@@ -66,9 +68,9 @@ class TestFullCardSurvivesTabSwitch:
         return tm, reg
 
     @staticmethod
-    def _switch_to(tm, index: int, scope: str):
+    def _switch_to(tm, scope: str):
         """模拟切换到指定标签页：覆盖层投影 + registry 投影（对齐 _on_tab_selected 顺序）"""
-        tm._tab_panel._active_index = index
+        tm.get_current_window().session_manager.get_current_session().session_id = scope
         tm._sync_overlay_cards_to_active_window()
         UIPluginRegistry.get_instance().sync_floating_cards_to_tab(scope)
 
@@ -84,14 +86,14 @@ class TestFullCardSurvivesTabSwitch:
         assert card_id in tm._replace_open.get("winA", {})
 
         # ── 切到标签页 B ──
-        self._switch_to(tm, 1, "winB")
+        self._switch_to(tm, "winB")
         assert not cm.is_card_visible(card_id, GLOBAL_WINDOW_ID), "B 未打开该卡 → 隐藏"
         # 核心断言：临时隐藏不清除 A 的 per-tab 可见集合
         assert card_id in reg._tab_card_visibility.get("winA", set())
         assert card_id in tm._replace_open.get("winA", {})
 
         # ── 切回标签页 A ──
-        self._switch_to(tm, 0, "winA")
+        self._switch_to(tm, "winA")
         assert cm.is_card_visible(card_id, GLOBAL_WINDOW_ID), "切回后卡片恢复显示"
         assert card_id in reg._tab_card_visibility.get("winA", set())
         assert card_id in tm._replace_open.get("winA", {})
@@ -109,11 +111,11 @@ class TestFullCardSurvivesTabSwitch:
         cm = CardManager.get_instance()
 
         for i in range(2):
-            self._switch_to(tm, 1, "winB")
+            self._switch_to(tm, "winB")
             assert not cm.is_card_visible(card_id, GLOBAL_WINDOW_ID)
             assert card_id in reg._tab_card_visibility.get("winA", set())
 
-            self._switch_to(tm, 0, "winA")
+            self._switch_to(tm, "winA")
             assert cm.is_card_visible(card_id, GLOBAL_WINDOW_ID), f"第 {i + 1} 次切回后应恢复显示"
             assert card_id in reg._tab_card_visibility.get("winA", set())
 
@@ -131,3 +133,21 @@ class TestFullCardSurvivesTabSwitch:
         assert card_id not in reg._tab_card_visibility.get("winA", set()), "主动关闭应清除 per-tab 集合"
         assert card_id not in tm._replace_open.get("winA", {})
         assert not cm.is_card_visible(card_id, GLOBAL_WINDOW_ID)
+
+    def test_move_background_card_only_restores_it_in_own_session(self, qtbot):
+        card_id = "full-background"
+        tm, reg = self._make_tabs(qtbot, card_id)
+        widget = reg.get_floating_card_widget(card_id)
+        self._switch_to(tm, "winB")
+        assert reg.move_floating_card(card_id, "right")
+        assert not tm.workbench_panel.has_card_tab(card_id)
+        assert card_id not in tm._replace_open["winA"]
+        self._switch_to(tm, "winA")
+        assert tm.workbench_panel.has_card_tab(card_id)
+        self._switch_to(tm, "winB")
+        assert reg.move_floating_card(card_id, "left")
+        assert not tm._card_manager.is_card_visible(card_id, GLOBAL_WINDOW_ID)
+        self._switch_to(tm, "winA")
+        assert not tm.workbench_panel.has_card_tab(card_id)
+        assert reg.get_floating_card_widget(card_id) is widget
+        assert tm._card_manager.is_card_visible(card_id, GLOBAL_WINDOW_ID)
