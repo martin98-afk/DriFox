@@ -1818,23 +1818,33 @@ class ThinkCard(_CollapsibleHeightAnimMixin, QFrame):
             self._refresh_title()
 
     def _refresh_live_preview(self) -> None:
-        self._preview_label.setText(" ".join(self._content[-160:].split()))
+        from app.widgets.card_render_core import _think_display_text
+
+        text = _think_display_text(self._content, streaming=True)
+        self._preview_label.setText(" ".join(text[-160:].split()))
 
     def _refresh_title(self) -> None:
         """完成态标题/预览：图标标题 + 结论优先预览（与 WebEngine 版一致）。"""
         self._title_label.setText("深度思考")
         try:
-            from app.widgets.message_card import _get_think_preview
+            from app.widgets.card_render_core import _get_think_preview, _think_sections
 
-            self._preview_label.setText(_get_think_preview(self._content) if self._content else "")
+            sections = _think_sections(self._content)
+            self._preview_label.setText(sections[-1][0] if sections else _get_think_preview(self._content))
         except Exception:
             self._preview_label.setText("")
+
+    def _refresh_body(self) -> None:
+        from app.widgets.card_render_core import _think_display_text
+
+        text = _think_display_text(self._content, streaming=self._streaming_active)
+        self._body_label.setText(text.replace("```", "").strip())
 
     def update_content(self, b: Dict[str, Any]) -> None:
         """流式原位更新（不重建控件）：正文文本 + 完成态标题/预览。"""
         self._content = b.get("content") or ""
         if self._expanded:
-            self._body_label.setText(self._content.replace("```", "").strip())
+            self._refresh_body()
         if not b.get("completed", True) and self._streaming_active:
             self._refresh_live_preview()
         else:
@@ -1842,7 +1852,7 @@ class ThinkCard(_CollapsibleHeightAnimMixin, QFrame):
 
     def toggle(self) -> None:
         if not self._expanded:
-            self._body_label.setText(self._content.replace("```", "").strip())
+            self._refresh_body()
         self._toggle_expanded()
 
 

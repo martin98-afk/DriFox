@@ -16,9 +16,11 @@ import re
 import runpy
 import shutil
 import sys
+import tempfile
 import traceback
 from uuid import uuid4
 
+from PyQt5.QtCore import QProcess, QProcessEnvironment, QTimer
 from PyQt5.QtGui import QPainter
 from PyQt5.QtWidgets import QWidget
 
@@ -307,6 +309,8 @@ class UITrial:
         if self.folder.parent.is_symlink() or self.folder.parent.is_junction():
             raise ValueError("试制根目录不能是链接")
         self._last_save = None
+        self._passed = None
+        self._checking_copy = False
         self._request_id = 0
         self.record: dict = {}
         if _resume:
@@ -435,8 +439,13 @@ class UITrial:
             try:
                 record = _read_record(folder / "record.json")
                 track = record["track"]
-                rows.append({"id": folder.name, "name": track.get("alias") or track.get("title") or track.get("brief") or "未命名作品"})
-            except (OSError, ValueError, AttributeError, KeyError, TypeError, RecursionError):
+                rows.append(
+                    {
+                        "id": folder.name,
+                        "name": track.get("alias") or track.get("title") or track.get("brief") or "未命名作品",
+                    }
+                )
+            except OSError, ValueError, AttributeError, KeyError, TypeError, RecursionError:
                 continue
         return rows
 
@@ -484,9 +493,29 @@ class UITrial:
         data = json.loads(payload)
         if not isinstance(data, dict):
             return
-        kept = {key: value for key, value in data.items() if isinstance(key, str) and
-                re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]{0,40}", key) and not re.search("pass|pin|token|key|secret|phone|otp|account|card|code",key,re.I) and type(value) in (int, float, bool)}
+
+        def numeric(value, depth=0):
+            if type(value) in (int, float, bool):
+                return True
+            return (
+                depth < 2
+                and isinstance(value, list)
+                and len(value) <= 512
+                and all(numeric(v, depth + 1) for v in value)
+            )
+
+        kept = {
+            key: value
+            for key, value in data.items()
+            if isinstance(key, str)
+            and re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]{0,40}", key)
+            and not re.search("pass|^pin$|token|key|secret|phone|otp|account|card|code", key, re.I)
+            and not re.search("address|email|input|text|credential|auth|cookie|private", key, re.I)
+            and numeric(value)
+        }
         if not kept:
+            (self.folder / "play.json").unlink(missing_ok=True)
+            self._last_save = state
             return
         record = {"name": name, "entry": entry, "data": kept}
         _studio_write(self.folder, "play.json", record)
@@ -494,7 +523,9 @@ class UITrial:
 
     def discard_empty(self) -> None:
         if self.folder.resolve() == self.folder and not self.revisions and not self.record and not self._request_id:
-            if not any(path.name != "request.json" for path in self.work.iterdir()):
+            if not any(path.name != "request.json" for path in self.work.iterdir()) or (
+                self.plugin and self.baseline is not None and not (self.folder / "record.json").exists()
+            ):
                 shutil.rmtree(self.folder)
 
     def dismiss(self) -> None:
@@ -520,7 +551,7 @@ class UITrial:
                 saved = _read_record(path)
                 if saved["name"] == self.plugin and isinstance(saved["data"], dict):
                     return self.plugin, saved["entry"], json.dumps(saved["data"], allow_nan=False).encode()
-        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        except OSError, ValueError, KeyError, TypeError, RecursionError:
             pass
         return None
 
@@ -579,7 +610,8 @@ class UITrial:
         _studio_write(self.work, "request.json", {"id": 1})
         _studio_write(self.folder, "ready.json", {"revision": "1", "hint": str(meta.get("hint", ""))[:70]})
         _studio_write(
-            self.folder, "reply.json",
+            self.folder,
+            "reply.json",
             {"id": 1, "ok": True, "revision": "1", "plugin": name, "page": str(dest)},
         )
 
@@ -711,11 +743,80 @@ class UITrial:
         choice = StudioChoice.parse(files[_CHOICE]) if _CHOICE in files else None
         return Revision(root, files, entry, capabilities, choice=choice)
 
+    def preflight(self, parent, entry, done):
+        """安装版先在短命进程构造和绘制快照。仅同一份通过的内容可在主进程加载。"""
+        if not getattr(sys, "frozen", False):
+            return None
+        if self.work.resolve() != self.work:
+            raise ValueError("试制目录已改变")
+        roots = [p for p in self.work.iterdir() if p.is_dir() and not p.name.startswith(".")]
+        if len(roots) != 1:
+            raise ValueError("请先完成一个插件目录")
+        source = roots[0]
+        _check_name(source.name)
+        if self.plugin and self.plugin != source.name:
+            raise ValueError("试制目录与目标插件名不符")
+        files = _tree(source)
+        identity = (source.name, entry, _fingerprint(files))
+        if identity == self._passed:
+            return None
+        temporary = tempfile.TemporaryDirectory(prefix="drifox-probe-", ignore_cleanup_errors=True)
+        base = Path(temporary.name)
+        _materialize(files, base / "candidate" / source.name)
+        _studio_write(base, "entry.json", {"entry": entry, "plugin": source.name})
+        proc = QProcess(parent)
+        proc.setWorkingDirectory(str(base))
+        proc.setStandardOutputFile(QProcess.nullDevice())
+        proc.setStandardErrorFile(QProcess.nullDevice())
+        env = QProcessEnvironment.systemEnvironment()
+        env.insert("DRIFOX_DATA_DIR", str(base))
+        env.insert("QT_QPA_PLATFORM", "offscreen")
+        env.insert("DRIFOX_TRIAL_PROBE", "1")
+        proc.setProcessEnvironment(env)
+        timeout = QTimer(proc)
+        timeout.setSingleShot(True)
+        timeout.timeout.connect(proc.kill)
+        finished = False
+
+        def finish(*_):
+            nonlocal finished
+            if finished or proc.state() != QProcess.ProcessState.NotRunning:
+                return
+            finished = True
+            expired = not timeout.isActive()
+            timeout.stop()
+            problem = None
+            try:
+                if expired:
+                    raise ValueError("试运行超过 12 秒，已停止加载。请检查耗时操作。")
+                if proc.exitStatus() != QProcess.ExitStatus.NormalExit or proc.exitCode() != 0:
+                    raise ValueError("插件在试运行时意外退出，请检查初始化和绘图。")
+                result = _read_record(base / "checked.json")
+                if result.get("ok") is not True:
+                    kind = StudioChoicePending if result.get("pending") else ValueError
+                    raise kind(str(result.get("message") or "首次加载未完成")[:3500])
+                self._passed = identity
+            except Exception as exc:
+                problem = exc
+            finally:
+                temporary.cleanup()
+                proc.deleteLater()
+            done(problem)
+
+        proc.finished.connect(finish)
+        proc.errorOccurred.connect(finish)
+        timeout.start(12000)
+        proc.start(sys.executable, ["--drifox-trial-check"])
+        return proc
+
     def load(
         self, parent: QWidget, entry: str = "", *, reuse_previous: bool = False, live: bool = False, on_paint_error=None
     ) -> QWidget:
         self.close()
         revision = self._snapshot(entry, reuse_previous)
+        if getattr(sys, "frozen", False) and not self._checking_copy:
+            if self._passed != (revision.root.name, entry, _fingerprint(revision.files)):
+                raise ValueError("预览文件已改变，请重载最新版本。")
         path = revision.root / "ui/__init__.py"
         if _tree(revision.root) != revision.files:
             raise ValueError("试用快照被改动，请重新加载工作区")
@@ -903,3 +1004,43 @@ class UITrial:
         self.mark_ready()
         self.baseline = _fingerprint(install_files)
         self.installed = True
+
+
+def run_trial_check() -> int:
+    """只用于安装包内部子进程。使用独立数据根，绝不进入单实例、聊天和正式安装流程。"""
+    from PyQt5.QtWidgets import QApplication
+
+    base = Path.cwd().resolve()
+    if not base.name.startswith("drifox-probe-") or get_app_data_dir().resolve() != base:
+        return 2
+    app = QApplication([])
+    parent = QWidget()
+    result = {"ok": True}
+    try:
+        args = _read_record(base / "entry.json")
+        name = args["plugin"]
+        _check_name(name)
+        trial = UITrial()
+        trial._checking_copy = True
+        (base / "candidate" / name).rename(trial.work / name)
+        widget = trial.load(parent, entry=args["entry"])
+        if trial.ready is not None:
+            widget.resize(330, 490)
+            widget.grab()
+            app.processEvents()
+        trial.close()
+    except (Exception, SystemExit) as exc:
+        frames = []
+        for frame in traceback.extract_tb(exc.__traceback__):
+            path = Path(frame.filename)
+            if path.is_relative_to(base) and "ui" in path.parts:
+                rel = "/".join(path.parts[path.parts.index("ui") :])
+                frames.append(f"{rel} · 第 {frame.lineno} 行 · {frame.name}")
+        detail = "".join(traceback.format_exception_only(exc)).strip()
+        result = {
+            "ok": False,
+            "pending": isinstance(exc, StudioChoicePending),
+            "message": "\n".join([*reversed(frames), detail])[:3500],
+        }
+    _studio_write(base, "checked.json", result)
+    return 0

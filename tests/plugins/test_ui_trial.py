@@ -242,3 +242,67 @@ def test_live_snapshots_do_not_replace_liked_versions_or_overwrite_user_changes(
             restored.install()
     finally:
         restored.close()
+
+
+def test_fast_first_requires_complete_write_and_keeps_a_single_copy(project):
+    import json
+
+    _, parent, _, _ = project
+    trial = UITrial()
+    path = trial.work / "first.py"
+    source = """# {"name":"tiny-tree","title":"小树","position":"right","hint":"点我"}
+from PyQt5.QtWidgets import QPushButton
+
+class PluginPage(QPushButton):
+    def __init__(self,parent=None):
+        super().__init__("树",parent)
+"""
+    write(path, source)
+    trial.accept_request()
+    assert not trial.plugin and not (trial.folder / "ready.json").exists()
+    write(path, source + "# play\n")
+    trial.accept_request()
+    trial.accept_request()
+    assert trial.load(parent).text() == "树"
+    assert len(trial.revisions) == 1
+    assert json.loads((trial.folder / "reply.json").read_bytes())["id"] == 1
+    assert (trial.work / "tiny-tree/ui/page.py").read_text() == path.read_text()
+    trial.close()
+
+
+def test_restore_delete_and_erase_do_not_touch_live_plugin(project):
+    import json
+
+    trial, parent, _, live = project
+    trial.load(parent)
+    trial.remember({"brief": "测试小树", "alias": "树屋"})
+    key = trial.folder.name
+    trial.checkpoint(
+        (
+            trial.plugin,
+            NAME,
+            b'{"count":5,"password":1234,"note":"private","address":[1],"bubbles":[[8,12,4]],"names":["a"]}',
+        )
+    )
+    restored_state = UITrial(_resume=key).take_play()
+    assert restored_state and json.loads(restored_state[2]) == {"count": 5, "bubbles": [[8, 12, 4]]}
+    trial.install()
+    trial.remember(trial.record)
+    trial.close()
+    original = (live / "ui/__init__.py").read_bytes()
+    trial.trash()
+    assert not trial.folder.exists() and not UITrial.restore_all()
+    assert UITrial.deleted() == [{"id": key, "name": "树屋"}]
+    with pytest.raises(ValueError):
+        UITrial.recover("../plugins", erase=True)
+    (trial.folder).mkdir()
+    with pytest.raises(ValueError):
+        UITrial.recover(key)
+    trial.folder.rmdir()
+    restored = UITrial.recover(key)
+    assert restored is not None
+    assert restored.installed and restored.record["alias"] == "树屋" and len(restored.revisions) == 1
+    restored.trash()
+    UITrial.recover(key, erase=True)
+    assert UITrial.deleted() == [] and not restored.folder.exists()
+    assert (live / "ui/__init__.py").read_bytes() == original

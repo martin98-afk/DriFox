@@ -756,10 +756,16 @@ class _PluginGridMenu(GridMenu):
     # 网格以外的固定占高（上下内边距 + 顶部创建按钮），外部限高时要从总高里扣掉
     CHROME_H = 52
 
-    def __init__(self, anchor, items, on_pick, on_create, on_context=None, max_height=None):
+    def __init__(self, anchor, items, on_pick, on_create, on_context=None, max_height=None, on_drag=None):
         super().__init__(anchor)
         self._on_pick = on_pick
         self._on_create = on_create
+        self._on_drag = on_drag
+        if on_drag is not None:
+            from app.widgets.cards.card_dock_handle import PluginEntryHold
+
+            self._entry_hold = PluginEntryHold(self)
+            self.aboutToHide.connect(self._entry_hold.cancel)
         self._on_context = on_context  # 网格条目右键菜单动作回调（payload, (动作, 参数)）
         # 先让 QMenu 接管空面板，避免 QWidgetAction 改父级时整组按钮重复应用样式。
         panel = QWidget()
@@ -813,6 +819,21 @@ class _PluginGridMenu(GridMenu):
 
     def eventFilter(self, obj, event):
         """拦截网格格子的右键：父级 QMenu 收到右键会关闭整个弹窗"""
+        if self._on_drag is not None:
+            hold = self._entry_hold
+            if event.type() == QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
+                pressed = obj.entry
+
+                def start(point):
+                    if pressed is not None and obj.entry is pressed and obj.isDown() and self._on_drag(pressed.key, point):
+                        obj.setDown(False)
+                        self.close()
+
+                hold.press(event.globalPos(), start)
+            elif event.type() == QEvent.MouseMove:
+                hold.move(event.globalPos())
+            elif event.type() in (QEvent.MouseButtonRelease, QEvent.Hide, QEvent.Leave, QEvent.Wheel):
+                hold.cancel()
         if event.type() in (QEvent.MouseButtonPress, QEvent.MouseButtonRelease) and event.button() == Qt.RightButton:
             if event.type() == QEvent.MouseButtonPress:
                 self._context_entry = obj.entry
@@ -2492,10 +2513,64 @@ class UIPluginRow(_SidebarRow):
                 # 新主题取色（QIcon 缓存键含主题，不会拿到旧图）。
                 self.set_icon(self._icon_source)
 
+    def enable_entry_drag(self, callback):
+        from app.widgets.cards.card_dock_handle import PluginEntryHold
+
+        self._entry_hold = PluginEntryHold(self)
+        self._entry_drag = callback
+        self._entry_press = None
+        self.setFocusPolicy(Qt.TabFocus)
+
+    def _start_entry_drag(self, point):
+        self._entry_press = None
+        self._entry_drag(point)
+
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
-            self.clicked.emit()
+            hold = getattr(self, "_entry_hold", None)
+            if hold is None:
+                self.clicked.emit()
+            else:
+                self._entry_press = event.globalPos()
+                hold.press(self._entry_press, self._start_entry_drag)
+                event.accept()
+                return
         super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if (start := getattr(self, "_entry_press", None)) is not None:
+            if (event.globalPos() - start).manhattanLength() >= QApplication.startDragDistance():
+                self._entry_hold.cancel()
+                self._entry_press = None
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        hold = getattr(self, "_entry_hold", None)
+        if hold is not None and event.button() == Qt.LeftButton:
+            hold.cancel()
+            click = self._entry_press is not None and self.rect().contains(event.pos())
+            self._entry_press = None
+            event.accept()
+            if click:
+                self.clicked.emit()
+            return
+        super().mouseReleaseEvent(event)
+
+    def hideEvent(self, event):
+        if (hold := getattr(self, "_entry_hold", None)) is not None:
+            hold.cancel()
+            self._entry_press = None
+        super().hideEvent(event)
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space):
+            self.clicked.emit()
+        elif event.key() == Qt.Key_Menu or (event.key() == Qt.Key_F10 and event.modifiers() & Qt.ShiftModifier):
+            self._show_context_menu(self.rect().center())
+        else:
+            super().keyPressEvent(event)
 
     def _build_context_menu(self) -> QMenu:
         """右键菜单：card → 插入方位（下/左/右/替换，仅内存生效）+ 弹出独立窗口；
@@ -3111,6 +3186,7 @@ class TabPanel(QWidget):
             kind=kind,
         )
         entry = (kind, key, title, plugin_name)
+        row.enable_entry_drag(lambda point: self._start_plugin_entry_drag(entry, point))
         row.clicked.connect(lambda: self._activate_custom_plugin(entry))
         if kind in ("card", "window"):
             row.popoutRequested.connect(lambda: self._on_ui_plugin_popout_requested(key))
@@ -3412,6 +3488,7 @@ class TabPanel(QWidget):
             self._on_create_plugin_clicked,
             self._on_custom_plugin_context,
             max_height=max_menu_h,
+            on_drag=self._start_plugin_entry_drag,
         )
         menu.adjustSize()
         pos = QPoint(x, row_top_global - gap - menu.height() if use_above else row_bottom + gap)
@@ -3433,6 +3510,11 @@ class TabPanel(QWidget):
             self._on_ui_plugin_window_clicked(key)
             return
         self._on_ui_plugin_clicked(key)
+
+    def _start_plugin_entry_drag(self, entry, point):
+        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+        return UIPluginRegistry.get_instance().begin_entry_drag(self._resolve_tab_host(), entry[0], entry[1], point)
 
     def _on_custom_plugin_context(self, entry, handler):
         """弹窗条目右键：把菜单动作转成与插件行信号一致的处理器调用"""

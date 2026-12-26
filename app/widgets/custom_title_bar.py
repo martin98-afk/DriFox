@@ -1121,10 +1121,12 @@ class TabIndicatorController(QObject):
         self._anim.stop()
         self._indicator.hide()
 
-    def snap_to_active(self) -> None:
-        """把胶囊钉到当前 active 按钮的几何（不动画；无效几何则跳过）"""
+    def snap_to_active(self, *, immediate: bool = False) -> None:
+        """对齐当前页签；容器变宽/变窄时可丢弃旧坐标系的动画。"""
         target = self._active_geometry()
         if target is not None:
+            if immediate:
+                self._anim.stop()
             self.move_to(QRect(target), animate=False)
 
     @property
@@ -1728,8 +1730,11 @@ class CustomTitleBar(TitleBarBase):
         elif obj is getattr(self, "_tab_container", None):
             if self.sidebar_pages and t == QEvent.Resize and event.size().width() != event.oldSize().width():
                 self._fit_sidebar_pages()
-            if t in (QEvent.LayoutRequest, QEvent.Resize):
-                # 布局重排（含增删 tab 的延迟删除）后胶囊需重新钉位到 active tab
+                # 侧栏逐帧变宽时，按钮整组平移或由纵排翻成横排。旧动画是在
+                # 上一帧布局里开始的，不能继续从原位置追新的按钮。
+                self._indicator_ctl.snap_to_active(immediate=True)
+            if t in (QEvent.LayoutRequest, QEvent.Resize, QEvent.Show):
+                # 布局重排或托盘重新显示后，用最终几何补一次适配和钉位。
                 self._schedule_tab_hover_sync()
         elif obj is getattr(self, "_workbench_btn", None):
             if t == QEvent.HoverEnter:
@@ -2300,11 +2305,11 @@ class CustomTitleBar(TitleBarBase):
             self._page_menu_btn.setFixedWidth(24)
             self._page_menu_btn.setVisible(show_menu)
             self._set_page_alignment(self._page_menu_btn, Qt.AlignHCenter)
-            layout.activate()
             # 高度按布局实测：行高由按钮 sizeHint / QSS padding 决定，旧公式
             # 用 active.height()+menu_width 估算，与实际布局差一截，会在页签组
             # 底部留出一条空隙（折叠 rail 里尤其明显）。
-            self._tab_container.setFixedHeight(self._tab_layout.sizeHint().height())
+            self._tab_container.setFixedHeight(layout.sizeHint().height())
+            layout.activate()
             return
 
         if layout.direction() != QHBoxLayout.LeftToRight:

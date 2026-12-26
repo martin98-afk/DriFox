@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import base64
 import mimetypes
+import weakref
 from pathlib import Path
 from contextlib import suppress
 
@@ -167,7 +168,6 @@ class PluginHubPage(WebUIPage):
             "count": len(rows),
             "targets": targets,
             "track": self._track.status() if self._track else None,
-            "projects": [t.status() for t in reversed(self._projects.values()) if t is not self._track],
         }
 
     def _restore_projects(self) -> None:
@@ -282,6 +282,19 @@ class PluginHubPage(WebUIPage):
                 if callable(notify):
                     notify("试制版已送达", "打开「插件扩展」里的灵感位试用。")
 
+    def rpc_open_recent(self) -> dict:
+        # 从后台返回时 Web 视图可能还显示上一轮进度。用当前任务判定是否已经能玩。
+        track = self._track
+        if not track or not self.isVisible():
+            return {"ok": False, "error": "请重新选择草稿。"}
+        if track.session.revisions or track.signal or track.failed or track.live or (track.restored and track.started):
+            return self.rpc_trial(
+                track.folder.name, announced=bool(track.signal and track.signal != track.loaded_signal)
+            )
+        if track.interruption or track.restored:
+            return {"ok": True, "brief": track.brief}
+        return {"ok": True, "message": track.progress or "从聊天框发送后，预览会自动打开"}
+
     def rpc_trial(self, track_id: str, announced: bool = False) -> dict:
         track = self._track
         if not track or track_id != track.folder.name or not self.isVisible():
@@ -308,7 +321,7 @@ class PluginHubPage(WebUIPage):
         factory = caps_for("plugin.trial", plugin=_PLUGIN, surface="ui")
         try:
             deleted = factory(trash="list") if callable(factory) else []
-        except (OSError, ValueError, TypeError):
+        except OSError, ValueError, TypeError:
             deleted = []
         return {"ok": True, "drafts": [t.status() for t in reversed(self._projects.values())], "deleted": deleted}
 
@@ -349,7 +362,7 @@ class PluginHubPage(WebUIPage):
                     self._cache_form()
             else:
                 return {"ok": False, "error": "这条记录已改变，请刷新。"}
-        except (ValueError, RuntimeError, TypeError, OSError):
+        except ValueError, RuntimeError, TypeError, OSError:
             return {"ok": False, "error": "操作未完成，请检查试制目录是否被占用。"}
         self.refresh()
         return {"ok": True}
@@ -401,9 +414,23 @@ class PluginHubPage(WebUIPage):
             if callable(subscribe):
                 subscribe(EV_PLUGIN_ENTRIES_CHANGED, self._on_entries_changed)
                 subscribe(EV_THEME_CHANGED, self._on_theme_changed)
+                subscribe("plugin.edit_draft_created", self._on_edit_draft_created)
                 self._events = events
         except Exception:
             self._events = None
+
+    def _on_edit_draft_created(self, payload) -> None:
+        folder = payload.get("folder")
+        create = caps_for("plugin.trial", plugin=_PLUGIN, surface="ui")
+        if not folder or not callable(create):
+            return
+        sessions = create(restore=True)
+        if not isinstance(sessions, list):
+            return
+        session = next((s for s in sessions if s.folder.name == folder), None)
+        if session is not None:
+            self._watch_track(PreviewTrack.resume(session))
+            self.refresh()
 
     def _on_entries_changed(self, _payload) -> None:
         self.refresh()
@@ -432,6 +459,14 @@ class PluginHubPage(WebUIPage):
         if action == "popout" and entry["kind"] not in ("card", "window"):
             return {"ok": False}
         if not dispatch(entry["kind"], key, *args):
+            return {"ok": False}
+        return self.rpc_close()
+
+    def rpc_begin_drag(self, key: str = "", kind: str = "") -> dict:
+        api = self._api()
+        entry = self._find_entry(api, key, kind)
+        begin = api.get("begin_drag")
+        if not entry or not callable(begin) or not begin(entry["kind"], key):
             return {"ok": False}
         return self.rpc_close()
 
@@ -523,8 +558,15 @@ class PluginHubPage(WebUIPage):
                 session = track.session
                 if revising:
                     session.prepare()
-                prompt, title, context = make_request(brief, position, target, together, session.work, revising)
-                if revising:
+                continuing = revising and (track.started or session.plugin or bool(session.revisions))
+                if revising and not continuing:
+                    position = (
+                        next((k for k, v in PLACEMENTS.items() if v == track.placement), "auto")
+                        if position == "keep"
+                        else position
+                    )
+                prompt, title, context = make_request(brief, position, target, together, session.work, bool(continuing))
+                if continuing:
                     context += f"\n当前作品为 {track.title or track.brief}，上一轮需求为 {track.brief}。"
                     context += "只改用户点出的地方，并用一次实际操作判断修改是否生效。"
                 if session.plugin:
@@ -553,7 +595,31 @@ class PluginHubPage(WebUIPage):
                 feedback = ""
                 if revising:
                     feedback = "\n".join(filter(None, (brief, annotation[:650], self.trial.error[:1800])))
-                send(submit=(track.session, prompt, title, context, feedback))
+                page_ref = weakref.ref(self)
+                key = track.folder.name
+                sent_signal = track.signal
+
+                def interrupted(message):
+                    page = page_ref()
+                    task = page._projects.get(key) if page else None
+                    if not page or not task or not task.waiting or task.signal != sent_signal:
+                        return
+                    task.progress = ""
+                    task.waiting = False
+                    task.interruption = message
+                    task.save()
+                    panel = page._panels.get(key)
+                    if panel and panel.track is task:
+                        if not panel.feedback.input.text() and brief:
+                            panel.feedback.input.setText(brief)
+                            if annotation:
+                                panel.feedback.pin.setChecked(True)
+                                panel.feedback.locate(annotation, "")
+                        panel.notice.setText(message)
+                        panel.notice.show()
+                    page.refresh()
+
+                send(submit=(track.session, prompt, title, context, feedback, interrupted))
             elif context:
                 writer(prompt, context_title=title, context_text=context, focus=True)
             else:
@@ -568,12 +634,13 @@ class PluginHubPage(WebUIPage):
         self._studio_draft = None
         self._cache_form()
         if not revising or not track.brief:
-            track.brief = brief.strip()[:160] if brief else ""
+            track.brief = brief.strip() if brief else ""
         track.placement = PLACEMENTS.get(
             position, track.placement or ("AI 自动选择" if position == "auto" else "保持原位")
         )
         track.together = together
         track.waiting = True
+        track.interruption = ""
         track.progress = ("正在按你的意见修改" if revising else "正在制作第一版") if direct else ""
         if revising:
             # 等待下一次交付时仍可回到当前版本，保留用户试用中的状态。

@@ -20,7 +20,9 @@
 """
 from __future__ import annotations
 
+import re
 from typing import Any, Dict, Iterator, List, Optional
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -37,11 +39,11 @@ from app.plugins.sdk import (
 )
 
 # 各网关的思考增量事件名（官方 + 中转兼容）
-_REASONING_DELTA_EVENTS = (
+_SUMMARY_EVENTS = (
     "response.reasoning_summary_text.delta",
-    "response.reasoning_text.delta",
-    "response.reasoning.delta",
+    "response.reasoning_summary_text.done",
     "response.reasoning_summary_part.delta",
+    "response.reasoning_summary_part.done",
 )
 
 # 流内 error/failed 事件的「瞬态故障」标记：这类错误 HTTP 层是 200，SDK 不会抛
@@ -100,6 +102,71 @@ def _usage_dict(usage: Any) -> Dict[str, Any]:
     if cached is not None:
         result["prompt_tokens_details"] = {"cached_tokens": int(cached)}
     return result
+
+
+def _uses_developer_prefix(model: str, url: str, codex_backend: bool) -> bool:
+    # GPT-6.2 起，顶层 instructions 排在 input 之后，无法复用。
+    # https://developers.openai.com/api/docs/guides/prompt-caching
+    version = re.match(r"^gpt-([0-9]{1,3})(?:\.([0-9]{1,3}))?(?:-|$)", model.strip().lower())
+    if not version or (int(version[1]), int(version[2] or 0)) < (6, 2):
+        return False
+    return codex_backend or urlsplit(url).hostname == "api.openai.com"
+
+
+class _SummaryStream:
+    """每条响应独立跟踪摘要小节。快照只补齐尚未发出的尾部，不回放已有增量。"""
+
+    def __init__(self) -> None:
+        self.output_ids: dict[int, str] = {}
+        self.parts: dict[tuple[str, int], list[str]] = {}
+        self.last: tuple[str, int] | None = None
+        self.newlines = 0
+
+    def emit(
+        self, item_id: str, output_index: int | None, index: int, text: str, *, snapshot: bool
+    ) -> Iterator[StreamEvent]:
+        if not isinstance(text, str) or not text:
+            return
+        # 中转可能先给 output_index，后续才补 item_id。认领一次，避免多个输出共用匿名段。
+        fallback = f"output:{output_index}"
+        if output_index is not None:
+            if item_id:
+                self.output_ids[output_index] = item_id
+            else:
+                item_id = self.output_ids.get(output_index, fallback)
+        key = (item_id, index)
+        if item_id and key not in self.parts:
+            previous = (fallback, index)
+            anonymous = self.parts.get(("", index))
+            if previous not in self.parts and snapshot and anonymous and text.startswith("".join(anonymous)):
+                previous = ("", index)
+            if previous in self.parts:
+                self.parts[key] = self.parts.pop(previous)
+                if self.last == previous:
+                    self.last = key
+        chunks = self.parts.setdefault(key, [])
+        if snapshot and chunks:
+            sent = "".join(chunks)
+            if not text.startswith(sent) or self.last != key:
+                return
+            text = text[len(sent) :]
+            if not text:
+                return
+        prefix = ""
+        if self.last is not None and self.last != key:
+            leading = len(text) - len(text.lstrip("\n"))
+            prefix = "\n" * max(0, 2 - self.newlines - leading)
+        chunks.append(text)
+        self.last = key
+        self.newlines = len(text) - len(text.rstrip("\n"))
+        yield StreamEvent(type="reasoning_delta", text=prefix + text)
+
+    def complete(self, item: Any, output_index: Any) -> Iterator[StreamEvent]:
+        if _ev_get(item, "type") != "reasoning":
+            return
+        item_id = str(_ev_get(item, "id") or "")
+        for index, part in enumerate(_ev_get(item, "summary") or ()):
+            yield from self.emit(item_id, output_index, index, _ev_get(part, "text", ""), snapshot=True)
 
 
 class _EventStream:
@@ -241,7 +308,17 @@ class OpenAIResponsesTransport:
         if codex_backend:
             # ChatGPT Codex 后端硬校验：缺 store=False 返回 400 "Store must be set to false"
             kwargs["store"] = False
-        if instructions:
+        if instructions and _uses_developer_prefix(model, str(llm_config.get("API_URL") or ""), codex_backend):
+            # 仅调整本次协议副本，历史、预算和工具调用顺序不变。订阅端保留非空的指令字段。
+            developer = {
+                "type": "message",
+                "role": "developer",
+                "content": [{"type": "input_text", "text": instructions}],
+            }
+            kwargs["input"] = [developer, *input_items]
+            if codex_backend:
+                kwargs["instructions"] = "Follow the developer message."
+        elif instructions:
             kwargs["instructions"] = instructions
         if tools:
             kwargs["tools"] = tools_to_responses(tools)
@@ -285,13 +362,24 @@ class OpenAIResponsesTransport:
         """Responses 流事件 → StreamEvent。"""
         call_ids: Dict[str, str] = {}  # item_id → call_id（工具参数增量只带 item_id）
         done_ids: set = set()  # 防同一 tool_call 重复发 done
+        summaries = _SummaryStream()
         for event in response:
             etype = str(_ev_get(event, "type", "") or "")
 
-            if etype in _REASONING_DELTA_EVENTS:
+            if etype in ("response.reasoning_text.delta", "response.reasoning.delta"):
                 piece = _ev_get(event, "delta", "") or ""
                 if piece:
                     yield StreamEvent(type="reasoning_delta", text=piece)
+                continue
+
+            if etype in _SUMMARY_EVENTS:
+                item_id = str(_ev_get(event, "item_id") or "")
+                output_index = _ev_get(event, "output_index")
+                index = _ev_get(event, "summary_index") or 0
+                done = etype.endswith(".done")
+                source = _ev_get(event, "part") if etype == "response.reasoning_summary_part.done" else event
+                text = _ev_get(source, "text" if done else "delta", "")
+                yield from summaries.emit(item_id, output_index, index, text, snapshot=done)
                 continue
 
             if etype == "response.output_text.delta":
@@ -327,6 +415,7 @@ class OpenAIResponsesTransport:
 
             if etype == "response.output_item.done":
                 item = _ev_get(event, "item", None) or {}
+                yield from summaries.complete(item, _ev_get(event, "output_index"))
                 if _ev_get(item, "type") == "function_call":
                     item_id = str(_ev_get(item, "id", "") or "")
                     call_id = str(_ev_get(item, "call_id", "") or call_ids.get(item_id, item_id))
@@ -344,6 +433,8 @@ class OpenAIResponsesTransport:
 
             if etype in ("response.completed", "response.incomplete"):
                 resp = _ev_get(event, "response", None) or {}
+                for output_index, item in enumerate(_ev_get(resp, "output") or ()):
+                    yield from summaries.complete(item, output_index)
                 usage = _usage_dict(_ev_get(resp, "usage", None))
                 if usage:
                     yield StreamEvent(type="usage", usage=usage)

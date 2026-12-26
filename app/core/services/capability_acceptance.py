@@ -167,6 +167,10 @@ def is_test_command(command: str) -> bool:
     tokens.escape = ""  # Windows 路径分隔符
     tokens.commenters = ""
 
+    return _test_runner(tokens) in _TEST_RUNNERS
+
+
+def _test_runner(tokens):
     def executable(word):
         return word.replace("\\", "/").rsplit("/", 1)[-1].lower().removesuffix(".exe")
 
@@ -178,19 +182,57 @@ def is_test_command(command: str) -> bool:
         if program in ("uv", "poetry") and next(tokens) == "run":
             program = executable(next(tokens))
         if program in _TEST_RUNNERS:
-            return True
+            return program
         if not re.fullmatch(r"python[\d.]*|py", program):
-            return False
+            return ""
         for flag in tokens:
             if flag == "-m":
-                return next(tokens) in _TEST_RUNNERS
+                return next(tokens)
             if flag in ("-W", "-X", "--check-hash-based-pycs"):
                 next(tokens)
             elif not re.fullmatch(r"-(?:[bBdEiIOPqRsStuvVx]+|[WX].+|\d[\d.]*)", flag):
-                return False
+                return ""
     except ValueError, StopIteration:
-        return False
-    return False
+        return ""
+    return ""
+
+
+def pytest_scope(command: str):
+    """保守解析显式 pytest 目标。仅在启动方式、环境和选项一致时比较复测范围。"""
+    if not command or not simple_test(command) or any(c in command for c in "*?[]{}#"):
+        return None
+    lexer = shlex.shlex(command, posix=True)
+    lexer.whitespace_split = True
+    lexer.escape = ""
+    lexer.commenters = ""
+    try:
+        words = list(lexer)
+    except ValueError:
+        return None
+    tokens = iter(words)
+    if _test_runner(tokens) not in ("pytest", "py.test"):
+        return None
+    args = list(tokens)
+    launch = words[: len(words) - len(args)]
+    targets = set()
+    options = []
+    remaining = iter(args)
+    for arg in remaining:
+        if arg == "-p" and next(remaining, "") == "no:cacheprovider":
+            options.extend(("-p", "no:cacheprovider"))
+        elif re.fullmatch(
+            r"-[qsvx]+|--(?:disable-warnings|exitfirst|quiet|verbose|tb=(?:auto|long|short|line|native|no))", arg
+        ):
+            options.append(arg)
+        elif not arg.startswith(("-", "@")) and re.fullmatch(r"[^:]+\.py(?:::[\w.]+)*", arg):
+            path, sep, node = arg.partition("::")
+            if ".." in path.replace("\\", "/").split("/"):
+                return None
+            targets.add(os.path.normpath(path) + sep + node)
+        else:
+            # 未知选项、筛选、目录及动态展开都不能证明具体用例被重新执行。
+            return None
+    return (launch + options, targets) if targets else None
 
 
 def infer(target, key, args, source, workdir):

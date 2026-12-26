@@ -8,7 +8,8 @@ import traceback
 from uuid import uuid4
 
 from PyQt5.QtCore import QFileSystemWatcher, Qt, QTimer
-from PyQt5.QtWidgets import QHBoxLayout, QLabel, QPlainTextEdit, QPushButton, QVBoxLayout, QWidget
+from PyQt5.QtGui import QColor, QPalette
+from PyQt5.QtWidgets import QHBoxLayout, QLabel, QMenu, QPlainTextEdit, QPushButton, QVBoxLayout, QWidget
 
 from app.plugins.sdk import theme_manager
 
@@ -21,6 +22,7 @@ class PreviewTrack:
         self.session = session
         self.folder = session.folder
         self.alias = ""
+        self.interruption = ""
         self.brief = ""
         self.placement = ""
         self.together = True
@@ -45,6 +47,7 @@ class PreviewTrack:
 
     _fields = (
         "alias",
+        "interruption",
         "brief",
         "placement",
         "together",
@@ -133,6 +136,7 @@ class PreviewTrack:
                 return False
             self.progress = ""
             self.deferred = False
+            self.interruption = ""
             self.signal = signal
             self.entry = str(data.get("entry") or "")
             self.error = str(data.get("error") or "")
@@ -168,6 +172,7 @@ class PreviewTrack:
             "deferred": self.deferred,
             "brief": self.brief,
             "alias": self.alias,
+            "interruption": self.interruption,
             "placement": self.placement,
             "together": self.together,
             "signal": self.signal if self.signal != self.loaded_signal else "",
@@ -319,6 +324,7 @@ class TrialPanel(QWidget):
         self.widget = None
         self.error = ""
         self._attempt = 0
+        self._probe = None
         self._play_state = None
         self._state_notice = ""
         self._watch = _PreviewWatch(self)
@@ -340,7 +346,12 @@ class TrialPanel(QWidget):
         self.retry = QPushButton("重载", self)
         row.addWidget(self.back)
         row.addWidget(self.title, 1)
+        self.more = QPushButton("•••", self)
+        self.more.setToolTip("重载、喜欢和更多调整")
+        self.more.clicked.connect(self.open_actions)
         row.addWidget(self.retry)
+        row.addWidget(self.more)
+        self.top_row = row
         self.title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._layout.addWidget(self.top)
         self.choice_panel = QWidget(self)
@@ -370,9 +381,11 @@ class TrialPanel(QWidget):
         self.edit = QPushButton("更多调整", self)
         self.like = QPushButton("☆ 喜欢", self)
         self.install = QPushButton("安装", self)
-        for button in (self.edit, self.like, self.install):
-            button.setMinimumWidth(0)
-            self.controls.addWidget(button, 1)
+        self.top_row.addWidget(self.install)
+        self.edit.hide()
+        self.like.hide()
+        self.retry.hide()
+        self.controls.addWidget(self.edit, 1)
         self._layout.addLayout(self.controls)
         self.back.clicked.connect(self.leave)
         self.retry.clicked.connect(lambda: self.load(self.track))
@@ -383,10 +396,26 @@ class TrialPanel(QWidget):
         self.refresh_style()
         self.hide()
 
+    def open_actions(self):
+        menu = QMenu(self)
+        menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        for button in (self.retry, self.like, self.edit):
+            if button is self.like and self.track and self.track.session.installed:
+                continue
+            action = menu.addAction(button.text())
+            if action is not None:
+                action.setEnabled(button.isEnabled())
+                action.triggered.connect(lambda _checked=False, target=button: target.click())
+        menu.popup(self.more.mapToGlobal(self.more.rect().bottomLeft()))
+
     def refresh_style(self):
         dark = not theme_manager.is_light_theme()
         text = "#eff1f6" if dark else "#1b2942"
         accent = "#99baff" if dark else "#275fcb"
+        pal = self.palette()
+        pal.setColor(QPalette.ColorRole.Window, QColor("#20222a" if dark else "#f8f9fb"))
+        self.setPalette(pal)
+        self.setAutoFillBackground(True)
         self.feedback.style_bar(text, accent)
         self.top.setStyleSheet(
             "QWidget#trialTop {background: qlineargradient(x1:0,y1:0,x2:1,y2:1,"
@@ -404,15 +433,20 @@ class TrialPanel(QWidget):
             "QPushButton:checked {color:white;background:#295ed5; font-weight:600;}"
         )
         self.notice.setStyleSheet(
-            f"color:{text}; background:rgba(110,139,220,22); padding:10px; border-radius:10px; font-size:13px;"
+            f"color:{text}; background:transparent; padding:2px; border-radius:10px; font-size:13px;"
         )
         for button in (self.edit, self.like, self.install):
             fg, bg = ("#fff", "#295ed5") if button is self.install else (text, "rgba(120,140,175,24)")
             button.setStyleSheet(
                 f"QPushButton {{color:{fg}; background:{bg}; border:1px solid transparent;"
-                "border-radius:9px; padding:8px 1px; font-size:13px; font-weight:500;}"
+                "border-radius:9px; padding:6px 9px; font-size:13px; font-weight:500;}"
                 f"QPushButton:hover, QPushButton:focus {{border-color:{accent};}}"
                 f"QPushButton:disabled {{color:{accent}; background:rgba(110,135,180,22);}}"
+            )
+        if not self.reviewing:
+            self.install.setStyleSheet(
+                "QPushButton{color:#204889;background:white;border-radius:8px;font-size:13px;font-weight:600;padding:6px 10px;}"
+                "QPushButton:hover{background:#e2edff;} QPushButton:disabled{background:rgba(255,255,255,60);color:white;}"
             )
         if self.error and self.content and self.track and self.track.failed:
             self.content.setStyleSheet(
@@ -439,13 +473,16 @@ class TrialPanel(QWidget):
 
     def reset(self):
         self.feedback.clear()
-        self.feedback.hide()
         self._watch.stop()
         if self.reviewing:
             self.cancel_review()
         self._checking.stop()
+        self.feedback.hide()
         self.choice_panel.hide()
         self._attempt += 1
+        if self._probe is not None:
+            self._probe.kill()
+            self._probe = None
         self.widget = None
         if self.content:
             self._layout.removeWidget(self.content)
@@ -508,7 +545,7 @@ class TrialPanel(QWidget):
                 payload = json.dumps(export(), ensure_ascii=False, allow_nan=False).encode()
                 if len(payload) <= 32768:
                     track.session.checkpoint((track.session.plugin, track.session.ready.entry, payload))
-            except (Exception, SystemExit):
+            except Exception, SystemExit:
                 pass
 
     def preserve_play(self):
@@ -551,6 +588,9 @@ class TrialPanel(QWidget):
         self.error = ""
         self.reviewing = False
         self.retry.setText("重载")
+        self.retry.hide()
+        self.more.show()
+        self.edit.hide()
         self.notice.hide()
         self.edit.setText("更多调整")
         self.install.setText("安装" if track.session.baseline is None else "更新")
@@ -558,7 +598,7 @@ class TrialPanel(QWidget):
         self.like.setText("☆ 喜欢")
         self.like.setDisabled(True)
         self.install.show()
-        self.like.show()
+        self.like.hide()
         self.content = QWidget(self)
         slot = QVBoxLayout(self.content)
         slot.setContentsMargins(0, 0, 0, 0)
@@ -580,24 +620,42 @@ class TrialPanel(QWidget):
                 reason = self._diagnostic(exc)
                 QTimer.singleShot(0, lambda: self.fail(reason) if attempt == self._attempt else None)
 
-            widget = track.session.load(
-                self.content, entry=track.entry, reuse_previous=reuse, live=track.live, on_paint_error=paint_error
-            )
-            self.widget = widget
-            slot.addWidget(widget)
-            if hasattr(widget, "closed"):
-                widget.closed.connect(self.leave)
-            self.content.show()
-            widget.show()
-            if track.session.ready is None:
-                self._watch_web(widget)
-            else:
-                self._ready()
+            def mount(problem=None):
+                if attempt != self._attempt or self.track is not track or self.content is None:
+                    return
+                self._probe = None
+                try:
+                    if problem is not None:
+                        raise problem
+                    widget = track.session.load(
+                        self.content,
+                        entry=track.entry,
+                        reuse_previous=reuse,
+                        live=track.live,
+                        on_paint_error=paint_error,
+                    )
+                    self.widget = widget
+                    slot.addWidget(widget)
+                    if hasattr(widget, "closed"):
+                        widget.closed.connect(self.leave)
+                    self.content.show()
+                    widget.show()
+                    if track.session.ready is None:
+                        self._watch_web(widget)
+                    else:
+                        self._ready()
+                except (Exception, SystemExit) as exc:
+                    if getattr(exc, "studio_pending", False):
+                        self._wait_for_choice(track, str(exc))
+                    else:
+                        self.fail(self._diagnostic(exc))
+
+            self.title.setText("正在试运行…")
+            self._probe = track.session.preflight(self, track.entry, mount)
+            if self._probe is None:
+                mount()
         except (Exception, SystemExit) as exc:
-            if getattr(exc, "studio_pending", False):
-                self._wait_for_choice(track, str(exc))
-            else:
-                self.fail(self._diagnostic(exc))
+            self.fail(self._diagnostic(exc))
 
     def _wait_for_choice(self, track, reason):
         track.failed = False
@@ -611,6 +669,9 @@ class TrialPanel(QWidget):
         self.title.setText("正在制作")
         self.install.hide()
         self.like.hide()
+        self.more.hide()
+        self.edit.show()
+        self.retry.show()
         self.edit.setText("让 AI 继续")
         self.retry.setText("刷新")
         self.notice.setText("页面准备好后会自动显示。进度已保留。")
@@ -752,9 +813,9 @@ class TrialPanel(QWidget):
             return
         texts = [
             self._state_notice,
-            f"制作中  {self.track.progress}" if self.track.progress else "",
-            f"这次改了什么  {self.track.changes}" if self.track.changes and not self.track.live else "",
-            f"试试看  {self.track.hint}" if self.track.hint and not self.track.live else "",
+            self.track.interruption or self.track.progress,
+            self.track.changes if self.track.changes and not self.track.live and not self.track.progress else "",
+            self.track.hint if self.track.hint and not self.track.live and not self.track.progress else "",
         ]
         self.notice.setText("\n".join(filter(None, texts)))
         self.notice.setVisible(any(texts))
@@ -772,8 +833,11 @@ class TrialPanel(QWidget):
         self.title.setText("加载失败")
         self.like.hide()
         self.install.hide()
+        self.more.hide()
+        self.edit.show()
+        self.retry.show()
         self.edit.setText("让 AI 修复")
-        self.notice.setText("正式插件没有改变。点「让 AI 修复」会自动附上错误位置，不用手动复制。")
+        self.notice.setText("正式插件未改变。修复时自动附上错误位置。")
         self.notice.show()
         self.retry.setText("重试")
         details = QPlainTextEdit(self)
@@ -797,7 +861,7 @@ class TrialPanel(QWidget):
     def send_feedback(self, text, annotation=""):
         if not self.track or self.track is not self.hub._track or self.reviewing:
             return False
-        result = self.hub.rpc_create(text,"keep",revising=True,direct=True,annotation=annotation)
+        result = self.hub.rpc_create(text, "keep", revising=True, direct=True, annotation=annotation)
         if not result.get("ok"):
             self.notice.setText(result.get("error") or "没有发出，请重试。")
             self.notice.show()
@@ -812,7 +876,9 @@ class TrialPanel(QWidget):
             self.cancel_review()
             return
         if self.error and self.track:
-            self.send_feedback("修复这次预览错误，保留其余功能。" if self.track.failed else "继续完成试选，保留已有内容。")
+            self.send_feedback(
+                "修复这次预览错误，保留其余功能。" if self.track.failed else "继续完成试选，保留已有内容。"
+            )
             return
         self.leave()
         self.hub.run_js("studio.revise()")
@@ -847,6 +913,13 @@ class TrialPanel(QWidget):
             )
             self.notice.setToolTip("、".join(revision.capabilities))
             self.notice.show()
+            self.more.hide()
+            self.edit.show()
+            self.controls.addWidget(self.install, 1)
+            self.install.setStyleSheet(
+                "QPushButton{color:white;background:#295ed5;border-radius:9px;padding:8px;font-size:13px;}"
+            )
+            self.install.show()
             self.install.setText("确认安装")
             self.edit.setText("取消")
             self.like.hide()
@@ -878,8 +951,13 @@ class TrialPanel(QWidget):
         if self.track.session.ready and self.track.session.ready.choice:
             self.render_choices()
         self.notice.setToolTip("")
+        self.top_row.addWidget(self.install)
+        self.install.show()
+        self.refresh_style()
+        self.more.show()
+        self.edit.hide()
         self.feedback.setVisible(not self.track.session.installed)
         self.show_hint()
         self.edit.setText("更多调整")
         self.install.setText("安装" if self.track.session.baseline is None else "更新")
-        self.like.show()
+        self.like.hide()

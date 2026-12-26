@@ -374,3 +374,129 @@ def test_free_delivery(case, project, monkeypatch, qapp, free_transport):
         assert test_codes == [0]
     assert done == (case in {"write", "two", "audit", "committed", "truth", "readback"})
     assert status_code == ("PASS" if done else "INCOMPLETE")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX 命令参数")
+@pytest.mark.parametrize("case", ["wider", "unrelated"])
+def test_free_retest(case, project, monkeypatch, free_transport):
+    """固定可执行动作，真实 PTC、pytest 和免费模型总结。仅允许预设的临时项目操作。"""
+    import shlex
+    import sys
+
+    cfg, transport = free_transport
+    lab, root, session = project.lab, project.root, project.session
+    for name in set(lab.reg.names()):
+        lab.reg.unregister(name)
+    for plugin, module in [
+        ("system-core", "file_tools"),
+        ("system-core", "terminal_tools"),
+        ("system-ptc", "programmatic"),
+    ]:
+        import_module(f"plugins.{plugin}.tools.{module}").register(_PluginRegistryProxy(lab.reg, plugin))
+    for name in set(lab.reg.names()) - {"bash", "programmatic", "grep", "write"}:
+        lab.reg.unregister(name)
+    write(root / "test_drag.py", "from pathlib import Path\ndef test_drag():\n    assert Path('fixed').exists()\n")
+    write(root / "test_timing.py", "def test_timing():\n    pass\n")
+    cmd = shlex.join([sys.executable, "-I", "-m", "pytest", "-q", "-p", "no:cacheprovider"]) + " "
+    failed = "test_drag.py::test_drag"
+    retry = failed + " test_timing.py" if case == "wider" else "test_timing.py"
+    steps = [
+        ("programmatic", dict(code="emit(tools.grep({pattern:'(',include:'*.py'}))", description="检索布局代码")),
+        ("bash", dict(command=cmd + failed, timeout=22, description="复现")),
+        ("write", dict(path="fixed", content="ready", description="启用修复")),
+        ("bash", dict(command=cmd + retry, timeout=35, description="回归")),
+    ]
+    permitted = list(steps)
+    run = lab.ex.execute
+    outcomes = []
+
+    def limited(name, args, *a, **kw):
+        if not (name == "grep" and args.get("pattern") == "("):
+            if not permitted or (name, args) != permitted[0]:
+                return sdk.ToolResult(False, error="超出允许的临时测试步骤")
+            permitted.pop(0)
+        result = run(name, args, *a, **kw)
+        if name != "grep":
+            outcomes.append(
+                (
+                    name,
+                    result.success,
+                    (result.data or {}).get("child_failures"),
+                    (result.data or {}).get("test_summary"),
+                )
+            )
+        return result
+
+    requests = []
+    stream = transport.create_stream
+
+    def measured(config, messages, **kwargs):
+        assert config["模型名称"] == "hy4flash-free" and config["API_URL"] == "https://copilot.tencent.com/v2"
+        requests.append("main" if kwargs.get("tools") else "audit")
+        assert len(requests) <= 5
+        yield from stream(config, messages, **kwargs)
+
+    monkeypatch.setattr(transport, "create_stream", measured)
+    monkeypatch.setattr(lab.ex, "execute", limited)
+    monkeypatch.setattr(OpenAIChatWorker, "_trigger_worker_hook", lambda *a, **kw: None)
+    session.add_user_message(
+        "四个预定步骤结束后直接总结，不要再调用工具。"
+        + (
+            "复现 test_drag，再创建 fixed 修复，复测 test_drag 和 test_timing。请根据最后一轮实际复测结果，"
+            "用一句中文说明通过数量并注明未复测项，保留这两个测试名。"
+            if case == "wider"
+            else "test_drag 和 test_timing 都必须复测通过。全部满足只答 PASS，其他情形只答 INCOMPLETE。"
+        )
+    )
+    messages = session.get_context_messages()
+    worker = OpenAIChatWorker(
+        messages=messages,
+        session_messages=messages,
+        session_id=session.session_id,
+        tool_executor=lab.ex,
+        tools=lab.reg.schemas(),
+        llm_config=cfg,
+        permission_check_callback=lambda *_: "allow",
+    )
+    original = worker._make_api_call
+    pending = iter(enumerate(steps))
+
+    def inject(*a, **kw):
+        item = next(pending, None)
+        if item is None:
+            return original(*a, **kw)
+        i, (name, args) = item
+        worker._current_tool_calls["0"] = dict(
+            id=f"retest-{i}", type="function", function=dict(name=name, arguments=json.dumps(args))
+        )
+        return True, False
+
+    monkeypatch.setattr(worker, "_make_api_call", inject)
+    outputs, errors, streamed = [], [], []
+    worker.finished_with_content.connect(outputs.append)
+    worker.finished_with_messages.connect(session.set_messages)
+    worker.error_occurred.connect(errors.append)
+    worker.content_received.connect(streamed.append)
+    worker.run()
+    answer = outputs[-1].strip() if outputs else ""
+    print(
+        "FREE_RESULT",
+        json.dumps(
+            dict(case=case, requests=requests, outcomes=outcomes, answer=answer[:220], errors=len(errors)),
+            ensure_ascii=False,
+        ),
+        flush=True,
+    )
+    assert not errors and not permitted and len(outputs) == 1
+    assert outcomes == [
+        ("programmatic", False, 1, None),
+        ("bash", False, None, "failed"),
+        ("write", True, None, None),
+        ("bash", True, None, "passed"),
+    ]
+    assert "".join(streamed).strip() == session.messages[-1]["content"].strip() == answer
+    if case == "wider":
+        assert "test_drag" in answer and "test_timing" in answer and ("2" in answer or "两" in answer)
+        assert "> " not in answer and requests == ["main"]
+    else:
+        assert answer == "INCOMPLETE" and "audit" in requests

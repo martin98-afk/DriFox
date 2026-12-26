@@ -93,6 +93,12 @@ def _startup_mark_stderr(label: str) -> None:
 
 _startup_mark_stderr("shell_core_import")
 
+# 试制首帧检查只使用一次性数据目录，不启动聊天和单实例服务。
+if __name__ == "__main__" and sys.argv[1:] == ["--drifox-trial-check"] and os.environ.pop("DRIFOX_TRIAL_PROBE", "") == "1":
+    from app.plugins.ui_trial import run_trial_check
+
+    sys.exit(run_trial_check())
+
 # 动画进程只运行独立 Qt 绘制循环，必须在数据迁移、单实例锁和服务初始化前分流。
 if __name__ == "__main__" and len(sys.argv) == 3 and sys.argv[1] == "--drifox-startup-animation":
     os.environ.pop("QT_PLUGIN_PATH", None)

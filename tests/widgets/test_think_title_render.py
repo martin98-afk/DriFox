@@ -76,6 +76,9 @@ def test_render_compact_title_only_no_separator_tail():
     html = _render_think_block("**Plan**", completed=True, compact=True)
     assert "Plan" in html
     assert " · " not in html, f"空正文拼出悬空分隔符: {html!r}"
+    for layout in (True, False):
+        html = _render_think_block("\n\n**Plan**\n", completed=True, compact=layout)
+        assert "Plan" in html and "**" not in html
 
 
 def test_preview_prefers_confirmed_finding_over_early_suggestion_and_followup():
@@ -119,3 +122,44 @@ def test_compact_preview_escapes_title_sample_and_drops_tooltip():
     assert "<strong>&lt;Plan&gt;</strong> · Use &quot;a&quot; &amp; &quot;b&quot;." in html
     # 预览行不再挂 title：悬停不弹全文 tooltip
     assert "title=" not in html
+
+
+def test_consecutive_titles_keep_order_and_expand_in_both_layouts():
+    from bs4 import BeautifulSoup
+
+    for source in ("**Plan****Check <b>****修复**", "**Plan**\n\n**Check <b>**\n\n**修复**"):
+        for compact in (True, False):
+            html = _render_think_block(source, compact=compact, flip_idx=3)
+            assert "**" not in html and "<b>" not in html
+            dom = BeautifulSoup(html, "html.parser")
+            assert dom.select_one('[data-flip-key="think-3"][data-expanded="false"]')
+            preview = dom.select_one(".cm-collapsible__summary").get_text(strip=True)
+            assert "修复" in preview and "3 段" in preview and "Plan" not in preview
+            assert list(dom.select_one(".cm-collapsible__body").stripped_strings) == ["Plan", "Check <b>", "修复"]
+
+
+def test_multi_summary_preserves_prose_and_literal_asterisks():
+    from bs4 import BeautifulSoup
+
+    source = "**Plan**\n\nCheck a ** 2.\n\n**Next**\n\nCompare **** and <script>."
+    dom = BeautifulSoup(_render_think_block(source, compact=True), "html.parser")
+    assert not dom.find("script")
+    assert list(dom.select_one(".cm-collapsible__body").stripped_strings) == [
+        "Plan",
+        "Check a ** 2.",
+        "Next",
+        "Compare **** and <script>.",
+    ]
+    assert "a ** 2" in _render_think_block("a ** 2", completed=False)
+    assert "****" in _render_think_block("literal ****", completed=False)
+
+
+def test_partial_summary_remains_an_append_only_plain_text_preview():
+    for source in ("**Plan****核对🌱**", "**Plan**\n\n**核对🌱**"):
+        old = ""
+        for i in range(1, len(source) + 1):
+            html = _render_think_block(source[:i], completed=False)
+            text = html.split('class="think-streaming-live-text">')[1].split("</div>")[0]
+            assert "*" not in text and text.startswith(old)
+            old = text
+        assert old == "Plan\n核对🌱"

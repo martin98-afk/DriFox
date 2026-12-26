@@ -198,11 +198,21 @@ class TestPluginEntriesProvider:
             "grouped",
             "activate",
             "move",
+            "begin_drag",
             "popout",
             "icon_path",
             "pinned",
             "set_pinned",
         }
+
+    def test_drag_requires_pressed_left_button(self, isolated_app_state):
+        from PyQt5.QtCore import Qt
+
+        from app.plugins.capabilities.providers.ui_core import _plugin_entries
+
+        api = _plugin_entries(host=MagicMock(_window_id="w1"))()
+        with patch("PyQt5.QtWidgets.QApplication.mouseButtons", return_value=Qt.MouseButton.NoButton):
+            assert api["begin_drag"]("card", "preview") is False
 
     def test_popout_uses_explicit_open_and_rejects_non_window_entries(self, isolated_app_state):
         from app.plugins.capabilities.providers.ui_core import _plugin_entries

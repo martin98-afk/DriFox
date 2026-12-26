@@ -832,6 +832,86 @@ def test_workspace_page_can_return_to_content_area(qtbot, monkeypatch):
     tm.set_workbench_visible(False)
 
 
+def test_drag_left_card_to_full_keeps_selection_aligned_during_sidebar_restore(qtbot, monkeypatch):
+    from PyQt5.QtWidgets import QHBoxLayout
+
+    from app.utils.design_tokens import Animations
+    from app.widgets.tab_manager_window import CHAT_TAB_ID
+
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    tm, reg = _make_env("left", "restore-tabs", _EditorCard)
+    titlebar = tm.titleBar
+    tray = titlebar._tab_container
+    layout = titlebar._tab_layout
+    selection = titlebar._indicator_ctl
+    tm.set_workbench_visible(False)
+    tm.resize(1080, 700)
+    qtbot.waitUntil(lambda: layout.direction() == QHBoxLayout.LeftToRight)
+    reg.toggle_floating_card("restore-tabs")
+    card = reg.get_floating_card_widget("restore-tabs")
+    assert isinstance(card, _EditorCard)
+    grip = card.findChild(CardDockHandle)
+    assert grip is not None
+    qtbot.waitUntil(lambda: layout.direction() == QHBoxLayout.TopToBottom)
+    sidebar_animation = tm._left_card_anim
+    sidebar_animation.setCurrentTime(sidebar_animation.duration())
+    qtbot.waitUntil(lambda: grip.isVisible() and card.width() > 80)
+    rail_width = tray.width()
+
+    _hover(card, 18)
+    source = grip.mapToGlobal(grip.rect().center())
+    destination = tm.mapToGlobal(tm.rect().center())
+    _drag_event(grip, QEvent.Type.MouseButtonPress, source)
+    _drag_event(grip, QEvent.Type.MouseMove, destination)
+    assert grip._preview is not None and grip._preview.target == "full"
+    _drag_event(grip, QEvent.Type.MouseButtonRelease, destination)
+    assert tm._content_stack.currentIndex() == 1
+    assert titlebar._active_id == "restore-tabs"
+    qtbot.waitUntil(lambda: tm._global_left_wrapper._pending_host_hide)
+    sidebar_animation.pause()
+    selection._anim.setCurrentTime(selection._anim.duration() // 3)
+
+    # 在宽度恢复途中采样，不等选中动画结束掩盖错位。
+    for t in range(0, sidebar_animation.duration(), 2):
+        sidebar_animation.setCurrentTime(t)
+        if tray.width() > rail_width and layout.direction() == QHBoxLayout.TopToBottom:
+            break
+    else:
+        pytest.fail("未到达侧栏变宽但仍为纵排的动画帧")
+    QApplication.processEvents()
+    assert selection.indicator.geometry() == titlebar._tabs["restore-tabs"].geometry()
+
+    sidebar_animation.setCurrentTime(sidebar_animation.duration())
+    qtbot.waitUntil(lambda: layout.direction() == QHBoxLayout.LeftToRight)
+    assert selection.indicator.geometry() == titlebar._tabs["restore-tabs"].geometry()
+    titlebar._tabs[CHAT_TAB_ID].clicked.emit(CHAT_TAB_ID)
+    qtbot.waitUntil(lambda: tm._content_stack.currentIndex() == 0)
+    qtbot.waitUntil(lambda: not selection.running)
+    assert layout.direction() == QHBoxLayout.LeftToRight
+    assert selection.indicator.geometry() == titlebar._tabs[CHAT_TAB_ID].geometry()
+
+
+def test_sidebar_label_hold_moves_closed_plugin_in_main_window(qtbot, monkeypatch):
+    from app.widgets.cards import card_dock_handle as dock
+
+    monkeypatch.setattr(dock, "PLUGIN_HOLD_MS", 35)
+    cid = "hold-from-sidebar"
+    tm, reg = _make_env("left", cid)
+    reg.register_sidebar_item("test-plugin", cid, "侧栏长按", group="system", card_id=cid)
+    tm._tab_panel.refresh_ui_plugins()
+    row = next(row for row in tm._tab_panel._system_plugin_buttons if row._card_id == cid)
+    qtbot.waitUntil(row.isVisible)
+    label = row._title_label if row._title_label.isVisible() else row._icon_label
+    qtbot.mousePress(label, Qt.LeftButton)
+    qtbot.waitUntil(lambda: getattr(tm, "_plugin_entry_drag", None) is not None, timeout=1000)
+    assert reg.get_floating_card_widget(cid) is None
+    target = tm.mapToGlobal(QPoint(tm.width() // 2, tm.height() - 70))
+    _drag_event(label, QEvent.Type.MouseMove, target)
+    _drag_event(label, QEvent.Type.MouseButtonRelease, target)
+    qtbot.waitUntil(lambda: reg.get_floating_cards()[cid].container == "bottom")
+    assert reg.get_floating_card_widget(cid) is not None
+
+
 def test_servo_move_preserves_document_query_and_scroll(qtbot, monkeypatch):
     from app.widgets.servo_view import servo_host_path
 

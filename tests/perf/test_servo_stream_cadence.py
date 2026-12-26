@@ -314,3 +314,53 @@ def test_plain_burst_visible_steps(qtbot, cold_finish):
         card.cleanup()
         card.close()
         card.deleteLater()
+
+
+def test_summary_stream_and_expand(qtbot, compact_output_plugin, stream_card):
+    """首帧、分包续写、工具切块和展开均使用真实的消息卡与页面。"""
+    card, js = stream_card
+    assert card.viewer._tool_compact_mode
+    js("""window.cadenceSamples = [];
+        window.cadenceObserver = new MutationObserver(() => {
+            const node = document.querySelector('.v2-live-text.think-compact');
+            if (node) cadenceSamples.push(node.textContent);
+        });
+        cadenceObserver.observe(document.body, {childList:true, characterData:true, subtree:true});""")
+    titles = ["Refining release forwarding", "Checking Studio association", "核对拖拽行为"]
+    for part in (
+        "*",
+        "*Refining release",
+        " forwarding*",
+        "*\n\n**Checking Studio",
+        " association**",
+        "\n\n**核对拖拽行为**",
+    ):
+        card.append_reasoning(part)
+        qtbot.wait(65)
+    live = "document.querySelector('.v2-live-text.think-compact')?.textContent"
+    qtbot.waitUntil(lambda: js(live) == "\n".join(titles), timeout=5000)
+    samples = js("cadenceSamples")
+    assert samples and all("*" not in text for text in samples)
+    assert all(b.startswith(a) for a, b in zip(samples, samples[1:]))
+    card.update_tool_streaming("t1", "read", {"path": "studio.py"})
+    button = "document.querySelector('.think-sections .cm-collapsible__summary')"
+    qtbot.waitUntil(lambda: bool(js(button + "?.textContent.includes('3 段')")), timeout=5000)
+    assert not js("document.querySelector('.v2-live-text.think-compact') != null")
+    body = "document.querySelector('.think-sections .cm-collapsible__body')"
+    assert js(body + ".offsetHeight === 0") is True
+    js(button + ".click()")
+    qtbot.waitUntil(lambda: js(button + ".getAttribute('aria-expanded')") == "true")
+    qtbot.waitUntil(lambda: js(body + ".offsetHeight > 50") is True)
+    assert js("Array.from(document.querySelectorAll('.think-section'), n => n.textContent)") == titles
+    js(button + ".click()")
+    qtbot.waitUntil(lambda: js(body + ".offsetHeight === 0") is True)
+    js(button + ".click()")
+    qtbot.waitUntil(lambda: js(body + ".offsetHeight > 50") is True)
+    card.finish_tool_streaming("t1", "read", {"path": "studio.py"})
+    card.append_tool_result("read", {"path": "studio.py"}, result="已核对", tool_call_id="t1")
+    card.append_text("已完成。")
+    card.finish_streaming()
+    qtbot.waitUntil(lambda: bool(js("document.body.textContent.includes('已完成。')")))
+    assert js("document.querySelectorAll('.think-sections').length") == 1
+    assert js(button + ".getAttribute('aria-expanded')") == "true"
+    assert js(body + ".offsetHeight > 50") is True

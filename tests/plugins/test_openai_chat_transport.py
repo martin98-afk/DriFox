@@ -424,6 +424,7 @@ def test_gpt4_keeps_legacy_params(transport, monkeypatch):
 
 def test_gpt6_reasoning_effort_falls_back_to_valid_value(transport, monkeypatch):
     """中转站私有 ID 无 models.dev 档位数据，用户存的 max 要收敛到合法档位。"""
+    monkeypatch.setattr("app.core.modelmeta.model_capabilities._get_dynamic_model_capabilities", lambda name: None)
     out = transport.build_request_kwargs(
         {
             "模型名称": "gpt-6.1-sol",
@@ -435,7 +436,8 @@ def test_gpt6_reasoning_effort_falls_back_to_valid_value(transport, monkeypatch)
     assert out["extra_body"]["reasoning_effort"] in {"low", "medium", "high", "xhigh"}
 
 def test_gpt6_invalid_effort_never_emits_max(transport, monkeypatch):
-    """minimal / max 都是实测 400 值，任何配置下都不得原样发出。"""
+    """缺少档位声明的中转站拒收 minimal / max。模拟未收录模型，避免依赖本机同步结果。"""
+    monkeypatch.setattr("app.core.modelmeta.model_capabilities._get_dynamic_model_capabilities", lambda name: None)
     for effort in ("minimal", "max", "ultra", ""):
         out = transport.build_request_kwargs(
             {

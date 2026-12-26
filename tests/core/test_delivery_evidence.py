@@ -401,3 +401,165 @@ def test_short_failure_reply_needs_independent_agreement(host, monkeypatch, repl
     assert "r12" not in str(events.steering)
     assert state.check(events, worker, reply) == reply
     assert state.audits == checks
+
+
+def _run_test(state, command, status, *, workdir="/workspace", timeout=22, count=None):
+    data = {"test_summary": status, "exit_code": int(status != "passed")}
+    if count is not None:
+        data["pytest_clean_passes"] = count
+    record(
+        state,
+        "bash",
+        data,
+        source="plugin:system-core",
+        args={"command": command, "timeout": timeout},
+        workdir=workdir,
+        success=status == "passed",
+    )
+
+
+def _script_trace(state, lab, *, success=False, extra=None, **changes):
+    ptc = import_module("plugins.system-ptc.tools.programmatic")
+    ptc.register(_PluginRegistryProxy(lab.reg, "system-ptc"))
+    totals = {"grep": {"calls": 2, "failures": 2}, "read": {"calls": 2, "failures": 0}}
+    if extra:
+        totals.update(extra)
+    trace = dict(
+        child_calls=sum(x["calls"] for x in totals.values()),
+        child_failures=2,
+        child_tools=totals,
+        result_budget_exhausted=False,
+    )
+    trace.update(changes)
+    entry = lab.reg.get("programmatic")
+    state.capture("ptc", entry, {"code": "private"}, sdk.ToolResult(success, data=trace), "/workspace")
+    state.observe([dict(name="programmatic", tool_call_id="ptc", success=success)])
+
+
+def test_failed_read_only_exploration_and_red_then_green_preserve_final_summary(host, lab, monkeypatch):
+    worker, events, state = host
+    _script_trace(state, lab)
+    assert state.log[-1][1] == "error" and not state.open
+    runner = ".venv/bin/python -m pytest -q -p no:cacheprovider "
+    node = "tests/test_tabs.py::test_restore"
+    _run_test(state, runner + node, "failed")
+    assert state.open
+    _run_test(state, runner + node + " tests/test_timing.py", "passed", timeout=35, count=7)
+    assert not state.open and "复测已覆盖" in state.note
+    _run_test(
+        state, runner + "tests/test_tabs.py tests/test_timing.py tests/test_stack.py", "passed", timeout=65, count=78
+    )
+    monkeypatch.setattr(tool_selection, "_bounded_call", lambda *a, **kw: pytest.fail("unnecessary model call"))
+    draft = "修复前复现，修复后 78 项通过。原生窗口未验证。"
+    assert state.check(events, worker, draft) == draft
+    assert "test_tabs" not in repr(vars(state))
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"success": True},
+        {"extra": {"write": {"calls": 1, "failures": 0}}},
+        {"child_calls": 5},
+        {"child_failures": 3},
+        {"result_budget_exhausted": True},
+        {"child_tools": {}},
+    ],
+)
+def test_partial_or_unknown_script_is_not_discarded(host, lab, changes):
+    _, _, state = host
+    _script_trace(state, lab, **changes)
+    _run_test(state, "pytest tests/test_other.py", "passed", count=3)
+    assert "部分" in state.summary()
+
+
+@pytest.mark.parametrize(
+    "later,workdir,count",
+    [
+        ("pytest tests/a.py::test_one tests/b.py", "/other", 2),
+        ("pytest tests/a.py::test_other tests/b.py", "/workspace", 2),
+        ("pytest tests/a.py::test_one_more tests/b.py", "/workspace", 2),
+        ("pytest tests/a.py tests/b.py", "/workspace", 2),
+        ("pytest -k other tests/a.py::test_one tests/b.py", "/workspace", 2),
+        ("pytest --deselect tests/a.py::test_one tests/b.py", "/workspace", 2),
+        ("pytest tests/a.py::test_one tests/b.py || true", "/workspace", 2),
+        ("MODE=other pytest tests/a.py::test_one tests/b.py", "/workspace", 2),
+        ("pytest tests/a.py::test_one tests/b.py", "/workspace", 0),
+        ("pytest tests/a.py::test_one tests/b.py", "/workspace", 1),
+    ],
+)
+def test_partial_coverage_cannot_erase_failure(host, later, workdir, count):
+    worker, events, state = host
+    _run_test(state, "pytest tests/a.py::test_one", "failed")
+    _run_test(state, later, "passed", workdir=workdir, count=count)
+    events.selection = None
+    assert state.open and "测试" in state.check(events, worker, "报告")
+
+
+def test_only_covered_test_is_cleared_on_retry(host):
+    _, _, state = host
+    _run_test(state, "pytest tests/a.py", "failed")
+    _run_test(state, "pytest tests/b.py", "failed")
+    _run_test(state, "pytest tests/c.py ./tests/a.py", "passed", count=2)
+    assert len(state.open) == 1
+    _run_test(state, "pytest tests/b.py", "passed", timeout=120, count=1)
+    assert not state.open
+    _run_test(state, "pytest tests/a.py", "failed")
+    assert state.open
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX 命令参数")
+def test_recover_real_pytest_after_repair_and_larger_run(direct, tmp_path):
+    direct.start("定位、修复并复测")
+    state = TurnEvidence("修复")
+    direct.events.evidence = state
+    command = shlex.join(
+        [sys.executable, "-I", "-m", "pytest", "-q", "-p", "no:cacheprovider", "test_tab.py::test_drag"]
+    )
+
+    def invoke(cmd, timeout):
+        cid = f"private-call-{len(direct.session.messages)}"
+        result = direct.invoke("bash", command=cmd, timeout=timeout, description="复测")
+        state.observe([dict(name="bash", tool_call_id=cid, success=result.success)])
+        return result
+
+    write(tmp_path / "test_tab.py", "def test_drag():\n    assert False\n")
+    write(tmp_path / "test_more.py", "def test_other():\n    pass\n")
+    assert not invoke(command, 20).success and state.open
+    write(tmp_path / "test_tab.py", "def test_drag():\n    assert True\n")
+    result = invoke(command + " test_more.py", 30)
+    assert result.success and result.data["pytest_clean_passes"] == 2
+    assert not state.open and "复测已覆盖" in state.note
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+def test_same_batch_success_is_not_a_later_retest(host, reverse):
+    _, _, state = host
+    entry = SimpleNamespace(name="bash", source="plugin:system-core")
+    batch = []
+    for i, ok in enumerate([False, True]):
+        command = "pytest test_drag.py" + (" test_more.py" if ok else "")
+        data = {"test_summary": "passed" if ok else "failed", "exit_code": int(not ok), "pytest_clean_passes": 2}
+        state.capture(str(i), entry, {"command": command}, sdk.ToolResult(ok, data=data), "/workspace")
+        batch.append(dict(name="bash", tool_call_id=str(i), success=ok))
+    state.observe(batch[::-1] if reverse else batch)
+    assert state.open
+    _run_test(state, "pytest test_drag.py test_more.py", "passed", count=2)
+    assert not state.open
+
+
+@pytest.mark.parametrize(
+    "text,count",
+    [
+        ("== 78 passed in 12.27s ==", 78),
+        ("7 passed, 1 warning in 0.81s", 7),
+        ("7 passed, 1 skipped in 0.81s", 0),
+        ("7 passed, 2 deselected in 0.81s", 0),
+        ("7 passed, 1 xfailed in 0.81s", 0),
+        ("7 passed in 0.81s\n1 passed in 0.01s", 0),
+    ],
+)
+def test_only_unambiguous_pytest_results_confirm_wider_run(text, count):
+    terminal = import_module("plugins.system-core.tools.terminal_tools")
+    assert terminal._test_summary(text) == "passed"
+    assert terminal._pytest_clean_passes(text) == count

@@ -19630,7 +19630,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 缺 _image_attachments 标记，但 content 里有 image_ref 块，仍应出图。
         meta = input_meta or source_message or {}
         if meta.get("_input_attachments") and isinstance(meta.get("_raw_input_text"), str):
-            card.set_input_attachments(meta["_raw_input_text"], meta["_input_attachments"], image_attachments, content)
+            visible_input = meta["_raw_input_text"]
+            if visible_input.startswith("/ui-plugin-studio ") and visible_input.endswith("\n只在灵感位试制，等我确认后再安装。"):
+                visible_input = visible_input.removeprefix("/ui-plugin-studio ").removesuffix("\n只在灵感位试制，等我确认后再安装。")
+                visible_input = visible_input.removeprefix("帮我制作一个 DriFox UI 插件，").removeprefix("继续修改试制版，")
+            card.set_input_attachments(visible_input, meta["_input_attachments"], image_attachments, content)
         else:
             card.set_image_attachments(image_attachments, fallback_content=content)
             card.update_content(content)
@@ -26823,7 +26827,18 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # preserve_input=True：不碰用户输入框/附件草稿，也不污染输入历史
         self._on_send_clicked(user_text="继续当前任务", preserve_input=True)
 
+    def _studio_interruption(self, message):
+        card = getattr(self, "_current_assistant_card", None)
+        callback = getattr(card, "_studio_interrupted", None)
+        if callable(callback):
+            card._studio_interrupted = None
+            try:
+                callback(message)
+            except RuntimeError:
+                pass  # 页面可能在生成期间卸载。
+
     def _on_engine_error(self, error: str):
+        self._studio_interruption("模型请求失败，请检查对话后重试。")
         if self._current_assistant_card:
             card = self._current_assistant_card
             # 先收尾流式（finish_streaming 内部的 stop_streaming_anim 会把 error
@@ -30478,6 +30493,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         if not (self._is_streaming or self._worker_actually_busy() or self._deferred_send_pending):
             return
+        self._studio_interruption("已停止，草稿已保留。")
         self._reply_token = object()
 
         # 🛡️ 记录手动停止时刻（F1 P1-3）：停止后 1s 冷却期内不自动拉起 pending 邮件

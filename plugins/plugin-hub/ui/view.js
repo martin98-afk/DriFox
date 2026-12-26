@@ -20,7 +20,23 @@ body.append(grid, empty);
 head.append(search, count, close);
 root.append(head, body);
 let entries = [];
-let columns = window.innerWidth <= 400 ? 1 : 2;
+// 停靠栏首帧可能只有几像素宽。Servo 恢复隐藏视图时媒体查询会滞后，
+// 用同一份可见宽度决定分列、卡片动作和创作框，跨断点才改 class。
+function syncWidth() {
+    const w = window.innerWidth;
+    const single = w <= 400;
+    root.classList.toggle('one-column',single);
+    root.classList.toggle('compact-tiles',w <= 286 || (!single && w <= 552));
+    root.classList.toggle('small-art',w <= 299);
+    root.classList.toggle('mini-art',w <= 253);
+    root.classList.toggle('text-only',w <= 200);
+    root.classList.toggle('compact-form',w <= 325);
+    root.classList.toggle('wide-form',w >= 580);
+    root.classList.toggle('two-choices',w <= 286);
+    root.classList.toggle('vertical-choices',w <= 328 || (w >= 580 && w <= 710));
+    return single ? 1 : 2;
+}
+let columns = syncWidth();
 let query = '';
 const list = kit.list(grid, {
     rowHeight: 70,
@@ -54,7 +70,7 @@ function render() {
     closeMenu(false);
     const items = tiles();
     const shown = items.length - 1;
-    searchHint.textContent = entries.length ? `搜索 ${entries.length} 个插件` : '搜索插件';
+    searchHint.textContent = entries.length && window.innerWidth >= 310 ? `搜索 ${entries.length} 个插件` : '搜索插件';
     count.textContent = query ? `${shown} / ${entries.length}` : '';
     count.hidden = !query;
     count.title = '匹配的插件 / 全部插件';
@@ -235,7 +251,32 @@ function renderTile(tile) {
     open.type = 'button';
     open.title = tile.title;
     open.setAttribute('aria-label', tile.title);
-    open.onclick = () => call('activate', {key:tile.key, kind:tile.kind});
+    let holdTimer = 0;
+    let held = false;
+    let startX = 0;
+    let startY = 0;
+    const cancelHold = () => { clearTimeout(holdTimer); holdTimer = 0; };
+    open.onmousedown = event => {
+        if (event.button !== 0) return;
+        cancelHold();
+        held = false;
+        startX = event.clientX;
+        startY = event.clientY;
+        holdTimer = setTimeout(() => {
+            holdTimer = 0;
+            if (!open.isConnected) return;
+            held = true;
+            call('begin_drag', {key:tile.key, kind:tile.kind});
+        }, 400);
+    };
+    open.onmousemove = event => {
+        if (!(event.buttons & 1) || Math.abs(event.clientX - startX) + Math.abs(event.clientY - startY) > 8) cancelHold();
+    };
+    open.onmouseup = open.onmouseleave = open.onblur = open.onwheel = cancelHold;
+    open.onclick = event => {
+        if (held && event.detail !== 0) return;
+        call('activate', {key:tile.key, kind:tile.kind});
+    };
     const image = el('span', 'hub-icon');
     if (tile.icon) {
         const img = el('img');
@@ -267,7 +308,7 @@ function renderTile(tile) {
 
 // 搜索框回车直达首个命中，避开输入法确认候选词的回车。
 document.addEventListener('keydown', event => {
-    if (!studio.panel.hidden || !document.querySelector('.track-detail').hidden || openMenu || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+    if (!studio.panel.hidden || root.classList.contains('browsing') || openMenu || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
     if (event.ctrlKey || event.metaKey || event.altKey) return;
     if (event.key === '/' && event.target !== search.input) {
         event.preventDefault();
@@ -289,7 +330,9 @@ window.dismissHubInteraction = () => {
 window.addEventListener('blur', window.dismissHubInteraction);
 window.addEventListener('resize', () => {
     closeMenu(false);
-    const next = window.innerWidth <= 400 ? 1 : 2;
+    const next = syncWidth();
+    searchHint.textContent = entries.length && window.innerWidth >= 310 ? '搜索 '+entries.length+' 个插件' : '搜索插件';
+    search.querySelector('.hub-key').hidden = window.innerWidth < 310;
     if (columns !== next) { columns = next; render(); }
 });
 body.addEventListener('scroll', () => closeMenu(false), true);
@@ -306,89 +349,42 @@ function makeGallery() {
     for (let i = 0; i < 3; i++) stars.append(el('i', '', '★'));
     const status = el('span', 'grow');
     status.setAttribute('aria-live', 'polite');
-    banner.append(stars, status, foxArt(), icon('chevron', 14, '#fff'));
-    const details = el('div', 'track-detail');
-    details.hidden = true;
-    const waiting = el('div', 'track-waiting');
-    const card = el('div', 'track-idea');
-    const dock = el('span', 'track-dock');
-    const idea = el('strong');
-    card.append(dock, idea);
-    const path = el('div', 'track-path');
-    for (const [title,detail] of [
-        ['说出你的想法', '发送后，在对话里选方向，也可以写自己的答案。'],
-        ['在这里试用', 'AI 提交后会自动打开。仅试用可信代码。'],
-        ['确认安装', '满意后再安装，试用不会替换正式版本。'],
-    ]) {
-        const step = el('div');
-        step.append(el('strong','',title),el('span','',detail));
-        path.append(step);
-    }
-    waiting.append(card, path);
-    const trial = kit.button('返回试用', {variant:'primary', onClick:() => launch(false)});
-    const resume = kit.button('继续制作', {icon:'edit', onClick:() => studio.revise()});
-    const dismiss = kit.button('删除草稿', {size:'sm',variant:'ghost',title:'移入回收站，可恢复',
-        onClick:() => library.manage(data.id, 'delete')});
-    details.append(waiting, trial, resume, dismiss);
-    track.append(banner, details);
+    banner.append(stars, status, icon('chevron',14,'#fff'));
+    track.append(banner);
     let data, launched;
     function launch(announced) {
         launched = data.signal;
         call('trial',{track_id:data.id,announced});
     }
-    function toggle(open) {
-        details.hidden = !open;
-        track.classList.toggle('open', open);
-        banner.setAttribute('aria-expanded', String(open));
-        if (open && !data.deferred && data.signal && data.signal !== launched) launch(true);
-        if (!open) scheduleFit(grid);
-    }
-    banner.onclick = () => {
-        if (details.hidden && (data.version || data.signal || data.failed || data.live)) launch(false);
-        else toggle(details.hidden);
+    banner.onclick = async () => {
+        try {
+            const result = await drifox.rpc('open_recent');
+            if (!result.ok) throw new Error(result.error);
+            if (result.brief !== undefined) studio.revise(false,result.brief);
+            else if (result.message) kit.toast(result.message);
+        } catch(e) { toastError(e); }
     };
-    search.input.addEventListener('focus', () => { if (!details.hidden) toggle(false); });
-    track.onkeydown = e => {
-        if (e.key === 'Escape') { toggle(false); banner.focus(); }
-    };
-    return (event, expand = false) => {
-        const changed = data?.id !== event?.id;
+    return event => {
+        if (data?.id !== event?.id) launched = '';
         data = event;
         track.hidden = !data;
-        if (changed) {
-            launched = '';
-            toggle(false);
-        }
+        root.classList.toggle('creating', !!data?.progress && !data.version && !data.restored);
         if (!data) return;
         track.classList.toggle('waiting', data.waiting && !data.version);
         const level = data.installed || data.liked ? 3 : data.version ? 2 : 1;
         for (let i = 0; i < 3; i++) stars.children[i].classList.toggle('lit', i < level);
         const unfinished = data.restored && !data.version && !data.signal && !data.failed;
         status.textContent = unfinished ? '已找回 · 未提交' : data.signal ? '新版已送达' : data.waiting ?
-            (data.progress ? '正在制作' : data.version ? '等待新版' : data.started ? '已收到制作文件' : '灵感已就位') :
+            (data.progress ? [data.decision, data.progress].filter(Boolean).join(' · ') : data.version ? '等待新版' : data.started ? '已收到制作文件' : '待发送 · ' + data.brief) :
             data.failed ? '加载未完成' : data.live ? '实时预览' : data.installed ? data.plugin + ' · 已安装' :
             (data.alias || data.plugin) + ' · 第 ' + data.version + ' 版';
-        idea.textContent = data.brief;
-        dock.textContent = data.placement;
-        path.hidden = !data.waiting;
-        path.children[0].firstChild.textContent = data.progress ?
-            (data.decision ? '你选了 · ' + data.decision : '正在制作') :
-            data.started ? '已收到制作文件' : '说出你的想法';
-        path.children[0].lastChild.textContent = data.progress || (data.started ?
-            '提交试用前，文件还可能发生变化。' : (data.together ? '从聊天框发送后，在对话里选方向或写自己的答案。' : '从聊天框发送后，AI 会直接制作。'));
-        if (unfinished) {
-            path.children[0].firstChild.textContent = data.decision || '上次制作的内容还在';
-            path.children[0].lastChild.textContent = data.progress || '可以继续修改，确认代码完整后再试用。';
-        }
-        resume.hidden = !data.restored || data.installed;
-        trial.hidden = data.waiting && !data.version && !data.failed && !data.signal && !(unfinished && data.started);
-        trial.querySelector('span').textContent = unfinished ? '试用工作副本' :
-            data.deferred && data.signal ? '加载已提交的版本' : data.failed ? '查看问题并修复' :
-            data.live ? '查看实时预览' : data.waiting ? '继续试用上一版' : '返回试用';
-        banner.title = status.textContent;
-        banner.setAttribute('aria-label', status.textContent + '，已点亮 ' + level + ' 颗星，查看制作记录');
-        if (expand || (changed && data.together && !data.restored)) toggle(true);
-        else if (!details.hidden && !data.deferred && data.signal && data.signal !== launched && studio.panel.hidden) launch(true);
+        if (data.interruption) status.textContent = data.interruption;
+        banner.title = [data.brief, data.progress].filter(Boolean).join('\n');
+        banner.setAttribute('aria-label', status.textContent);
+        track.classList.toggle('making', !!data.progress && !data.version);
+        // 草稿和插件列表本身就是返回目标，预览期间保留原列表、焦点和滚动位置。
+        if (data.together && data.signal && data.signal !== launched && !data.deferred &&
+            studio.panel.hidden && !root.classList.contains('browsing')) launch(true);
     };
 }
 const updateGallery = makeGallery();
@@ -397,26 +393,31 @@ const updateGallery = makeGallery();
 function makeStudio() {
     const panel = el('section', 'studio');
     panel.hidden = true;
-    const bar = el('div', 'studio-bar');
-    const back = kit.button('', {variant:'ghost', icon:'chevron', title:'返回插件列表', onClick:leave});
-    const caption = el('strong', '', '创建 UI 插件');
-    const other = kit.button('其他类型', {variant:'ghost', size:'sm', title:'让 AI 创建工具、命令等其他插件',
-        onClick:() => submit(true)});
-    bar.append(back, caption, other);
+    const back = kit.button('', {variant:'ghost', icon:'close', title:'收起创作框', onClick:leave});
+    const other = kit.button('•••', {variant:'ghost', size:'sm', title:'更多创作选项',onClick:()=>{
+        const rect = other.getBoundingClientRect();
+        const actions = [{label:'工具、命令等其他插件', action:()=>submit(true)}];
+        if (brief.value) actions.unshift({label:'清空这条想法', action:()=>{
+            brief.value = '';
+            drafts.delete(plugin);
+            updateBrief();
+            persist();
+            brief.focus();
+        }});
+        kit.menu(rect.left,rect.bottom+3,actions,other);
+    }});
     const scroller = el('div', 'studio-scroll');
     const form = el('div', 'studio-form');
     const idea = el('div', 'studio-idea');
     const target = kit.button('修改已有插件', {variant:'ghost', size:'sm', icon:'edit', onClick:pickTarget});
     target.classList.add('studio-target');
     target.setAttribute('aria-haspopup','menu');
-    const hero = el('div', 'studio-hero');
-    hero.append(el('strong','','从一句话开始'),el('span','','选方向，试效果，随时改'),foxArt());
-    const label = el('label', '', '想做个什么插件？');
+    const label = el('label', '', '新插件');
     label.htmlFor = 'studio-brief';
     const brief = el('textarea');
     brief.id = 'studio-brief';
     brief.maxLength = 2000;
-    brief.rows = 3;
+    brief.rows = 2;
     const layout = el('div', 'studio-layout');
     const diagram = el('div', 'studio-diagram');
     diagram.setAttribute('aria-hidden', 'true');
@@ -454,14 +455,6 @@ function makeStudio() {
     const submitBtn = kit.button('放入对话', {title:'先检查草稿，稍后发送', variant:'ghost', onClick:() => submit(false)});
     const start = kit.button('开始制作', {variant:'primary',title:'直接发送这条想法，保留聊天框已有内容', onClick:() => submit(false,true)});
     start.classList.add('studio-start');
-    const clear = kit.button('清空', {size:'sm',variant:'ghost',onClick:() => {
-        brief.value = '';
-        drafts.delete(plugin);
-        updateBrief();
-        persist();
-        brief.focus();
-    }});
-    bar.insertBefore(clear, other);
     const error = el('span', 'studio-error');
     error.setAttribute('role','alert');
     footer.append(error, submitBtn, start);
@@ -479,7 +472,7 @@ function makeStudio() {
     const mode = el('div', 'studio-mode');
     mode.setAttribute('role','group');
     mode.setAttribute('aria-label','制作方式');
-    const modeHint = el('span', 'studio-hint');
+
     function changeMode(value) {
         together = value;
         update();
@@ -494,8 +487,9 @@ function makeStudio() {
         if (!saving) drifox.rpc('draft', {...state(), active:!panel.hidden}).catch(toastError);
     }
     function updateBrief() {
+        brief.style.height = 'auto';
+        if (!panel.hidden && brief.value) brief.style.height = Math.min(150,brief.scrollHeight) + 'px';
         const missing = plugin && !targets.some(item => item.plugin === plugin);
-        clear.hidden = !brief.value;
         start.disabled = submitBtn.disabled = saving || !brief.value.trim() || !!missing;
         error.textContent = missing ? '插件已卸载，请换一个。' : '';
         for (const btn of feedback.children) btn.setAttribute('aria-pressed',String(brief.value.includes(btn.title)));
@@ -504,15 +498,13 @@ function makeStudio() {
         const item = targets.find(item => item.plugin === plugin);
         const editing = plugin || revising;
         start.querySelector('span').textContent = editing ? '发送修改' : '开始制作';
-        caption.textContent = editing ? '修改插件' : '创建插件';
-        hero.hidden = !!editing;
         feedback.hidden = !editing;
-        label.textContent = editing ? '想改进什么？' : '想做个什么插件？';
+        label.textContent = editing ? '改插件' : '创建插件';
         target.hidden = revising || (!plugin && !targets.length);
-        target.querySelector('span').textContent = plugin ? (item?.title || plugin) + ' · 换一个' : '修改已有插件';
-        brief.placeholder = editing ? '哪里不顺手？希望改成什么样？' : '比如，我想养一只会在桌面陪我的小猫…';
-        const fallback = editing ? '保持原位' : 'AI 自动选择';
-        where.querySelector('span').textContent = '显示位置 · ' + (desc.get(position)?.[0] || fallback);
+        target.querySelector('span').textContent = plugin ? (item?.title || plugin) + ' · 换一个' : innerWidth < 326 ? '改已有' : '修改已有插件';
+        brief.placeholder = editing ? '哪里不顺手？希望改成什么样？' : '说说你的想法，回车开始制作…';
+        const fallback = editing ? '保持原位' : '自动选位';
+        where.querySelector('span').textContent = desc.get(position)?.[0] || fallback;
         reset.querySelector('span').textContent = fallback;
         reset.classList.toggle('on', !desc.has(position));
         diagram.hidden = !desc.has(position);
@@ -521,7 +513,7 @@ function makeStudio() {
         for (const btn of choices.children) btn.setAttribute('aria-pressed',String(btn.dataset.dock === position));
         play.setAttribute('aria-pressed',String(together));
         auto.setAttribute('aria-pressed',String(!together));
-        modeHint.textContent = together ? 'AI 每次问一个问题，你来选，边做边试。' : 'AI 直接制作，完成后在灵感位试用。';
+        mode.title = together ? 'AI 每次问一个问题，你来选，边做边试。' : 'AI 直接制作，完成后在灵感位试用。';
         updateBrief();
     }
     function select(value) {
@@ -536,18 +528,21 @@ function makeStudio() {
         if (plugin) actions.unshift({label:'新建插件', icon:'plus', action:() => open('')}, '-');
         kit.menu(rect.left, rect.bottom + 3, actions, target);
     }
-    function revise(repair = false) {
+    let returnToDrafts = false;
+    function revise(repair = false, initial = '', fromDrafts = false) {
         drafts.set(plugin, state());
         revising = true;
         plugin = '';
         position = 'keep';
         brief.value = repair === 'continue' ? '接着完成页面，让我能直接切换效果，保留已有内容。'
-            : repair ? '修复这次加载错误，保留其余功能。' : '';
+            : repair ? '修复这次加载错误，保留其余功能。' : initial;
         together = true;
         open(undefined, false);
+        returnToDrafts = fromDrafts;
         brief.focus();
     }
     function open(value, focus = true) {
+        returnToDrafts = false;
         if (value !== undefined && (value !== plugin || revising)) {
             revising = false;
             drafts.set(plugin, state());
@@ -558,7 +553,7 @@ function makeStudio() {
             together = cached?.together ?? together;
         }
         library.close();
-        head.hidden = true;
+        root.classList.add('writing');
         body.hidden = false;
         body.classList.add('composing');
         body.scrollTop = 0;
@@ -571,10 +566,14 @@ function makeStudio() {
     }
     function leave() {
         panel.hidden = true;
-        head.hidden = body.hidden = false;
+        root.classList.remove('writing');
         body.classList.remove('composing');
         persist();
-        if (!saving) grid.querySelector('.hub-create')?.focus();
+        if (!saving && document.activeElement !== search.input) {
+            if (returnToDrafts) library.show();
+            else grid.querySelector('.hub-create')?.focus();
+        }
+        returnToDrafts = false;
     }
     async function submit(generic, direct = false) {
         if (saving || (!generic && submitBtn.disabled)) return;
@@ -593,7 +592,7 @@ function makeStudio() {
                 brief.value = drafts.get('')?.brief || '';
             }
             leave();
-            if (result.track) updateGallery(result.track, true);
+            if (result.track) updateGallery(result.track);
         } catch (e) {
             error.textContent = e.message || String(e);
         } finally {
@@ -614,10 +613,11 @@ function makeStudio() {
         draftTimer = setTimeout(persist, 160);
     };
     brief.onblur = persist;
+    window.addEventListener('resize',()=>{ if (!panel.hidden) update(); });
     panel.onkeydown = e => {
         if (openMenu || e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
         if (e.key === 'Escape') { e.preventDefault(); leave(); }
-        if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); submit(false,true); }
+        if (e.key === 'Enter' && !e.shiftKey && (e.target === brief || e.ctrlKey || e.metaKey)) { e.preventDefault(); submit(false,true); }
     };
     const feedback = el('div','studio-feedback');
     for (const [name,text] of [['更简洁','常用操作放在最前面，次要选项收起。'],['字大一点','放大文字和按钮，窄屏也能看全。'],['操作有反馈','操作后显示结果，失败时提示我下一步怎么做。']]) {
@@ -631,12 +631,14 @@ function makeStudio() {
         }}));
     }
     const promptRow = el('div','studio-prompt');
-    promptRow.append(label, target);
-    idea.append(hero, promptRow, brief, feedback, mode, modeHint, where);
+    const tools = el('div','studio-tools');
+    tools.append(mode,where);
+    promptRow.append(foxArt(),label,target,other,back);
+    idea.append(promptRow, brief, feedback, tools);
     layout.append(row, diagram, diagramLabel, choices);
     form.append(idea, layout);
     scroller.append(form);
-    panel.append(bar, scroller, footer);
+    panel.append(scroller, footer);
     root.insertBefore(panel,body);
     drifox.on('studio-draft', draft => {
         revising = !!draft.revising;
@@ -646,9 +648,10 @@ function makeStudio() {
         brief.value = draft.brief;
         if (draft.active) open(undefined, false);
     });
-    return {panel, open, revise, setTargets(items) { targets = items; if (!panel.hidden) update(); }};
+    return {panel, open, revise, leave, setTargets(items) { targets = items; if (!panel.hidden) update(); }};
 }
 const studio = makeStudio();
+search.input.addEventListener('focus',()=>{ if (!studio.panel.hidden) studio.leave(); });
 
 function makeLibrary() {
     const drawer = el('section','draft-list');
@@ -671,15 +674,29 @@ function makeLibrary() {
             await show(action === 'delete' ? id : '');
         } catch(e) { toastError(e); }
     }
+    function describe(item) {
+        return item.installed ? '已安装' : item.failed ? '需要修复' :
+            item.version ? '第 '+item.version+' 版 · '+item.placement : '继续制作';
+    }
+    function sync(item) {
+        if (drawer.hidden || !item) return;
+        const row = Array.from(drawer.querySelectorAll('.draft-title')).find(node=>node.dataset.id===item.id);
+        if (row) {
+            row.firstChild.textContent = item.alias || item.plugin || item.brief;
+            row.lastChild.textContent = describe(item);
+        }
+    }
     async function resume(item) {
         try {
             const result = await drifox.rpc('switch_project',{track_id:item.id});
             if (!result.ok) throw new Error('暂时无法打开，请刷新草稿');
-            closeDrawer();
             const t = result.track;
-            updateGallery(t, true);
-            if (t.version || t.failed || t.started || t.signal) await call('trial',{track_id:item.id});
-            else studio.revise();
+            updateGallery(t);
+            if (t.version || t.failed || t.started || t.signal || t.live) {
+                await call('trial',{track_id:item.id});
+            } else {
+                studio.revise(false,t.brief,true);
+            }
         } catch(e) { toastError(e); }
     }
     function action(text,fn) {
@@ -687,13 +704,14 @@ function makeLibrary() {
     }
     async function show(undo='') {
         try {
+            if (!studio.panel.hidden) studio.leave();
             const {drafts,deleted} = await drifox.rpc('drafts');
             drawer.textContent = '';
             drawer.hidden = false;
             root.classList.add('browsing');
             toggle.setAttribute('aria-expanded','true');
             if (undo) {
-                const tip = el('div','draft-row');
+                const tip = el('div','draft-row undo');
                 tip.append(el('span','grow','已移到回收站'),action('撤销',()=>manage(undo,'restore')));
                 drawer.append(tip);
             }
@@ -704,8 +722,8 @@ function makeLibrary() {
                 const name = item.alias || item.plugin || item.brief;
                 const label = el('button','draft-title');
                 label.title = item.brief;
-                label.append(el('strong','',name),el('span','',item.installed ? '已安装' : item.failed ? '需要修复' :
-                    item.version ? '第 '+item.version+' 版 · '+item.placement : '继续制作'));
+                label.dataset.id = item.id;
+                label.append(el('strong','',name),el('span','',describe(item)));
                 label.onclick = () => resume(item);
                 row.append(label,action('改名',()=>{
                     row.textContent = '';
@@ -731,11 +749,13 @@ function makeLibrary() {
             drawer.scrollTop = 0;
         } catch(e) { toastError(e); }
     }
-    return {close:closeDrawer,manage};
+    return {close:closeDrawer,show,sync};
 }
 const library = makeLibrary();
 
 drifox.on('entries', data => {
+    columns = syncWidth();
+    library.sync(data.track);
     updateGallery(data.track);
     const targets = data.targets || [];
     studio.setTargets(targets);

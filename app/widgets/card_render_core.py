@@ -1457,6 +1457,51 @@ def _get_think_block_styles() -> str:
 _THINK_TITLE_RE = re.compile(r"^\s*\*\*(.+?)\*\*\s*$")
 
 
+def _think_sections(content: str, *, streaming: bool = False) -> list[tuple[str, str]]:
+    """识别独占一行的摘要标题，兼容旧会话中首尾相接的多段 **标题**。"""
+    if not content.lstrip().startswith("**"):
+        return []
+    sections = []
+    title = ""
+    body = []
+    fence = ""
+    lines = content.split("\n")
+    for number, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.startswith(("```", "~~~")):
+            fence = "" if fence and stripped.startswith(fence) else fence or stripped[:3]
+        partial = streaming and number == len(lines) - 1
+        if not fence and stripped.startswith("**") and (partial or stripped.endswith("**")):
+            # 只在完整标题之间拆分四颗星，保留正文中的幂运算、行内强调和代码。
+            headings = stripped[2:].split("****")
+            headings[-1] = headings[-1].rstrip("*") if partial else headings[-1][:-2]
+            if partial and not headings[-1]:
+                headings.pop()
+            if all(h.strip() and "**" not in h for h in headings):
+                for heading in headings:
+                    if title:
+                        sections.append((title, "\n".join(body).strip()))
+                    title, body = heading.strip(), []
+                continue
+        if not title and stripped:
+            return []
+        if not partial or stripped != "*":
+            body.append(line)
+    if title:
+        sections.append((title, "\n".join(body).strip()))
+    return sections
+
+
+def _think_display_text(content: str, *, streaming: bool = False) -> str:
+    """仅投影视图文本。首个星号、尾部未收齐的分隔符都留到后续包判定。"""
+    if streaming and content.strip() in ("*", "**"):
+        return ""
+    sections = _think_sections(content, streaming=streaming)
+    if not sections:
+        return content
+    return "\n".join(part for section in sections for part in section if part)
+
+
 def _split_think_title(content: str) -> tuple:
     """拆出思考摘要的小节标题：返回 (title, body)。
 
@@ -1729,6 +1774,25 @@ def _render_tool_streaming_block(
     </div>"""
 
 
+def _render_think_sections(sections: list[tuple[str, str]], compact: bool, key: str, flip_attr: str) -> str:
+    """多段摘要只占一行，沿用工具区的键盘操作和折叠状态恢复。"""
+    kind = "think-compact" if compact else "think-block"
+    rows = []
+    for title, body in sections:
+        detail = f'<div class="think-section-body">{escape(body)}</div>' if body else ""
+        rows.append(f'<div class="think-section"><span>{escape(title)}</span>{detail}</div>')
+    return (
+        f'<div class="cm-collapsible {kind} think-sections" data-block-key="{key}"{flip_attr} data-expanded="false">'
+        '<button type="button" class="cm-collapsible__summary" aria-expanded="false">'
+        f'<span class="think-compact__icon">{_get_think_icon_html(scale_icon_size(14))}</span>'
+        f'<span class="think-section-latest">{escape(sections[-1][0])}</span>'
+        '<span class="think-section-expanded">思考摘要</span>'
+        f'<span class="think-section-count">{len(sections)} 段</span>'
+        '<span class="cm-collapsible__chevron" aria-hidden="true"></span></button>'
+        f'<div class="cm-collapsible__body"><div class="think-section-list">{"".join(rows)}</div></div></div>'
+    )
+
+
 def _render_think_block(content: str, completed: bool = True, compact: bool = False, flip_idx: int = -1) -> str:
     # 🆕 FLIP 稳定键：流式态（.think-streaming）与完成态（.think-compact/.think-block）
     # 用的是不同 DOM 结构与不同 block-key（后者按内容哈希），导致结束态重排时
@@ -1740,7 +1804,11 @@ def _render_think_block(content: str, completed: bool = True, compact: bool = Fa
         # ── 完成态 ──
         # Responses 摘要自带小节标题（首行 **标题**）：标题进 summary 行、正文去掉该行，
         # 避免展开后重复一行带星号的标题。无标题时回到旧行为（预览采样）。
-        think_title, think_body = _split_think_title(content)
+        block_key = "think-" + hashlib.sha1(f"{content}|1".encode("utf-8")).hexdigest()[:12]
+        sections = _think_sections(content)
+        if len(sections) > 1:
+            return _render_think_sections(sections, compact, block_key, _flip_attr)
+        think_title, think_body = sections[0] if sections else _split_think_title(content)
 
         # ── 简洁模式：纯文本行，不走折叠框（避免 save/restore 导致的消失→重现闪烁）──
         # 带标题的摘要同时显示正文摘句。
@@ -1751,8 +1819,6 @@ def _render_think_block(content: str, completed: bool = True, compact: bool = Fa
             label = escape(sample or preview)
             if title:
                 label = f"<strong>{escape(title)}</strong>" + (f" · {escape(sample)}" if sample else "")
-            block_seed = f"{content}|1"
-            block_key = "think-" + hashlib.sha1(block_seed.encode("utf-8")).hexdigest()[:12]
             # 图标与文字用固定宽图标框 + margin 对齐：Qt WebEngine 5.15(Chromium 83)
             # 布局层不支持 flex gap（CSS.supports 报 true 但盒宽不变），靠 gap 撑的
             # 间距全部失效 → 思考行文字贴图标右缘，比工具行少 14px。
@@ -1764,7 +1830,7 @@ def _render_think_block(content: str, completed: bool = True, compact: bool = Fa
             )
 
         # ── 非简洁模式：完整折叠框UI（图标标签 + 预览 + 可展开全文）──
-        body_source = think_body or content
+        body_source = think_body or think_title or content
         think_icon = _get_think_icon_html()
         status_text = f'<span class="think-bulb">{think_icon}</span>'
         font_style = _get_think_block_styles()
@@ -1772,8 +1838,6 @@ def _render_think_block(content: str, completed: bool = True, compact: bool = Fa
         preview = think_title or _get_think_preview(body_source)
         preview_weight = '500' if think_title else 'normal'
         content_escaped = escape(_strip_code_blocks(body_source))
-        block_seed = f"{content}|1"
-        block_key = "think-" + hashlib.sha1(block_seed.encode("utf-8")).hexdigest()[:12]
         # 预览文字单行省略：长预览不再折行撑高 summary 行（视觉升级）
         summary_right = (
             f'<span style="color: var(--text-secondary); font-weight: {preview_weight}; margin-left: 12px; '
@@ -1794,9 +1858,10 @@ def _render_think_block(content: str, completed: bool = True, compact: bool = Fa
 </div>"""
 
     # 首帧及重新挂载时直接使用当前快照，HTML 中只插入转义后的文本。
+    preview = escape(_think_display_text(content, streaming=True))
     return (
         f'<div class="think-streaming"{_flip_attr} data-streaming="true">'
-        f'<div class="think-streaming-live"><div class="think-streaming-live-text">{escape(content)}</div></div></div>'
+        f'<div class="think-streaming-live"><div class="think-streaming-live-text">{preview}</div></div></div>'
     )
 
 
@@ -1809,8 +1874,11 @@ def _render_think_block_lightweight(content: str, completed: bool = True) -> str
     """
     if completed:
         # ── 完成态：可折叠UI（图标 + 预览 + 可展开全文） ──
-        think_title, think_body = _split_think_title(content)
-        body_source = think_body or content
+        sections = _think_sections(content)
+        if len(sections) > 1:
+            return _render_think_sections(sections, False, "think-light", "")
+        think_title, think_body = sections[0] if sections else _split_think_title(content)
+        body_source = think_body or think_title or content
         think_icon = _get_think_icon_html()
         status_text = f'<span class="think-bulb">{think_icon}</span>'
         content_escaped = escape(body_source)
@@ -4189,7 +4257,8 @@ _SKELETON_CACHE_MAX = 48
 # v173：绘制带样式与图表接收状态随页面复用清理。
 # v176：流式长表格保留滚动容器和稳定行。
 # v177：单层列表追加时保留已显示的完整条目。
-_SKELETON_CACHE_VERSION = 177
+# v178：多段思考摘要的收起和展开样式。
+_SKELETON_CACHE_VERSION = 178
 
 
 def _js_literal(value) -> str:

@@ -3186,3 +3186,29 @@ export DRIFOX_NO_CODEBUDDY_REFRESH=1
   tests/perf/test_plugin_ui_reload.py
 .venv/bin/python -m benchmarks.bench_capability_cycles --cordis-project ../../Itera
 ```
+
+## GPT-6.2 提示缓存与思考摘要（2026-12-26）
+
+按 [OpenAI 提示缓存说明](https://developers.openai.com/api/docs/guides/prompt-caching)，GPT-6.2 起，Responses 的顶层 `instructions` 位于输入末尾且不参与缓存。对 OpenAI 官方 Responses 和 Codex 订阅，传输器将原指令整体放到首条 `developer` 消息。Codex 顶层只保留一句固定引导。旧模型和普通中转沿用原请求结构，历史记录和统计口径保持不变。
+
+### Codex 订阅短请求对照
+
+模型为 `gpt-6.2-sol`，使用相同的合成指令、首问和追加内容。两组分别建立独立会话，每组先冷启动，再追加相同的助手回复和追问。关闭自动重试。共尝试 5 次，其中一次完全省略顶层指令的探测超时，未纳入对照。
+
+| 请求写法 | 首次输入 / 命中 | 追加输入 | 追加命中 | 追加未命中 | 追加命中占比 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 原指令全部放在顶层 | 2,653 / 0 | 2,668 | 1,317 | 1,351 | 49.36% |
+| 首条 developer 消息承载原指令 | 2,662 / 0 | 2,677 | 2,650 | 27 | 98.99% |
+
+另取同一长会话前 106 次有用量记录的请求，排除首个冷请求和一次系统前缀切换。其余请求的前缀诊断均为 `append`。以“上次输入 token 数减去本次缓存读取 token 数”衡量未复用的旧输入，切换前 63 次均为 1,320，切换后 41 次均为 12。该差值不包含本轮新增输入。以上两组样本只覆盖特定模型和请求序列，不能直接推算其他会话的命中率或费用。
+
+### 思考摘要验证
+
+按输出项和摘要序号区分段落，完成事件仅补齐缺失的尾部。工具调用或正文开始前刷新思考末包。历史会话中相连的粗体标题仅在显示时拆开。下列离屏测试覆盖增量、补发、首帧、逐字显示、工具切换和展开状态保持，不调用在线模型。
+
+```bash
+QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q \
+  tests/plugins/test_openai_responses_transport.py tests/workers/test_reasoning_batch_flush_on_tool.py \
+  tests/widgets/test_think_title_render.py tests/widgets/test_v2_stream_reveal_slice.py \
+  tests/widgets/test_message_card_think_live_preview.py tests/perf/test_servo_stream_cadence.py::test_summary_stream_and_expand
+```

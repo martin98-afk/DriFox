@@ -117,7 +117,7 @@ class OpenAIChatStreamSink:
                 _content_batch = ""
                 _content_batch_time = time.time()
 
-        def _emit_reasoning_batch(force: bool = False):
+        def _flush_reasoning_batch():
             nonlocal _reasoning_batch, _reasoning_batch_time
             if not _reasoning_batch:
                 return
@@ -186,11 +186,11 @@ class OpenAIChatStreamSink:
             saw_any_chunk = True
             etype = ev.type
 
+            # 先提交上一段，再处理工具/正文事件。短摘要不能等到参数流结束才出现。
+            if _reasoning_batch and etype != "reasoning_delta":
+                _flush_reasoning_batch()
             if ctx.is_cancelled:
-                # 🛡️ 取消前刷新待处理的 content/reasoning 批次，避免丢失最后一批内容
-                if _reasoning_batch:
-                    ctx.emit("reasoning_content_received", _reasoning_batch)
-                    _reasoning_batch = ""
+                _flush_reasoning_batch()
                 _flush_content_batch()
                 return (False, False)  # 返回元组而不是单个布尔值
 
@@ -265,6 +265,7 @@ class OpenAIChatStreamSink:
                     except Exception:
                         pass
                 if reasoning_delta:
+                    _flush_content_batch()
                     if not reasoning_started_this_call:
                         reasoning_started_this_call = True
                         ctx.emit("thinking_started")  # 原 signal 无参数
@@ -277,9 +278,7 @@ class OpenAIChatStreamSink:
                     _reasoning_batch += reasoning_delta
                     now = time.time()
                     if len(_reasoning_batch) >= 20 or (now - _reasoning_batch_time) > 0.08:
-                        ctx.emit("reasoning_content_received", _reasoning_batch)
-                        _reasoning_batch = ""
-                        _reasoning_batch_time = now
+                        _flush_reasoning_batch()
                 chunk_count += 1
                 _check_mem_diag()
                 continue
@@ -530,8 +529,7 @@ class OpenAIChatStreamSink:
                 if ctx.token_update_callback and total > 0:
                     ctx.token_update_callback(total)
         # 冲刷剩余的 reasoning batch 和 content batch
-        if _reasoning_batch:
-            ctx.emit("reasoning_content_received", _reasoning_batch)
+        _flush_reasoning_batch()
         _flush_content_batch()
 
         # 性能优化：移除从 worker 线程调用的 processEvents()

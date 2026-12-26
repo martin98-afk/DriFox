@@ -237,3 +237,23 @@ def test_native_think_body_on_expand_and_retarget(qtbot, monkeypatch):
     card.toggle()
     assert card._anim.state() == QPropertyAnimation.Stopped
     assert card._body_wrap.maximumHeight() == 0
+
+
+def test_native_and_legacy_think_summary_titles(qtbot):
+    from app.widgets.markdown_block_viewer import ThinkCard
+
+    raw = "**Plan****Check <b>**"
+    card = ThinkCard(raw, completed=False)
+    qtbot.addWidget(card)
+    assert card._preview_label.text() == "Plan Check <b>"
+    card.apply_streaming(False)
+    assert card._preview_label.text() == "Check <b>"
+    card.toggle()
+    assert card._body_label.text() == "Plan\nCheck <b>"
+
+    legacy = _make_streaming_card()
+    legacy.start_new_thinking_block()
+    legacy.append_reasoning(raw)
+    legacy._flush_streaming_live()
+    assert 't.textContent = "Plan\\nCheck <b>"' in legacy.viewer.js_calls[-1]
+    assert legacy.viewer._lazy_markdown_cb() == "<think>" + raw + "</think>"

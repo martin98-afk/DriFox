@@ -3,11 +3,50 @@
 import weakref
 
 from PyQt5 import sip
-from PyQt5.QtCore import QEvent, QPoint, QRect, QRectF, Qt, QVariantAnimation, pyqtSignal
+from PyQt5.QtCore import QEvent, QObject, QPoint, QRect, QRectF, Qt, QTimer, QVariantAnimation, pyqtSignal
 from PyQt5.QtGui import QColor, QHoverEvent, QKeyEvent, QPainter, QPainterPath, QPen, QPixmap, QRegion
 from PyQt5.QtWidgets import QApplication, QWidget
 
 from app.utils.design_tokens import Animations, Colors
+
+
+PLUGIN_HOLD_MS = 400
+
+
+def write_plugin_edit_draft(host, plugin, title, *, entry="", position=""):
+    from app.plugins.plugin_edit_draft import write_plugin_edit_draft as write
+
+    write(host, plugin, title, entry=entry, position=position)
+
+
+class PluginEntryHold(QObject):
+    """按住不动才起拖；离开、滚动、换格或提前松手即取消。"""
+
+    def __init__(self, owner):
+        super().__init__(owner)
+        self._start = self._callback = None
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.timeout.connect(self._fire)
+
+    def press(self, point, callback):
+        self._start = QPoint(point)
+        self._callback = callback
+        self._timer.start(PLUGIN_HOLD_MS)
+
+    def move(self, point):
+        if self._start is not None and (point - self._start).manhattanLength() >= QApplication.startDragDistance():
+            self.cancel()
+
+    def cancel(self):
+        self._timer.stop()
+        self._start = self._callback = None
+
+    def _fire(self):
+        start, callback = self._start, self._callback
+        self.cancel()
+        if callback is not None and self.parent().isVisible():
+            callback(start)
 
 
 class _DockPreview(QWidget):
@@ -21,11 +60,14 @@ class _DockPreview(QWidget):
         "completion": "输入框上方",
         "window": "独立窗口",
         "destroy": "关闭",
+        "modify": "修改",
     }
 
-    def __init__(self, window, home=""):
+    def __init__(self, window, home="", *, allow_modify=False, allow_move=True):
         super().__init__(window)
         self._home = home
+        self._allow_modify = allow_modify
+        self._allow_move = allow_move
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.setGeometry(window.rect())
         self.target = ""
@@ -59,6 +101,14 @@ class _DockPreview(QWidget):
             height = min(84, h // 5)
             zones["bottom"].setTop(split + height)
             zones[self._home] = QRect(side, split, w - 2 * side, height)
+        if not self._allow_move:
+            zones.clear()
+        if self._allow_modify:
+            # 「下方」是停靠区，「修改」是独立的底部操作栏，不共用热区。
+            edit_h = min(48, (h - split) // 3)
+            if "bottom" in zones:
+                zones["bottom"].setBottom(h - edit_h - 1)
+            zones["modify"] = QRect(side, h - edit_h, w - 2 * side, edit_h)
         return zones
 
     def _set_lift(self, value):
@@ -95,10 +145,9 @@ class _DockPreview(QWidget):
         painter.setFont(font)
         accent = QColor(Colors.TEXT_ACCENT)
         danger = QColor(Colors.ERROR)
-        # 垃圾桶最后画，盖住聊天区落点压过来的描边。
-        names = [name for name in self._areas if name != "destroy"]
-        if "destroy" in self._areas:
-            names.append("destroy")
+        # 小落点最后画，盖住方位大区的描边。
+        names = [name for name in self._areas if name not in ("destroy", "modify")]
+        names.extend(name for name in ("destroy", "modify") if name in self._areas)
         for name in names:
             zone = self._areas[name]
             if a0 is not None and not a0.region().intersects(zone):
@@ -124,6 +173,8 @@ class _DockPreview(QWidget):
                 if name == "destroy":
                     if zone.width() > 120:
                         label = "松开关闭"
+                elif name == "modify":
+                    label = "松开修改"
                 elif zone.width() > 176:
                     label = "松开移到" + label
             width = painter.fontMetrics().horizontalAdvance(label) + 60
@@ -142,6 +193,9 @@ class _DockPreview(QWidget):
             ink = QColor(danger) if name == "destroy" else QColor(215, 226, 242)
             if name == "destroy":
                 self._draw_trash_icon(painter, icon, ink)
+            elif name == "modify":
+                painter.setPen(QPen(ink, 2))
+                painter.drawLine(icon.left() + 4, icon.bottom() - 2, icon.right() - 3, icon.top() + 1)
             else:
                 # 方位示意图，亮起的区域即将接收卡片。
                 painter.setPen(QPen(ink, 1))
@@ -178,10 +232,10 @@ class _DockPreview(QWidget):
 class _DragCard(QWidget):
     """起拖时把真实页面缩绘到小图。移动期间只平移这张图，落下时追踪实际布局。"""
 
-    def __init__(self, host: QWidget, card: QWidget, title: str):
+    def __init__(self, host: QWidget, card: QWidget | None, title: str):
         super().__init__(host)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-        self._card = weakref.ref(card)
+        self._card = weakref.ref(card) if card is not None else lambda: None
         self._host = host
         self._landing = False
         self._start = QPoint()
@@ -202,10 +256,10 @@ class _DragCard(QWidget):
         else:
             self._progress = 1.0
 
-    def _capture(self, card: QWidget) -> QPixmap:
+    def _capture(self, card: QWidget | None) -> QPixmap:
         width = min(220, max(132, self._host.width() // 4))
-        scale = width / max(1, card.width())
-        height = min(136, max(48, round(card.height() * scale)))
+        scale = width / max(1, card.width()) if card is not None else 1
+        height = min(136, max(48, round(card.height() * scale))) if card is not None else 16
         self.setFixedSize(width + 24, height + 54)
         ratio = self.devicePixelRatioF()
         picture = QPixmap(self.size() * ratio)
@@ -223,13 +277,14 @@ class _DragCard(QWidget):
         clip.addRoundedRect(surface, 12, 12)
         p.setClipPath(clip)
         p.fillRect(surface, QColor(Colors.CONTENT_BG))
-        p.save()
-        p.translate(12, 38)
-        p.scale(scale, scale)
-        # 只请求缩略图可见的源区域，不抓全窗、不读取浏览器像素或重新加载文档。
-        region = QRegion(0, 0, card.width(), min(card.height(), int(height / scale) + 1))
-        QWidget.render(card, p, QPoint(), region)
-        p.restore()
+        if card is not None:
+            p.save()
+            p.translate(12, 38)
+            p.scale(scale, scale)
+            # 只请求缩略图可见的源区域，不抓全窗、不读取浏览器像素或重新加载文档。
+            region = QRegion(0, 0, card.width(), min(card.height(), int(height / scale) + 1))
+            QWidget.render(card, p, QPoint(), region)
+            p.restore()
         p.fillRect(QRect(12, 8, width, 30), QColor(23, 33, 52))
         p.setBrush(QColor(Colors.TEXT_ACCENT))
         for x in (24, 28, 32):
@@ -247,9 +302,10 @@ class _DragCard(QWidget):
             self._target = target
             self.update()
         pos = self._host.mapFromGlobal(global_pos)
-        # 让出指针和落点文字，贴近边缘时连续约束位置，避免突然翻到指针另一侧。
+        # 底部向上让出光标和提示块，不把缩略卡夹在落点上面。
         x = max(0, min(pos.x() - self.width() // 2, self._host.width() - self.width()))
-        y = max(0, min(pos.y() + 14, self._host.height() - self.height()))
+        y = pos.y() - self.height() - 26 if target in ("bottom", "modify") else pos.y() + 14
+        y = max(0, min(y, self._host.height() - self.height()))
         self.move(x, y)
         if self.isHidden():
             self.show()
@@ -322,18 +378,75 @@ class _DragCard(QWidget):
         p.drawText(space, Qt.AlignmentFlag.AlignVCenter, label)
 
 
+class PluginEntryDrag(QObject):
+    """长按起拖后，由宿主接管落点，不依赖原按钮继续可见。"""
+
+    def __init__(self, host, start, title, on_drop, *, home="", allow_move=True):
+        previous = getattr(host, "_plugin_entry_drag", None)
+        if previous is not None:
+            previous.cancel()
+        super().__init__(host)
+        self._host = host
+        self._start = QPoint(start)
+        self._on_drop = on_drop
+        self._preview = _DockPreview(host, home, allow_modify=True, allow_move=allow_move)
+        self._thumbnail = _DragCard(host, None, title)
+        self._follow(start)
+        host._plugin_entry_drag = self
+        QApplication.instance().installEventFilter(self)
+
+    def _follow(self, point):
+        self._thumbnail.follow(point, self._preview.point_at(point))
+
+    def eventFilter(self, obj, event):
+        kind = event.type()
+        if kind in (QEvent.ShortcutOverride, QEvent.KeyPress) and event.key() == Qt.Key_Escape:
+            if kind == QEvent.KeyPress:
+                self.cancel()
+            event.accept()
+            return True
+        if (obj is self._host and kind in (QEvent.Hide, QEvent.Resize, QEvent.WindowDeactivate)) or kind == QEvent.ApplicationDeactivate:
+            self.cancel()
+        elif kind == QEvent.MouseMove:
+            if event.buttons() & Qt.LeftButton:
+                self._follow(event.globalPos())
+            else:
+                self.cancel()
+        elif kind == QEvent.MouseButtonRelease and event.button() == Qt.LeftButton:
+            target = self._preview.point_at(event.globalPos())
+            moved = (event.globalPos() - self._start).manhattanLength() >= QApplication.startDragDistance()
+            on_drop = self._on_drop
+            self.cancel()
+            if target and moved:
+                QTimer.singleShot(0, lambda: on_drop(target))
+            # 原按钮仍须收到 release，尤其是 Servo 内部的 pointer 状态。
+        return False
+
+    def cancel(self):
+        if self._host._plugin_entry_drag is not self:
+            return
+        self._host._plugin_entry_drag = None
+        QApplication.instance().removeEventFilter(self)
+        for widget in (self._preview, self._thumbnail):
+            widget.hide()
+            widget.deleteLater()
+        self.deleteLater()
+
+
 class CardDockHandle(QWidget):
     """只占卡片顶边的一小段，不劫持 Web 文本拖选、滚动或工作台标签排序。"""
 
     moveRequested = pyqtSignal(str)
     destroyRequested = pyqtSignal()
+    modifyRequested = pyqtSignal()
 
-    def __init__(self, card: QWidget, *, home: str = "", title: str = ""):
+    def __init__(self, card: QWidget, *, home: str = "", title: str = "", allow_modify: bool = False):
         # 主窗在 ChildAdded 时决定是否接管顶行拖动，必须在挂到父级前声明。
         super().__init__()
         self._exclude_title_drag = True
         self.setParent(card)
         self._home = home
+        self._allow_modify = allow_modify
         self._near_top = False
         self._keyboard_focus = False
         self._opacity = 0.0
@@ -353,6 +466,8 @@ class CardDockHandle(QWidget):
         )
         if home:
             self.setToolTip(self.toolTip() + "\n按 Home 返回" + _DockPreview._labels[home])
+        if allow_modify:
+            self.setToolTip(self.toolTip() + "\n拖到底部「修改」或按 M，在聊天中写调整意见")
         # 控件保留 Tab 次序。收起时既不绘制，也不占用下层的鼠标热区。
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         card.setAttribute(Qt.WidgetAttribute.WA_Hover)
@@ -457,6 +572,9 @@ class CardDockHandle(QWidget):
         if a0 is None:
             return
         event = a0
+        if self._allow_modify and event.key() == Qt.Key_M and event.modifiers() == Qt.NoModifier:
+            self.modifyRequested.emit()
+            return
         if event.modifiers() == Qt.KeyboardModifier.NoModifier and event.key() in (
             Qt.Key.Key_Delete,
             Qt.Key.Key_Backspace,
@@ -509,7 +627,7 @@ class CardDockHandle(QWidget):
             if host is None or card is None:
                 self._cancel()
                 return
-            self._preview = _DockPreview(host, self._home)
+            self._preview = _DockPreview(host, self._home, allow_modify=self._allow_modify)
             self._thumbnail = _DragCard(host, card, self.title)
         self._preview.point_at(event.globalPos())
         if self._thumbnail is not None:
@@ -524,6 +642,8 @@ class CardDockHandle(QWidget):
             self._cancel()
             if target == "destroy":
                 self.destroyRequested.emit()
+            elif target == "modify":
+                self.modifyRequested.emit()
             elif target:
                 self.moveRequested.emit(target)
 

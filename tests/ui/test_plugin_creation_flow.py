@@ -88,7 +88,8 @@ def test_plugin_creation_keeps_draft_and_removable_reference(ui_app, qtbot, dock
         qtbot.waitUntil(lambda: len(chat._attachments) == 1)
         status = []
         page.view.page().runJavaScript(
-            "!!document.querySelector('.track.open.waiting') && studio.panel.hidden", status.append
+            "!!document.querySelector('.track.waiting') && studio.panel.hidden && document.querySelector('.hub-body').offsetHeight>0",
+            status.append,
         )
         qtbot.waitUntil(lambda: bool(status))
         assert status[0] and page.isVisible()
@@ -153,7 +154,7 @@ def test_hidden_trial_loads_real_widget_without_installing(ui_app, qtbot):
         widget.editor.setPlainText("灵感")
         assert widget.count.text() == "2 字"
         page.trial.back.click()
-        page.run_js("document.querySelector('.track-detail .btn').click()")
+        page.run_js("document.querySelector('.track-banner').click()")
         qtbot.waitUntil(page.trial.isVisible)
         assert page.trial.widget is widget
         registry.toggle_floating_card("plugin-hub")

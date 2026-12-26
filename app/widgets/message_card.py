@@ -194,6 +194,7 @@ from app.widgets.card_render_core import (
     _get_plugin_fence_renderer,
     _get_think_icon_html,
     _get_think_preview,
+    _think_display_text,
     _has_unclosed_chart_fence,
     _has_unclosed_registered_tag,
     _has_unclosed_think,
@@ -7061,7 +7062,8 @@ class MessageCard(SimpleCardWidget):
         if not self._active_thinking_block:
             return
         self._solidify_text_blocks()
-        text = json.dumps(self._active_thinking_block["content"]).decode("utf-8")
+        display = _think_display_text(self._active_thinking_block["content"], streaming=True)
+        text = json.dumps(display).decode("utf-8")
         try:
             page = self.viewer.page()
             if page is not None:

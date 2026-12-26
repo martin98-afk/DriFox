@@ -72,6 +72,7 @@ def hub(qtbot, monkeypatch, fresh_registry):
         QApplication.sendEvent(view, move)
         if button:
             qtbot.mouseClick(view, button, pos=pos)
+        return pos
 
     try:
         qtbot.waitUntil(lambda: page._ready, timeout=10000)
@@ -79,6 +80,38 @@ def hub(qtbot, monkeypatch, fresh_registry):
         yield SimpleNamespace(page=page, outside=outside, js=js, point=point, api=api, reg=reg, host=host)
     finally:
         reg.destroy_all_windows()
+
+
+def test_servo_hub_long_press_drags_unopened_card_to_bottom(hub, qtbot, monkeypatch):
+    window = hub.page.window()
+    monkeypatch.setattr(ui_core, "_resolve_tab_window", lambda: window)
+    reveal = Mock()
+    monkeypatch.setattr(hub.reg, "reveal_floating_card", reveal)
+    pos = hub.point('.hub-card[data-dock="left"] .hub-open')
+    surface = hub.page.view.focusProxy()
+    qtbot.mousePress(surface, Qt.MouseButton.LeftButton, pos=pos)
+    try:
+        qtbot.waitUntil(lambda: getattr(window, "_plugin_entry_drag", None) is not None, timeout=2200)
+        assert hub.reg.get_floating_card_widget("same") is None
+        point = QPoint(window.width() // 2, window.height() - 70)
+        for kind, button, buttons in (
+            (QEvent.Type.MouseMove, Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton),
+            (QEvent.Type.MouseButtonRelease, Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton),
+        ):
+            event = QMouseEvent(
+                kind,
+                QPointF(point),
+                QPointF(window.mapToGlobal(point)),
+                button,
+                buttons,
+                Qt.KeyboardModifier.NoModifier,
+            )
+            QApplication.sendEvent(window, event)
+        qtbot.waitUntil(lambda: reveal.called)
+        assert hub.reg.get_floating_cards()["same"].container == "bottom"
+        hub.reg.toggle_floating_card.assert_not_called()
+    finally:
+        qtbot.mouseRelease(surface, Qt.MouseButton.LeftButton, pos=pos)
 
 
 def test_installed_entries_and_theme_refresh_via_ui_event_bus(hub, monkeypatch):
@@ -317,7 +350,7 @@ def studio(hub, monkeypatch, tmp_path, qtbot):
         if name == "plugin.read":
             return lambda: {"get": lambda s: SimpleNamespace(is_system=s not in hub.user_plugins)}
         if name == "plugin.trial":
-            return preview.UITrial
+            return ui_core._plugin_trial(None, SimpleNamespace(plugin="plugin-hub", check_access=None))
         if name == "input.write":
             return hub.writer
         return None
@@ -557,10 +590,10 @@ def test_studio_keeps_inspiration_open_and_large_text_subtitles_on_one_line(stud
     qtbot.waitUntil(lambda: js("!studio.panel.hidden"))
     _idea(js)
     studio.point(".studio-footer button", Qt.MouseButton.LeftButton)
-    qtbot.waitUntil(lambda: js("!!document.querySelector('.track.waiting.open')"))
+    qtbot.waitUntil(lambda: js("!!document.querySelector('.track.waiting')"))
     assert studio.page.isVisible()
-    assert "随手记" in js("document.querySelector('.track-idea').textContent")
-    assert js("document.querySelector('.hub-body').offsetHeight") == 0
+    assert "随手记" in js("document.querySelector('.track-banner').textContent")
+    assert js("document.querySelector('.hub-body').offsetHeight") > 0
     studio.point(".track-banner", Qt.MouseButton.LeftButton)
     for width in (428, 401, 552, 300):
         studio.page.setFixedWidth(width)
@@ -587,7 +620,7 @@ def test_web_studio_on_stage_renders_live_editor_and_reports_script_failure(stud
     studio.js("document.querySelector('.hub-create').click()")
     _idea(studio.js)
     studio.js("document.querySelector('.studio-footer button').click()")
-    qtbot.waitUntil(lambda: studio.js("!!document.querySelector('.track.open')"))
+    qtbot.waitUntil(lambda: studio.js("!!document.querySelector('.track.waiting')"))
     root = page._track.session.work / "draft-web"
 
     def run(script, *args):
@@ -740,8 +773,8 @@ def test_stage_reports_current_render_result_and_hides_premature_trial(studio, q
     js("document.querySelector('.hub-create').click()")
     _idea(js)
     js("document.querySelector('.studio-footer button').click()")
-    qtbot.waitUntil(lambda: js("!!document.querySelector('.track.waiting.open')"))
-    assert js("document.querySelector('.track-detail .btn').hidden")
+    qtbot.waitUntil(lambda: js("!!document.querySelector('.track.waiting')"))
+    assert js("!document.querySelector('.track-detail')")
     track = page._track
     root = track.session.work / "stage-check"
     (root / "ui").mkdir(parents=True)
@@ -760,7 +793,7 @@ def test_stage_reports_current_render_result_and_hides_premature_trial(studio, q
         )
 
     assert run("--progress", "正在加一个输入框", "--decision", "先写便签").returncode == 0
-    qtbot.waitUntil(lambda: js("document.querySelector('.track-path').textContent.includes('先写便签')"))
+    qtbot.waitUntil(lambda: js("document.querySelector('.track-banner').textContent.includes('先写便签')"))
     assert "输入框" in track.progress and not track.session.revisions
     assert run("--stage").returncode == 0
     qtbot.waitUntil(lambda: bool(page.trial.error))
@@ -841,3 +874,148 @@ class Editor(QLineEdit):
     assert page.trial.widget is not card and page.trial.widget.count == 42
     assert page.trial.widget.placeholderText() == "灵感"
     assert "strokes" not in (track.folder / "result.json").read_text()
+
+
+def test_draft_drawer_rename_trash_undo_and_erase(studio, qtbot):
+    page, js = studio.page, studio.js
+    assert page.rpc_create("花园")["ok"]
+    first = page._track
+    assert page.rpc_create("草地")["ok"]
+    second = page._track
+    js("document.querySelector('.draft-toggle').click()")
+    qtbot.waitUntil(lambda: js("document.querySelectorAll('.draft-row').length") == 2)
+    js("document.querySelector('.draft-row .btn').click()")
+    js("document.querySelector('.draft-row input').value='花园二号';document.querySelector('.draft-row .btn').click()")
+    qtbot.waitUntil(lambda: second.alias == "花园二号")
+    qtbot.waitUntil(
+        lambda: js(
+            "!!document.querySelector('.draft-title') && document.querySelector('.draft-title').textContent.includes('花园二号')"
+        )
+    )
+    js("document.querySelector('.draft-row .btn:last-child').click()")
+    qtbot.waitUntil(lambda: page._track is first)
+    assert not second.folder.exists()
+    qtbot.waitUntil(lambda: js("document.querySelector('.draft-list').textContent.includes('撤销')"))
+    js("document.querySelector('.draft-row .btn').click()")
+    qtbot.waitUntil(lambda: second.folder.exists())
+    assert page._projects[second.folder.name].alias == "花园二号"
+    assert page.rpc_manage_draft(second.folder.name, "delete")["ok"]
+    assert page.rpc_manage_draft(second.folder.name, "erase")["ok"]
+    assert page.rpc_drafts()["deleted"] == [] and first.folder.exists()
+
+
+def test_annotation_intercepts_click_and_preserves_a_failed_note(studio, qtbot, monkeypatch):
+    from tools.eol_guard import write_text_keep_eol as write
+
+    page = studio.page
+    assert page.rpc_create("按钮")["ok"]
+    track = page._track
+    write(
+        track.session.work / "first.py",
+        """# {"name":"pin-test","title":"按钮","position":"right"}
+from PyQt5.QtWidgets import QWidget,QVBoxLayout,QPushButton
+class PluginPage(QWidget):
+    def __init__(self,parent=None):
+        super().__init__(parent)
+        self.clicks=0
+        self.add=QPushButton("种树")
+        self.add.clicked.connect(self.plant)
+        QVBoxLayout(self).addWidget(self.add)
+    def plant(self):
+        self.clicks+=1
+# play
+""",
+    )
+    page._check_previews()
+    page.rpc_trial(track.folder.name)
+    bar = page.trial.feedback
+    card = page.trial.widget
+    qtbot.waitUntil(bar.isVisible)
+    bar.pin.click()
+    qtbot.mouseClick(bar.overlay, Qt.MouseButton.LeftButton, pos=card.add.geometry().center())
+    assert card.clicks == 0 and "种树" in bar.annotation and "距左" in bar.annotation
+    submit = Mock(side_effect=[{"ok": False, "error": "稍后再试"}, {"ok": True}])
+    monkeypatch.setattr(page, "rpc_create", submit)
+    bar.input.setText("颜色改蓝")
+    qtbot.keyClick(bar.input, Qt.Key.Key_Return)
+    assert bar.input.text() == "颜色改蓝" and bar.annotation
+    bar.send.click()
+    assert submit.call_args.kwargs["direct"] and "种树" in submit.call_args.kwargs["annotation"]
+    assert not bar.input.text() and not bar.overlay
+    bar.pin.click()
+    qtbot.keyClick(bar.overlay, Qt.Key.Key_Escape)
+    assert bar.overlay is None and not bar.annotation
+    card.add.click()
+    assert card.clicks == 1
+
+
+def test_direct_submit_keeps_chat_separate_and_handles_interruption(studio, qtbot, monkeypatch):
+    sender = Mock()
+    monkeypatch.setattr(ui_core, "_send_studio", sender)
+    js, page = studio.js, studio.page
+    js("document.querySelector('.hub-create').click()")
+    _idea(js, "星星点灯")
+    js(
+        "document.querySelector('#studio-brief').dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',isComposing:true,bubbles:true}))"
+    )
+    sender.assert_not_called()
+    js("document.querySelector('#studio-brief').dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}))")
+    qtbot.waitUntil(lambda: sender.called)
+    studio.writer.assert_not_called()
+    _, session, prompt, _, context, feedback, interrupted = sender.call_args.args
+    assert "星星点灯" in prompt and "first.py" in context and not feedback
+    assert session is page._track.session
+    qtbot.waitUntil(lambda: js("studio.panel.hidden && !document.querySelector('.track').hidden"))
+    interrupted("模型请求失败")
+    assert not page._track.progress and not page._track.waiting
+    qtbot.waitUntil(lambda: js("document.querySelector('.track-banner').textContent.includes('模型请求失败')"))
+    js("document.querySelector('.track-banner').click()")
+    qtbot.waitUntil(lambda: js("!studio.panel.hidden"))
+    assert js("document.querySelector('#studio-brief').value") == "星星点灯"
+
+
+def test_back_from_draft_retains_list_and_skips_intermediate_page(studio, qtbot):
+    from tools.eol_guard import write_text_keep_eol as write
+
+    page, js = studio.page, studio.js
+    assert page.rpc_create("计数器")["ok"]
+    write(
+        page._track.session.work / "first.py",
+        """# {"name":"same-place","title":"计数器","position":"right"}
+from PyQt5.QtWidgets import QLineEdit
+class PluginPage(QLineEdit):
+    pass
+# play
+""",
+    )
+    qtbot.waitUntil(page.trial.isVisible)
+    widget = page.trial.widget
+    widget.setText("保留我的进度")
+    page.trial.back.click()
+    qtbot.waitUntil(lambda: js("document.querySelector('.hub-body').offsetHeight > 0"))
+    for _ in range(2):
+        js("document.querySelector('.draft-toggle').click()")
+        qtbot.waitUntil(
+            lambda: js("!document.querySelector('.draft-list').hidden && !!document.querySelector('.draft-title')")
+        )
+        js("document.querySelector('.draft-title').click()")
+        qtbot.waitUntil(page.trial.isVisible)
+        assert page.trial.widget is widget
+        page.trial.back.click()
+        qtbot.waitUntil(lambda: js("document.querySelector('.draft-title').offsetHeight>0"))
+        assert js("!document.querySelector('.track-detail') && document.querySelector('.hub-body').offsetHeight>0")
+        js("document.querySelector('.draft-toggle').click()")
+        qtbot.waitUntil(
+            lambda: js(
+                "document.querySelector('.hub-create').offsetHeight>0 && document.querySelector('.track-banner').offsetHeight>0"
+            )
+        )
+        js("document.querySelector('.track-banner').click()")
+        qtbot.waitUntil(page.trial.isVisible)
+        assert page.trial.widget is widget and widget.text() == "保留我的进度"
+        page.trial.back.click()
+        qtbot.waitUntil(
+            lambda: js(
+                "document.querySelector('.draft-list').hidden && document.querySelector('.hub-create').offsetHeight>0"
+            )
+        )

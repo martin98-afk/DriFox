@@ -523,3 +523,17 @@ def test_appending_to_one_live_node_skips_html_rebuild(monkeypatch, kind, field)
     blocks[0][field] = "改写后的另一段文字"
     assert viewer._perform_update_v2()
     assert sizes[-1] == len(blocks[0][field])
+
+
+def test_reasoning_partial_titles_use_visible_cursor(monkeypatch):
+    blocks = [{"type": "reasoning", "content": ""}]
+    viewer = _make_viewer(monkeypatch, blocks)
+    for part in ("*", "*Plan*", "*", "\n\n*", "*核对", "**"):
+        viewer._page.js_calls.clear()
+        blocks[0]["content"] += part
+        assert viewer._perform_update_v2()
+        assert "*" not in viewer._v2_live_sent
+        assert "**Plan" not in _all_js(viewer)
+        viewer._needs_full_render = False
+    assert viewer._v2_live_sent == "Plan\n核对"
+    assert blocks[0]["content"] == "**Plan**\n\n**核对**"

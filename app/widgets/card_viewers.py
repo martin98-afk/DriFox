@@ -173,6 +173,7 @@ from app.widgets.card_render_core import (
     _inject_think_cards,
     _inject_tool_blocks,
     _iter_think_segments,
+    _think_display_text,
     _js_literal,
     _mmd_theme_vars_js,
     _registered_tag_names_safe,
@@ -4375,6 +4376,51 @@ class CodeWebViewer(ServoView):
                     white-space: normal;
                     overflow-wrap: anywhere;
                 }}
+                .think-preview-text > strong {{
+                    color: var(--text-secondary);
+                    font-weight: 500;
+                }}
+                .think-sections[data-block-key] {{
+                    display: block;
+                    padding: 0;
+                    margin: 2px 0;
+                    font-size: {tag_font_size}px;
+                    line-height: 22px;
+                    color: var(--text-secondary);
+                }}
+                .think-sections > .cm-collapsible__summary {{
+                    box-sizing: border-box;
+                    padding: 4px 10px;
+                    gap: 0;
+                    font: inherit;
+                    color: inherit;
+                }}
+                .think-section-latest, .think-section-expanded {{
+                    flex: 1 1 auto;
+                    min-width: 0;
+                    margin-left: 6px;
+                    white-space: nowrap;
+                    overflow: hidden;
+                    text-overflow: ellipsis;
+                }}
+                .think-section-expanded, .think-sections[data-expanded="true"] .think-section-latest {{
+                    display: none;
+                }}
+                .think-sections[data-expanded="true"] .think-section-expanded {{ display: block; }}
+                .think-section-count {{
+                    flex: none;
+                    margin: 0 6px 0 10px;
+                    font-size: .88em;
+                    color: var(--text-muted);
+                }}
+                .think-section-list {{ padding: 0 10px 6px 38px; }}
+                .think-section {{
+                    padding: 2px 0;
+                    line-height: 1.55;
+                    overflow-wrap: anywhere;
+                }}
+                .think-section > span {{ color: var(--text); font-weight: 500; }}
+                .think-section-body {{ white-space: pre-wrap; margin: 2px 0 4px; }}
                 .think-block__summary {{
                     padding: 5px 10px;
                     color: var(--text-secondary);
@@ -11570,6 +11616,9 @@ class CodeWebViewer(ServoView):
             _live_blk = blocks[live_index]
             live_reasoning = _live_blk.get("type") == "reasoning"
             live_text = str((_live_blk.get("content") if live_reasoning else _live_blk.get("text")) or "")
+            if live_reasoning:
+                # 转换后再确定首帧和已发送游标，避免标题标记被拆包显示或引起整卡重绘。
+                live_text = _think_display_text(live_text, streaming=True)
             if self._v2_live_key == live_key_now and not live_text.startswith(self._v2_live_sent):
                 # 文本被回退/重写（重试、撤回、编辑）：live 节点内容与源不一致，
                 # 只能整卡重落地（patch diff 感知不到 key 不变而 html 变了）

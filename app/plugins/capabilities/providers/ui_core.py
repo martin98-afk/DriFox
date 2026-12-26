@@ -2047,7 +2047,7 @@ def _command_reload(host: Any):
     return api
 
 
-def _send_studio(host, session, prompt, title, context, feedback):
+def _send_studio(host, session, prompt, title, context, feedback, interrupted):
     """用户在灵感位明确点发送时，只发送本次需求和引用，保留主输入区。"""
     from app.utils.input_context import create_context
     from app.widgets.context_review import confirm_input
@@ -2063,6 +2063,7 @@ def _send_studio(host, session, prompt, title, context, feedback):
     if question is not None and question.isVisible() and getattr(question, "_questions", None):
         if not feedback or getattr(card, "_studio_folder", None) != session.folder:
             raise ValueError("请先回答聊天区里的问题，再继续制作。")
+        card._studio_interrupted = interrupted
         question.submit_answer_text(feedback)
         return
     if getattr(chat, "_is_streaming", False) or getattr(chat, "_deferred_send_pending", 0):
@@ -2073,6 +2074,10 @@ def _send_studio(host, session, prompt, title, context, feedback):
     if not current or current is card:
         raise ValueError("消息未发出，请检查当前对话。")
     current._studio_folder = session.folder
+    current._studio_interrupted = interrupted
+    show = getattr(tm, "_show_conversation_view", None)
+    if callable(show):
+        show()
 
 
 def _plugin_trial(host: Any, ctx: Any):
@@ -2266,11 +2271,23 @@ def _plugin_entries(host: Any):
                 logger.warning(f"[plugin.entries] 固定标记后刷新侧栏失败：{e}")
             return fresh
 
+        def begin_drag(kind: str, key: str) -> bool:
+            from PyQt5.QtCore import Qt
+            from PyQt5.QtGui import QCursor
+            from PyQt5.QtWidgets import QApplication
+
+            from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+            if not QApplication.mouseButtons() & Qt.LeftButton:
+                return False
+            return UIPluginRegistry.get_instance().begin_entry_drag(_resolve_tab_window(), kind, key, QCursor.pos())
+
         return {
             "entries": entries,
             "grouped": grouped,
             "activate": activate,
             "move": move,
+            "begin_drag": begin_drag,
             "popout": popout,
             "icon_path": icon_path,
             "pinned": pinned,

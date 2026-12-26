@@ -751,6 +751,7 @@ class SidebarItemInfo:
     priority: int = 0
     on_click: Optional[Callable[[Dict[str, Any]], None]] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
+    card_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -2030,9 +2031,11 @@ class UIPluginRegistry:
             logger.warning(
                 f"[UIPluginRegistry] sidebar {item_id}: on_click 与 card_id 同传，on_click 优先"
             )
+            card_id = ""
         elif card_id:
             on_click = self._make_card_sidebar_callback(card_id)
         info = SidebarItemInfo(
+            card_id=card_id,
             plugin_name=plugin_name,
             item_id=item_id,
             label=label,
@@ -3812,6 +3815,73 @@ class UIPluginRegistry:
         # 相同插件可以同时打开多个页面，例如不同会话的草稿。
         return f"docked:{id(widget)}"
 
+    def draft_plugin_edit(self, plugin: str, title: str, entry: str, position: str = "", *, host=None) -> None:
+        from app.ui import InfoBar
+
+        from app.widgets.cards.card_dock_handle import write_plugin_edit_draft
+
+        host = host or self._resolve_global_host() or self._active_host_window()
+        if host is None or not plugin:
+            return
+        try:
+            write_plugin_edit_draft(host, plugin, title, entry=entry, position=position)
+        except (OSError, RuntimeError, ValueError) as exc:
+            logger.warning(f"[UIPluginRegistry] 无法准备插件修改草稿: {exc}")
+            InfoBar.warning(title="无法准备插件修改草稿", content=str(exc), parent=host)
+
+    def begin_entry_drag(self, host, kind: str, key: str, start) -> bool:
+        """Use a registration as the source; create nothing until a position is chosen."""
+        from PyQt5.QtWidgets import QWidget
+
+        from app.widgets.cards import card_dock_handle as dock
+
+        if not isinstance(host, QWidget) or kind not in ("card", "window", "sidebar"):
+            return False
+        catalog = {"card": self._floating_cards, "window": self._windows, "sidebar": self._sidebar_items}[kind]
+        registered = catalog.get(key)
+        if registered is None:
+            return False
+        card_id = key if kind == "card" else ""
+        if kind == "sidebar":
+            card_id = registered.card_id
+        card = self._floating_cards.get(card_id)
+        allow_move = kind == "window" or bool(
+            card is not None and card.container != "completion" and not (card.metadata or {}).get("launcher_command")
+        )
+        title = getattr(registered, "title", None) or getattr(registered, "label", None) or key
+        plugin = registered.plugin_name
+        current_window = getattr(host, "get_current_window", lambda: None)()
+
+        def drop(target):
+            current = catalog.get(key)
+            if current is None or current.plugin_name != plugin:
+                return
+            if target == "modify":
+                current_card = self._floating_cards.get(card_id)
+                self.draft_plugin_edit(plugin, title, key, getattr(current_card, "container", ""), host=host)
+            elif kind == "window":
+                if target == "destroy":
+                    if key in self._open_windows:
+                        self.close_window(key)
+                elif target == "window":
+                    self.open_window(key, main_widget=current_window)
+                else:
+                    win = self._open_windows.get(key) or self.open_window(key, main_widget=current_window)
+                    widget = getattr(win, "_content", None)
+                    if widget is not None:
+                        dock_key = self._dock_key(widget)
+                        if dock_key in self._floating_cards:
+                            self.move_floating_card(dock_key, target, main_widget=current_window)
+                        else:
+                            self._dock_plugin_widget(widget, dock_key, target, "window", key)
+            elif target == "destroy":
+                self.destroy_floating_card(card_id, main_widget=current_window)
+            elif self.move_floating_card(card_id, target, main_widget=current_window):
+                self.reveal_floating_card(card_id, main_widget=current_window)
+
+        dock.PluginEntryDrag(host, start, title, drop, home="window" if kind == "window" else "", allow_move=allow_move)
+        return True
+
     def bind_plugin_handle(
         self, widget: Any, origin: str, source_id: str, *, window_id: str = "", title: str = ""
     ) -> Any:
@@ -3844,9 +3914,27 @@ class UIPluginRegistry:
             self.destroy_bound_card(current, origin, source_id, window_id=window_id)
 
         home = origin if origin in ("completion", "window") else ""
-        handle = CardDockHandle(widget, home=home, title=title)
+        info = {
+            "window": self._windows,
+            "completion": self._floating_cards,
+            "page": self._workbench_tabs,
+        }.get(origin, {}).get(source_id)
+        if origin == "workspace":
+            info = self.get_workspace_page(source_id)
+        plugin = self._plugin_tabs.get(source_id, {}).get("plugin", "") if origin == "tab" else getattr(info, "plugin_name", "")
+        handle = CardDockHandle(widget, home=home, title=title, allow_modify=bool(plugin))
         handle.moveRequested.connect(move)
         handle.destroyRequested.connect(destroy)
+        if plugin:
+            def modify():
+                current = source()
+                if current is None:
+                    return
+                key = source_id if origin == "tab" else self._dock_key(current)
+                current_info = self._floating_cards.get(key)
+                self.draft_plugin_edit(plugin, handle.title, source_id, getattr(current_info, "container", origin))
+
+            handle.modifyRequested.connect(modify)
         return handle
 
     def destroy_bound_card(self, widget: Any, origin: str, source_id: str, *, window_id: str = "") -> bool:
@@ -4280,9 +4368,13 @@ class UIPluginRegistry:
             def _destroy() -> None:
                 self.destroy_floating_card(card_id, self._window_main_widgets.get(window_id))
 
-            handle = CardDockHandle(widget, title=info.title)
+            handle = CardDockHandle(widget, title=info.title, allow_modify=True)
             handle.moveRequested.connect(_move)
             handle.destroyRequested.connect(_destroy)
+            handle.modifyRequested.connect(
+                lambda: self.draft_plugin_edit(info.plugin_name, info.title, card_id,
+                                               getattr(self._floating_cards.get(card_id), "container", ""))
+            )
 
         if hasattr(widget, "closed"):
             source = weakref.ref(widget)
