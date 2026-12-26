@@ -5,30 +5,21 @@ from collections.abc import Iterable
 from app.tools.capability_overview import DISCOVERY_RULE, OVERVIEW_PREFIX, overview
 
 _DISCOVERY = {"tool_search", "tool_execute"}
+# 新会话常用入口。其余工具仍可按用途发现，显式固定和助手档位优先。
 _DIRECT = _DISCOVERY | {
-    "programmatic",
     "read",
     "grep",
     "glob",
-    "list",
     "write",
     "edit",
-    "multi_edit",
     "bash",
     "question",
     "skill",
     "mcp_manage",
     "manage_capabilities",
-    "subagent",
-    "subagent_thread",
-    "todowrite",
-    "todoread",
     "websearch",
-    "webfetch",
-    "team_manage",
-    "team_task",
-    "team_send_message",
 }
+_TEAM = {"team_manage", "team_task", "team_send_message"}
 
 
 def pinned_names(settings) -> set[str]:
@@ -73,6 +64,9 @@ def project_tools(
     names = [s["function"]["name"] for s in schemas]
     discoverable = can_defer(names)
     direct = _DIRECT | pinned_names(settings) if discoverable and settings.tool_loading.value == "auto" else set(names)
+    # team_task 仅对已入队会话可见；保留整组已授权协作入口，不向普通对话注入成员配置。
+    if "team_task" in names:
+        direct = direct | _TEAM
     if direct_names is not None and discoverable:
         direct = direct_names
     kept, catalog, connected = [], [], set()

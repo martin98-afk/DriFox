@@ -1,6 +1,8 @@
 ---
 name: skill-creator
 description: 根据参考技能和用户需求，自动生成新的 Agent 技能。分析优秀技能的架构模式，提取可复用的设计逻辑，产出符合规范的技能代码。使用场景：用户想创建一个能解决特定领域问题的新技能，或需要从参考案例中提取模式生成技能。
+metadata:
+  short-description: "按需求或示例编写技能。"
 ---
 
 # Skill Creator

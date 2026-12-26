@@ -3,6 +3,7 @@ name: plugin-creator
 description: "新建、修改、调试或发布可安装的 DriFox 插件。覆盖工具与按需发现、会话事件和交接、命令、技能、钩子、模型、网关、MCP、主题、启动动画等。完整 UI 插件由本技能负责骨架、清单、能力和验证，界面部分交给 ui-plugin-creator。修改宿主代码用 drifox-dev。"
 license: GPL-3.0-or-later
 metadata:
+  short-description: "开发、调试、发布 DriFox 插件，界面搭配 ui-plugin-creator。"
   compatibility: "Requires DriFox plugin system (目录即插件, register(registry) 契约); Python 3.10+"
 allowed-tools: Read, Glob, Grep, Write, Edit, Bash(python:*), question
 ---

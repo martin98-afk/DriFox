@@ -84,7 +84,10 @@ def _build_block(workdir: str) -> str:
     for skill in sorted(all_skills, key=lambda skill: skill.get("name") not in enabled):
         if skill.get("name") in enabled or skill.get("auto_enable"):
             display_name = skill.get("qualified_name", skill.get("name", ""))
-            line = f"\n### {display_name}\n{(skill.get('description') or '')[:120]}\n"
+            # 仅清单使用作者提供的短说明，搜索、设置、加载仍使用完整描述。
+            brief = skill.get("short_description")
+            description = brief if isinstance(brief, str) and brief.strip() else skill.get("description") or ""
+            line = f"### {display_name}\n{description.strip()[:120]}"
             if len(line) > remaining:
                 parts.append('更多技能用 manage_skill(action="list", query="关键词") 查找。')
                 break

@@ -901,7 +901,8 @@ class ToolExecutor:
         # 🛡️ 防御性补全 mcp__ 前缀：LLM 偶尔可能漏掉前缀
         # （如从 mcp_manage 返回的裸名、训练数据记忆的短名等），
         # 走完恢复后仍统一为可识别的完整名。
-        expected = (hook_context or {}).get("_expected_entry")
+        read_batch = (hook_context or {}).get("_explicit_read")
+        expected = read_batch.entry if read_batch else (hook_context or {}).get("_expected_entry")
         if expected is None:
             tool_name = self._try_recover_mcp_prefix(tool_name) or tool_name
         elif isinstance(expected, tuple):
@@ -1432,6 +1433,9 @@ class ToolExecutor:
             has_ctx = True
 
         def _run():
+            if batch := (hook_context or {}).get("_explicit_read"):
+                if not batch.matches(reg, ctx["workdir"], call_id, args) or "read" in ctx["denied_tools"]:
+                    return ToolResult(False, error="读取目标或权限已变更，请重新确认。")
             # 主线程守卫：工具 impl 的正常执行面是 worker 线程 / 工具线程池，
             # 落到主线程就是 UI 冻结源（hook、能力池构建也在 _run 外，这里只量
             # impl 本身）。只告警不改行为——存量调用点（如插件自动化工具）会

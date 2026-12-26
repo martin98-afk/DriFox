@@ -41,22 +41,27 @@ class Trial:
         self.model = model
         self.client = client
         self.rounds = []
-        self.calls = []
+        self.results = []
         self.transport = import_module("plugins.system-transports.transports.anthropic_messages")
 
     def reply(self, body):
-        require(len(self.rounds) < 7 and not self.failure, "超出轮数或先前请求失败")
+        require(len(self.rounds) < 7 and not self.failure, self.failure or "超出轮数")
         text = json.dumps(body["messages"], ensure_ascii=False)
         text = text.replace(str(self.base), "/sandbox")
+        if sys.platform == "darwin" and str(self.base).startswith("/private/"):
+            text = text.replace(str(self.base)[8:], "/sandbox")
         require(str(Path.home()) not in text and "/Users/" not in text, "检测到本机目录")
         system, messages = self.transport.build_anthropic_messages(json.loads(text))
         tools = self.transport.build_anthropic_tools(body["tools"])
+        self.results = [str(m["content"]) for m in body["messages"] if m["role"] == "tool"]
         start = time.monotonic()
         if self.client:
             response = self.client.post(
                 "messages", json=dict(model=self.model, system=system, messages=messages, tools=tools, max_tokens=1024)
             )
-            response.raise_for_status()
+            if response.status_code == 429:
+                raise RuntimeError(f"429 rate limit, retry-after {response.headers.get('retry-after', 'unknown')}")
+            require(response.is_success, f"HTTP {response.status_code}")
             data = response.json()
             require(data["model"] == self.model, "返回模型不符")
             require(data["stop_reason"] != "max_tokens", "输出超限")
@@ -82,14 +87,16 @@ class Trial:
             name, args = block["name"], block["input"]
             # 禁止任意命令、目录遍历、外部写入或经中转工具绕过限制。
             path = args.get("path", ".")
+            if "path" in args and isinstance(path, str):
+                path = path.removeprefix("/sandbox/work/").removeprefix("./")
+                args["path"] = path
             allowed = (
                 (name == "read" and path in FILES)
                 or (name == "grep" and path in (".", "routes.txt") and not args.get("include_hidden"))
                 or (name in ("edit", "multi_edit", "write") and path == "config.ini" and self.case == "edit")
             )
-            require(allowed, f"调用超出题目白名单 {name}")
+            require(allowed and not args.get("file_path"), f"调用超出题目白名单 {name}")
             calls = delta.setdefault("tool_calls", [])
-            self.calls.append(name)
             calls.append(
                 dict(
                     index=len(calls),
@@ -101,14 +108,16 @@ class Trial:
         return delta
 
     def replay(self):
-        if not self.rounds and self.case != "answer":
+        if not self.results and self.case != "answer":
             names = ["config.ini"] if self.case != "parallel" else ["east.txt", "west.txt", "north.txt"]
             if self.case == "search":
                 return [dict(type="tool_use", id="s", name="grep", input=dict(pattern="task-0897", include="routes.txt"))]
             return [dict(type="tool_use", id=f"r{i}", name="read", input=dict(path=p)) for i, p in enumerate(names)]
-        if len(self.rounds) == 1 and self.case == "edit":
+        if len(self.results) == 1 and self.case == "edit":
             args = dict(path="config.ini", oldString="retries=3", newString="retries=5", description="更新重试次数")
             return [dict(type="tool_use", id="e", name="edit", input=args)]
+        if self.case == "edit" and len(self.rounds) > 2:
+            return [dict(type="text", text="")]
         return [dict(type="text", text=CASES[self.case][1])]
 
 
@@ -123,6 +132,8 @@ def run(base, case, model, client):
         QT_QPA_PLATFORM="offscreen",
         DRIFOX_NO_CODEBUDDY_REFRESH="1",
         DRIFOX_SERVO_SWEEP="0",
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_CONFIG_NOSYSTEM="1",
         USER="tester",
         LOGNAME="tester",
         USERNAME="tester",
@@ -156,14 +167,28 @@ def run(base, case, model, client):
         app.processEvents()
     final = re.sub(r"<(plan|ask)>.*?</\1>", "", events[-1].get("content", ""), flags=re.S).strip()
     wanted = FILES["config.ini"].replace("retries=3", "retries=5") if case == "edit" else FILES["config.ini"]
+    calls = [e for e in events if e["type"] == "tool.started"]
     results = [e for e in events if e["type"] == "tool.finished"]
+    evidence = "\n".join(trial.results)
+    facts = {
+        "answer": (),
+        "read": ("timeout=12",),
+        "parallel": ("queue=13", "queue=42", "queue=27"),
+        "search": ("task-0897 -> zone-581",),
+        "edit": (),
+    }
+    names = [e["name"] for e in calls]
     verified = (
-        status == 0 and not trial.failure and final == expected and (work / "config.ini").read_text() == wanted
-        and len(results) == len(trial.calls) and all(e["success"] for e in results)
-        and (case == "answer" or bool(results))
+        status == 0 and not trial.failure and final == expected
+        and all((work / k).read_text() == v for k, v in {**FILES, "config.ini": wanted}.items())
+        and sorted(e["call_id"] for e in calls) == sorted(e["call_id"] for e in results)
+        and all(e["success"] for e in results)
+        and all(term in evidence for term in facts[case])
+        and (case != "search" or set(names) == {"grep"})
+        and (case != "answer" or not names)
     )
     return dict(
-        case=case, model=model if client else "replay", passed=verified, calls=trial.calls,
+        case=case, model=model if client else "replay", passed=verified, calls=names,
         seconds=round(elapsed, 3), rounds=trial.rounds, failure=trial.failure[:100],
     )
 

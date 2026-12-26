@@ -3,6 +3,8 @@ name: drifox-help
 description: 回答 DriFox 桌面应用和命令行的使用、设置和排障问题，包括软件崩溃卡顿、某个功能不见了、日志在哪查、想清数据或重置、系统目录 .drifox 里各文件的作用、软件整体结构与各部件关系，以及首次接入模型、历史会话、团队任务板、工具与 MCP、项目指令和回合改动。适用于询问功能入口、行为、当前可用能力，或软件出问题需要定位原因时。
 license: GPL-3.0-or-later
 compatibility: 随 DriFox 系统技能分发，任意项目可读
+metadata:
+  short-description: "DriFox 桌面与命令行的使用、设置、故障排查。"
 ---
 
 # DriFox 使用指南

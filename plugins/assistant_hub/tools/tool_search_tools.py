@@ -837,7 +837,7 @@ _EXECUTE_SCHEMA = {
     "type": "function",
     "function": {
         "name": "tool_execute",
-        "description": ("中转调用 tool_search 找到的未列出工具；已列出的直接调用。"),
+        "description": ("按已提供的参数定义调用未列出的工具。"),
         "parameters": {
             "type": "object",
             "properties": {
@@ -858,9 +858,8 @@ _SCHEMA = {
     "function": {
         "name": _SELF_NAME,
         "description": (
-            "已加载工具直接调用。单步只用 search，queries 按用途检索并返回首选定义，已知名称用 tool_names。"
-            "仅多步组合用 discover，难选时用 experience 查历史，list 查看实时目录。"
-            "按需工具用 tool_execute 执行，按实际结果答复。DriFox 用法查 drifox-help。"
+            "查缺失的工具定义。queries 按用途，tool_names 按名称，可一次查多个。查到后用 tool_execute。"
+            "DriFox 用法查 drifox-help。"
         ),
         "parameters": {
             "type": "object",
@@ -868,13 +867,13 @@ _SCHEMA = {
                 "mode": {
                     "type": "string",
                     "enum": ["search", "discover", "list", "experience"],
-                    "description": "discover 找组合，search 查定义（默认），list 列目录",
+                    "description": "默认 search，discover 找组合，list 列目录，experience 查历史",
                 },
-                "experience_id": {"type": "string", "description": "experience 按检索返回的 ID 加载步骤和验证依据"},
+                "experience_id": {"type": "string", "description": "按 ID 加载经验与验证依据"},
                 "queries": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "任务描述或分步关键词，按顺序列出，最多 8 步",
+                    "description": "按序给出用途，至多8步",
                 },
                 "checks": {
                     "type": "array",
@@ -887,7 +886,7 @@ _SCHEMA = {
                     "description": "精确名，含别名或 MCP 全名",
                 },
                 "group": {"type": "string", "description": "list 只看指定分组"},
-                "schema_path": {"type": "string", "description": "精确单查时按返回路径展开，如 /parameters/properties"},
+                "schema_path": {"type": "string", "description": "单查定义时按返回路径展开"},
                 "page": {"type": "integer", "minimum": 1, "description": "关键词、目录或参数页码"},
                 "top_k": {"type": "integer", "description": "每页候选数，默认 5，discover 至多 8"},
             },

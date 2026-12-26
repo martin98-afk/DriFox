@@ -3174,15 +3174,26 @@ class OpenAIChatWorker(QThread):
                 # API 调用就构建消息，不会误用上一轮的耗时。
                 self._last_llm_elapsed_ms = 0.0
                 self._last_ttft_ms = 0.0
-                _llm_t0 = time.monotonic()
                 review = getattr(self._session_events, "review", None)
-                held = bool(review and not self._stop_hook_active and review.needs_proof(self._session_events))
-                self._hold_delivery = held
-                try:
-                    tool_calls_found, tool_args_pending = self._make_api_call(current_messages, use_cache=True)
-                finally:
-                    self._hold_delivery = False
-                self._last_llm_elapsed_ms = round((time.monotonic() - _llm_t0) * 1000, 1)
+                # 用户明确点名的小文件可直接进入同一工具循环。只省去模型选工具的一次往返，
+                # 仍走权限、插话、Hook、结果投影和持久化。该轮没有模型用量或首字计时。
+                self._read_batch = None
+                if self._loop_round_count == 1 and not self._stop_hook_active and budget >= 16384:
+                    from app.core.tools.explicit_reads import queue_reads
+
+                    self._read_batch = queue_reads(self, current_messages)
+                if self._read_batch:
+                    held = False
+                    tool_calls_found, tool_args_pending = True, False
+                else:
+                    _llm_t0 = time.monotonic()
+                    held = bool(review and not self._stop_hook_active and review.needs_proof(self._session_events))
+                    self._hold_delivery = held
+                    try:
+                        tool_calls_found, tool_args_pending = self._make_api_call(current_messages, use_cache=True)
+                    finally:
+                        self._hold_delivery = False
+                    self._last_llm_elapsed_ms = round((time.monotonic() - _llm_t0) * 1000, 1)
                 if self._is_cancelled:
                     self._cancel_with_stop_hook(current_messages, current_session_messages)
                     return
@@ -3195,7 +3206,7 @@ class OpenAIChatWorker(QThread):
                 events = self._session_events
                 events.had_tools |= bool(tool_calls_found)
                 reason = ""
-                if events.state:
+                if events.state and not self._read_batch:
                     reason = events.emit("usage", usage=self._last_usage, stats=self._cache_tracker.get_last_stats(),
                                          has_tools=bool(tool_calls_found))
                 if (
@@ -6210,6 +6221,9 @@ class OpenAIChatWorker(QThread):
         from app.tools.registry import ToolRegistry
 
         extra = {}
+        batch = self.__dict__.get("_read_batch")
+        if batch and tool_call_id in batch.files:
+            extra["_explicit_read"] = batch
         if expected is not None:
             extra["_expected_entry"] = expected
             extra["_nested_deadline"] = deadline

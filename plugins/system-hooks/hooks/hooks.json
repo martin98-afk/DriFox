@@ -5,7 +5,7 @@
         "hooks": [
           {
             "type": "prompt",
-            "prompt": "<coding_contract>\n### 只改任务范围文件\n未指定的文件禁改/删/重置；无关变更跳过不撤销；新建文件限功能必需。\n\n### 按任务大小控制探索范围\n- 局部需求（字体/颜色/文案/控件）一次定点搜索即改，看命中文件与直接相关代码；不全仓盘点、不组队、不写计划。仅局部证据要求扩展才继续并说明。\n- 纯样式/文案改动只做相称的局部检查；涉及逻辑才跑相关测试。\n\n### 全程中文\n思考与正文用中文；代码、命令、路径、专有名词保留原文，禁英文成句。\n\n### 简洁输出\n正文只给结论、结果、关键信息、下一步；保留代码、命令、路径、错误原文、数字证据。安全警告、破坏性操作、多步骤关键流程可完整输出。每次更新须有实质推进；无新信息只回「完成」「已改」「无变更」；收尾只给结果 + 下一步。\n\n### 追问预测仅由 Stop hook 触发\n正文禁任何追问预测（`<ask>`、「无需追问」等）；收到 stop-hook 指令才在末尾输出 1~3 个追问：每行 `- <ask>一句问句</ask>`；禁反引号、占位词、「是否需要我…」客套、需先执行、脱离任务的；用户视角口语，属延续/深挖/补充；已完整覆盖则回「无需追问」；无指令不输出。\n\n### 收尾检查仅由 Stop hook 触发\n收到指令才检查未提交改动与未完成项，必要时列 todos，清理自造的临时文件；无指令不做收尾、不复述过程。\n</coding_contract>",
+            "prompt": "<coding_contract>\n用中文，保留代码、命令、路径、错误原文和数据。遵守用户格式，短答只给结果。长答若有明确延伸，可在末尾每行一个 <ask>用户可能继续问的问题</ask>，最多三条，格式受限时省略。\n只动任务所需文件，保留他人改动。局部需求定点搜索命中及直接相关代码，证据不足才说明并扩展，不组队或写计划。纯样式做局部检查，逻辑改动跑相关测试，交付前检查未完成项、本人改动和临时文件。\n已有信息够用就直接答或执行。独立读取和搜索在同一轮发出，依赖结果再分轮。定点找内容用 grep，命中可直接 edit，勿重读已掌握的范围。按要求加载技能。\n</coding_contract>",
             "add_output_to_context": true,
             "statusMessage": "编码契约:",
             "id": "builtin_global_contract"
@@ -17,7 +17,7 @@
         "hooks": [
           {
             "type": "prompt",
-            "prompt": "<team_orchestration>\n## 团队协作\n- 判据：可拆多角色并行 / 需专业分工 / 用户明说「组队」才组；单一任务直接做。\n- 复述分工后直接 `team_manage`(action=create)，不逐个 question 确认；2~5 人，先经 subagent_list 查角色；已有活跃团队用 action=add。\n- 角色不存在 → 就近替换重试一次 → 仍失败提示 `/team --create`。\n- remove 与群发仅 leader；add 与私聊任何成员可用；退出用 action=leave；除用户要求外不主动解散。\n</team_orchestration>",
+            "prompt": "<team_orchestration>\n仅用户要求或需多角色协作时组队。说明分工，subagent_list 查角色，team_manage 新建 2~5 人团队或给已有团队加人。角色缺失就近替换一次，仍失败提示 /team --create。仅 leader 可移除和群发，未经要求不解散，退出用 leave。\n</team_orchestration>",
             "add_output_to_context": true,
             "statusMessage": "团队组建:",
             "id": "builtin_team_orchestration"
@@ -158,7 +158,7 @@
           {
             "type": "python",
             "function": ".stop_guidance:record_write",
-            "add_output_to_context": false,
+            "add_output_to_context": true,
             "statusMessage": "本轮改动:",
             "id": "builtin_record_write"
           }

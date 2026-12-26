@@ -63,10 +63,15 @@ def test_worker_captures_submitted_input(qapp, monkeypatch, protocol, impl, inpu
     monkeypatch.setattr(TransportRegistry.get_instance(), "resolve", lambda _id: transport)
     collector = TraceCollector()
     collector.attach(backend, None, subscribe(backend))
+
+    def get_client(*, native=False):
+        assert native == (protocol == "anthropic_messages")
+        return None if native else client
+
     worker = SimpleNamespace(
         session_id="s",
         tool_executor=SimpleNamespace(_backend=backend),
-        _get_http_client=lambda: client,
+        _get_http_client=get_client,
         _cap_max_output_tokens=lambda _m, v: v,
     )
     messages = [{"role": "system", "content": "sys"}, {"role": "user", "content": "question"}]

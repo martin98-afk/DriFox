@@ -468,14 +468,15 @@ class AnthropicMessagesStream:
             self.close()
 
     def _parse_sse(self) -> Iterator[StreamEvent]:
-        pending_usage: Dict[str, Any] = {}
+        raw_usage: Dict[str, Any] = {}
         stop_reason: Optional[str] = None
         saw_output = False
         completed = False
         # block index → tool_use id 映射：input_json_delta 只带 index，不带 id
         index_to_tool_id: Dict[int, str] = {}
 
-        for line in self._resp.iter_lines():
+        lines = iter(self._resp.iter_lines())
+        for line in lines:
             if self._closed:
                 return
             if not line.startswith("data:"):
@@ -497,7 +498,8 @@ class AnthropicMessagesStream:
 
             if etype == "message_start":
                 usage = ((data.get("message") or {}).get("usage")) or {}
-                pending_usage.update(_usage_from_anthropic(usage, output_key="output_tokens"))
+                if isinstance(usage, dict):
+                    raw_usage.update(usage)
                 continue
 
             if etype == "content_block_start":
@@ -551,7 +553,8 @@ class AnthropicMessagesStream:
                 if delta.get("stop_reason"):
                     stop_reason = str(delta.get("stop_reason"))
                 usage = data.get("usage") or {}
-                pending_usage.update(_usage_from_anthropic(usage, output_key="output_tokens"))
+                if isinstance(usage, dict):
+                    raw_usage.update(usage)
                 continue
 
             if etype == "error":
@@ -569,7 +572,16 @@ class AnthropicMessagesStream:
             return
         if not completed:
             raise StreamInterruptedError("[连接中断] Anthropic 响应缺少结束标记，已收到的内容可能不完整。")
-        if pending_usage:
+        # 提前 break 会让 httpcore 丢弃尚未读到 EndOfMessage 的 TCP 连接。
+        # 仅在宿主连接池能限制尾段等待时尝试复用，独立请求仍按原行为关闭。
+        if self._client is None:
+            network = self._resp.extensions.get("network_stream")
+            drain = getattr(network, "drain_response_tail", None)
+            if callable(drain):
+                drain(lines)
+        if raw_usage:
+            # message_delta 常只给累计输出。先合并原始字段，以免把首包输入和缓存量重置成零。
+            pending_usage = _usage_from_anthropic(raw_usage)
             # 打点用于验证渠道是否透传断点：read/write 全 0 且 breaks>0 说明
             # 中转把 cache_control 吞了（或前缀不足最小可缓存长度）
             details = pending_usage.get("prompt_tokens_details") or {}

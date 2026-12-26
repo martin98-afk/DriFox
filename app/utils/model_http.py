@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import os
 import ssl
+import time
 from collections.abc import Iterator
+from contextvars import ContextVar
 from typing import Any
 
 import httpcore
@@ -14,6 +16,7 @@ from loguru import logger
 from app.plugins.contracts.request_control import current_request
 
 _BLOCK_SIZE = 16 * 1024
+_TAIL_DEADLINE: ContextVar[float | None] = ContextVar("http_tail_deadline", default=None)
 
 
 class _Upload(httpx.SyncByteStream):
@@ -58,7 +61,25 @@ class _NetworkStream(httpcore.NetworkStream):
     def close(self) -> None:
         self._inner.close()
 
+    @staticmethod
+    def drain_response_tail(lines: Iterator[str]) -> None:
+        """SSE 结束后读到 HTTP 报文边界才可复用连接。异常尾段直接丢弃连接。"""
+        token = _TAIL_DEADLINE.set(time.monotonic() + 0.05)
+        try:
+            for _ in range(8):
+                if next(lines, None) is None:
+                    break
+        except httpx.TransportError:
+            pass
+        finally:
+            _TAIL_DEADLINE.reset(token)
+
     def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
+        if (deadline := _TAIL_DEADLINE.get()) is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise httpcore.ReadTimeout("HTTP response tail timeout")
+            timeout = min(timeout, remaining) if timeout is not None else remaining
         control = current_request()
         if not control:
             return self._inner.read(max_bytes, timeout)

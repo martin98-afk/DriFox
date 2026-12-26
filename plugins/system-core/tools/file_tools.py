@@ -588,20 +588,10 @@ def _write_impl(tool_ctx, **kwargs):
             payload = _edit_engine._decode_write(content, raw_before)
             _edit_engine._write(full_path, raw_before, payload)
             _edit_engine.verify_payload(tool_ctx, full_path, payload)
-            proof = _write_proof(tool_ctx)
         _record_mtime(tool_ctx, full_path)
-        # unified diff（新建/覆盖均生成，与主程序行为一致）
-        diff_str = ""
-        if old_content or content:
-            diff_lines = list(
-                difflib.unified_diff(
-                    old_content.splitlines(), (content or "").splitlines(),
-                    fromfile=path, tofile=path, lineterm="",
-                )
-            )
-            diff_str = "\n".join(diff_lines) if diff_lines else ""
+        diff_str = "\n".join(_unified_diff_fast(old_content.splitlines(), content.splitlines(), path, path))
         display = _display_path(workdir, full_path, path)
-        return ToolResult(True, content=f"已写入 {display} ({len(content)} 字符)", diff=diff_str, data=proof)
+        return _write_result(tool_ctx, f"已写入 {display} ({len(content)} 字符)", diff_str)
     except Exception as e:
         return ToolResult(False, error=f"Write error: {str(e)}")
 
@@ -711,10 +701,17 @@ _SHORT_FIELDS = {
 }
 
 
-def _write_proof(ctx):
+def _write_result(ctx, content, diff, **data):
+    """写入已提交，回读结果只证明落盘字节，不能代替行为测试。"""
     if "write_verified" in ctx:
-        return {"write_verified": ctx["write_verified"]}
-    return None
+        verified = data["write_verified"] = ctx["write_verified"]
+        if verified is True:
+            content += "（回读字节一致）"
+        elif verified is False:
+            content += "（回读不一致，可能有外部修改，请先核对现状，勿重复写入）"
+        else:
+            content += "（无法回读验证，请核对现状）"
+    return ToolResult(True, content=content, diff=diff, data=data or None)
 
 
 def _reference_edit(ctx, path, ref, kwargs):
@@ -726,7 +723,7 @@ def _reference_edit(ctx, path, ref, kwargs):
         return ToolResult(False, error="请选用 oldString+newString、edits 或 resume+corrections 之一")
     ok, _, note, token, details = _edit_engine.execute(
         ctx, path, [(ref, item) for item in ([short] if short else items)],
-        resume=resume, correction_ref=ref, corrections=corrections,
+        resume=resume, correction_ref=ref, corrections=corrections, diff_fn=_unified_diff_fast,
     )
     if not ok:
         failed = [number for number, _ in details if number]
@@ -736,8 +733,8 @@ def _reference_edit(ctx, path, ref, kwargs):
     diff, new_ref, count = (entry[1] for entry in details)
     _record_mtime(ctx, path)
     tag = f" [ref={new_ref}]" if new_ref else "（超出快照上限）"
-    return ToolResult(True, content=f"已修改 {count} 处{tag}" + (f"（{note}）" if note else ""), diff=diff,
-                      data={"ref": new_ref, "path": str(path), "count": count, **(_write_proof(ctx) or {})})
+    content = f"已修改 {count} 处{tag}" + (f"（{note}）" if note else "")
+    return _write_result(ctx, content, diff, ref=new_ref, path=str(path), count=count)
 
 
 _EDIT_SCHEMA = {
@@ -824,7 +821,8 @@ def _edit_impl(tool_ctx, **kwargs):
         )
         diff_str = "\n".join(diff_lines) if diff_lines else ""
         display = _display_path(workdir, full_path, path)
-        return ToolResult(True, content=f"已编辑 {display}（{count} 处匹配，替换 {1 if not replace_all else count} 处）", diff=diff_str, data=_write_proof(tool_ctx))
+        content = f"已编辑 {display}（{count} 处匹配，替换 {1 if not replace_all else count} 处）"
+        return _write_result(tool_ctx, content, diff_str)
     except Exception as e:
         return ToolResult(False, error=f"Edit error: {str(e)}")
 
@@ -971,18 +969,12 @@ def _multi_edit_impl(tool_ctx, **kwargs):
             _edit_engine._write(full_path, expected=raw_bytes, data=payload)
             _edit_engine.verify_payload(tool_ctx, full_path, payload)
         _record_mtime(tool_ctx, full_path)
-        diff_lines = list(
-            difflib.unified_diff(
-                old_content.splitlines(), current.splitlines(),
-                fromfile=path, tofile=path, lineterm="",
-            )
-        )
-        diff_str = "\n".join(diff_lines) if diff_lines else ""
+        diff_str = "\n".join(_unified_diff_fast(old_content.splitlines(), current.splitlines(), path, path))
         display = _display_path(workdir, full_path, path)
         content = f"已批量编辑 {display}（{len(edits)} 处全部成功）"
         if span_note:
             content += f"\n⚠️ {span_note}"
-        return ToolResult(True, content=content, diff=diff_str, data=_write_proof(tool_ctx))
+        return _write_result(tool_ctx, content, diff_str)
     except UnicodeDecodeError as e:
         return ToolResult(
             False,
@@ -998,7 +990,7 @@ _GREP_SCHEMA = {
     "type": "function",
     "function": {
         "name": "grep",
-        "description": "正则搜索，命中行返回可编辑 ref（长行只授权所示窗口）；files_only 不签发。大仓库限定 path。",
+        "description": "查定义、配置或日志优先用此工具。按正则返回行号和命中行，未列全会标注，足以回答时勿重复查询。限定 path 可直接搜单文件。命中行可凭 ref 编辑，长行仅授权可见窗口。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -1006,7 +998,7 @@ _GREP_SCHEMA = {
                 "path": {"type": "string", "description": "起始搜索目录 (默认当前目录)", "default": "."},
                 "include": {"type": "string", "description": "文件过滤模式 (如 '*.py')"},
                 "context": {"type": "integer", "minimum": 0, "maximum": 50, "description": "每处匹配前后各取几行，默认 0"},
-                "files_only": {"type": "boolean", "description": "仅返回命中文件的路径"},
+                "files_only": {"type": "boolean", "description": "仅需路径时启用，无正文和 ref"},
                 "max_files": {"type": "integer", "minimum": 1, "description": "候选文件扫描上限；超出时只扫描前 N 个，并在结果末尾标注不完整"},
                 "max_matches": {"type": "integer", "minimum": 1, "description": "最多返回的命中行数，files_only 时按文件计"},
             },
@@ -1026,16 +1018,35 @@ def _grep_literal(pattern: re.Pattern) -> str | None:
     return re.sub(r"\\([^\w])", r"\1", pattern.pattern)
 
 
-def _literal_rows(stream, needle: str):
-    """按完整行分块，未命中块只在 C 层计行。文本流统一处理 CRLF、CR 和无效字节。"""
+def _literal_rows(stream, needle: str, *, files_only: bool = False):
+    """整行分块。只查路径时首命中即停，稀疏命中不拆分整块。"""
     offset = 0
     while block := stream.read(_GREP_CHUNK):
         if not block.endswith("\n"):
             block += stream.readline()
-        if needle in block:
-            for number, line in enumerate(block.removesuffix("\n").split("\n"), offset + 1):
-                if needle in line:
-                    yield number, line
+        hit = block.find(needle)
+        if hit >= 0:
+            if files_only:
+                yield 0, ""
+                return
+            # 密集命中批量拆行。稀疏时跳过未命中区间，用换行数恢复原始行号。
+            if block.find(needle, hit + len(needle), hit + 256) >= 0:
+                for number, line in enumerate(block.removesuffix("\n").split("\n"), offset + 1):
+                    if needle in line:
+                        yield number, line
+            else:
+                start = 0
+                while hit >= 0:
+                    left = block.rfind("\n", start, hit) + 1
+                    end = block.find("\n", hit)
+                    offset += block.count("\n", start, hit) + 1
+                    yield offset, block[max(start, left) : end if end >= 0 else None]
+                    if end < 0:
+                        return
+                    start = end + 1
+                    hit = block.find(needle, start)
+                offset += block.count("\n", start)
+                continue
         offset += block.count("\n")
 
 
@@ -1095,7 +1106,7 @@ def _grep_file(file_path: Path, display: str, pattern: re.Pattern, context: int,
     omitted = False
     try:
         with file_path.open(encoding="utf-8-sig", errors="replace") as stream:
-            rows = _literal_rows(stream, needle) if needle else enumerate(stream, 1)
+            rows = _literal_rows(stream, needle, files_only=files_only) if needle else enumerate(stream, 1)
             for number, raw in rows:
                 line = raw.rstrip("\n")
                 match = needle is not None or pattern.search(line) is not None

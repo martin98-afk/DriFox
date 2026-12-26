@@ -354,6 +354,33 @@ def _plan_summary(
     first = requests[0]
     return SummaryRequest(first.messages, first.max_tokens, tuple(requests[1:]))
 
+def _tool_cutoff(messages: list[dict], previous: int, config: PluginConfigValues) -> int:
+    """只折叠本次任务的旧调用组。近期原文按组保留，旧组至少占一半预算才换前缀。"""
+    limit = config.get_int("codex_tool_history_tokens", 65536)
+    if limit <= 0:
+        return 0
+    recent = max(0, config.get_int("codex_recent_tokens", 24000))
+    end = len(messages)
+    kept = total = cutoff = 0
+    # 从最后一组向前计量。用户指令、历史摘要和附件不能触发工具预算。
+    for i in range(end - 1, previous - 1, -1):
+        message = messages[i]
+        if _user(message):
+            break
+        if message.get("role") != "assistant" or not message.get("tool_calls"):
+            continue
+        group = messages[i:end]
+        if not any(item.get("role") == "tool" for item in group):
+            return 0
+        total += count_messages_tokens([item for item in group if item.get("role") == "tool" or item.get("tool_calls")])
+        if not cutoff or total <= recent:
+            cutoff, kept = i, total
+        end = i
+        if total >= limit and total - kept >= limit // 2:
+            return cutoff
+    return 0
+
+
 def _boundary(messages: list[dict], target: int, previous: int, recent_tokens: int) -> tuple[int, list[int], list[int]]:
     """整轮回溯，不退回已摘要的前缀。超长回合只在 assistant 调用前切开。"""
     last = next((i for i in reversed(range(len(messages))) if _user(messages[i])), -1)
@@ -503,6 +530,16 @@ class CodexCompactTier:
         ],
     }
 
+    @staticmethod
+    def should_compact_early(view) -> bool:
+        # 小请求和纯聊天不读取插件配置。真正计算时只考虑工具组而非大段用户输入。
+        if not view.messages or view.messages[-1].get("role") != "tool":
+            return False
+        read = caps_for("plugin.config.read", plugin="system-context", surface="tool")
+        config = PluginConfigValues(read() if read else {})
+        limit = config.get_int("codex_tool_history_tokens", 65536)
+        return 0 < limit <= view.used_tokens and bool(_tool_cutoff(view.messages, 0, config))
+
     def should_apply(self, view) -> bool:
         return bool(view.messages)
 
@@ -592,15 +629,29 @@ class CodexCompactTier:
         if old.get("prefix_digest") and not valid:
             # 旧策略或已失效的摘要不能为重新展开的原文提供用量。
             measured = used
+        previous = old["cutoff_index"] if valid else 0
+        tool_cutoff = 0
         if measured < target and used < view.budget:
+            limit = config.get_int("codex_tool_history_tokens", 65536)
+            if 0 < limit <= used and raw and raw[-1].get("role") == "tool":
+                tool_cutoff = _tool_cutoff(raw, previous, config)
+        if measured < target and used < view.budget and not tool_cutoff:
             if valid:
                 return TierOutcome(active, note="复用上次摘要", checkpoint=old)
             return (
                 TierOutcome(list(active), note="原文已变更", checkpoint={}) if old.get("active") else TierOutcome.skip()
             )
 
-        previous = old["cutoff_index"] if valid else 0
-        cutoff, pinned, task = _boundary(raw, keep, previous, config.get_int("codex_recent_tokens", 24000))
+        if tool_cutoff:
+            cutoff = tool_cutoff
+            pinned = [i for i in range(cutoff) if _pinned(raw[i])]
+            last = next((i for i in range(cutoff - 1, -1, -1) if _user(raw[i])), -1)
+            first = last
+            while first > 0 and raw[first - 1].get("_hook_event"):
+                first -= 1
+            task = [i for i in range(first, last + 1) if i >= 0 and i not in pinned]
+        else:
+            cutoff, pinned, task = _boundary(raw, keep, previous, config.get_int("codex_recent_tokens", 24000))
         protected = set(pinned + task)
         if cutoff <= previous and valid and used <= view.budget:
             return TierOutcome(active, note="复用上次摘要", checkpoint=old)

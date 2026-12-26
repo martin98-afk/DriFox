@@ -1,5 +1,6 @@
 """根据本地检索和异步标题结果提示专用工具。不改工具快照或会话。"""
 
+import json
 import re
 import threading
 import time
@@ -100,6 +101,34 @@ def _domain_candidates(local, reg, part, relevance, generic):
     if generic:
         names.extend(name for _, name in local.specific(part))
     return list(_specialists(reg, part, names))
+
+
+def _inline_definition(entry, forwarder):
+    """仅给唯一匹配的短只读工具附上参数。第三方描述、复杂定义仍由搜索工具返回。"""
+    if (
+        not entry
+        or entry.danger != "safe"
+        or entry.team_only
+        or entry.metadata.get("_plugin_root_kind") != "system"
+        or entry.metadata.get("nested_tools")
+        or entry.metadata.get("resolve_call")
+        or not forwarder
+        or forwarder.source != "plugin:assistant_hub"
+        or forwarder.metadata.get("_plugin_root_kind") != "system"
+        or not callable(forwarder.metadata.get("resolve_call"))
+    ):
+        return ""
+    fn = entry.schema.get("function", {})
+    params = fn.get("parameters")
+    if fn.get("name") != entry.name or not isinstance(params, dict) or params.get("type") != "object":
+        return ""
+    try:
+        schema = json.dumps(params, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    except (TypeError, ValueError, RecursionError):
+        return ""
+    if len(schema) > 280 or "<" in schema or ">" in schema:
+        return ""
+    return f'若符合请求，直接用 tool_execute(tool_name="{entry.name}", arguments=参数对象)，无需再检索。参数定义 {schema}'
 
 
 def suggest(worker, events):
@@ -272,6 +301,16 @@ def suggest(worker, events):
         serial=serial,
         relevance=relevance,
     )
+    # 只有一个确定的本地路由时才省去查询。选择、学习、审批和执行仍经过原有链路。
+    if (
+        len(parts) == len(coding) == len(matched) == len(candidates) == 1
+        and not extra
+        and not (advice and (advice.hints or advice.reflection))
+        and (entry := candidates.get(matched[0]))
+        and reg.get(entry.name) is entry
+        and (definition := _inline_definition(entry, reg.get("tool_execute")))
+    ):
+        return definition
     if advice and advice.hints:
         candidates = advice.hints
     elif advice and not serial:

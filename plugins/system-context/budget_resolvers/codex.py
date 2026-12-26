@@ -27,6 +27,7 @@ class CodexBudgetResolver:
             self.id,
             config.get_int("codex_effective_percent", 95),
             config.get_int("codex_auto_compact_limit", 0),
+            config.get_int("codex_tool_history_tokens", 65536),
             config.get("codex_compact_unit", "auto"),
             config.get_int("codex_compact_reserve_percent", 25),
             config.get_int("codex_recent_tokens", 24000),

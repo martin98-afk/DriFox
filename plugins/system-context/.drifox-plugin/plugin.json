@@ -87,6 +87,16 @@
         "pipeline": {"group": "上下文窗口", "role": "line", "style": "compact", "scale": "auto", "of": "window", "unit_field": "codex_compact_unit"}
       },
       {
+        "key": "codex_tool_history_tokens",
+        "collapsed_group": "压缩时机与窗口",
+        "label": "长任务工具历史压缩线（Token）",
+        "type": "number",
+        "default": "65536",
+        "min": 0,
+        "max": 10000000,
+        "description": "单次任务累积大量工具调用和结果时提前摘要，保留当前输入和近期完整调用组。沿用压缩模型与备用模型设置，可能增加摘要请求。填 0 仅按窗口压缩。"
+      },
+      {
         "key": "codex_compact_reserve_percent",
         "collapsed_group": "压缩时机与窗口",
         "label": "压缩后为续轮留空（%）",

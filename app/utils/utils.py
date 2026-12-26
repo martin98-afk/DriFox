@@ -297,6 +297,7 @@ def get_local_skills(project_dir: str | None = None) -> list:
     - name: 技能名称（无前缀，用于 load_skill 内部查找）
     - qualified_name: 完整名称（用户插件含 plugin: 前缀，用于列表展示）
     - description: 技能描述
+    - short_description: 可选的对话清单短说明，不替换检索使用的详细描述
     - plugin_name: 所属插件名（非插件来源为 None）
     - is_system: 是否为系统插件技能
     """
@@ -574,6 +575,7 @@ def _parse_skill_dir(skill_dir: Path, plugin_name: str | None = None,
     content = skill_file.read_text(encoding="utf-8")
     name = skill_dir.name
     description = ""
+    brief = None
 
     # 解析 frontmatter
     if content.startswith("---"):
@@ -585,6 +587,9 @@ def _parse_skill_dir(skill_dir: Path, plugin_name: str | None = None,
             if meta:
                 name = meta.get("name", skill_dir.name)
                 description = meta.get("description", "")
+                metadata = meta.get("metadata")
+                if isinstance(metadata, dict):
+                    brief = metadata.get("short-description")
         except Exception:
             pass
 
@@ -598,6 +603,7 @@ def _parse_skill_dir(skill_dir: Path, plugin_name: str | None = None,
         "name": name,
         "qualified_name": qualified_name,
         "description": description,
+        **({"short_description": brief.strip()} if isinstance(brief, str) and brief.strip() else {}),
         "plugin_name": plugin_name,
         "is_system": is_system,
         "path": str(skill_dir.resolve()),

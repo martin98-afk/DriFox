@@ -18,6 +18,7 @@ from typing import NamedTuple
 from pathlib import Path
 
 MAX_BYTES = 4 * 1024 * 1024
+_AUTO_VERIFY_BYTES = 256 * 1024
 MAX_CACHE = 24 * 1024 * 1024
 MAX_PENDING = 8
 _LOCKS = [threading.RLock() for _ in range(64)]
@@ -452,7 +453,10 @@ def _write(path: Path, expected: bytes | None, data: bytes):
 
 def verify_payload(ctx, path, payload):
     """核对最终编码的字节。按块回读，校验失败不触发重复写入。"""
-    if not ctx.get("verify_write"):
+    # 小文件在同一把写锁内顺便核对，避免模型再发起一次整文件读取。
+    # 显式验收仍不限大小。复用上下文时，不能沿用上一次成功的凭据。
+    ctx.pop("write_verified", None)
+    if not ctx.get("verify_write") and len(payload) > _AUTO_VERIFY_BYTES:
         return
     try:
         view = memoryview(payload)
@@ -475,7 +479,16 @@ def _decode_write(text: str, baseline: bytes | None):
     return bom + text.encode("utf-8")
 
 
-def execute(ctx: dict, path: Path, operations: list[tuple[str | None, dict]], *, resume: str = "", correction_ref: str | None = None, corrections: list[dict] | None = None):
+def execute(
+    ctx: dict,
+    path: Path,
+    operations: list[tuple[str | None, dict]],
+    *,
+    resume: str = "",
+    correction_ref: str | None = None,
+    corrections: list[dict] | None = None,
+    diff_fn=difflib.unified_diff,
+):
     store, owner = state(ctx)
     if resume:
         operations = store.resume(owner, path, resume, correction_ref, corrections or [])
@@ -536,7 +549,9 @@ def execute(ctx: dict, path: Path, operations: list[tuple[str | None, dict]], *,
             return False, current, str(exc), token, detail
         store.finish(resume) if resume else None
         ref = store.issue(owner, path, data, visible, windows=windows)
-        diff = "\n".join(difflib.unified_diff(current.splitlines(), result.splitlines(), fromfile=str(path), tofile=str(path), lineterm=""))
+        diff = "\n".join(
+            diff_fn(current.splitlines(), result.splitlines(), fromfile=str(path), tofile=str(path), lineterm="")
+        )
         return True, result, notes, "", [(0, diff), (0, ref), (0, len(parts))]
 
 

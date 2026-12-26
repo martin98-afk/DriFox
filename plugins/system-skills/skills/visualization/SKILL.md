@@ -1,6 +1,8 @@
 ---
 name: visualization
 description: 在 DriFox 对话里画图、预览界面或制作可调参数的解释器。当图能帮助用户读出趋势、追踪流程、看清空间关系或探索「如果改变 X，Y 会怎样」时主动使用。按用户指定的交付形式处理表格、源码、项目修改和导出文件。
+metadata:
+  short-description: "对话内画图、界面预览和交互式解释。"
 ---
 
 # DriFox 对话可视化
