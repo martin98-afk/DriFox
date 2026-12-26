@@ -53,9 +53,14 @@ class _ScrollWatch(QObject):
 
     def _settled(self):
         self._sweep.stop()
+        self._checked_mix = self._mixed_rows = False
         for member in list(self.members):
             if not sip.isdeleted(member):
                 member._sync(settled=True)
+                # 停滚后批量归还纯正文画布的多余行，避免跨会话保留预绘容量。
+                view = member._view()
+                if view is not None and not sip.isdeleted(view) and view.__dict__.pop("_reserve_rows", None):
+                    view._resize_page()
 
 
 class CanvasVisibility(QObject):
@@ -69,6 +74,7 @@ class CanvasVisibility(QObject):
         self._card = None
         self._viewport = None
         self._parked = False
+        self._frozen = None
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
         self._timer.timeout.connect(self._sync)
@@ -82,6 +88,7 @@ class CanvasVisibility(QObject):
     def detach(self):
         self._timer.stop()
         self._idle.stop()
+        self._frozen = None
         if _SNAPSHOTS.pop(self, 0) and (view := self._view()) is not None and not sip.isdeleted(view):
             view._image = QImage()
         for widget in self._watched:
@@ -111,6 +118,13 @@ class CanvasVisibility(QObject):
                         body._servo_scroll_watch = _ScrollWatch(node, body)
                     self._scroll = body._servo_scroll_watch
                     self._scroll.members.add(self)
+                    if self._view().__dict__.get("_shared_script_thread"):
+                        body._servo_history_frames = True
+                        body._servo_paired_surface = self._view().__dict__.get("_paired_surface", False)
+                        body._scene_replay = self._view().__dict__.get("_scene_replay", False)
+                        ready = body.__dict__.pop("_servo_seed_ready", None)
+                        if ready and body._servo_paired_surface:
+                            ready()
                 break
             self._watched.append(node)
             node = node.parentWidget()
@@ -132,12 +146,46 @@ class CanvasVisibility(QObject):
         view = self._view()
         if not self._parked or view is None or sip.isdeleted(view) or not view.isVisible():
             return
+        self.thaw(view)
         _SNAPSHOTS.pop(self, None)
         self._parked = False
         if self._scroll is not None and not sip.isdeleted(self._scroll):
             self._scroll.page_resumed()
         view.setFramesPaused(False)
         view._sync_visible_band()
+
+    def has_snapshot(self):
+        return self in _SNAPSHOTS
+
+    def thaw(self, view):
+        frozen, self._frozen = self._frozen, None
+        if frozen is not None and view._image.isNull():
+            image = frozen.decode(view)
+            if image is not None:
+                view._image = image
+            else:
+                _SNAPSHOTS.pop(self, None)
+
+    def _freeze(self, view):
+        image = view._image
+        if (
+            self not in _SNAPSHOTS
+            # 只有虚拟列表能将压缩帧直接交给历史占位。常驻卡片反复解码会额外分配整帧。
+            or not view.__dict__.get("_paired_surface")
+            or not view.__dict__.get("_retained_scene")
+            or image.format() != QImage.Format_RGBA8888_Premultiplied
+            or view.__dict__.get("_has_charts")
+            or view.__dict__.get("_image_y")
+            or not view.visibleRegion().isEmpty()
+        ):
+            return
+        from app.widgets.history_frame import HistoryFrame
+
+        frozen = HistoryFrame(image, None, replay=view.__dict__.get("_scene_replay", False))
+        if len(frozen.data) < image.sizeInBytes() // 2:
+            # 仍按原始字节预留额度，即使所有停放页同时解压也不超出预算。
+            self._frozen = frozen
+            view._image = QImage()
 
     def _cache_frame(self, view):
         image = view._image
@@ -193,9 +241,11 @@ class CanvasVisibility(QObject):
             view._preserve_hidden_frame = preserve or self._cache_frame(view)
             try:
                 view.setFramesPaused(True)
+                self._freeze(view)
             finally:
                 view._preserve_hidden_frame = preserve
         elif not park and self._parked:
+            self.thaw(view)
             # 快速滑过时直接显示完整原分辨率帧。停下或交互时再唤醒文档。
             if (
                 self in _SNAPSHOTS

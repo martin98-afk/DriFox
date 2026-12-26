@@ -183,6 +183,7 @@ from app.widgets.card_render_core import (
     _restore_fenced_code,
     _sanitize_incomplete_markdown,
     _skeleton_cache,
+    ChartPrefix,
     _svg_stream_prefix,
     _protect_inline_svg_blocks,
     _tail_before_unclosed_block,
@@ -851,10 +852,25 @@ class CodeWebViewer(ServoView):
     MAX_WIDTH = 1800
     MAX_HEIGHT = _PHYSICAL_TEXTURE_LIMIT
     MAX_SURFACE_MPX = 12.0
+    # 与宿主的紧凑分区协议配对。常规面积上限仍为 1200 万，另留物理像素取整余量。
+    _compact_canvas_pixels = 12_500_000
 
     def __init__(self, parent=None, light=False, *, _shared_chat_owner=None):
         self._canvas_candidate = getattr(parent, "role", None) == "assistant"
+        # 虚拟列表每四张卡共用脚本线程，相邻两组可在同一物理画布上绘制。
+        # 常驻卡片仍采用八页组。两条路径遵守相同的物理面积上限。
+        chat = getattr(parent, "_parent", None)
+        self._compact_canvas = not callable(getattr(chat, "_recycle_out_of_view_batches", None))
+        self._paired_canvas = not self._compact_canvas
+        # 紧凑小卡可与第二个脚本组共享物理画布。只改变预绘带，不改变网页逻辑高度。
+        # 已连接的宽屏若可能让预绘带短于可见区，沿用八页组。
+        self._dense_canvas = self._compact_canvas and all(
+            screen.size().width() * screen.devicePixelRatio() <= 4000
+            and screen.size().height() * screen.devicePixelRatio() <= 3200
+            for screen in QApplication.screens()
+        )
         self._canvas_visibility = None
+        self._band_has_svg = False
         owner = chat_servo_owner(parent) if _shared_chat_owner is None else _shared_chat_owner
         super().__init__(parent, transparent=True, chat_owner=owner)
         self._ignore_multi_touch = False
@@ -1223,14 +1239,19 @@ class CodeWebViewer(ServoView):
         try:
             if self.page() and self._is_js_ready:
                 compact = "true" if self._tool_compact_mode else "false"
+                signature = (compact, self._render_v2, self._output_mode.css)
+                if self.__dict__.get("_scene_replay") and self.__dict__.get("_installed_mode") == signature:
+                    return
                 self.page().runJavaScript(
                     f"window._toolCompactMode = {compact};"
                     f"document.body.classList.toggle('dfx-grouped',{str(bool(self._render_v2 and self._tool_compact_mode)).lower()});"
                     "document.documentElement.classList.toggle('compact-reading',window._toolCompactMode);"
                     "var modeStyle=document.getElementById('dfx-output-style');"
                     "if(!modeStyle){modeStyle=document.createElement('style');modeStyle.id='dfx-output-style';document.head.appendChild(modeStyle);}"
-                    + 'modeStyle.textContent=' + json.dumps(self._output_mode.css).decode('utf-8') + ';'
+                    + 'var modeText=' + json.dumps(self._output_mode.css).decode('utf-8') + ';'
+                    + 'if(modeStyle.textContent!==modeText)modeStyle.textContent=modeText;'
                 )
+                self._installed_mode = signature
         except RuntimeError:
             pass
 
@@ -1541,12 +1562,27 @@ class CodeWebViewer(ServoView):
     def _surface_height(self):
         limit = self._surface_area_height_cap(self.width())
         if self.__dict__.get("_shared_canvas") or self.__dict__.get("_canvas_requested"):
-            # 与宿主四页纵向分区上限配对，只限制预绘带，不缩放或截短正文。
-            limit = min(limit, max(1, int(4000 / self.devicePixelRatioF())))
+            # 极端宽屏也须遵守物理像素约定，只限制预绘带，不缩放或截短正文。
+            ratio = self.devicePixelRatioF()
+            pixels = max(1, round(self.width() * ratio))
+            band = min(4000, self._compact_canvas_pixels // pixels)
+            if self.__dict__.get("_dense_canvas"):
+                band = min(band, 3200 if pixels <= 4000 else 1600 if pixels <= 8000 else 800)
+            limit = min(limit, max(1, int(band / ratio)))
         if not self.__dict__.get("_full_card_height"):
             return min(self.height(), limit)
         # 为外层滚动预绘上下各半屏。
-        return min(self.height(), max(400, self.window().height() * 2), limit)
+        rows = self.height()
+        if (
+            self.__dict__.get("_reserve_rows") and not self._streaming
+            and not self.__dict__.get("_has_charts") and not self.__dict__.get("_exporting_image")
+        ):
+            # 可变高度的历史正文使用独立分配高度。每张最多预留 6 MiB，绝不截短真实页面。
+            ratio = self.devicePixelRatioF()
+            stride = 4 * max(1, round(self.width() * ratio))
+            capacity = int((6 * 1024 * 1024 // stride) / ratio)
+            rows = max(rows, min(self._reserve_rows, capacity))
+        return min(rows, max(400, self.window().height() * 2), limit)
 
     # 标记帧超时：超过 _BAND_MAX_RETRIES 次仍等不到带标记的帧就放弃本次切带，
     # 否则 _band_pending 永久挂着，后续帧全被当中间态丢弃。
@@ -1566,6 +1602,52 @@ class CodeWebViewer(ServoView):
         elif not self._image.isNull():
             self._image_y = self.height() - round(self._image.height() / self._image.devicePixelRatioF())
 
+    def _dispatch(self, event):
+        kind = event["event"]
+        if kind == "ready":
+            self._shared_script_thread = bool(event.get("shared_script_thread") and event.get("canvas"))
+            self._paired_surface = bool(event.get("paired_canvas") and self._shared_script_thread)
+            self._retained_scene = bool(event.get("retained_scene") and self._shared_script_thread)
+            self._scene_replay = bool(event.get("scene_replay") and self._retained_scene)
+            if not self._scene_replay:
+                self._dense_canvas = False
+            self._composite_band = bool(event.get("composite_band") and event.get("canvas"))
+            if self._composite_band:
+                self._watch_display()
+        elif kind == "frame":
+            self._received_band = event.get("band_token", 0)
+            if self.__dict__.get("_plane_active") and (
+                self._received_band != self._band_serial or self._received_band == self.__dict__.get("_export_token")
+            ):
+                # 取消或反向切换后，即使当前没有等待的标记，也不能显示旧位置。
+                self._image_generation = None
+                self._send("presented")
+                return
+        elif kind == "band_rejected":
+            if event["token"] == self._band_pending:
+                self._fallback_band()
+            return
+        super()._dispatch(event)
+
+    def _move_plane(self, top, extent):
+        token = self.__dict__.get("_band_serial", 0) + 1
+        self._band_serial = token
+        ratio = self.devicePixelRatioF()
+        self._plane_geometry = ratio, extent
+        self._send("composite_band", offset=round(top * ratio), extent=extent, token=token)
+        return token
+
+    def _reset_plane(self):
+        if self.__dict__.pop("_plane_active", False):
+            self._move_plane(0, 0)
+            self._image_generation = None
+
+    def _fallback_band(self):
+        # 在同一条有序连接内先撤销合成位移，再请求旧版网页标记帧。
+        self._composite_band = False
+        self._reset_plane()
+        self._request_band(self._band_target)
+
     def _sync_visible_band(self):
         if not self._is_js_ready or self._band_pending is not None or self.__dict__.get("_exporting_image"):
             return
@@ -1576,28 +1658,80 @@ class CodeWebViewer(ServoView):
             return
         limit = max(0, self.height() - surface)
         current = self._paint_y
-        margin = max(0, surface - visible.height()) // 4
-        start = current + (margin if current else 0)
-        end = current + surface - (margin if current < limit else 0)
-        if current <= limit and visible.top() >= start and visible.bottom() < end:
-            return
-        top = max(0, min(limit, visible.top() - max(0, surface - visible.height()) // 2))
-        if top == current:
-            return
+        if self.__dict__.get("_plane_active") and current <= limit:
+            ratio, extent = self._plane_geometry
+            # 跨屏或流式增高后，原来的逻辑绘制范围可能不再覆盖窗口下沿。
+            if ratio != self.devicePixelRatioF() or extent < round((current + surface) * ratio):
+                self._request_band(current)
+                return
+        slack = max(0, surface - visible.height())
+        # 一次切带期间可以跨过多次滚轮事件。快滚时提早请求，把余量留给前方。
+        pos = visible.top()
+        now = time.monotonic()
+        last, previous, stamp = self.__dict__.get("_band_motion", (pos, 0, 0))
+        delta = pos - last
+        self._band_motion = (pos, delta, now)
+        margin = max(slack // 4, min(abs(delta) * 2, slack // 2))
+        above = pos - current
+        below = current + surface - visible.bottom() - 1
+        if current <= limit and above >= 0 and below >= 0:
+            near_end = delta > 0 and current < limit and below < margin
+            near_start = delta < 0 and current > 0 and above < margin
+            if not (near_end or near_start):
+                return
+        ahead = below < 0 or (above >= 0 and delta > 0)
+        trailing = max(0, slack // 4 - abs(delta))
+        # 连续同向大步滚动时，按最近位移预测下一带。限共享映射，允许到帧时纠偏。
+        if (
+            self.__dict__.get("_shared_canvas")
+            and not self.__dict__.get("_composite_band")
+            and now - stamp < 0.1
+            and delta * previous > 0
+            and abs(delta) >= slack // 2
+            and ahead == (delta > 0)
+        ):
+            trailing = -min(abs(delta), 3 * slack // 4)
+        behind = trailing if ahead else slack - trailing
+        top = max(0, min(limit, pos - behind))
+        if top != current:
+            self._request_band(top, prediction=(1 if ahead else -1) if trailing < 0 else 0)
+
+    def _request_band(self, top, prediction=0):
+        self._band_prediction = prediction
+        if self.__dict__.get("_composite_band"):
+            extent = round(self.height() * self.devicePixelRatioF())
+            if self._frame_capacity and extent <= 1 << 24 and not self.__dict__.get("_exporting_image"):
+                # 预留一带逻辑范围，后续追加时无需逐行重建根显示列表。纹理尺寸不变。
+                if self.__dict__.get("_streaming"):
+                    extent = min(1 << 24, extent + round(self._surface_height() * self.devicePixelRatioF()))
+                self._band_target = top
+                self._plane_active = True
+                self._band_pending = self._move_plane(top, extent)
+                self._band_guard_timer.start(2000 if self._band_has_svg else self._BAND_GUARD_MS)
+                return
+            self._composite_band = False
+            self._reset_plane()
         # Servo 0.8 的普通帧没有布局序号，evaluate 和 rAF 回执均可能领先于合成。
-        # 同一次样式更新在视口角上画一个临时标记。收到带标记的帧后撤下，
-        # 接下来的干净帧才属于新位置。切换期间 Qt 继续在原位显示上次的图像。
+        # 同一次样式更新在视口角上画标记。共享画布在 Qt 自有图像中抹掉角点，
+        # 纹理通道仍等撤下标记后的干净帧，切换期间沿用上次的图像。
         marker = secrets.token_bytes(3) + b"\xff"
+        edge = 1 if self.__dict__.get("_shared_canvas") else 8
         self._band_pending = marker
         if self.__dict__.get("_surface_receiver") is not None:
             self._send("surface_probe", enabled=True)
         self._band_target = top
         self._band_marker_seen = False
-        self._band_guard_timer.start()
+        # 大图表首次栅格化可能超过普通帧超时，避免反复撤销仍在合成的位置。
+        self._band_guard_timer.start(2000 if self._band_has_svg else self._BAND_GUARD_MS)
 
         def positioned(ok):
-            if not sip.isdeleted(self) and not ok and self._band_pending == marker:
+            if sip.isdeleted(self) or self._band_pending != marker:
+                return
+            if not ok:
                 self._on_band_guard_timeout()
+            elif ok == "svg":
+                self._band_has_svg = True
+                self._band_guard_timer.start(2000)
 
         self.runJavaScript(
             f"""(() => {{
@@ -1605,12 +1739,23 @@ class CodeWebViewer(ServoView):
                 const marker = document.createElement('div');
                 marker.setAttribute('aria-hidden', 'true');
                 marker.style.cssText = 'all:initial!important;position:fixed!important;left:0!important;'
-                    + 'top:0!important;width:8px!important;height:8px!important;pointer-events:none!important;'
+                    + 'top:0!important;width:{edge}px!important;height:{edge}px!important;pointer-events:none!important;'
                     + 'z-index:2147483647!important;background:#{marker[:3].hex()}!important;';
                 root.appendChild(marker);
                 window._dfxBandMarker = marker;
-                root.style.setProperty('--dfx-page-top', '-{top / (self.__dict__.get("_zoom") or 1.0)}px');
-                return true;
+                const offset = '-{top / (self.__dict__.get("_zoom") or 1.0)}px';
+                // 根节点改属性会使整棵子树的 SVG 序列化和栅格缓存失效。
+                // 含图页面只改独立规则中的 top，复用前与正文一起移除。
+                if (!window._dfxBandStyle && document.querySelector('#content-placeholder svg')) {{
+                    const style = document.createElement('style');
+                    style.textContent = 'html.dfx-full-card body {{ top: 0px }}';
+                    document.head.appendChild(style);
+                    window._dfxBandStyle = style;
+                }}
+                const rule = window._dfxBandStyle?.sheet?.cssRules[0];
+                if (rule) rule.style.setProperty('top', offset);
+                else root.style.setProperty('--dfx-page-top', offset);
+                return rule ? 'svg' : true;
             }})()""",
             positioned,
         )
@@ -1646,6 +1791,9 @@ class CodeWebViewer(ServoView):
         """
         if self._band_pending is None:
             return
+        if isinstance(self._band_pending, int):
+            self._fallback_band()
+            return
         retries = int(self.__dict__.get("_band_retries", 0) or 0)
         self._cancel_band_switch()
         if retries < self._BAND_MAX_RETRIES:
@@ -1680,10 +1828,23 @@ class CodeWebViewer(ServoView):
                 self._image_generation = -1
                 self._send("presented")
                 return
+            # presented 之后宿主可以复写共享映射。必须先读角点，且仅接受本帧写入的标记。
+            history_stamp = self.__dict__.get("_history_stamp")
+            history_hit = history_stamp and surface is None and pixels[:4] == history_stamp
             super()._present_frame(
                 pixels, width, height, first, end, generation, first_col=first_col, end_col=end_col, surface=surface
             )
             # 角点仅供帧校验，不能将其显示给用户。两条呈现路径都在绘制前去掉角点。
+            if history_hit:
+                self._clear_frame_stamp(width, height)
+                page = self.page()
+                cover = page.__dict__.get("_history_cover")
+                if (
+                    cover is not None and not sip.isdeleted(cover) and cover._stamp == history_stamp
+                    and first == first_col == 0 and end != 0 and end_col != 0
+                ):
+                    self._history_frame_verified = True
+                    cover.reveal_web_content(page)
             if stamped and surface is not None and self._surface_widget is not None:
                 widget = self._surface_widget
                 if self.__dict__.get("_fold_masked") != widget.size():
@@ -1691,11 +1852,18 @@ class CodeWebViewer(ServoView):
                     self._fold_masked = widget.size()
             elif surface is not None and self.__dict__.pop("_fold_masked", None):
                 self._surface_widget.clearMask()
-            elif stamped and not self._image.isNull():
-                edge = max(1, round(self.devicePixelRatioF() * (self.__dict__.get("_zoom") or 1.0)))
-                for y in range(min(edge, height)):
-                    for x in range(min(edge, width)):
-                        self._image.setPixel(x, y, 0)
+            elif stamped:
+                self._clear_frame_stamp(width, height)
+            return
+        if isinstance(marker, int):
+            if generation is None:
+                self._send("presented")
+                self._fallback_band()
+                return
+            if self.__dict__.get("_received_band") != marker:
+                self._send("presented")
+                return
+            self._commit_band(pixels, width, height, generation, surface, False)
             return
         # 共享映射始终保留完整 RGBA，pipe 回退也提供完整帧。
         # ⚠️ 只有 `first == 0`（脏行从帧顶开始）时 pixels[:4] 才是左上角像素。
@@ -1707,7 +1875,25 @@ class CodeWebViewer(ServoView):
         if surface is not None:
             top_updated = len(pixels) == 4
         marked = top_updated and pixels[:4] == marker
-        if not top_updated or marked or not self._band_marker_seen:
+        if marked and surface is None and self.__dict__.get("_shared_canvas"):
+            # 预测过头时保留旧图，按实际视口重新取帧。输入继续排队，直到坐标确认。
+            self.runJavaScript("window._dfxBandMarker?.remove(); delete window._dfxBandMarker")
+            direction = self.__dict__.get("_band_prediction", 0)
+            if direction:
+                visible = self.visibleRegion().boundingRect()
+                band_height = self._surface_height()
+                missed = (
+                    visible.top() < self._band_target
+                    if direction > 0
+                    else visible.bottom() >= self._band_target + band_height
+                )
+                if not visible.isEmpty() and missed:
+                    self._send("presented")
+                    self.__dict__.pop("_band_motion", None)
+                    start = visible.top() - max(0, band_height - visible.height()) // 2
+                    self._request_band(max(0, min(self.height() - band_height, start)))
+                    return
+        elif not top_updated or marked or not self._band_marker_seen:
             self._send("presented")
             if marked and not self._band_marker_seen:
                 self._band_marker_seen = True
@@ -1717,18 +1903,31 @@ class CodeWebViewer(ServoView):
                 self.runJavaScript("window._dfxBandMarker?.remove(); delete window._dfxBandMarker")
             return
 
+        self._commit_band(pixels, width, height, generation, surface, marked)
+
+    def _commit_band(self, pixels, width, height, generation, surface, marked):
         self._paint_y = self._band_target
         self._band_pending = None
         self._band_retries = 0
         self._band_release_guard()
         # 中间帧已经确认并丢弃，共享映射的脏行相对上一张宿主帧，必须完整复制。
         super()._present_frame(pixels, width, height, generation=generation, surface=surface)
+        if marked:
+            self._clear_frame_stamp(width, height)
         self._sync_visible_band()
         if self._band_pending is None:
             for command, point, fields in self._band_input:
                 super()._send_pointer(command, point, **fields)
             self._band_input.clear()
         self.update()
+
+    def _clear_frame_stamp(self, width, height):
+        if self._image.isNull():
+            return
+        edge = max(1, math.ceil(self.devicePixelRatioF() * (self.__dict__.get("_zoom") or 1.0)))
+        for y in range(min(edge, height)):
+            for x in range(min(edge, width)):
+                self._image.setPixel(x, y, 0)
 
     def _send_pointer(self, command, point, **fields):
         if self.__dict__.get("_canvas_visibility") is not None:
@@ -1743,7 +1942,20 @@ class CodeWebViewer(ServoView):
                 return
         super()._send_pointer(command, point, **fields)
 
+    def _frame_draw_y(self):
+        # 大幅滚动越过预绘区时，让同一卡片最后一帧停在边缘等新帧。
+        # 只改变临时绘制坐标。输入仍排队到新带确认，导出仍使用真实位置。
+        if self._band_pending is None or self._image.isNull() or self.__dict__.get("_exporting_image"):
+            return self._image_y
+        visible = self.visibleRegion().boundingRect()
+        height = round(self._image.height() / self._image.devicePixelRatioF())
+        if visible.isEmpty() or height < visible.height():
+            return self._image_y
+        return min(visible.top(), max(self._image_y, visible.bottom() + 1 - height))
+
     def paintEvent(self, event):
+        if self._image.isNull() and (control := self.__dict__.get("_canvas_visibility")) is not None:
+            control.thaw(self)
         if self.__dict__.get("_full_card_height") or self._paint_y:
             self._sync_visible_band()
         super().paintEvent(event)
@@ -1907,15 +2119,25 @@ class CodeWebViewer(ServoView):
         """
         if self.__dict__.get("_canvas_visibility") is not None:
             self._canvas_visibility.detach()
+        self._reset_plane()
+        self.__dict__.pop("_history_stamp", None)
+        self.__dict__.pop("_history_frame_verified", None)
+        self.__dict__.pop("_reserve_rows", None)
+        # 归还时会删除分组类。取用时必须重装一次，之后同一页才可复用。
+        self.__dict__.pop("_installed_mode", None)
         self._band_pending = None
         self._band_target = 0
         self._band_marker_seen = False
+        self.__dict__.pop("_band_motion", None)
         self._band_input.clear()
         self._band_release_guard()
         self._band_retries = 0
         if (probe := self.__dict__.get("_fold_probe_timer")) is not None and probe.isActive():
             probe.stop()
             self._end_fold_probe()
+        self._band_has_svg = False
+        self.__dict__.pop("_chart_prefix", None)
+        self._svg_pending = 0
         self._paint_y = self._image_y = 0
         # 先作废旧卡，避免清空 DOM 和复位控件高度的回报落到下一张卡。
         self._geom_cycle = None
@@ -1965,6 +2187,7 @@ class CodeWebViewer(ServoView):
         # [B5] v2 状态复位：缓存与落地基线随旧内容一起失效
         self._v2_last = None
         self._v2_ctx_sig = None
+        self.__dict__.pop("_reveal_first_completion", None)
         self._block_cache.clear()
         self._v2_reset_live()
         # [R2 #13] 通道开关随归还重评：_perform_update 无块源分支的「永久关闭」
@@ -2168,8 +2391,12 @@ class CodeWebViewer(ServoView):
         self._on_height_reported(h, group_motion=True)
 
     def _on_height_reported(self, h, group_motion=False):
-        if self.__dict__.get("_exporting_image"):
-            return  # 导出样式的临时正文高度不能参与聊天窗口布局
+        export_token = self.__dict__.get("_export_token")
+        if self.__dict__.get("_exporting_image") or (
+            export_token is not None and export_token == self.__dict__.get("_band_pending")
+        ):
+            # 导出生成器会先结束，撤销样式和恢复合成位移随后才完成。丢弃在途的临时高度。
+            return
         # 冻结期宿主把 surface 缩到 1×1，页面在 1px 宽下重排，body.scrollHeight
         # 会被撑成几万 px（实测 766 → 11048）——这是「视口是 1px」的读数，不是
         # 内容高度。采信它会把卡片直接撑到上限，切回后留下一大片空白。
@@ -2313,7 +2540,8 @@ class CodeWebViewer(ServoView):
         # 场景下 dom 停滞是设计行为，须用含注册 tag 的完整排除集双判。
         _page_l2 = self.page()
         dom = getattr(_page_l2, "_dom_text_len", -1) if _page_l2 is not None else -1
-        md_len_l2 = len(self._markdown_text or "")
+        # 未闭合图表还没有可交付的正文，不把其源码算成积压文字。
+        md_len_l2 = len(self._markdown_text or "") - self.__dict__.get("_svg_pending", 0)
         now_l2 = time.monotonic()
         if dom >= 0 and dom != self._sentinel_stall_dom:
             # dom 变化：刷新停滞基准
@@ -2370,7 +2598,7 @@ class CodeWebViewer(ServoView):
             self._stable_md_len = 0
             self._last_rendered_markdown = ""
             self._schedule_render(immediate=True)
-        md_len = len(self._markdown_text or "")
+        md_len = md_len_l2
         if time.monotonic() < self.__dict__.get("_v2_first_reveal_until", 0):
             return  # 大包首帧只显示几个字，给逐帧揭示留出第一个显示窗口。
         if md_len < 800:
@@ -2785,6 +3013,7 @@ class CodeWebViewer(ServoView):
         """作废未完成的绘制带切换（冻结/复用/页面重载前）。"""
         if self._band_pending is None:
             return
+        native = isinstance(self._band_pending, int)
         self._band_pending = None
         self._band_marker_seen = False
         self._band_retries = 0
@@ -2793,10 +3022,16 @@ class CodeWebViewer(ServoView):
         # JS 移动页面先于合成帧到达。撤销时要一起退回已确认的绘制起点，
         # 否则恢复后可见区仍在旧带内，_sync_visible_band 会直接跳过校正。
         self._band_target = self._paint_y
+        if native:
+            extent = round(max(self.height(), self._paint_y) * self.devicePixelRatioF())
+            self._move_plane(self._paint_y, min(1 << 24, extent))
+            self._image_generation = None
+            return
         offset = self._paint_y / (self.__dict__.get("_zoom") or 1.0)
         self.runJavaScript(
             "window._dfxBandMarker?.remove(); delete window._dfxBandMarker;"
-            f"document.documentElement.style.setProperty('--dfx-page-top', '-{offset}px');"
+            f"if(window._dfxBandStyle?.sheet?.cssRules[0])window._dfxBandStyle.sheet.cssRules[0].style.top='-{offset}px';"
+            f"else document.documentElement.style.setProperty('--dfx-page-top', '-{offset}px');"
         )
         # 已丢弃的帧仍参与宿主的脏行比较，下一帧必须重建完整图像。
         self._image_generation = None
@@ -2879,11 +3114,13 @@ class CodeWebViewer(ServoView):
         self._webgl_ctx_lost_count = 0
 
     def _on_js_ready(self):
+        self._reset_plane()
         self._band_input = []
         self._band_release_guard()
         self._band_pending = None
         self._band_target = 0
         self._band_marker_seen = False
+        self.__dict__.pop("_band_motion", None)
         self._paint_y = 0
         self._is_js_ready = True
         if self._canvas_visibility is not None:
@@ -2892,6 +3129,8 @@ class CodeWebViewer(ServoView):
         self._mark_self_heal_success()
         # [render-watchdog] 骨架就绪后必有补渲，从这一刻起盯落地
         self._arm_render_watchdog()
+        self.__dict__.pop("_installed_mode", None)
+        self.__dict__.pop("_installed_font", None)
         # 同步简洁模式标志到 JS（统一走 sync_compact_mode_to_js）
         self.sync_compact_mode_to_js()
         # 简洁模式下工具与思考区放正文下方（用户 2026-11-02 诉求，取代吸顶）
@@ -3702,6 +3941,38 @@ class CodeWebViewer(ServoView):
                 .lineno {{ width: 32px; text-align: right; padding-right: 8px !important; color: #606060; border-right: 1px solid #404040; user-select: none; font-size: {
             small_font_size
         }px; line-height: 1.5; }}
+                .dfx-code {{
+                    position: relative; margin: 12px 0;
+                    border: 1px solid var(--code-border); border-radius: 10px;
+                    font-family: var(--dfx-font-mono, {mono_font});
+                    box-shadow: 0 2px 6px rgba(0,0,0,0.07);
+                }}
+                .dfx-code-bar {{
+                    position: relative; padding: 6px 86px 6px 10px; height: 30px; line-height: 30px;
+                    background: var(--code-toolbar); border-bottom: 1px solid var(--code-border);
+                    border-radius: 10px 10px 0 0;
+                }}
+                .dfx-code-lang, .dfx-code-plain {{
+                    display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+                    color: var(--text-muted);
+                }}
+                .dfx-code-lang {{ color: var(--accent-text); font-weight: bold; }}
+                .dfx-code-bar .code-btn {{
+                    position: absolute; top: 6px; right: 14px;
+                    width: 30px; height: 30px; padding: 0; border: 0; border-radius: 6px;
+                    background: transparent var(--dfx-icon-copy) center / 22px 22px no-repeat; cursor: pointer;
+                }}
+                .dfx-code-bar .code-btn[data-action="save_file"] {{
+                    right: 56px; background-image: var(--dfx-icon-save);
+                }}
+                @media (prefers-reduced-motion: no-preference) {{
+                    .dfx-code-bar .code-btn {{
+                        transition: background-color {Animations.HOVER_MS}ms ease-out;
+                    }}
+                }}
+                .dfx-code-bar .code-btn:active {{ background-color: var(--accent-soft-strong) !important; }}
+                .dfx-code-bar .code-btn:focus-visible {{ outline: 2px solid var(--accent); }}
+                .dfx-code > .code-container {{ padding-top: 8px; }}
                 /* 优化后的代码块布局：行号固定，代码可横向滚动 */
                 .code-container {{
                     display: flex;
@@ -3767,7 +4038,7 @@ class CodeWebViewer(ServoView):
                 /* 代码工具按钮 hover：原为硬编码白色叠加，浅色主题下几乎不可见。
                    改为按主题取反色叠加，保证两种主题下都有明确反馈。 */
                 .code-btn:hover {{
-                    background: {"rgba(15, 23, 42, 0.08)" if _is_light_diff else "rgba(255,255,255,0.08)"} !important;
+                    background-color: {"rgba(15, 23, 42, 0.08)" if _is_light_diff else "rgba(255,255,255,0.08)"} !important;
                 }}
 
                 .cm-collapsible {{
@@ -3961,7 +4232,7 @@ class CodeWebViewer(ServoView):
                     background: {"rgba(15, 23, 42, 0.05)" if _is_light_diff else "rgba(255, 255, 255, 0.04)"};
                 }}
                 .tool-streaming-preview {{ position: relative; }}
-                body[data-tool-activity] .tool-streaming-preview {{
+                head[data-tool-activity] ~ body .tool-streaming-preview {{
                     --sweep-violet: color-mix(in srgb, {TOOL_SWEEP_VIOLET} 72%, var(--text));
                     --sweep-cyan: color-mix(in srgb, {TOOL_SWEEP_CYAN} 72%, var(--text));
                     --sweep-core: color-mix(in srgb, {TOOL_SWEEP_CYAN} 14%, var(--text));
@@ -4009,7 +4280,7 @@ class CodeWebViewer(ServoView):
                     to {{ opacity: 1; transform: scale(1); }}
                 }}
                 .tool-sweep-band {{ display: none; }}
-                body[data-tool-activity] .tool-sweep-band {{
+                head[data-tool-activity] ~ body .tool-sweep-band {{
                     display: block;
                     position: absolute;
                     inset: 0;
@@ -4033,8 +4304,8 @@ class CodeWebViewer(ServoView):
                     }}
                 }}
                 @media (prefers-reduced-motion: reduce) {{
-                    body[data-tool-activity] .tool-streaming-preview {{ color: var(--text-secondary); }}
-                    body[data-tool-activity] .tool-sweep-band {{ display: none; animation: none; }}
+                    head[data-tool-activity] ~ body .tool-streaming-preview {{ color: var(--text-secondary); }}
+                    head[data-tool-activity] ~ body .tool-sweep-band {{ display: none; animation: none; }}
                 }}
 
                 .tool-block {{
@@ -6515,8 +6786,8 @@ class CodeWebViewer(ServoView):
                     var container = document.getElementById(containerId);
                     if (!container || !ops) return;
                     var nodes = window._blockNodes(container);
-                    var base = ops.base | 0;
-                    var del = ops.delete | 0;
+                    var base = Math.max(0, Math.min(nodes.length, ops.base | 0));
+                    var del = Math.max(0, Math.min(nodes.length - base, ops.delete | 0));
                     var items = ops.items || [];
                     // 同一运行行只更新预览文字与徽标，保留预览元素上的脉冲动画。
                     if (del === 1 && items.length === 1 && items[0].kind === 'tool') {{
@@ -6630,7 +6901,7 @@ class CodeWebViewer(ServoView):
                             const callId = wrap.firstElementChild.dataset.toolCallId;
                             const title = wrap.querySelector('.tool-progress-title');
                             const preview = wrap.querySelector('.tool-streaming-preview');
-                            if (document.body.hasAttribute('data-tool-activity') && !matchMedia('(prefers-reduced-motion: reduce)').matches) {{
+                            if (document.head.hasAttribute('data-tool-activity') && !matchMedia('(prefers-reduced-motion: reduce)').matches) {{
                                 const waiting = preview.hasAttribute('data-awaiting-args');
                                 const titleEnd = now + parseFloat(title.style.getPropertyValue('--enter-duration'));
                                 const clock = toolEntryClocks.get(callId) ?? {{start: now, titleEnd, preview: titleEnd, waiting}};
@@ -6706,10 +6977,12 @@ class CodeWebViewer(ServoView):
                         }}
                     }}
                     for (const victim of _victims) victim.remove();
-                    // 序号重排：删除+插入后整体按 DOM 顺序重编 data-block-index
-                    var all = window._blockNodes(container);
-                    for (var k = 0; k < all.length; k++) {{
-                        all[k].setAttribute('data-block-index', String(k));
+                    // 新块已有序号。只更新发生位移的旧后缀，避免重复写祖先属性导致 SVG 重新栅格化。
+                    var shift = items.length - del;
+                    if (shift) {{
+                        for (var k = base + del; k < nodes.length; k++) {{
+                            nodes[k].setAttribute('data-block-index', String(k + shift));
+                        }}
                     }}
                     // 新节点的后处理：表格包裹 / 图表初始化 / 公式 / 工具块栏 / 折叠态恢复
                     if (made.length && typeof window._wrapTablesIn === 'function') window._wrapTablesIn(made);
@@ -6746,6 +7019,8 @@ class CodeWebViewer(ServoView):
                     reasoning: false, // 当前尾态是否属于思考块（决定 think-compact 类）
                     credit: 0,        // 不足一个字符的本帧时间预算留给下一帧
                     charsPerMs: 0,
+                    rampUntil: 0,     // 大包的首几帧平滑起步
+                    drainBy: 0,       // 本次突发的追赶截止点
                     arrival: 0,       // 同一块上次入队时间
                     period: 90,       // 正文通常每 80~100ms 一批
                     richTargets: [],  // 已格式化尾部待写入的文本节点，按逆序消费
@@ -6838,6 +7113,13 @@ class CodeWebViewer(ServoView):
                     if (!st.buf) return;
                     var now = (typeof ts === 'number' && ts > 0) ? ts : performance.now();
                     accrueRevealCredit(st, now);
+                    // 启动期不把加载骨架花掉的时间兑成整段文字。之后按实际剩余
+                    // 时间还清积压，不给每个后续小包重开一次完整的起步窗口。
+                    if (now < st.rampUntil) {{
+                        st.credit = Math.min(st.credit, 4);
+                    }} else if (st.drainBy) {{
+                        st.charsPerMs = st.buf.length / Math.max(16, st.drainBy - now);
+                    }}
                     var n = Math.min(st.buf.length, Math.floor(st.credit));
                     if (!n) {{
                         st.raf = requestAnimationFrame(window._v2LiveStep);
@@ -6919,8 +7201,17 @@ class CodeWebViewer(ServoView):
                         st.period += (Math.min(gap, 140) - st.period) * 0.35;
                     }}
                     st.arrival = now;
-                    // 略留余量吸收包间抖动。单字无需等凑包，突发长文最多摊到 200ms。
-                    const span = Math.min(200, Math.max(st.period * 1.25, st.buf.length * 3));
+                    // 对孤立突发和连续小包使用不同的时钟。持续到达时根据积压
+                    // 自适应赶上输入，单个大段则保留可辨认的前几步。
+                    if (!st.raf) {{
+                        const burst = st.buf.length >= 48 && (gap > 250 || st.last === 0);
+                        st.rampUntil = burst ? now + 85 : 0;
+                        st.drainBy = burst ? now + Math.min(480, 160 + Math.sqrt(st.buf.length) * 17) : 0;
+                    }} else if (st.drainBy && gap >= 16) {{
+                        st.drainBy = Math.max(st.drainBy, now + st.period);
+                    }}
+                    const span = st.drainBy ? Math.max(16, st.drainBy - now)
+                        : Math.min(200, Math.max(st.period * 1.25, st.buf.length * 3));
                     st.charsPerMs = Math.max(1 / 32, st.buf.length / span);
                     if (!st.raf) {{
                         st.credit = st.buf.length === 1 ? 1 : 0.5;
@@ -7525,6 +7816,8 @@ class CodeWebViewer(ServoView):
                 }}
                 {_CONTENT_AUTOSCROLL_JS}
                 function reportHeight(explicitToggle) {{
+                    // 拼图期间 body 临时受限于视口高度，撤下样式时会重新测量。
+                    if (document.getElementById('dfx-export-style')) return;
                     // 正文「实体内容」选择器：本身承载信息但没有可见文本的节点。
                     // 纯图表正文（```widget / echarts / mermaid / 图片 / 公式）的
                     // textContent 近乎 0，只按字符数判定会把它当成白屏（见第 5 字段
@@ -9479,9 +9772,13 @@ class CodeWebViewer(ServoView):
             return
         try:
             js = self._font_css_js()
+            if self.__dict__.get("_scene_replay") and self.__dict__.get("_installed_font") == js:
+                return
+            signature = js
             # 沙箱 widget iframe 与 mermaid 的字体是 init 期常量，需随变量一起重推
             js = "if(typeof window._refreshWidgetVars==='function')window._refreshWidgetVars();" + js
             page.runJavaScript("try{" + js + "}catch(err){if(window.console)console.warn('[font] apply failed',err);}")
+            self._installed_font = signature
         except RuntimeError:
             pass
 
@@ -9710,6 +10007,12 @@ class CodeWebViewer(ServoView):
         cover = self.page().__dict__.get("_history_cover")
         if cover is None:
             return script
+        if (
+            self.__dict__.get("_shared_script_thread") and self._frame_capacity
+            and not self._paint_y and self._band_pending is None
+            and self.height() <= self._surface_height()
+        ):
+            return cover.stamp_content(self, script)
         # 先上报正文高度，再给宿主布局和 Chromium 合成新尺寸的机会。
         return cover.prepare_web_content(script) + (
             "\n;requestAnimationFrame(() => { reportHeight(); requestAnimationFrame(() => "
@@ -9939,6 +10242,7 @@ class CodeWebViewer(ServoView):
 
             # v1 的段落差量可能在 SVG 内部空行切开。图表统一走完整块渲染。
             visible = _svg_stream_prefix(self._markdown_text, self._stream_scan_applicable(self._markdown_text))
+            self._svg_progress(len(self._markdown_text) - len(visible))
             if visible is not self._markdown_text or "<svg" in self._markdown_text.lower():
                 if visible != self._last_rendered_markdown:
                     self._last_rendered_markdown = visible
@@ -10381,6 +10685,7 @@ class CodeWebViewer(ServoView):
         if timer is not None:
             timer.stop()
         self._v2_tail_settle_key = None
+        self.__dict__.pop("_v2_prose_progress", None)
         self._v2_first_reveal_until = 0.0
         self._v2_live_key = ""
         self._v2_live_sent = ""
@@ -10427,6 +10732,77 @@ class CodeWebViewer(ServoView):
     @staticmethod
     def _has_structured_content(text: str) -> bool:
         return any(marker in text for marker in ("<", "```", "~~~", "$", "|", "!["))
+
+    def _svg_progress(self, pending: int):
+        """显示未闭合图表的接收进度。每 256 字更新一次，绝不插入半截源码。"""
+        old = self.__dict__.get("_svg_pending", 0)
+        self._svg_pending = pending
+        if old // 256 == pending // 256:
+            return
+        if pending < 256:
+            self.runJavaScript("document.getElementById('dfx-svg-progress')?.remove();reportHeightDebounced()")
+            return
+        self.runJavaScript(
+            "(()=>{const body=document.getElementById('content-placeholder');if(!body)return;"
+            "let p=document.getElementById('dfx-svg-progress');"
+            "if(!p){p=document.createElement('div');p.id='dfx-svg-progress';p.setAttribute('role','status');"
+            "p.style.cssText='padding:8px 0;font-size:0.9em;opacity:.72';body.after(p);}"
+            f"p.textContent='正在绘制图表 · 已接收 {pending} 个字符';reportHeightDebounced();}})()"
+        )
+
+    def _v2_chart_blocks(self, blocks, active):
+        """按完整图表切分渲染快照，流式和结束态使用相同的已完成块。"""
+        live = active is not None and active >= 0 and blocks[active].get("type") == "text"
+        if not live:
+            self.__dict__.pop("_chart_prefix", None)
+        if not live and self.__dict__.get("_svg_pending"):
+            self._svg_progress(0)
+        if not live and (self._streaming or blocks[-1].get("type") != "text"):
+            return blocks, active
+        index = active if live else len(blocks) - 1
+        source = blocks[index].get("text") or ""
+        if live and index == len(blocks) - 1 and not blocks[index].get("_output_phase"):
+            cache = self.__dict__.get("_chart_prefix")
+            if cache is not None:
+                result = cache.split(source)
+                if result is not None:
+                    charts, tail, pending = result
+                    self._svg_progress(pending)
+                    if charts:
+                        return self._chart_parts(blocks, index, charts, tail, True)
+                    if not pending:
+                        return blocks, active
+                self.__dict__.pop("_chart_prefix", None)
+        if not live and "svg" not in source.lower():
+            return blocks, active
+        ends = [] if index == len(blocks) - 1 and "svg" in source.lower() else None
+        visible = _svg_stream_prefix(source, self._stream_scan_applicable(source), chart_ends=ends)
+        if live:
+            self._svg_progress(len(source) - len(visible))
+        elif visible is not source:
+            return blocks, active  # 结束时仍由正式渲染器处理不完整的图表。
+        if ends:
+            self._band_has_svg = True
+        if ends and not _text_has_protocol_tag(visible) and not blocks[index].get("_output_phase"):
+            # 不修改消息数据和工具锚点。关闭图表时只追加这张图，
+            # 后续短正文沿用逐帧队列，避免每包都替换已有的 SVG。
+            charts = [visible[start:end] for start, end in zip([0, *ends[:-1]], ends)]
+            if live and self.__dict__.get("_composite_band"):
+                self._chart_prefix = ChartPrefix(charts)
+            return self._chart_parts(blocks, index, charts, visible[ends[-1]:], live)
+        if visible is not source:
+            blocks = list(blocks)
+            blocks[index] = {**blocks[index], "text": visible}
+        return blocks, active
+
+    @staticmethod
+    def _chart_parts(blocks, index, charts, tail, live):
+        parts = list(blocks[:index])
+        parts.extend({"type": "text", "text": text} for text in charts)
+        tail = tail.lstrip("\r\n")
+        if tail:
+            parts.append({"type": "text", "text": tail})
+        return parts, (len(parts) - 1 if tail else -1) if live else None
 
     def _v2_live_active(self, blocks, active: Optional[int] = None) -> Optional[int]:
         """本批可走纯文本尾态的活动块下标；None = 走常规全量渲染。
@@ -10763,10 +11139,20 @@ class CodeWebViewer(ServoView):
         # v2 终渲染增量（finish_streaming 置位）：结束态变化均由块级 diff 表达，
         # 不清容器 → 免掉 Chromium 整卡重排（实测 450~490ms）。
         # 单次消费；_v2_last 为空（首帧 / ctx 清缓存）时仍走全量。
+        active = active_block_index(blocks, True) if self._streaming else None
+        if active is not None and self._v2_active_block_finalized(blocks, active, finalize_requested):
+            # 已定型：-1 不被任何 idx 命中 → 全块按完成态渲染（含 markdown 正式化）
+            active = -1
+        blocks, active = self._v2_chart_blocks(blocks, active)
         finishing_key = ""
+        previous_prose = self.__dict__.pop("_v2_prose_progress", None)
         if self.__dict__.get("_v2_finalize_incremental", False):
             if blocks[-1].get("type") == "text" and self._v2_live_key == live_key(len(blocks) - 1):
                 finishing_key = self._v2_live_key
+            elif previous_prose and blocks[-1].get("type") == "text":
+                index, prefix, prior_key = previous_prose
+                if index == len(blocks) - 1 and (blocks[-1].get("text") or "").startswith(prefix):
+                    finishing_key = prior_key
             self._v2_finalize_incremental = False
             if self._v2_last is not None:
                 force_full = False
@@ -10776,16 +11162,6 @@ class CodeWebViewer(ServoView):
             # 容器将被清空 → live 节点也随之消失，尾态必须回到「未下发」状态
             self._v2_reset_live()
 
-        active = active_block_index(blocks, True) if self._streaming else None
-        if active is not None and self._v2_active_block_finalized(blocks, active, finalize_requested):
-            # 已定型：-1 不被任何 idx 命中 → 全块按完成态渲染（含 markdown 正式化）
-            active = -1
-        if active is not None and active >= 0 and blocks[active].get("type") == "text":
-            source = blocks[active].get("text") or ""
-            visible = _svg_stream_prefix(source, self._stream_scan_applicable(source))
-            if visible is not source:
-                blocks = list(blocks)
-                blocks[active] = {**blocks[active], "text": visible}
         live_index = self._v2_live_active(blocks, active)
         live_key_now = ""
         live_text = ""
@@ -10966,7 +11342,40 @@ class CodeWebViewer(ServoView):
         # - force_full：本批 html 已含全量文本，且会替换/清空 live 节点
         #   → 丢弃缓冲（补回去就是重复文本）。
         # - 工具等旁支 patch 保留正文队列；切换活动块时才结算上一块。
-        if finishing_key and mr.content and mr.content[-1].kind == KIND_TEXT:
+        # 短表格、公式、价格和竖线会走整块 Markdown 补丁。使用真实节点的
+        # 可见进度交接，只揭示正文，不拆解公式、表格、代码和图表的内部节点。
+        target = mr.content[-1] if mr.content else None
+        if self._streaming and not ctx.inline_groups:
+            target = mr.content[-2] if len(mr.content) >= 2 else None
+        fresh_prose = (
+            self.__dict__.pop("_reveal_first_completion", False)
+            and not self._streaming and not self._is_history and first_render
+            and target and target.kind == KIND_TEXT and blocks[-1].get("type") == "text"
+        )
+        if (
+            target and target.kind == KIND_TEXT and active == len(blocks) - 1
+            and blocks[-1].get("type") == "text" and live_index is None
+        ):
+            source = blocks[-1].get("text") or ""
+            if len(source) < self._LIVE_MIN_CHARS and "<" not in source:
+                # 普通尾部遇到首个结构标记时，旧节点即将被替换。
+                # 转移显示进度后废止旧游标，防止跨越阈值时重复追加前缀。
+                if self._v2_live_key == live_key(active):
+                    if source.startswith(self._v2_live_sent) and not force_full:
+                        finishing_key = self._v2_live_key
+                    self._v2_reset_live()
+                self._v2_prose_progress = (active, source, target.key)
+                fresh_prose = first_render and len(blocks) == 1
+                if previous_prose and not force_full:
+                    index, prefix, prior_key = previous_prose
+                    if index == active and prior_key != target.key and source.startswith(prefix):
+                        finishing_key = prior_key
+        if finishing_key and target and finishing_key == target.key:
+            # 补丁只移除统计节点时保持原队列，不能先清空仍在推进的目标。
+            finishing_key = ""
+        if fresh_prose:
+            js.append("var _shownAtFinish=0;")
+        elif finishing_key and target and target.kind == KIND_TEXT:
             # 最后一批可能和完成信号同时抵达。用当前可见字数接续到完成态的节点。
             js.append(
                 "var _finishedLive=window._v2LiveNode('content-placeholder',"
@@ -11086,8 +11495,8 @@ class CodeWebViewer(ServoView):
         # 纯文字追加由逐帧揭示负责滚动和高度上报，结构补丁及富文本替换才需要整卡收尾。
         if _has_patch_ops or force_full or groups_js is not None or _pending_tail is not None:
             js.append(f"if(typeof window._v2AfterPatch==='function')window._v2AfterPatch({str(self._streaming).lower()},{str(ctx.inline_groups).lower()});")
-        if finishing_key:
-            final_key = json.dumps(mr.content[-1].key).decode("utf-8")
+        if (finishing_key or fresh_prose) and target:
+            final_key = json.dumps(target.key).decode("utf-8")
             js.append(
                 f"var _finished=window._v2LiveNode('content-placeholder',{final_key});"
                 "if (_finished && _shownAtFinish !== undefined && _finished.textContent.length > _shownAtFinish) {"
@@ -11879,6 +12288,8 @@ class CodeWebViewer(ServoView):
                 仍全部同步执行。
         """
         self._streaming = False
+        self.__dict__.pop("_chart_prefix", None)
+        self._svg_progress(0)
         # [T-014] 埋点落日志：源码运行（_diag_trace_enabled）时输出本卡扫描放大比，
         # 供 text5mb 档从 bench 日志直接读取，不依赖外部探针。
         if _diag_trace_enabled():
@@ -12829,7 +13240,12 @@ class CodeWebViewer(ServoView):
         if self.__dict__.get("_exporting_image"):
             raise RuntimeError("消息图片正在导出")
         self._exporting_image = True
+        restore_plane = self.__dict__.get("_plane_active", False)
         try:
+            if restore_plane:
+                # 导出样式自行移动正文，不能再叠加合成器位移。中途取消也要恢复。
+                self._band_release_guard()
+                self._export_token = self._band_pending = self._move_plane(0, 0)
             geometry = yield prepare
             if not geometry or min(geometry) <= 0:
                 raise RuntimeError("无法测量消息正文")
@@ -12906,7 +13322,27 @@ class CodeWebViewer(ServoView):
         finally:
             self._exporting_image = False
             if not sip.isdeleted(self) and self.page():
-                self.page().runJavaScript("document.getElementById('dfx-export-style')?.restore()")
+                restore = "document.getElementById('dfx-export-style')?.restore()"
+                if restore_plane and self.__dict__.get("_plane_active") and self._band_pending == self._export_token:
+                    # 导出帧通过截图通道交付。普通画面停在导出前，等页面撤销样式后再恢复位移。
+                    token = self._export_token
+                    self._band_target = min(self._paint_y, max(0, self.height() - self._surface_height()))
+                    self._band_guard_timer.start(2000)
+
+                    def restored(_):
+                        if not sip.isdeleted(self) and self._band_pending == token:
+                            self._request_band(self._band_target)
+                            self.update_height()
+
+                    # JS 回执早于恢复后的显示列表。沿用导出截图的稳定帧屏障，
+                    # 避免把导出用的短 body 当作长文档来平移。
+                    def layout_restored(_):
+                        if not sip.isdeleted(self) and self._band_pending == token:
+                            self.captureFrame(restored)
+
+                    self.page().runJavaScript(restore + ";document.body.offsetHeight", layout_restored)
+                else:
+                    self.page().runJavaScript(restore)
 
     def _capture_full_content_legacy(self) -> "QPixmap":
         """截取消息的完整内容为一张高清大图（3x 物理像素 + 实心背景合成）

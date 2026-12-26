@@ -117,3 +117,16 @@ def test_cache_key_isolated_by_formatter():
     assert _highlight_block_cached.cache_info().hits >= 2, "各自二次调用应命中"
     # 注：noclasses=False 的 class 化产物与 style 无关（颜色在主题 CSS，B3 语义），
     # 不同 style 产物逐字相同属预期；key 隔离由 misses==2 + 各自 hits 证明。
+
+
+def test_repeated_code_blocks_share_toolbar_styles():
+    import base64
+
+    from app.widgets.card_render_core import _wrap_code_blocks_with_copy_button_web
+
+    html = _wrap_code_blocks_with_copy_button_web('<pre><code class="language-python">a &lt; b</code></pre>' * 20)
+    assert html.count('data-action="copy"') == html.count('data-action="save_file"') == 20
+    assert html.count('data-lang="python"') == 20
+    assert html.count(base64.b64encode(b"a < b").decode()) >= 20
+    assert html.count('class="line-numbers">1<') == 20
+    assert "box-shadow:" not in html and "justify-content:" not in html

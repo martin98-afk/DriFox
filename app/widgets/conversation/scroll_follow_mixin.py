@@ -129,11 +129,24 @@ class ScrollFollowMixin:
         if self.__dict__.get("_thumb_dragging"):
             # 拖动滑块可能直接跨过数百轮，松手时优先加载落点。
             self._scroll_sync_timer.start(90)
+        elif (
+            self._programmatic_scroll_depth <= 0 and self.__dict__.get("_history_motion")
+            and self.__dict__.get("_batch_placeholders") and self._has_recent_user_scroll_input()
+            and self.chat_container.__dict__.get("_scene_replay")
+            and abs(self._history_motion[1]) * 0.24 > 2 * self.chat_scroll_area.viewport().height()
+        ):
+            # 真实输入抢占低频布局同步。同一个输入只提交一次，让本轮绘制前拿到回复。
+            motion = self._history_motion
+            if self.__dict__.get("_scheduled_motion") is not motion:
+                self._scheduled_motion = motion
+                self._scroll_sync_timer.start(0)
+                if (idle := self.chat_container.__dict__.get("_scene_idle")) is not None and idle.isActive():
+                    idle.start()
         elif not self._scroll_sync_timer.isActive():
             # 长会话滚入占位区时尽早补上真实卡片，建卡自身受 4ms 预算限制。
             # 普通布局更新维持低频，连续滚轮不重启已有计时器。
             restore = self.__dict__.get("_batch_placeholders") and self._has_recent_user_scroll_input()
-            self._scroll_sync_timer.start(32 if restore else 100)
+            self._scroll_sync_timer.start(16 if restore else 100)
         # 用户刚移动视口后，把当前可见消息的位置记为锚点。后续 WebEngine
         # 高度回报、懒加载重建或列表回收改变布局时，按这条消息复位视口，避免
         # 用「距底距离」猜测收缩发生在哪一侧。输入钩子先于 setValue 调用，

@@ -305,8 +305,198 @@ def _fetch_models(config):
     return out
 
 
+# ── Tibo 不定时重置公告（codex-reset.com feed）───────────────────
+
+_TIBO_FEED_URL = "https://codex-reset.com/api/feed"
+_TIBO_ALERT_KINDS = ("signal", "candidate")  # signal=重置公告, candidate=重置动态
+_TIBO_FEED_INTERVAL_S = 60.0
+_TIBO_LOCK_STALE_S = 45.0
+_TIBO_SEEN_MAX = 200
+_tibo_lock = threading.Lock()
+_tibo_seen = None  # set[str] | None，None = 尚未从磁盘加载
+_tibo_watcher_started = False
+
+
+def _notify_desktop(title: str, message: str) -> bool:
+    """经能力池 ui.notify（InfoBar）弹提示；返回是否已交给宿主。"""
+    try:
+        from app.plugins.sdk import caps_for
+
+        notify = caps_for("ui.notify", plugin="system-providers", surface="ui")
+        if notify is not None:
+            # duration=0：InfoBar 不自动关闭，只能手动点关闭按钮
+            notify(title, message, kind="info", duration=0)
+            return True
+        from loguru import logger
+
+        logger.debug("[OpenAI Codex OAuth] ui.notify 能力不可用，跳过重置公告提示")
+    except Exception as e:
+        from loguru import logger
+
+        logger.debug(f"[OpenAI Codex OAuth] 重置公告提示发送失败: {e}")
+    return False
+
+
+def _tibo_state_path():
+    from app.plugins.sdk import get_app_data_dir
+
+    return get_app_data_dir() / "codex_oauth_reset_feed_state.json"
+
+
+def _tibo_load_seen():
+    """加载已通知公告 id（模块缓存，无状态文件时为空集）。"""
+    global _tibo_seen
+    if _tibo_seen is not None:
+        return _tibo_seen
+    seen: set = set()
+    try:
+        import json
+
+        data = json.loads(_tibo_state_path().read_text(encoding="utf-8"))
+        raw = data.get("seen") if isinstance(data, dict) else None
+        if isinstance(raw, list):
+            seen = {str(x) for x in raw}
+    except Exception:
+        pass
+    _tibo_seen = seen
+    return seen
+
+
+def _tibo_save_seen(seen) -> None:
+    try:
+        import json
+
+        path = _tibo_state_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        ids = sorted(seen)[-_TIBO_SEEN_MAX:]
+        path.write_text(json.dumps({"seen": ids}, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _tibo_clean_text(text) -> str:
+    import re
+
+    cleaned = re.sub(r"https?://\S+", "", str(text or ""))
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned[:179] + "…" if len(cleaned) > 180 else cleaned
+
+
+def _tibo_time_label(iso) -> str:
+    """公告时间 → 本地时间 MM/DD HH:MM。"""
+    try:
+        from datetime import datetime
+
+        dt = datetime.fromisoformat(str(iso).replace("Z", "+00:00")).astimezone()
+        return dt.strftime("%m/%d %H:%M")
+    except Exception:
+        return ""
+
+
+def _tibo_lock_path():
+    return _tibo_state_path().with_name("codex_oauth_reset_feed.lock")
+
+
+def _tibo_acquire_check_slot() -> bool:
+    """跨线程/跨实例（热重载遗留线程）去重：锁文件 mtime 在 45s 内视为本轮已查过。"""
+    import os
+
+    path = _tibo_lock_path()
+    try:
+        if path.exists() and time.time() - path.stat().st_mtime < _TIBO_LOCK_STALE_S:
+            return False
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch(exist_ok=True)
+        os.utime(path, None)
+        return True
+    except Exception:
+        return False
+
+
+def _check_tibo_reset() -> None:
+    """轮询 Tibo 的 Codex 重置公告 feed：新的 signal/candidate 经 ui.notify 提示。
+
+    无状态文件（首次）只播种现有公告不补弹历史；发送失败不记 seen 下轮重试。
+    """
+    if not _tibo_acquire_check_slot():
+        return
+
+    status, data = _usage().http_json(
+        _TIBO_FEED_URL,
+        headers={"Accept": "application/json", "User-Agent": "drifox-codex-oauth/1.0"},
+    )
+    if status != 200 or not isinstance(data, dict):
+        return
+    tweets = data.get("tweets")
+    if not isinstance(tweets, list):
+        return
+    alertable = [
+        t
+        for t in tweets
+        if isinstance(t, dict)
+        and isinstance(t.get("id"), str)
+        and str(t.get("kind") or "") in _TIBO_ALERT_KINDS
+    ]
+    alertable.sort(key=lambda t: str(t.get("at") or ""))
+
+    try:
+        state_exists = _tibo_state_path().exists()
+    except Exception:
+        state_exists = False
+
+    with _tibo_lock:
+        seen = _tibo_load_seen()
+        if not state_exists:
+            seen.update(t["id"] for t in alertable)
+            _tibo_save_seen(seen)
+            return
+        changed = False
+        for t in alertable:
+            tid = t["id"]
+            if tid in seen:
+                continue
+            title = "Codex 重置公告" if str(t.get("kind")) == "signal" else "Codex 重置动态"
+            text = _tibo_clean_text(t.get("text"))
+            when = _tibo_time_label(t.get("at"))
+            message = f"{when} · {text}" if when else text
+            if _notify_desktop(title, message):
+                seen.add(tid)
+                changed = True
+        if changed:
+            _tibo_save_seen(seen)
+
+
+def _start_tibo_watcher() -> None:
+    """启动后台守护线程检查 Tibo 重置公告：不依赖当前选中的 provider。
+
+    仅在有 QApplication（真实运行）时启动，测试/无 GUI 环境不拉线程。
+    """
+    global _tibo_watcher_started
+    if _tibo_watcher_started:
+        return
+    try:
+        from PyQt5.QtWidgets import QApplication
+
+        if QApplication.instance() is None:
+            return
+    except Exception:
+        return
+    _tibo_watcher_started = True
+
+    def _loop():
+        time.sleep(10)
+        while True:
+            try:
+                _check_tibo_reset()
+            except Exception:
+                pass
+            time.sleep(_TIBO_FEED_INTERVAL_S)
+
+    threading.Thread(target=_loop, daemon=True, name="codex-tibo-reset-watch").start()
+
+
 def _fetch_usage(config):
-    """套餐用量钩子：GET /backend-api/wham/usage（primary → rolling，secondary → weekly）。"""
+    """套餐用量钩子：GET /backend-api/wham/usage + Tibo 不定时重置公告检查。"""
     oa = _usage()
     api_key = str((config or {}).get("API_KEY", "") or "").strip()
     try:
@@ -317,6 +507,8 @@ def _fetch_usage(config):
     account_id = str(entry.get("account_id") or "")
     if not access:
         return None
+    _start_tibo_watcher()
+    _check_tibo_reset()
     return oa.fetch_codex_wham_usage(access, account_id)
 
 
@@ -339,6 +531,7 @@ def _usage():
 
 def register(registry):
     """注册 OpenAI Codex (OAuth) 服务商定义"""
+    _start_tibo_watcher()
     registry.register(
         ProviderDef(
             name="OpenAI Codex (OAuth)",

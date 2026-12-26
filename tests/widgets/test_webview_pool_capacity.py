@@ -28,6 +28,26 @@ class _FakeViewer(QWidget):
         return object()  # 非 None 即可
 
 
+def test_history_mapping_expires_only_if_not_claimed(qtbot):
+    pool = wvp.WebViewPool()
+    view = _FakeViewer()
+    events = []
+    view.setFramesPaused = events.append
+    view._history_transfer = True
+    assert pool.release(view)
+    assert pool.acquire() is view
+    qtbot.wait(5)
+    assert not events
+    assert pool.release(view)
+    assert not events
+    qtbot.waitUntil(lambda: events == [True])
+    assert pool.acquire() is view
+    view._history_transfer = False
+    assert pool.release(view)
+    assert events == [True, True]
+    pool.clear()
+
+
 def test_default_capacity_unchanged(monkeypatch):
     """不设 env → 上限 2（默认行为与 fd440524f 一致）；非法/缺失/<1 同样回退 2"""
     monkeypatch.delenv("DRIFOX_POOL_MAX_IDLE", raising=False)

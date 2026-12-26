@@ -26,6 +26,7 @@ from PyQt5.QtCore import (
     QPoint,
     QRect,
     QRectF,
+    QSignalBlocker,
     QSize,
     Qt,
     QTimer,
@@ -350,8 +351,9 @@ class CustomTabButton(QWidget):
             anim.setEndValue(target)
             anim.setCurrentTime(anim.duration())
             return
-        anim.setStartValue(current)
-        anim.setEndValue(target)
+        with QSignalBlocker(anim):
+            anim.setStartValue(current)
+            anim.setEndValue(target)
         anim.start()
 
     def _on_hover_value(self, value) -> None:
@@ -769,8 +771,9 @@ class _TabSegment(QWidget):
             self._plate_alpha = target
             self.update()
             return
-        self._plate_anim.setStartValue(self._plate_alpha)
-        self._plate_anim.setEndValue(target)
+        with QSignalBlocker(self._plate_anim):
+            self._plate_anim.setStartValue(self._plate_alpha)
+            self._plate_anim.setEndValue(target)
         self._plate_anim.start()
 
     def _on_plate_value(self, value) -> None:
@@ -1131,21 +1134,19 @@ class TabIndicatorController(QObject):
         animate=False 用于布局平移场景（resize / 增删 / 折行平移）：按钮整组
         瞬移时胶囊跟随瞬移，只有显式切换激活 tab 才做滑动动画。
 
-        ★ 动画运行中一律只重定向目标（setEndValue），绝不能瞬移：切换动画
-        期间新 tab 的文字动画逐帧 setStyleSheet（字重 400→600），label 的
-        sizeHint 变化会触发 layout invalidate → LayoutRequest → 宿主 hover
-        sync 以 animate=False 回到这里。若此路径 stop+setGeometry，切换动画
-        会被自己的副作用在第一帧就杀掉（真实平台必现；offscreen 无字体不触发）。
+        布局校正只更新终点，不打断在途动画。主动连点则从眼前的位置重新出发。
         """
         if target.width() <= 0:
             # 布局还没跑（首帧 / 刚 add），geometry 无效；一拍后由宿主
             # hover sync 兜底钉位
             return
-        if self._anim.state() == QAbstractAnimation.Running:
-            self._indicator.show()
-            if QRect(self._anim.endValue()) != target:
+        if self.running and Animations.motion_enabled():
+            if self._anim.endValue() == target:
+                return
+            if not animate:
                 self._anim.setEndValue(target)
-            return
+                return
+            self._anim.stop()
         if not animate or not Animations.motion_enabled() or not self._indicator.isVisible():
             self._anim.stop()
             self._indicator.setGeometry(target)
@@ -1154,9 +1155,9 @@ class TabIndicatorController(QObject):
         if QRect(self._indicator.geometry()) == target:
             return
         # 从当前几何续接（连点两个 tab 时从中途位置拐向新目标，不跳变）
-        self._anim.stop()
-        self._anim.setStartValue(self._indicator.geometry())
-        self._anim.setEndValue(target)
+        with QSignalBlocker(self._anim):
+            self._anim.setStartValue(self._indicator.geometry())
+            self._anim.setEndValue(target)
         self._anim.start()
 
 

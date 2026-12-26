@@ -1,0 +1,192 @@
+"""历史正文的只读绘制命令。资源不引用网页、画布、进程或映射。"""
+
+from weakref import WeakValueDictionary, ref
+
+from PyQt5 import sip
+from PyQt5.QtCore import QPointF, QTimer
+from PyQt5.QtGui import QImage
+
+try:
+    from compression import zstd as codec
+except ImportError:
+    import zlib as codec
+
+
+class _Strip:
+    __slots__ = ("data", "__weakref__")
+
+    def __init__(self, data):
+        self.data = data
+
+
+# 压缩结果完全相同才合并，弱索引不延长资源生命期。每条指令自带行号和行数。
+_strips = WeakValueDictionary()
+
+
+class RasterScene:
+    def __init__(self, pixels, width, height):
+        stride = width * 4
+        self.commands = []
+        self.length = 0
+        # 行带不跨像素行。按缓存占用限制单次解码的峰值。
+        rows = max(1, min(128, 512 * 1024 // stride))
+        for y in range(0, height, rows):
+            end = min(y + rows, height)
+            data = codec.compress(pixels[y * stride : end * stride], level=1)
+            resource = _strips.get(data)
+            if resource is None:
+                resource = _Strip(data)
+                _strips[data] = resource
+            self.commands.append((y, end, resource))
+            self.length += len(data) + 128
+
+    def __len__(self):
+        return self.length
+
+    def decode(self, size):
+        image = QImage(size, QImage.Format_RGBA8888_Premultiplied)
+        stride = image.bytesPerLine()
+        bits = image.bits()
+        bits.setsize(image.sizeInBytes())
+        for y, end, resource in self.commands:
+            bits[y * stride : end * stride] = codec.decompress(resource.data)
+        return image
+
+    def paint(self, painter, rect, width, ratio):
+        # 只解开与本次曝光重叠的行带。物理行号除以原始倍率，保留亚像素位置。
+        top, bottom = rect.top() * ratio, (rect.bottom() + 1) * ratio
+        for y, end, resource in self.commands:
+            if y >= bottom:
+                break
+            if end <= top:
+                continue
+            data = codec.decompress(resource.data)
+            image = QImage(data, width, end - y, QImage.Format_RGBA8888_Premultiplied)
+            image.setDevicePixelRatio(ratio)
+            painter.drawImage(QPointF(0, y / ratio), image)
+
+
+def can_reserve(message):
+    text = message.get("content")
+    return (
+        message.get("role") == "assistant" and isinstance(text, str) and 0 < len(text) < 2048
+        and not message.get("tool_calls") and not message.get("reasoning_content") and not message.get("_output_phase")
+        and not any(tag in text for tag in ("<", "](", "![", "://", "```", "~~~", "$", "|"))
+    )
+
+
+def mixed_rows(batches):
+    lengths = [len(batch[0]["content"]) for batch in batches if len(batch) == 1 and can_reserve(batch[0])]
+    return bool(lengths and max(lengths) - min(lengths) > 2)
+
+
+def reserve_mixed_rows(chat, viewport):
+    """混排时一次调整已显示的短正文容量，之后沿用到停滚，避免每步重排画布。"""
+    watch = chat.chat_container.__dict__.get("_servo_scroll_watch")
+    if watch is None or watch.__dict__.get("_checked_mix") or viewport is None:
+        return
+    watch._checked_mix = True
+    batches = chat._message_batch[max(0, viewport[0] - 12) : viewport[1] + 13]
+    if not mixed_rows(batches):
+        return
+    views = []
+    for member in list(watch.members):
+        view = member._view()
+        card = member._card() if member._card else None
+        if (
+            view is not None and not sip.isdeleted(view)
+            and view.__dict__.get("_scene_replay") and view._is_history and not view._streaming
+            and card is not None and not sip.isdeleted(card) and can_reserve(card._source_message or {})
+        ):
+            views.append(view)
+    # 按本窗口已实际排版的短页决定预留行数。更长的正文仍按需要增长。
+    watch._mixed_rows = min(448, max((view.height() for view in views), default=0))
+    for view in views:
+        view._reserve_rows = watch._mixed_rows
+        if not view._frames_paused:
+            view._resize_page()
+
+
+def _retire(window, index, message):
+    if message is None or sip.isdeleted(message) or message._lazy_rendered:
+        return
+    if index >= len(window._batch_cards) or window._batch_cards[index] != [message]:
+        return
+    cover = message.__dict__.get("_history_cover")
+    if cover is None or cover._frame is None or message._streaming or window._batch_must_stay_loaded(index):
+        return
+    from app.main_widget import _defer_placeholder_layout
+
+    saved = cover._frame
+    overhead = message.__dict__.get("_pinned_overhead")
+    with _defer_placeholder_layout(window):
+        window._unload_batch(index, force=True)
+    ph = window._batch_placeholders.get(index)
+    if ph is not None:
+        saved.store(ph)
+        if overhead is not None:
+            window._batch_placeholder_overhead[index] = overhead
+        return True
+
+
+def replay_while_moving(chat, card, cover):
+    """有完整真实帧时，快滚期间由原生控件绘制。停滚后只接回仍在附近的页面。"""
+    frame = cover._frame
+    if not isinstance(frame.data, RasterScene) or not frame.matches(cover):
+        return False
+    # 需要即时命中或异步绘制的消息保留原网页接管流程。
+    if not frame.text or any(tag in frame.text for tag in ("<", "](", "![", "://", "```", "~~~")):
+        return False
+    if chat.__dict__.get("_message_search_query") or card._streaming or chat._is_jump_in_flight():
+        return False
+    body = chat.chat_container
+    timer = body.__dict__.get("_scene_idle")
+    if timer is None:
+        owner = ref(chat)
+        target = ref(body)
+        timer = body._scene_idle = QTimer(body)
+        timer.setSingleShot(True)
+        body._scene_pending = {}
+        body._scene_replays = 0
+
+        def settle():
+            window, container = owner(), target()
+            if window is None or sip.isdeleted(window) or container is None or sip.isdeleted(container):
+                return
+            if window.chat_container is not container:
+                return
+            pending, container._scene_pending = container._scene_pending, {}
+            viewport = window._viewport_batch_range()
+            for index, handle in pending.items():
+                message = handle()
+                if message is None or sip.isdeleted(message) or message._lazy_rendered:
+                    continue
+                # 删除和插入历史时索引可能移动，只给原卡片重新挂载。
+                index = message.__dict__.get("_message_index", index)
+                if not 0 <= index < len(window._batch_cards) or window._batch_cards[index] != [message]:
+                    continue
+                if viewport and (index < viewport[0] - 1 or index > viewport[1] + 1):
+                    if _retire(window, index, message):
+                        continue
+                if message not in window._pending_lazy_cards:
+                    window._pending_lazy_cards.append(message)
+            window._resume_pending_lazy_cards()
+
+        timer.timeout.connect(settle)
+    if len(body._scene_pending) >= 8:
+        # 每轮至多归还一个已滑过的实例。不在落点集中销毁整段卡片。
+        viewport = chat._viewport_batch_range()
+        for index, handle in list(body._scene_pending.items()):
+            old = handle()
+            if old is None or sip.isdeleted(old) or old._lazy_rendered:
+                body._scene_pending.pop(index)
+            elif viewport and (index < viewport[0] - 2 or index > viewport[1] + 2):
+                if _retire(chat, index, old):
+                    body._scene_pending.pop(index)
+                    break
+        if len(body._scene_pending) >= 8:
+            return False
+    body._scene_pending[card._message_index] = ref(card)
+    body._scene_replays += 1
+    timer.start(90)
+    return True

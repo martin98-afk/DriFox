@@ -221,6 +221,10 @@ class WebView(QWidget):
         view.titleChanged.connect(self.titleChanged)
         view.renderProcessTerminated.connect(self.renderProcessTerminated)
         self._layout.addWidget(view)
+        # 后台标签中途换成远程视图时，子控件从未显示，不会收到首次 hideEvent。
+        # 在导航前同步父页初态，后续切换仍由 ServoView 的显隐事件驱动。
+        if remote and not self.isVisible():
+            view.setFramesPaused(True)
         self.setFocusProxy(view)
         if self._input_method_persistent:
             view._hold_input_method = True

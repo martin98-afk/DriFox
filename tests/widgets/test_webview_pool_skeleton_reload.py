@@ -81,7 +81,21 @@ class _FakePooledViewer(QWidget):
         return MagicMock()
 
 
-def test_pooled_viewer_keeps_skeleton_and_clears_content():
+def test_pool_requires_matching_host():
+    from types import SimpleNamespace
+
+    from app.widgets.webview_pool import WebViewPool
+
+    owner = SimpleNamespace(_chat_servo_process=object())
+    shared = SimpleNamespace(_view_id=7, _process=owner._chat_servo_process)
+    assert WebViewPool._matches_owner(shared, owner)
+    assert not WebViewPool._matches_owner(shared, SimpleNamespace(_chat_servo_process=object()))
+    assert not WebViewPool._matches_owner(shared, None)
+    assert not WebViewPool._matches_owner(SimpleNamespace(_view_id=0), owner)
+
+
+@patch("app.widgets.message_card.chat_servo_owner", return_value=None)
+def test_pooled_viewer_keeps_skeleton_and_clears_content(_standalone):
     """复用不得重建文档：骨架保留 + 内容清空 + 高度复位（内存回归的核心）。
 
     2026-09-09：曾经在取用侧无条件 ``_load_skeleton()``（因为 release 用
@@ -134,7 +148,8 @@ def test_pooled_viewer_keeps_skeleton_and_clears_content():
         pool.clear()
 
 
-def test_pooled_viewer_reloads_skeleton_when_missing():
+@patch("app.widgets.message_card.chat_servo_owner", return_value=None)
+def test_pooled_viewer_reloads_skeleton_when_missing(_standalone):
     """骨架缺失（_is_js_ready=False）时必须补一次重载，否则 runJavaScript 打在空页上"""
     _ensure_qapp()
 

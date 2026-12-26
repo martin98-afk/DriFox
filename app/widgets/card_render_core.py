@@ -1048,52 +1048,19 @@ def _wrap_code_blocks_with_copy_button_web(
         # 生成行号（纯文本，每行一个数字）
         line_numbers_text = "\n".join(str(i + 1) for i in range(line_count))
 
-        # 构建新的代码容器（行号固定 + 代码可横向滚动）
-        code_block_html = f"""
-        <div class="code-container">
-            <div class="line-numbers">{escape(line_numbers_text)}</div>
-            <div class="code-content">
-                <pre>{inner_code_html}</pre>
-            </div>
-        </div>
-        """
-
-        return f'''
-        <div style="
-            position: relative;
-            margin: 12px 0;
-            background: transparent;
-            border: 1px solid var(--code-border, rgba(58, 63, 71, 0.6));
-            border-radius: 10px;
-            box-shadow: 0 4px 12px rgba(0,0,0,0.18), 0 1px 3px rgba(0,0,0,0.2);
-            font-family: Consolas, monospace;
-            font-size: {_font_size}px;
-        ">
-            <!-- 顶部工具栏区域 -->
-            <div style="
-                display: flex; justify-content: space-between; align-items: center;
-                padding: 6px 10px; height: 30px; background: var(--code-toolbar, rgba(255, 255, 255, 0.03));
-                border-bottom: 1px solid var(--code-border, rgba(45, 45, 57, 0.5)); border-radius: 10px 10px 0 0;
-            ">
-                {f'<span style="color: var(--accent-warm, #FFA500); font-size: {_font_size}px; font-weight: bold;">{lang}</span>' if lang else '<span style="color: var(--text-muted, #888);">Plain Text</span>'}
-                <div style="display: flex; gap: 12px; align-items: center; padding-right: 4px;">
-                    <button type="button" data-action="save_file" data-lang="{lang}" data-copy="{b64_copy}" class="code-btn" data-tooltip="保存本地文件" style="width: 30px; height: 30px; background: transparent; border: none; cursor: pointer; display: flex; align-items: center; justify-content: center; padding: 0; border-radius: 6px;">
-                        <span class="ci ci-save"></span>
-                    </button>
-                    <button type="button" data-action="copy" data-copy="{b64_copy}" class="code-btn" data-tooltip="复制代码" style="width: 30px; height: 30px; background: transparent; border: none; cursor: pointer; display: flex; align-items: center; justify-content: center; padding: 0; border-radius: 6px;">
-                        <span class="ci ci-copy"></span>
-                    </button>
-                </div>
-            </div>
-            <!-- 可横向滚动的代码区域 -->
-            <div style="
-                padding: 8px 0 0 0;
-                border-radius: 0 0 10px 10px;
-            ">
-                {code_block_html}
-            </div>
-        </div>
-        '''
+        # 多代码块历史共用骨架样式，避免每段重复传输和解析整份工具栏 CSS。
+        label = escape(lang) if lang else "Plain Text"
+        label_class = "dfx-code-lang" if lang else "dfx-code-plain"
+        return (
+            f'<div class="dfx-code" style="font-size:{_font_size}px">'
+            f'<div class="dfx-code-bar"><span class="{label_class}">{label}</span>'
+            f'<button type="button" class="code-btn" data-action="save_file" data-lang="{escape(lang)}" '
+            f'data-copy="{b64_copy}" data-tooltip="保存本地文件" aria-label="保存本地文件"></button>'
+            f'<button type="button" class="code-btn" data-action="copy" data-copy="{b64_copy}" '
+            'data-tooltip="复制代码" aria-label="复制代码"></button></div>'
+            f'<div class="code-container"><div class="line-numbers">{line_numbers_text}</div>'
+            f'<div class="code-content"><pre>{inner_code_html}</pre></div></div></div>'
+        )
 
     return _CODE_BLOCK_WITH_LANG_PATTERN.sub(replacer, html)
 
@@ -1299,13 +1266,13 @@ def _svg_block_end(text: str, start: int) -> int | None:
     return None
 
 
-def _svg_stream_prefix(text: str, state=None) -> str:
+def _svg_stream_prefix(text: str, state=None, *, chart_ends=None) -> str:
     """仅返回可排版的前缀。保留完整消息，等待 SVG 或 SVG 围栏闭合。
 
     `state` 为 `StreamScan` 时直接取增量扫描的 svg_cut（与全量结果逐项相等，
     见 tests/widgets/test_stream_scan_consistency.py）；None 保留原全量实现。
     """
-    if state is not None:
+    if state is not None and chart_ends is None:
         cut = int(state.svg_cut)
         return text if cut >= len(text) else text[:cut]
     if "<" not in text:
@@ -1325,6 +1292,8 @@ def _svg_stream_prefix(text: str, state=None) -> str:
             if end is None:
                 return text[:start] if info == "svg" or (line_end < 0 and "svg".startswith(info)) else text
             pos = end.end()
+            if chart_ends is not None and info == "svg":
+                chart_ends.append(pos)
         elif token == "<style":
             end = re.search(r"</style\s*>", text[match.end():], re.I)
             if end is None:
@@ -1335,9 +1304,47 @@ def _svg_stream_prefix(text: str, state=None) -> str:
             if end is None:
                 return text[:start]
             pos = end
+            if chart_ends is not None and (pos == len(text) or text[pos] in "\r\n"):
+                chart_ends.append(pos)
         else:
             return text[:start]
     return text
+
+
+class ChartPrefix:
+    """只为正在输出的最后一个文字块保留已闭合图表，复用切分后的字符串。"""
+
+    def __init__(self, parts=()):
+        self.parts = list(parts)
+        self.tags = tuple(_registered_tag_names_safe())
+
+    def split(self, text: str):
+        # 闭合围栏可能被下一批追加的字符重新打开。仅当后接换行或仍在末尾时复用。
+        start = 0
+        tags = tuple(_registered_tag_names_safe())
+        if self.tags != tags:
+            self.parts.clear()
+            self.tags = tags
+        for part in self.parts:
+            end = start + len(part)
+            if not text.startswith(part, start) or (end < len(text) and text[end] != "\n"):
+                self.parts.clear()
+                start = 0
+                break
+            start = end
+
+        tail = text[start:]
+        ends = []
+        visible = _svg_stream_prefix(tail, chart_ends=ends)
+        if _text_has_protocol_tag(visible):
+            # 遇到工具、思考或插件标签时，将完整前缀交回原来的协议处理路径。
+            self.parts.clear()
+            return None
+        cursor = 0
+        for end in ends:
+            self.parts.append(visible[cursor:end])
+            cursor = end
+        return self.parts, visible[cursor:], len(tail) - len(visible)
 
 
 def _protect_inline_svg_blocks(md_text: str) -> str:
@@ -4109,7 +4116,8 @@ _SKELETON_CACHE_MAX = 48
 #   分组栏竖线同步从 21px 收到 11px（仍落在标题图标槽中心）。
 # v171：流式正文和思考按到包节奏逐帧显示。
 # v172：折叠分组与后续正文的间距在流式排版和最终排版中保持一致。
-_SKELETON_CACHE_VERSION = 172
+# v173：绘制带样式与图表接收状态随页面复用清理。
+_SKELETON_CACHE_VERSION = 174
 
 
 def _js_literal(value) -> str:
@@ -4683,7 +4691,8 @@ _STREAMING_DOCK_JS = """
                     var on = !!active && !!window._toolCompactMode;
                     var wasOn = document.body.classList.contains('streaming-dock');
                     window._streamingActive = !!active;
-                    document.body.toggleAttribute('data-tool-activity', !!active);
+                    // 用兄弟节点控制工具动画，避免切换时逐一作废正文中的 SVG 缓存。
+                    document.head.toggleAttribute('data-tool-activity', !!active);
                     if (on === wasOn) return;
                     var ts = document.getElementById('tool-section');
                     document.body.classList.toggle('streaming-dock', on);
@@ -4731,6 +4740,9 @@ _RESET_CONTENT_FOR_REUSE_JS = """
                     window._dfxBandMarker?.remove();
                     delete window._dfxBandMarker;
                     document.documentElement.style.removeProperty('--dfx-page-top');
+                    window._dfxBandStyle?.remove();
+                    delete window._dfxBandStyle;
+                    document.getElementById('dfx-svg-progress')?.remove();
                     // 摘录控件可能先于复用页面销毁，清掉随正文提交的交接底色。
                     document.head.querySelector('style[id^="dfx-history-backdrop-"]')?.remove();
                     var c = document.getElementById('content-placeholder');
@@ -4749,7 +4761,7 @@ _RESET_CONTENT_FOR_REUSE_JS = """
                     if (ts) { ts.removeAttribute('data-collapsed'); ts.style.display = 'none'; }
                     // 坞态/滚动跟随等易失标志复位（避免沿用上一张卡片的阅读状态）
                     document.body.classList.remove('streaming-dock');
-                    document.body.removeAttribute('data-tool-activity');
+                    document.head.removeAttribute('data-tool-activity');
                     window._clearToolEntries?.();
                     // [T38] 空正文折叠标志同样复位：上一张卡可能停在 cp-blank，
                     // 不复位会让新卡片一开始就隐藏正文区

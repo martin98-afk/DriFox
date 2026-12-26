@@ -41,6 +41,23 @@ def _viewer_stub(**extra):
     return view
 
 
+@pytest.mark.parametrize("ratio,width", [(1.0, 15999), (1.25, 3189), (2.0, 980), (2.5, 6000)])
+@pytest.mark.parametrize("state", ["_canvas_requested", "_shared_canvas"])
+def test_compact_canvas_physical_band_limits(qapp, ratio, width, state):
+    view = _viewer_stub(
+        _full_card_height=True,
+        width=lambda: width,
+        height=lambda: 20000,
+        window=lambda: SimpleNamespace(height=lambda: 5000),
+        devicePixelRatioF=lambda: ratio,
+        **{state: True},
+    )
+    band = round(view._surface_height() * ratio)
+    assert 0 < band <= 4000
+    assert band * round(width * ratio) <= view._compact_canvas_pixels
+    assert view.height() == 20000
+
+
 @pytest.mark.parametrize("first", [1, 5, 100])
 def test_incremental_frame_never_fakes_the_marker(qapp, first):
     """脏行不从 0 开始时，顶部像素是旧残留，不能当成标记帧。"""
@@ -76,6 +93,16 @@ def test_horizontal_partial_frame_cannot_fake_the_marker(qapp):
     )
     assert view._band_marker_seen is False
     assert view._band_pending == _MARKER
+
+
+def test_export_height_ignored_until_plane_restore(qapp):
+    """拼图已返回而页面样式尚未撤下时，不能把 2773 像素的正文缩成导出带。"""
+    view = _viewer_stub(
+        _exporting_image=False, _export_token=2, _band_pending=2,
+        _document_height=2773, _paint_y=1044, _band_target=1044,
+    )
+    view._on_height_reported(722)
+    assert view._document_height == 2773 and view._paint_y == 1044
 
 
 def test_empty_document_window_does_not_shrink_card(qapp):
@@ -157,6 +184,72 @@ def test_partial_frame_cannot_confirm_marker_removal(qapp, first, end):
     assert sent == ["presented"]
     assert view._band_pending == _MARKER
     assert view._paint_y == 0
+
+
+@pytest.mark.parametrize(("direction", "pos", "expected"), [(1, 200, 50), (-1, 850, 700)])
+def test_wrong_prediction_keeps_frame_and_queued_input(qapp, direction, pos, expected):
+    """急停或反向时，重取以真实视口为中心的画面，不展示越过落点的预测帧。"""
+    from PyQt5.QtCore import QRect
+
+    requests, sent = [], []
+    view = _viewer_stub(
+        _shared_canvas=True,
+        _band_prediction=direction,
+        _band_input=[("move", None, {})],
+        visibleRegion=lambda: SimpleNamespace(boundingRect=lambda: QRect(0, pos, 200, 300)),
+        _surface_height=lambda: 600,
+        height=lambda: 2000,
+        _request_band=requests.append,
+        _send=sent.append,
+    )
+    view._present_frame(_MARKER, 200, 600, first=0, end=600)
+    assert sent == ["presented"]
+    assert requests == [expected]
+    assert view._paint_y == view._image_y == 0
+    assert view._band_input == [("move", None, {})]
+
+
+def test_composite_band_ignores_outdated_frame_after_cancel(qapp):
+    sent = []
+    view = _viewer_stub(
+        _plane_active=True, _band_pending=None, _band_serial=7, _image_generation=3, _send=sent.append,
+    )
+    view._dispatch({"event": "frame", "band_token": 6})
+    assert sent == ["presented"]
+    assert view._image_generation is None
+    assert view._paint_y == view._image_y == 0
+
+
+def test_composite_band_uses_frame_token_without_marker(qapp, monkeypatch):
+    from app.widgets.servo_view import ServoView
+
+    commits = []
+    view = _viewer_stub(_band_pending=11, _received_band=11, _sync_visible_band=lambda: None)
+    monkeypatch.setattr(ServoView, "_present_frame", lambda self, *a, **kw: commits.append(self._paint_y))
+    view._present_frame(bytes(16), 2, 2, generation=4)
+    assert commits == [400]
+    assert view._band_pending is None
+
+
+def test_correct_prediction_stays_on_shared_pixels(qapp, monkeypatch):
+    from PyQt5.QtCore import QRect
+
+    from app.widgets.servo_view import ServoView
+
+    frames = []
+    view = _viewer_stub(
+        _shared_canvas=True,
+        _band_prediction=1,
+        visibleRegion=lambda: SimpleNamespace(boundingRect=lambda: QRect(0, 500, 200, 300)),
+        _surface_height=lambda: 600,
+        _sync_visible_band=lambda: None,
+        _clear_frame_stamp=lambda *args: None,
+    )
+    monkeypatch.setattr(ServoView, "_present_frame", lambda self, *args, **kw: frames.append(kw["surface"]))
+    view._present_frame(_MARKER, 200, 600, first=0, end=600)
+    assert frames == [None]
+    assert view._band_pending is None
+    assert view._paint_y == 400
 
 
 def test_texture_waits_for_probed_marker_and_clean_frame(qapp, monkeypatch):

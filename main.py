@@ -9,10 +9,42 @@ import sys
 import time
 import warnings
 
-# macOS 启动应用包时 libmalloc 已读入默认策略，不把应用专用配置传给终端和工具进程。
-if sys.platform == "darwin" and os.environ.pop("DRIFOX_BUNDLE_MALLOC_DEFAULT", None) == "1":
-    if os.environ.get("MallocSpaceEfficient") == "1":
-        del os.environ["MallocSpaceEfficient"]
+
+def _configure_macos_allocator() -> None:
+    # libmalloc 早于 Python 初始化。应用包由 Launch Services 注入，源码直启只在
+    # 首次进入时替换当前进程，保留 PID、解释器选项和参数，不重跑调试器或外部启动器。
+    if os.environ.pop("DRIFOX_BUNDLE_MALLOC_DEFAULT", None) == "1":
+        if os.environ.get("MallocSpaceEfficient") == "1":
+            del os.environ["MallocSpaceEfficient"]
+        return
+    if (
+        "MallocSpaceEfficient" in os.environ
+        or getattr(sys, "frozen", False)
+        or hasattr(sys, "_MEIPASS")
+        or sys.argv[1:2] == ["--drifox-startup-animation"]
+        or sys.gettrace() is not None
+        or not sys.argv
+        or sys.orig_argv[-len(sys.argv) :] != sys.argv
+        or os.path.abspath(sys.argv[0]) != os.path.abspath(__file__)
+    ):
+        return
+    # runpy 可能将 sys.argv 临时换成应用参数，原命令中脚本前只允许解释器选项。
+    options = iter(sys.orig_argv[1 : -len(sys.argv)])
+    for option in options:
+        if option in ("-X", "-W", "--check-hash-based-pycs"):
+            next(options, None)
+        elif not option.startswith("-") or option.startswith(("-c", "-m")):
+            return
+    env = {**os.environ, "MallocSpaceEfficient": "1", "DRIFOX_BUNDLE_MALLOC_DEFAULT": "1"}
+    try:
+        os.execve(sys.executable, [sys.executable, *sys.orig_argv[1:]], env)
+    except OSError as exc:
+        # 分配器策略是可选优化，解释器不可重新执行时仍可正常启动。
+        warnings.warn(f"无法启用 macOS 内存节约模式：{exc}", RuntimeWarning)
+
+
+if __name__ == "__main__" and sys.platform == "darwin":
+    _configure_macos_allocator()
 
 # Loguru 创建默认 stderr 输出时即读取此设置。异常栈局部变量可能含模型凭据。
 os.environ["LOGURU_DIAGNOSE"] = "NO"

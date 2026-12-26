@@ -210,3 +210,67 @@ def test_direct_switch_after_resize_during_over_slide(qtbot, stack):
     _wait_slide_done(qtbot, s)
     assert p0.geometry() == s.rect(), "对话页 show 时必须归位到当前容器尺寸"
     assert p0.isVisible()
+
+
+def test_reverse_and_resize_preserve_visible_frame(stack):
+    s, chat, overlay = stack
+    s.setCurrentIndex(1, 1)
+    s._slide_anim.setCurrentTime(40)
+    fraction = overlay.x() / s.width()
+    assert 0 < fraction < 1
+    s.resize(701, 331)
+    assert abs(overlay.x() - 701 * fraction) <= 2
+    assert chat.x() + chat.width() == overlay.x()
+    before = chat.pos(), overlay.pos()
+    s.setCurrentIndex(0, -1)
+    assert (chat.pos(), overlay.pos()) == before
+    s._slide_anim.setCurrentTime(s._slide_anim.duration())
+    assert chat.geometry() == s.rect()
+    assert overlay.isVisible()
+
+
+def test_stack_animation_reused_across_swaps(stack):
+    from PyQt5.QtCore import QVariantAnimation
+
+    s, _, overlay = stack
+    s.setCurrentIndex(1)
+    swaps = []
+    for i in range(10):
+        s.slide_swap(1, lambda: swaps.append(True))
+        for _ in range(2):
+            s._slide_anim.setCurrentTime(s._slide_anim.duration())
+        assert not s.slide_in_progress()
+    assert len(swaps) == 10
+    assert overlay.geometry() == s.rect()
+    assert len(s.findChildren(QVariantAnimation)) == 1
+
+
+def test_swap_callback_can_go_back_to_chat(stack):
+    s, chat, overlay = stack
+    s.setCurrentIndex(1)
+    s.slide_swap(1, lambda: s.setCurrentIndex(0))
+    s._slide_anim.setCurrentTime(s._slide_anim.duration())
+    assert not s.slide_in_progress()
+    assert s.currentWidget() is chat
+    assert s.childAt(s.rect().center()) is chat
+    assert overlay.geometry() == s.rect()
+
+
+def test_title_indicator_redirects_without_teleporting(qtbot):
+    from PyQt5.QtCore import QRect
+
+    from app.widgets.custom_title_bar import TabIndicatorController
+
+    host = QWidget()
+    qtbot.addWidget(host)
+    host.show()
+    ctl = TabIndicatorController(host, host, lambda: None)
+    ctl.move_to(QRect(0, 0, 70, 28), animate=False)
+    ctl.move_to(QRect(200, 0, 120, 28), animate=True)
+    ctl._anim.setCurrentTime(70)
+    mid = ctl.indicator.geometry()
+    end = QRect(80, 0, 90, 28)
+    ctl.move_to(end, animate=True)
+    assert ctl.indicator.geometry() == mid
+    ctl._anim.setCurrentTime(ctl._anim.duration())
+    assert ctl.indicator.geometry() == end

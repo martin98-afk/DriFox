@@ -728,9 +728,12 @@ def test_resume_resends_unchanged_viewport_before_unpausing(qtbot, monkeypatch):
     assert resize_index < unpause_index
 
 
-def test_dirty_rectangle_updates_only_the_changed_pixel_region(qtbot, monkeypatch):
+@pytest.mark.parametrize(("ratio", "region"), [(1.0, (2, 0, 1, 3)), (1.25, (1, 0, 2, 3)), (2.0, (1, 0, 1, 2))])
+def test_dirty_rectangle_updates_only_the_changed_pixel_region(qtbot, monkeypatch, ratio, region):
     view = ServoView()
     qtbot.addWidget(view)
+    # 映射按物理像素更新，Qt 刷新范围按逻辑坐标向外取整。
+    monkeypatch.setattr(view, "devicePixelRatioF", lambda: ratio)
     acknowledgements = []
     updates = []
     monkeypatch.setattr(view, "_send", lambda command, **kwargs: acknowledgements.append(command))
@@ -745,7 +748,7 @@ def test_dirty_rectangle_updates_only_the_changed_pixel_region(qtbot, monkeypatc
 
     assert view._image.pixelColor(2, 1).name() == "#ff0000"
     assert view._image.pixelColor(1, 1).name() == "#000000"
-    assert updates == [(2, 0, 1, 3)]
+    assert updates == [region]
     assert acknowledgements == ["presented", "presented"]
 
 
@@ -814,6 +817,32 @@ def test_shared_remote_process_closes_last_view_before_idle_reuse(qapp, tmp_path
         process.deleteLater()
 
 
+def test_parent_deletion_detaches_each_shared_view_once(qapp, tmp_path):
+    """父控件连带销毁共享视图时，已显式关闭的页面不得重复发送关闭命令。"""
+    import json
+
+    from PyQt5 import sip
+    from PyQt5.QtWidgets import QWidget
+    from app.widgets.servo_view import _ChatServoProcess
+
+    parent = QWidget()
+    profile = SimpleNamespace(path=lambda: str(tmp_path), remove=lambda: None, isValid=lambda: True)
+    process = _ChatServoProcess(profile, remote=True)
+    writes = []
+    process.state = lambda: QProcess.Running
+    process.write = lambda data: writes.append(json.loads(data)) or len(data)
+    first, second = [process.attach(QWidget(parent)) for _ in range(2)]
+    try:
+        process.detach(first)
+        sip.delete(parent)
+        assert not process.views
+        assert writes == [{"command": "close_view", "view_id": key} for key in (first, second)]
+    finally:
+        process._idle_close.stop()
+        process.retiring = True
+        process.deleteLater()
+
+
 def test_shared_process_diag_polls_debug_stats(qapp, monkeypatch, tmp_path):
     """诊断轮询向 live view 发 debug_stats 并把摘要写入日志。"""
     from PyQt5.QtCore import QObject
@@ -858,6 +887,14 @@ def test_shared_process_diag_polls_debug_stats(qapp, monkeypatch, tmp_path):
         )
         assert any("attached_total=1 handles=" in line for line in infos)
         assert any("view=1" in line and "shared_texture=dxgi" in line and "file:///card.html" in line for line in infos)
+        process._on_debug_stats(
+            {
+                "pid": os.getpid(),
+                "canvas_scratch_bytes": 1048576,
+                "views": [{"readback_bytes": 1048576}, {"readback_bytes": 1048576}],
+            }
+        )
+        assert any("views=2" in line and "readback=3.0MiB" in line for line in infos)
     finally:
         process._diag_timer.stop()
         process.retiring = True

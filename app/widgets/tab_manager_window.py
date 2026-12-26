@@ -18,7 +18,18 @@ from PyQt5 import sip as _sip
 
 from loguru import logger
 from app.core.infra import window_registry
-from PyQt5.QtCore import QEasingCurve, QEvent, QPoint, QRect, QSize, Qt, QTimer, QVariantAnimation, pyqtSignal
+from PyQt5.QtCore import (
+    QEasingCurve,
+    QEvent,
+    QPoint,
+    QRect,
+    QSignalBlocker,
+    QSize,
+    Qt,
+    QTimer,
+    QVariantAnimation,
+    pyqtSignal,
+)
 from PyQt5.QtGui import QCloseEvent, QIcon, QPainterPath, QPixmap, QResizeEvent
 from PyQt5.QtWidgets import (
     QAbstractScrollArea,
@@ -35,6 +46,7 @@ from qframelesswindow import FramelessWindow
 from app.utils._startup_probe import mark as _probe
 from app.utils.config import Settings
 from app.utils.design_tokens import Animations, Colors, font_size_css
+from app.utils.motion import retarget
 from app.utils.theme_manager import theme_manager
 from app.utils.utils import get_font_family_css, get_unified_font
 from app.widgets.custom_title_bar import _MacTrafficLightCenterMixin
@@ -1062,8 +1074,7 @@ class _ContentStack(QWidget):
 
     currentChanged = pyqtSignal(int)
 
-    # 页级滑动时长：大范围整块位移取阶梯最高档（design_tokens）
-    SLIDE_MS = Animations.SLOW_MS
+    SLIDE_MS = Animations.ENTER_MS
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -1071,7 +1082,9 @@ class _ContentStack(QWidget):
         self._pages: List[QWidget] = []
         self._current = -1
         # ── 页级滑动状态（push 切页 / over 覆盖层内整页滑入共用）──
-        self._slide_anim: Optional[QVariantAnimation] = None
+        self._slide_anim = QVariantAnimation(self)
+        self._slide_anim.valueChanged.connect(self._on_slide_tick)
+        self._slide_progress = 0.0
         self._slide_old: Optional[QWidget] = None  # push=旧页 / over=垫底页
         self._slide_new: Optional[QWidget] = None  # push=新页 / over=滑动顶层页
         self._slide_dir = 0  # +1 新页从右侧进入（视口右移）/ -1 从左侧进入
@@ -1099,14 +1112,11 @@ class _ContentStack(QWidget):
             w.setGeometry(r)
 
     def _sync_slide_baseline(self, r) -> None:
-        """动画在途同步两页几何到新 rect（不打断动画）
-
-        _on_slide_tick 每帧都用 self.width() 重新算位移，所以把两页铺到新
-        rect 后，下一帧自然按新宽度继续滑，节奏不中断。
-        """
+        """在同一次 resize 内保持可见比例，不能让两页先叠放一帧。"""
         for w in (self._slide_old, self._slide_new):
             if w is not None:
-                w.setGeometry(r)
+                w.resize(r.size())
+        self._on_slide_tick(self._slide_progress)
 
     # ── QStackedWidget 兼容 API ──
 
@@ -1142,14 +1152,14 @@ class _ContentStack(QWidget):
         卡片 tab）、-1 视口左移（新页从左侧进入，如回最左的「对话」）、0 直接
         切换（初始化等场景）。非 0 且系统动效开启时走双页 push 滑动；
         动画期间页状态（_current / currentChanged）立即落定，仅旧页 hide
-        延后到滑动结束（时长 300ms，期间对话页参与布局无功能影响）。
+        延后到滑动结束。
         """
         if i == self._current or not (0 <= i < len(self._pages)):
             return
         new = self._pages[i]
         old = self._pages[self._current] if self._current >= 0 else None
         self._current = i
-        if direction != 0 and Animations.motion_enabled() and old is not None and old is not new:
+        if direction and self.isVisible() and Animations.motion_enabled() and old is not None and old is not new:
             self._start_slide(old, new, direction)
         else:
             # 直切分支同样必须先快进在途动画（over/swap 收尾 _settle 会把旧顶层页
@@ -1188,14 +1198,19 @@ class _ContentStack(QWidget):
 
     def slide_in_progress(self) -> bool:
         """是否有滑动动画在途（供调用方避免叠加动画）"""
-        return self._slide_anim is not None and self._slide_anim.state() == QVariantAnimation.Running
+        return self._slide_anim.state() == QVariantAnimation.Running
 
     def _start_slide(self, old: QWidget, new: QWidget, direction: int) -> None:
         """双页 push 滑动：长条模型下视口在两页间平移（旧页滑出 + 新页滑入等速）。
 
-        重入：动画在途先快进到终态（_finish_slide 幂等），再起新动画——
-        连点表现为上一次立即滑到头，紧接着滑本次。
+        连点回原页时对调两页角色，沿当前位移返回，避免先闪到终点。
         """
+        if self.slide_in_progress() and self._slide_kind == "push" and self._slide_old is new:
+            self._slide_old, self._slide_new = old, new
+            self._slide_dir *= -1
+            new.raise_()
+            self._start_anim(1.0 - self._slide_progress)
+            return
         if self.slide_in_progress():
             self._finish_slide(interrupted=True)
         self._slide_old = old
@@ -1215,14 +1230,14 @@ class _ContentStack(QWidget):
         """覆盖层内容切换的整页滑入（页 index 不变，无 swap 回调的轻量路径）:
         当前顶层页从进场侧滑入归位，露出区透传 chatFrame 背景（不垫底）。
 
-        ⚠️ 不垫底是刻意的：垫对话页会让切换期间对话页强制可见 300ms
+        ⚠️ 不垫底是刻意的：垫对话页会让切换期间对话页在整个动画期间可见
         （新卡首建阻塞主线程时动画帧被饿），用户实测不可接受。
 
         用途：切对话标签页恢复卡片等无法提供 swap 时机的事件链。
         卡间互斥切换走 slide_swap（两段式，旧卡画面真实滑出）。
         """
         top = self.widget(self._current)
-        if top is None or not Animations.motion_enabled():
+        if top is None or not self.isVisible() or not Animations.motion_enabled():
             return
         if self.slide_in_progress():
             self._finish_slide(interrupted=True)
@@ -1247,14 +1262,11 @@ class _ContentStack(QWidget):
         _finish_slide），杜绝「高亮已切、卡片未切」的状态漂移。
         """
         top = self.widget(self._current)
-        if top is None or not callable(swap):
-            swap()
-            return
-        if not Animations.motion_enabled():
-            swap()
-            return
         if self.slide_in_progress():
             self._finish_slide(interrupted=True)
+        if top is None or not self.isVisible() or not Animations.motion_enabled():
+            swap()
+            return
         self._slide_old = None
         self._slide_new = top
         self._slide_dir = 1 if direction > 0 else -1
@@ -1263,16 +1275,16 @@ class _ContentStack(QWidget):
         top.raise_()
         self._start_anim()
 
-    def _start_anim(self) -> None:
-        anim = QVariantAnimation(self)
-        anim.setStartValue(0.0)
-        anim.setEndValue(1.0)
-        anim.setDuration(self.SLIDE_MS)
-        anim.setEasingCurve(Animations.EASE_ENTER)
-        anim.valueChanged.connect(self._on_slide_tick)
-        anim.finished.connect(self._finish_slide)
-        self._slide_anim = anim
-        anim.start()
+    def _start_anim(self, start: float = 0.0) -> None:
+        self._slide_progress = start
+        outgoing = self._slide_kind == "swap"
+        duration = Animations.EXIT_MS if outgoing else round(self.SLIDE_MS * (1.0 - start))
+        if not retarget(
+            self._slide_anim, start, 1.0, duration=duration,
+            curve=Animations.EASE_IN if outgoing else Animations.EASE_ENTER,
+            epsilon=1 / max(1, self.width()), on_finished=self._finish_slide,
+        ):
+            self._finish_slide()
 
     def _on_slide_tick(self, t: float) -> None:
         """每帧位移（长条模型）：
@@ -1284,14 +1296,17 @@ class _ContentStack(QWidget):
         old, new = self._slide_old, self._slide_new
         if new is None:
             return
+        self._slide_progress = t
         w = self.width()
         d = self._slide_dir
         if self._slide_kind == "swap":
             new.move(round(w * d * -t), 0)
             return
-        new.move(round(w * d * (1.0 - t)), 0)
+        # 同一条接缝只取整一次，奇数宽度也不会漏出背景。
+        edge = round(w * d * (1.0 - t))
+        new.move(edge, 0)
         if self._slide_kind == "push" and old is not None:
-            old.move(round(w * d * -t), 0)
+            old.move(edge - w * d, 0)
 
     def _finish_slide(self, interrupted: bool = False) -> None:
         """滑动收尾/切段（幂等，可重复调用）
@@ -1302,15 +1317,7 @@ class _ContentStack(QWidget):
         归位：new（新页/顶层页）置顶归位，old 按 _current 决定 hide（_current≠0）
         或 lower 保活（=0）。
         """
-        anim = self._slide_anim
-        if anim is not None:
-            try:
-                anim.finished.disconnect(self._finish_slide)
-                anim.valueChanged.disconnect(self._on_slide_tick)
-            except (TypeError, RuntimeError):
-                pass
-            anim.stop()
-        self._slide_anim = None
+        self._slide_anim.stop()
         old, new = self._slide_old, self._slide_new
         if self._slide_kind == "swap" and new is not None:
             # 段1 完成：画外切换内容（cb 内含打断守卫：意图已变则跳过切换）
@@ -1319,12 +1326,16 @@ class _ContentStack(QWidget):
             self._slide_kind = "over"
             if cb is not None:
                 cb()
-            if interrupted:
-                self._settle(new, None)
+            # 回调可以同步切回对话，或者接管新动画；旧段不能重新盖住当前页。
+            if self.slide_in_progress():
                 return
-            new.setGeometry(self.rect().translated(self.width() * self._slide_dir, 0))
-            self._start_anim()
-            return
+            if self.currentWidget() is not new:
+                new.setGeometry(self.rect())
+                new = None
+            elif not interrupted and self.isVisible():
+                new.setGeometry(self.rect().translated(self.width() * self._slide_dir, 0))
+                self._start_anim()
+                return
         self._slide_kind = ""
         self._slide_old = None
         self._slide_new = None
@@ -4323,10 +4334,13 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             wrapper._host_animating = True
         if panel is not None:
             panel.set_animating(True)
-        anim.setDuration(Animations.ENTER_MS if expanding else Animations.EXIT_MS)
-        anim.setEasingCurve(QEasingCurve(Animations.EASE_ENTER if expanding else Animations.EASE_EXIT))
-        anim.setStartValue(0.0)
-        anim.setEndValue(1.0)
+        # 避免旧时间轴在更改时长时同步触发一次错误的 splitter 重排。
+        with QSignalBlocker(anim):
+            anim.setDuration(Animations.ENTER_MS if expanding else Animations.EXIT_MS)
+            anim.setEasingCurve(QEasingCurve(Animations.EASE_ENTER if expanding else Animations.EASE_EXIT))
+            anim.setStartValue(0.0)
+            anim.setEndValue(1.0)
+            anim.setCurrentTime(0)
         anim.start()
 
     def _on_left_card_anim_value(self, value) -> None:
@@ -5880,7 +5894,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             ):
                 direction = self._direction_between(self._replace_active.get(cur_wid), card_id) or 1
                 self._pending_slide_direction = 0
-                # 胶囊高亮与胶囊滑动立即跟随点击：卡片内容在画外切换（300ms 后才
+                # 胶囊高亮与胶囊滑动立即跟随点击：卡片内容在画外切换（离场后才
                 # 完成），但标题栏反馈必须即时，否则胶囊要等滑动结束才跳位，观感
                 # 是「点了没反应，然后突然跳」。配合 _do_swap 里的打断守卫，
                 # 期间若用户改点「对话」，此处的高亮会被随后的逻辑纠正。

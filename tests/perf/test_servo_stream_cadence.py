@@ -102,3 +102,116 @@ def test_formatted_first_batch_keeps_emoji_intact(qtbot, stream_card):
     qtbot.waitUntil(lambda: js("document.querySelector('.v2-live-text')?.textContent") == "🌱说明")
     assert set(js("cadenceSamples")) == {2}
     card.finish_streaming()
+
+
+@pytest.mark.parametrize("prefix", ["文段开始。", "总价 $50。", "甲 | 乙。", "## 背景\n\n**说明**。"])
+def test_visible_prose_after_markup(qtbot, stream_card, prefix):
+    """正文前有结构化内容时，实际呈现的字形和 DOM 都须经历多个中间态。"""
+    from PyQt5.QtGui import QImage, QPainter
+
+    card, js = stream_card
+    if js("matchMedia('(prefers-reduced-motion: reduce)').matches"):
+        pytest.skip("系统关闭动效")
+    view = card.viewer
+    card.append_text(prefix)
+    qtbot.waitUntil(lambda: bool(js("document.body.innerText.includes('。')")), timeout=5000)
+    qtbot.wait(200)
+    js("""window.cadenceSamples=[];
+        window.cadenceRoot = document.getElementById('content-placeholder');
+        window.cadenceObserver = new MutationObserver(() => {
+            const n = cadenceRoot.textContent.split('田').length - 1;
+            if (n && n !== cadenceSamples.at(-1)) cadenceSamples.push(n);
+        });
+        cadenceObserver.observe(cadenceRoot, {childList:true, characterData:true, subtree:true});""")
+    ink = []
+    dark = bytes(int(x < 136) for x in range(256))
+
+    def observe():
+        if view._image.isNull():
+            return
+        surface = QImage(view._image.size(), QImage.Format_RGB32)
+        surface.setDevicePixelRatio(view._image.devicePixelRatioF())
+        surface.fill(0xFFFFFFFF)
+        painter = QPainter(surface)
+        painter.drawImage(0, 0, view._image)
+        painter.end()
+        image = surface.convertToFormat(QImage.Format_Grayscale8)
+        pixels = image.constBits().asstring(image.sizeInBytes())
+        ink.append(pixels.translate(dark).count(1))
+
+    view.framePresented.connect(observe)
+    try:
+        for _ in range(5):
+            card.append_text("田" * 10)
+            qtbot.wait(100)
+        qtbot.waitUntil(lambda: js("cadenceSamples.at(-1)") == 50, timeout=5000)
+        qtbot.wait(150)
+        counts = js("cadenceSamples")
+    finally:
+        view.framePresented.disconnect(observe)
+        js("cadenceObserver.disconnect(); delete window.cadenceRoot; delete window.cadenceObserver; delete window.cadenceSamples;")
+    print("正文步进", repr(prefix), len(counts), "像素变化", len(set(ink)), flush=True)
+    assert counts == sorted(set(counts))
+    assert len(counts) >= 10 and len(set(ink)) >= 8
+    card.finish_streaming()
+
+
+def test_prose_crosses_structured_boundary(qtbot, stream_card):
+    """普通文本、结构化补丁、长尾和结束态连续交接，不得丢字或重放。"""
+    card, js = stream_card
+    chunks = ["开头。", "总价 $50。", "甲" * 470, "乙" * 60, "丙" * 18]
+    for chunk in chunks:
+        card.append_text(chunk)
+        qtbot.wait(110)
+    expected = "".join(chunks)
+    qtbot.waitUntil(lambda: js("document.getElementById('content-placeholder').textContent.trim()") == expected)
+    card.finish_streaming()
+    qtbot.wait(350)
+    assert js("document.getElementById('content-placeholder').textContent.trim()") == expected
+
+
+@pytest.mark.parametrize("cold_finish", [True, False])
+def test_plain_burst_visible_steps(qtbot, cold_finish):
+    """首包和完成信号可以在骨架就绪前抵达。检查 Qt 收到的实际文字像素。"""
+    import time
+
+    card = MessageCard("assistant", animate_entry=False)
+    card.resize(690, 500)
+    card.show()
+    card.ensure_rendered()
+    view = card.viewer
+    samples = []
+
+    def frame():
+        image = view._image
+        if not image.isNull():
+            # 透明背景下按文字的 alpha 累积，忽略透明黑的 RGB。
+            samples.append((time.monotonic(), sum(image.constBits().asstring(image.sizeInBytes())[3::4])))
+
+    try:
+        if not cold_finish:
+            qtbot.waitUntil(lambda: view._is_js_ready, timeout=10000)
+        view.framePresented.connect(frame)
+        text = "用户正在阅读普通正文" * 24
+        card.start_streaming_anim()
+        card.update_content(text)
+        if cold_finish:
+            card.finish_streaming()
+        qtbot.waitUntil(lambda: view._is_js_ready, timeout=10000)
+        js = view._run_js_sync
+        qtbot.waitUntil(lambda: text in (js("document.body.innerText") or ""), timeout=5000)
+        qtbot.wait(300)
+        if js("matchMedia('(prefers-reduced-motion: reduce)').matches"):
+            pytest.skip("系统关闭动效")
+        peak = max(n for _, n in samples)
+        steps = [(t, n) for t, n in samples if 0.02 * peak < n < 0.98 * peak]
+        duration = round((steps[-1][0] - steps[0][0]) * 1000) if steps else 0
+        print("正文步进", cold_finish, len(set(n for _, n in steps)), duration, js("window._v2tw.key"), flush=True)
+        assert js("window._v2tw.key")
+        assert len(set(n for _, n in steps)) >= 6
+        if not cold_finish:
+            card.finish_streaming()
+    finally:
+        card.cleanup()
+        card.close()
+        card.deleteLater()

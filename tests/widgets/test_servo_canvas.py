@@ -52,6 +52,36 @@ def page(qtbot):
     control.detach()
 
 
+def test_compact_canvas_keeps_parked_image_without_decode(page):
+    view, control, _ = page
+    view.settled = True
+    view._retained_scene = True
+    view._paired_surface = False
+    original = view._image.convertToFormat(QImage.Format_RGBA8888_Premultiplied)
+    view._image = original
+    control._settled()
+    assert control.has_snapshot() and control._frozen is None
+    assert view._image.cacheKey() == original.cacheKey()
+
+
+def test_frozen_original_uses_exact_pixels_and_rejects_resizes(page):
+    view, control, _ = page
+    view.settled = True
+    view._retained_scene = True
+    view._paired_surface = True
+    original = view._image.convertToFormat(QImage.Format_RGBA8888_Premultiplied)
+    view._image = original
+    control._settled()
+    assert control._frozen and view._image.isNull()
+    assert len(control._frozen.data) < original.sizeInBytes() // 2
+    control.thaw(view)
+    assert view._image == original
+    control._freeze(view)
+    view.resize(view.width() + 1, view.height())
+    control.thaw(view)
+    assert view._image.isNull() and not control.has_snapshot()
+
+
 def test_visibility_waits_for_height_and_keeps_snapshot(page, qtbot):
     view, control, bar = page
     control._settled()

@@ -1,6 +1,7 @@
 # 大模型输入框
 import logging
 import math
+import ntpath
 import os
 import random
 import re
@@ -147,6 +148,14 @@ _ASSISTANT_MENTION_COLOR_PROP = QTextFormat.UserProperty + 3
 # 对发送链路的命令检测完全透明。
 _COMMAND_MENTION_TYPE = QTextFormat.UserObject + 3
 _COMMAND_MENTION_NAME_PROP = QTextFormat.UserProperty + 4
+
+
+def _mention_basename(path: str) -> str:
+    """兼容跨平台恢复的 Windows 路径，保留本机文件名中的合法反斜线。"""
+    if path.startswith("\\\\") or (len(path) > 2 and path[1:3] == ":\\"):
+        return ntpath.basename(path)
+    return os.path.basename(path)
+
 
 # ======== 输入框 placeholder 定时轮播 tips ========
 # 只保留输入框自身相关的操作提示，不再轮播插件/命令/技能等内容
@@ -479,7 +488,13 @@ class SendableTextEdit(TextEdit):
         try:
             # 普通正文不用展开胶囊，也不用从首段逐个计算光标偏移。
             first = self.document().characterAt(0)
-            text = self.toPlainText() if first in ("/", _OBJECT_REPLACEMENT) else ""
+            # 命令只在首段有效。光标已跨段时无需逐块换算偏移；文件和助手
+            # 胶囊也不会展开成 / 命令，不再为它们重复展开整份草稿。
+            cursor = self.textCursor()
+            possible = cursor.blockNumber() == 0 and (
+                first == "/" or (first == _OBJECT_REPLACEMENT and self._command_mention_at(0) is not None)
+            )
+            text = self.toPlainText() if possible else ""
             if not text.startswith("/"):
                 # 没有在开头
                 self._cancel_slash_throttle()
@@ -786,10 +801,14 @@ class SendableTextEdit(TextEdit):
         # 文本框边界也各占一个块分隔符。只有含对象的块需要跨 Qt 读取格式。
         doc = self.document()
         raw = doc.toRawText().replace("\ufdd0", "\u2029").replace("\ufdd1", "\u2029")
-        blocks = raw.split("\u2029")
-        for index, text in enumerate(blocks):
-            if _OBJECT_REPLACEMENT not in text:
-                continue
+        # 只处理含对象的段落，普通正文按整片复制，长草稿无需为每行分配字符串。
+        output: list[str] = []
+        start = index = 0
+        while (pos := raw.find(_OBJECT_REPLACEMENT, start)) >= 0:
+            left = raw.rfind("\u2029", start, pos) + 1
+            left = max(start, left)
+            index += raw.count("\u2029", start, left)
+            output.append(raw[start:left])
             parts: list[str] = []
             it = doc.findBlockByNumber(index).begin()
             while not it.atEnd():
@@ -803,7 +822,7 @@ class SendableTextEdit(TextEdit):
                     is_single_object = frag.length() <= 2 and frag.text() == _OBJECT_REPLACEMENT
                     if fmt.objectType() == _FILE_MENTION_TYPE and is_single_object:
                         path = fmt.stringProperty(_FILE_MENTION_PATH_PROP) or ""
-                        parts.append(f"[[{os.path.basename(path)}]]")
+                        parts.append(f"[[{_mention_basename(path)}]]")
                     elif fmt.objectType() == _ASSISTANT_MENTION_TYPE and is_single_object:
                         name = fmt.stringProperty(_ASSISTANT_MENTION_NAME_PROP) or ""
                         parts.append(f"@{name}")
@@ -813,8 +832,16 @@ class SendableTextEdit(TextEdit):
                     else:
                         parts.append(frag.text())
                 it += 1
-            blocks[index] = "".join(parts)
-        return "\n".join(blocks)
+            output.extend(parts)
+            end = raw.find("\u2029", pos)
+            if end < 0:
+                break
+            output.append("\n")
+            index += 1
+            start = end + 1
+        else:
+            output.append(raw[start:])
+        return "".join(output).replace("\u2029", "\n")
 
     @staticmethod
     def _make_mention_format(file_path: str) -> QTextCharFormat:
@@ -941,7 +968,7 @@ class SendableTextEdit(TextEdit):
         ot = fmt.objectType()
         if ot == _FILE_MENTION_TYPE:
             path = fmt.stringProperty(_FILE_MENTION_PATH_PROP) or ""
-            return len(f"[[{os.path.basename(path)}]]")
+            return len(f"[[{_mention_basename(path)}]]")
         if ot == _ASSISTANT_MENTION_TYPE:
             name = fmt.stringProperty(_ASSISTANT_MENTION_NAME_PROP) or ""
             return len(f"@{name}")
@@ -1825,11 +1852,11 @@ class SendableTextEdit(TextEdit):
                         found = True
                 match = doc.find(_OBJECT_REPLACEMENT, match)
             if not found:
-                name = os.path.basename(old)
+                name = _mention_basename(old)
                 # 同名路径按附件顺序消耗；已有胶囊的路径不占用字面引用。
                 match = QTextCursor(doc)
                 for path in attachments:
-                    if os.path.basename(path) == name and path not in mentioned:
+                    if _mention_basename(path) == name and path not in mentioned:
                         match = doc.find(f"[[{name}]]", match, doc.FindCaseSensitively)
                         if match.isNull():
                             break
@@ -1839,7 +1866,7 @@ class SendableTextEdit(TextEdit):
         finally:
             cursor.endEditBlock()
             self._syncing_attachments = False
-        old_name, new_name = os.path.basename(old), os.path.basename(new)
+        old_name, new_name = _mention_basename(old), _mention_basename(new)
         self._image_revisions[old_name, new_name] = (old, new)
         self._image_revisions[new_name, old_name] = (new, old)
         self.imageReferenceReplaced.emit(old, new)
@@ -1920,7 +1947,7 @@ class SendableTextEdit(TextEdit):
         # basename → 待消耗路径队列（同名文件按占位符出现顺序逐个消耗）
         queues: dict[str, list[str]] = {}
         for p in attachments:
-            queues.setdefault(os.path.basename(p), []).append(p)
+            queues.setdefault(_mention_basename(p), []).append(p)
 
         # 此刻文档内无胶囊对象，super().toPlainText() 与重写版等价且更省事；
         # 文件占位符与 @名字 两种模式不重叠，span 可在同一份文本上收集
@@ -3639,7 +3666,7 @@ class FileMentionObject(QObject, QTextObjectInterface):
     def _name_and_metrics(doc, format) -> tuple[str, QFontMetrics]:
         """(文件名, 字体度量) —— 字体跟随文档，保证与正文一致"""
         path = (format.stringProperty(_FILE_MENTION_PATH_PROP) or "") if format else ""
-        name = os.path.basename(path) or path or "?"
+        name = _mention_basename(path) or path or "?"
         font = doc.defaultFont() if doc else QFont()
         return name, QFontMetrics(font)
 

@@ -136,6 +136,39 @@ def test_stream_prefix_waits_for_balanced_svg_and_respects_code_examples():
 
 
 
+def test_svg_cut_points_keep_nested_graphs_and_code_examples_together():
+    from app.widgets.card_render_core import _svg_stream_prefix
+
+    first = '示例\n```html\n<svg/>\n```\n\n<svg>\n<svg/>\n</svg>'
+    second = first + '\n\n~~~svg\n<svg/>\n~~~'
+    ends = []
+    assert _svg_stream_prefix(second + '\n\n<svg>\n<path', chart_ends=ends) == second + '\n\n'
+    assert ends == [len(first), len(second)]
+
+
+def test_chart_prefix_reuses_only_verified_boundaries(monkeypatch):
+    from app.widgets import card_render_core as core
+
+    first = "结构图\n<svg><svg/></svg>"
+    second = "\n\n```svg\n<svg/>\n```"
+    cache = core.ChartPrefix([first])
+    scanned = []
+    scan = core._svg_stream_prefix
+
+    def trace(text, **kw):
+        scanned.append(text)
+        return scan(text, **kw)
+
+    monkeypatch.setattr(core, "_svg_stream_prefix", trace)
+    assert cache.split(first + second + "\n正文") == ([first, second], "\n正文", 0)
+    assert cache.split(first + second + "\n正文\n<svg>") == ([first, second], "\n正文\n", 5)
+    assert scanned == [second + "\n正文", "\n正文\n<svg>"]
+    # 闭合围栏被续写而失效时，重新配对后只保留第一张图。
+    assert cache.split(first + second + "x") == ([first], "\n\n", len(second) - 1)
+    assert cache.split(first + "\n<think>秘密</think>") is None
+    assert cache.split("改写\n<svg/>\n新正文") == (["改写\n<svg/>"], "\n新正文", 0)
+
+
 def test_svg_stream_prefix_skips_scanner_for_ordinary_code(monkeypatch):
     from app.widgets import card_render_core as core
 

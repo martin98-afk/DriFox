@@ -7,7 +7,7 @@
 修复：重试链改 QTimer.singleShot(1000, ...) 异步串行，加 _hotkey_retrying
 互斥防周期 timer 重入；成功/失败终态语义不变。
 
-打桩方式：monkeypatch ``app.tray_manager.platform/keyboard``；TrayManager 用
+打桩方式：monkeypatch ``app.tray_manager.platform 与 sys.modules 中的 keyboard``；TrayManager 用
 ``object.__new__`` 跳过重构造（本测试只驱动 _health_check_hotkey 路径），
 实例属性手工补齐该方法依赖的最小状态集。
 
@@ -20,6 +20,7 @@
 """
 
 import os
+import sys
 import time
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -88,7 +89,7 @@ def test_retry_succeeds_on_third_attempt(monkeypatch, qapp):
     """连续失败 2 次第 3 次成功：槽不阻塞、终态换新句柄、旧句柄被移除"""
     fake = FakeKeyboard(fail_times=2)
     monkeypatch.setattr(tray_mod.platform, "system", lambda: "Linux")
-    monkeypatch.setattr(tray_mod, "keyboard", fake)
+    monkeypatch.setitem(sys.modules, "keyboard", fake)
     tm = _make_manager()
 
     t0 = time.perf_counter()
@@ -112,7 +113,7 @@ def test_all_failures_keep_old_hotkey(monkeypatch, qapp):
     """3 次全失败：保留旧热键，retrying 复位，不误删旧句柄"""
     fake = FakeKeyboard(fail_times=99)
     monkeypatch.setattr(tray_mod.platform, "system", lambda: "Linux")
-    monkeypatch.setattr(tray_mod, "keyboard", fake)
+    monkeypatch.setitem(sys.modules, "keyboard", fake)
     tm = _make_manager()
 
     tm._health_check_hotkey()
@@ -129,7 +130,7 @@ def test_reentry_guard_during_inflight_retry(monkeypatch, qapp):
     """重试链在途时再次进入：互斥拦截，不派发额外尝试"""
     fake = FakeKeyboard(fail_times=1)
     monkeypatch.setattr(tray_mod.platform, "system", lambda: "Linux")
-    monkeypatch.setattr(tray_mod, "keyboard", fake)
+    monkeypatch.setitem(sys.modules, "keyboard", fake)
     tm = _make_manager()
 
     tm._health_check_hotkey()
@@ -147,7 +148,7 @@ def test_first_attempt_success_is_synchronous(monkeypatch, qapp):
     """首次即成功：同步终态，无挂起拍，旧句柄立即移除"""
     fake = FakeKeyboard(fail_times=0)
     monkeypatch.setattr(tray_mod.platform, "system", lambda: "Linux")
-    monkeypatch.setattr(tray_mod, "keyboard", fake)
+    monkeypatch.setitem(sys.modules, "keyboard", fake)
     tm = _make_manager()
 
     t0 = time.perf_counter()
@@ -166,7 +167,7 @@ def test_clearing_hotkey_invalidates_queued_retry(monkeypatch, qapp):
     fake = FakeKeyboard(fail_times=99)
     queued = []
     monkeypatch.setattr(tray_mod.platform, "system", lambda: "Linux")
-    monkeypatch.setattr(tray_mod, "keyboard", fake)
+    monkeypatch.setitem(sys.modules, "keyboard", fake)
     monkeypatch.setattr(tray_mod.QTimer, "singleShot", lambda _ms, callback: queued.append(callback))
     tm = _make_manager()
 

@@ -14,8 +14,6 @@ from PyQt5.QtWidgets import (
 from app.core.modelmeta.model_capabilities import resolve_capabilities_for_model
 from app.utils.motion import Animations, retarget
 from app.widgets.capability_badges import build_capability_tooltip, effort_values_of
-from app.widgets.cards.settings.provider_edit_web_card import _provider_icon_uri
-from app.widgets.cards.settings.web_pages import model_selector
 from app.widgets.servo_channel import LocalDocumentTransport
 from app.widgets.servo_view import ServoView, chat_servo_owner
 
@@ -240,6 +238,8 @@ class ModelSelectorCardContent(QWidget):
         self._idle.timeout.connect(self._release)
 
     def set_providers_data(self, provider_models, current_provider, current_model, display_to_provider_name=None):
+        from app.widgets.cards.settings.provider_edit_web_card import _provider_icon_uri
+
         names = display_to_provider_name or {}
         groups, choices, icons = [], [], []
         empty_provider = ""
@@ -283,6 +283,8 @@ class ModelSelectorCardContent(QWidget):
         """悬停时可提前启动本地页面，模型数据仍在显示时下发。"""
         if self._view is not None:
             return
+        from app.widgets.cards.settings.web_pages import model_selector
+
         view = self._view = ServoView(self, transparent=True, chat_owner=chat_servo_owner(self))
         self._layout.addWidget(view)
         view.resize(self.size())
@@ -320,6 +322,9 @@ class ModelSelectorCardContent(QWidget):
     def refresh_style(self):
         if not self._view:
             return
+        from app.widgets.cards.settings.provider_edit_web_card import _provider_icon_uri
+        from app.widgets.cards.settings.web_pages import model_selector
+
         if self._ready:
             css = json.dumps(model_selector.theme())
             self._view.runJavaScript(f"document.getElementById('theme').textContent={css};layout()")

@@ -69,3 +69,44 @@ def test_plugin_imports_warm_mcp_only_for_loadable_external_plugins(monkeypatch,
     start.reset_mock()
     manager._prepare_mcp_imports()
     start.assert_called_once_with()
+
+
+def test_tray_and_capability_registration_skip_unused_backends(tmp_path):
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+from importlib import import_module
+from unittest.mock import Mock, patch
+
+from app.tray_manager import TrayManager
+from app.widgets.cards.settings.model_selector_card import _format_cost_number
+
+with patch("app.tray_manager.platform.system", return_value="Darwin"):
+    TrayManager._kbd_register_hotkey(Mock(_hotkey_mode=None, _darwin_hotkey_warned=False), "alt+z")
+assert "keyboard" not in sys.modules
+assert _format_cost_number(3.0) == "3"
+registry = Mock()
+import_module("plugins.capability-manager.ui").register_ui(registry)
+registry.register_floating_card.assert_called_once()
+for name in ("web_pages", "provider_edit_web_card", "plugin_settings_page", "context_pipeline_page", "secret_mode_card"):
+    assert "app.widgets.cards.settings." + name not in sys.modules, name
+from app.widgets.cards.settings.web_pages import build_document_parts, model_selector
+
+prefix = "app.widgets.cards.settings.web_pages."
+assert prefix + "base" not in sys.modules
+build_document_parts({"sections": [{"rows": [{"type": "providers"}]}]})
+for name in ("base", "providers", "models"):
+    assert prefix + name in sys.modules, name
+for name in ("personal", "hooks", "mcp", "plugins"):
+    assert prefix + name not in sys.modules, name
+
+""",
+        ],
+        cwd=Path(__file__).resolve().parents[2],
+        env={**os.environ, "DRIFOX_DATA_DIR": str(tmp_path), "QT_QPA_PLATFORM": "offscreen"},
+        timeout=30,
+        check=True,
+    )

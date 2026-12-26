@@ -47,7 +47,18 @@ def test_idle_placeholder_replacement_keeps_reading_position(chat):
     bar = chat.chat_scroll_area.verticalScrollBar()
     _wheel(chat, 225)
     assert not chat._should_follow_bottom()
-    idx = max(i for i, ph in chat._batch_placeholders.items() if ph.geometry().bottom() < bar.value())
+    # 预建会改变离视口最近的占位类型。实际回收一张已落高的提问，保证测试的是等高交换。
+    idx = max(
+        i for i, cards in enumerate(chat._batch_cards)
+        if cards and cards[0].role == "user" and cards[0].geometry().bottom() < bar.value()
+        and cards[0].is_layout_height_settled()
+    )
+    measured = chat._batch_cards[idx][0].height()
+    from app.main_widget import _defer_placeholder_layout
+
+    with _defer_placeholder_layout(chat):
+        chat._unload_batch(idx)
+    assert chat._batch_placeholders[idx].height() == measured
     anchor = chat.chat_layout.indexOf(chat._batch_placeholders[idx])
     values = []
     bar.valueChanged.connect(values.append)
@@ -55,6 +66,29 @@ def test_idle_placeholder_replacement_keeps_reading_position(chat):
         chat._restore_pending_placeholder_batches([(idx, anchor)])
         assert chat._batch_cards[idx]
         assert not values
+    finally:
+        bar.valueChanged.disconnect(values.append)
+
+
+def test_idle_estimate_replacement_keeps_visible_card_fixed(chat):
+    """未测量过的历史可能估高失准。只允许最终高度差补偿一次，正文在屏幕上的位置不动。"""
+    bar = chat.chat_scroll_area.verticalScrollBar()
+    _wheel(chat, 225)
+    assert not chat._should_follow_bottom()
+    idx = max(i for i, ph in chat._batch_placeholders.items() if ph.geometry().bottom() < bar.value())
+    anchor = chat.chat_layout.indexOf(chat._batch_placeholders[idx])
+    reading, _ = chat._viewport_reading_anchor
+    viewport = chat.chat_scroll_area.viewport()
+    before = reading.mapTo(viewport, QPoint())
+    initial, maximum = bar.value(), bar.maximum()
+    values = []
+    bar.valueChanged.connect(values.append)
+    try:
+        chat._restore_pending_placeholder_batches([(idx, anchor)])
+        assert chat._batch_cards[idx]
+        assert reading.mapTo(viewport, QPoint()) == before
+        delta = bar.maximum() - maximum
+        assert values == ([initial + delta] if delta else [])
     finally:
         bar.valueChanged.disconnect(values.append)
 

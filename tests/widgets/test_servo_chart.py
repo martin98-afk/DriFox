@@ -16,7 +16,7 @@ import pytest
 from app.widgets.chart_svg import CHART_SVG_SCRIPT
 from tools.eol_guard import write_text_keep_eol
 from app.widgets.cards.settings.chart_viewer_card import ChartViewerCard
-from app.widgets.servo_view import servo_host_path
+from app.widgets.servo_view import chat_servo_owner, servo_host_path
 
 
 @pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
@@ -788,7 +788,7 @@ def test_streaming_card_waits_for_inline_svg_and_paints_labels(qtbot, monkeypatc
     card.finish_streaming()
     qtbot.waitUntil(lambda: "后文" in js(content + ".innerText") and painted(), timeout=10000)
     card.cleanup()
-    assert WebViewPool.get_instance().acquire(chat_owner=owner) is viewer
+    assert WebViewPool.get_instance().acquire(chat_owner=chat_servo_owner(owner)) is viewer
     viewer.deleteLater()
 
 

@@ -33,7 +33,7 @@ QStackedWidget 同一时刻只显示一页（hidden→visible 传播），无法
 
 from typing import Callable, Optional
 
-from PyQt5.QtCore import QAbstractAnimation, QObject, QRect, QVariantAnimation
+from PyQt5.QtCore import QAbstractAnimation, QObject, QRect, QSignalBlocker, QVariantAnimation
 from PyQt5.QtWidgets import QLayout, QStackedWidget
 
 from app.utils.design_tokens import Animations
@@ -87,7 +87,7 @@ class SlideTabAnimator(QObject):
         stack = self._stack
         if not (0 <= index < stack.count()):
             return False
-        if direction == 0 or not Animations.motion_enabled():
+        if direction == 0 or not self.isVisible_stack() or not Animations.motion_enabled():
             return False
         if self._phase:
             if index == self._target:
@@ -146,14 +146,13 @@ class SlideTabAnimator(QObject):
 
     def _start_anim(self) -> None:
         anim = self._anim
-        anim.setDirection(QAbstractAnimation.Forward)
-        if self._phase == "in":
-            anim.setDuration(self.SLIDE_IN_MS)
-            anim.setEasingCurve(Animations.EASE_ENTER)
-        else:
-            anim.setDuration(self.SLIDE_OUT_MS)
-            # 离场用 InCubic 加速带出：OutCubic 的减速长尾落在画外，纯属白等
-            anim.setEasingCurve(Animations.EASE_IN)
+        # 切段时仍持有上一段的结束时间，屏蔽配置引发的伪帧。
+        with QSignalBlocker(anim):
+            anim.setDirection(QAbstractAnimation.Forward)
+            entering = self._phase == "in"
+            anim.setDuration(self.SLIDE_IN_MS if entering else self.SLIDE_OUT_MS)
+            anim.setEasingCurve(Animations.EASE_ENTER if entering else Animations.EASE_IN)
+            anim.setCurrentTime(0)
         anim.start()
 
     def _on_tick(self, t: float) -> None:

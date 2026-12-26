@@ -46,13 +46,14 @@ def tm_window(qtbot):
     QApplication.processEvents()
 
 
-def test_projection_restore_keeps_card_hidden(qtbot, tm_window):
+def test_projection_restore_keeps_card_hidden(qtbot, tm_window, request):
     """投影恢复（activate=False）路径不得把非当前页卡片强行 show 出来"""
     reg = UIPluginRegistry.get_instance()
     panel = tm_window.workbench_panel
     card_id = "wb-ghost-card"
 
-    reg.register_floating_card("tp", card_id, _TemplateCard, "right", title="幽灵卡")
+    request.addfinalizer(lambda: reg.unload_plugin("test-workbench-ghost"))
+    reg.register_floating_card("test-workbench-ghost", card_id, _TemplateCard, "right", title="幽灵卡")
     # 1) 用户打开卡片：挂载 + 激活
     reg.toggle_floating_card(card_id)
     for _ in range(3):

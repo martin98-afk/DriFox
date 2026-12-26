@@ -322,6 +322,9 @@ def _defer_placeholder_layout(host):
     finally:
         layout.setEnabled(True)
         layout.activate()
+        if host.__dict__.pop("_pending_history_layout", False):
+            # 锚点必须先看到最终卡片位置。提前更新范围会按旧坐标误加底部留白。
+            QApplication.sendEvent(host.chat_scroll_area, QEvent(QEvent.LayoutRequest))
 
 
 def _mw_team_current_session_id(widget) -> str:
@@ -11148,6 +11151,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         """
         if self.__dict__.get("_chat_page_hidden"):
             return
+        body = self.chat_container
+        if body.__dict__.get("_scene_pending") and not body._scene_idle.isActive():
+            body._scene_idle.start(0)
         self._expand_history_at_viewport()
         landing = self.__dict__.pop("_thumb_release_position", None)
         if landing is not None and landing[0] is self._message_batch:
@@ -11201,14 +11207,41 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
 
         self._last_visible_card_ids = scan["visible_ids"]
 
-        # [占位死区] 滚动停在/经过已回收批次的占位区时：
-        # - 视口直接落在占位上 → 同步原位重建（本回调已合并滚动事件，
-        #   视口立刻有卡片骨架，不再叠加 500ms 定时器等待）
-        # - 占位只在邻域（±缓冲）→ 提前启动防抖 timer，缩短停手等待
-        # （判定在扫描内完成：rng=None → in_view/near 均 False，不动作）
+        # 当前可见的占位优先。连续滚动时提前两屏准备前方的页面，
+        # 给建卡、排版和首帧合成留出时间。拖动滑块仍只在松开后展开。
+        bar = self.chat_scroll_area.verticalScrollBar()
+        top = bar.value()
+        previous = self.__dict__.get("_history_prefetch_top", top)
+        self._history_prefetch_top = top
         if scan["ph_in_view"]:
             self._restore_placeholders_in_viewport()
         elif scan["ph_near"]:
+            if (
+                top != previous
+                and not bar.isSliderDown()
+                and self._has_recent_user_scroll_input()
+                and not self._pending_lazy_cards
+            ):
+                direction = 1 if top > previous else -1
+                if (
+                    body.__dict__.get("_scene_replay") and self.__dict__.get("_history_motion")
+                    and self._history_lookahead(self.chat_scroll_area.viewport().height(), direction)
+                    > 2 * self.chat_scroll_area.viewport().height()
+                ):
+                    from app.widgets.history_scene import reserve_mixed_rows
+
+                    reserve_mixed_rows(self, scan["rng"])
+                restored = self._restore_placeholders_in_viewport(ahead=direction)
+                motion = self.__dict__.get("_history_motion")
+                if (
+                    restored and motion and self.__dict__.get("_history_continued") is not motion
+                    and self._history_lookahead(self.chat_scroll_area.viewport().height(), direction)
+                    > 2 * self.chat_scroll_area.viewport().height()
+                ):
+                    from app.widgets.history_prefetch import continue_input
+
+                    self._history_continued = motion
+                    continue_input(self, direction, motion)
             self._virtual_scroll_timer.start()
 
         # 拍结束：快照失效。拍外的 `_viewport_batch_range` 消费方（占位重建
@@ -14553,7 +14586,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         for w in widgets:
             self._remove_placeholder_widget(w)
 
-    def _restore_placeholders_in_viewport(self) -> int:
+    def _restore_placeholders_in_viewport(self, *, ahead: int = 0) -> int:
         """同步重建与视口直接相交的占位批次（不等 500ms 防抖到期）。
 
         滚动停顿后视口若落在占位区，等 `_virtual_scroll_timer` 自然到期再走
@@ -14562,8 +14595,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         下一拍重新检查视口，WebEngine 渲染仍由懒渲染队列调度。
 
         幂等：重建摘掉占位（`_take_batch_placeholder`），下次调用不再命中。
-        只处理与视口**直接相交**的批次；邻域（±缓冲）批次仍交给防抖路径，
-        避免滚动中反复重建边界批次（T42 对拆自激的教训）。
+        默认只处理与视口直接相交的批次。前方预取每拍至多建一个批次，
+        超过两屏的邻域仍交给防抖路径。
 
         Returns:
             本次重建的批次数。
@@ -14578,7 +14611,16 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         scrolling = self._has_recent_user_scroll_input()
         deadline = time.perf_counter() + _SCROLL_RENDER_BUDGET_S
         # 先恢复视口上沿的阅读位置。合并占位切开时倒序插入，字典顺序会先锁住下方卡片。
-        for batch_idx in range(vp_start, vp_end + 1):
+        if ahead:
+            bar = self.chat_scroll_area.verticalScrollBar()
+            height = self.chat_scroll_area.viewport().height()
+            distance = self._history_lookahead(height, ahead)
+            low = bar.value() + (height if ahead > 0 else -distance)
+            edge = vp_end if ahead > 0 else vp_start
+            indices = range(edge + ahead, edge + 9 * ahead, ahead)
+        else:
+            indices = range(vp_start, vp_end + 1)
+        for batch_idx in indices:
             ph = self._batch_placeholders.get(batch_idx)
             if ph is None:
                 continue
@@ -14590,10 +14632,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             # 对已删除 C++ 对象调 indexOf 会抛 RuntimeError，进而中断整轮重建。
             if not self._is_widget_alive(ph):
                 continue
+            if ahead and (ph.__dict__.get("_history_span") or ph.y() >= low + distance or ph.y() + ph.height() <= low):
+                break
             anchor = self.chat_layout.indexOf(ph)
             if anchor < 0:
                 continue
-            if scrolling and restored and time.perf_counter() >= deadline:
+            if scrolling and restored and time.perf_counter() >= deadline and (
+                ahead or not getattr(self.__dict__.get("chat_container"), "_scene_replay", False) or restored >= 3
+            ):
                 # 下一拍重新取视口，只恢复用户届时还看得见的占位。
                 self._scroll_sync_timer.start(16)
                 break
@@ -14604,6 +14650,14 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     anchor_layout_index=anchor,
                 )
             restored += 1
+            if ahead:
+                # 用户气泡不需要 Servo。一次预取可以跨过它，直到提交一张网页。
+                if (
+                    not getattr(self.__dict__.get("chat_container"), "_servo_history_frames", False)
+                    or self._message_batch[batch_idx][0].get("role") != "user"
+                    or time.perf_counter() >= deadline
+                ):
+                    break
         if restored:
             # 懒队列和同步建卡混合时按实况对账，每轮只遍历一次全表。
             self._recount_rendered_cards()
@@ -14693,6 +14747,13 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             vp_start, vp_end = self._resolve_viewport_range()
             active_start = max(0, vp_start - buffer_batches)
             active_end = vp_end + 1 + buffer_batches
+            # 空闲预备的最后一轮要保留到首次输入。不能在预取结束后立即拆掉它。
+            if (
+                self.__dict__.get("_history_seed_token") is not None
+                and self.chat_container.__dict__.get("_scene_replay")
+                and self._is_view_at_bottom()
+            ):
+                active_start = max(0, active_start - 2 * self.chat_container.__dict__.get("_seed_reserve", 0))
 
             # 第一步：确保当前激活范围内所有卡片都已经懒渲染完成
             lazy_render_count = 0
@@ -14851,6 +14912,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                                 batch_idx, batch_height, first_index, batch_overhead
                             ):
                                 above_removed_height += batch_height
+                            elif self.chat_container.__dict__.get("_servo_history_frames"):
+                                self._retain_history_frame(batch_idx, batch_cards)
                             above_widgets.extend(batch_cards)
                             # [MEM] detach 前按入口态记账（alive 子集口径，与
                             # _recount_rendered_cards 一致）：detach 会把池化
@@ -14908,7 +14971,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                         if batch_cards:
                             # 同上方批次：优先留等高占位（含槽内间距），保持容器总高度不变
                             batch_height += self._batch_slot_gap(len(batch_cards))
-                            self._install_batch_placeholder(batch_idx, batch_height, first_index, batch_overhead)
+                            if self._install_batch_placeholder(batch_idx, batch_height, first_index, batch_overhead):
+                                if self.chat_container.__dict__.get("_servo_history_frames"):
+                                    self._retain_history_frame(batch_idx, batch_cards)
                             below_widgets.extend(batch_cards)
                             # [MEM] detach 前按入口态记账（alive 子集口径，与
                             # _recount_rendered_cards 一致）：detach 会把池化
@@ -15051,6 +15116,13 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 return False
         return True
 
+    def _retain_history_frame(self, batch_idx, cards):
+        from app.widgets.history_frame import HistoryFrame
+
+        frame = HistoryFrame.capture(cards, self._message_batch[batch_idx])
+        if frame is not None:
+            frame.store(self._batch_placeholders[batch_idx])
+
     def _unload_batch(self, batch_idx: int, force: bool = False) -> int:
         """卸载一个批次的 UI（释放 WebEngine renderer），保留 _message_batch 数据。
 
@@ -15128,6 +15200,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             if _est_h > removed_h:
                 removed_h = _est_h
 
+        frame = None
+        if settled and getattr(self.__dict__.get("chat_container"), "_servo_history_frames", False):
+            from app.widgets.history_frame import HistoryFrame
+
+            frame = HistoryFrame.capture(alive_cards, self._message_batch[batch_idx])
         # ── 第二步：高度已记录，安全摘下 WebView 归还复用池 ──
         for card in alive_cards:
             self._try_detach_card_viewer(card)
@@ -15138,6 +15215,8 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             # 🐛 等高占位优先：总高度不变 → 调用方无需补偿，也就不会与
             # _ensure_at_bottom 的重试链相互拉扯。失败则回退旧的补偿行为。
             placeholder_ok = self._install_batch_placeholder(batch_idx, removed_h, first_index, overhead)
+            if placeholder_ok and frame is not None:
+                frame.store(self._batch_placeholders[batch_idx])
         # 估算占位比实测高：仅当批次在视口**上方**时补 value（否则下方内容
         # 会整体下移）。视口下方留高不影响当前阅读，滚到时再自然落位。
         extra_h = removed_h - measured_h
@@ -15966,6 +16045,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # [T23 改动2] 同步重置可视集：卡片已全部销毁，id() 是内存地址，
         # 新卡可能复用旧地址 → 残留集合会让新卡被误判为「已在视口」跳过同步。
         self._last_visible_card_ids = set()
+        self.__dict__.pop('_history_prefetch_top', None)
         self._visible_batch_start = 0
         self._visible_batch_end = 0
         self._is_loading_history_batches = False
@@ -16611,6 +16691,7 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         # 跳过宽度同步；同时旧卡的 id 残留在集合里也会让后续高亮/同步错位。
         # 此处作废布局纪元 + 清空可视集，让新会话的卡片重新跑一轮判定。
         self._last_visible_card_ids = set()
+        self.__dict__.pop('_history_prefetch_top', None)
         return widgets
 
     def _cache_current_session_cards(self):
@@ -17569,6 +17650,18 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     cards.append(assistant_card)
                     if ph is not None and type(assistant_card) is MessageCard and self._has_recent_user_scroll_input():
                         assistant_card.show_history_cover()
+                        watch = self.chat_container.__dict__.get("_servo_scroll_watch")
+                        if watch is not None and watch.__dict__.get("_mixed_rows") and len(batch) == 1:
+                            from app.widgets.history_scene import can_reserve
+
+                            if can_reserve(batch[0]):
+                                assistant_card._history_cover._reserve_rows = watch._mixed_rows
+                        if self.chat_container.__dict__.get("_servo_history_frames"):
+                            from app.widgets.history_frame import HistoryFrame
+
+                            frame = HistoryFrame.take(placeholder, batch[0])
+                            if frame is not None:
+                                assistant_card._history_cover.retain(frame)
                     # 使用辅助函数渲染消息
                     # [T11] 错峰：历史加载时不立即派发全量渲染，避免 N 卡
                     # 同帧重渲压垮 renderer；末尾由 _flush_batch_immediate_renders
@@ -17611,8 +17704,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         ):
             # 新卡已占据布局，但 QScrollArea 要到下一拍才重算容器的真实尺寸。
             # 同步处理本次布局请求，让屏外占位换成卡片与底部跟随在一次绘制前完成。
-            self.chat_layout.activate()
-            QApplication.sendEvent(self.chat_scroll_area, QEvent(QEvent.LayoutRequest))
+            if self.chat_layout.isEnabled():
+                self.chat_layout.activate()
+                QApplication.sendEvent(self.chat_scroll_area, QEvent(QEvent.LayoutRequest))
+            else:
+                self._pending_history_layout = True
 
         # 批量处理懒渲染：渲染完所有卡片后再统一触发，避免每次都触发滚动
         # 🛡️ 视口优先（历史加载「卡片一张张慢慢浮现」的根因修复）：
@@ -17727,6 +17823,16 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                         viewer = getattr(c, "viewer", None)
                         if viewer is None or _is_sip_deleted(viewer):
                             return
+                        # 已验证正文像素且没有新内容时，不再让兜底补渲占用首屏队列。
+                        if (
+                            viewer.__dict__.get("_paired_surface")
+                            and viewer.__dict__.get("_history_frame_verified")
+                            and not viewer._streaming
+                            and not viewer._render_deferred
+                            and not viewer._needs_full_render
+                            and not viewer._lazy_markdown_cb
+                        ):
+                            return
                         viewer._schedule_render(immediate=True)
                     except RuntimeError:
                         pass
@@ -17744,19 +17850,52 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         from app.widgets.webview_pool import WebViewPool
 
         pool = WebViewPool.get_instance()
-        if not pool.enabled or pool.size() or _qt_renderer_enabled() or card.role != "assistant":
+        from app.widgets.servo_view import chat_servo_owner
+
+        if not pool.enabled or _qt_renderer_enabled() or card.role != "assistant":
+            return
+        if pool.size() and pool.can_reuse_chat(chat_servo_owner(card)):
             return
         viewport = self._viewport_batch_range()
         idx = getattr(card, "_message_index", None)
-        if viewport is None or idx is None or not viewport[0] <= idx <= viewport[1]:
+        if viewport is None or idx is None:
             return
         buffer = self._virtual_buffer_batches()
-        for i in range(self.chat_layout.count()):
+        handoff = self.chat_container.__dict__.get("_servo_history_frames")
+        if not viewport[0] <= idx <= viewport[1]:
+            # 预取同样消耗网页配额。先从行进反方向交接已落定的实例，
+            # 不等超限后再创建、销毁整套绘图上下文。
+            if not handoff or self._batch_distance(idx, viewport) > buffer:
+                return
+        indices = range(self.chat_layout.count())
+        direction = -1 if idx < viewport[0] else 1 if idx > viewport[1] else 0
+        area = self.chat_scroll_area
+        height = area.viewport().height()
+        top = area.verticalScrollBar().value()
+        fast = direction and self._history_lookahead(height, direction) > 2 * height
+        if handoff:
+            if not (fast and self.chat_container.__dict__.get("_servo_paired_surface")):
+                buffer = max(*self._restore_batch_margins(*viewport))
+            if idx < viewport[0]:
+                indices = reversed(indices)
+        for i in indices:
             candidate = self.chat_layout.itemAt(i).widget()
             if not isinstance(candidate, MessageCard) or candidate.role != "assistant":
                 continue
             source = getattr(candidate, "_message_index", None)
-            if source is None or self._batch_is_protected(source, viewport, buffer):
+            if source is None:
+                continue
+            # 只从行进反方向借页。按真实矩形保留半屏回旋空间，避免前方
+            # 连续短气泡把对称的批数保护区撑大，导致预取不停新建网页。
+            if fast and self.chat_container.__dict__.get("_servo_paired_surface"):
+                behind = (
+                    source > viewport[1] and candidate.y() >= top + height + height // 2
+                    if direction < 0
+                    else source < viewport[0] and candidate.y() + candidate.height() <= top - height // 2
+                )
+                if not behind or self._batch_must_stay_loaded(source):
+                    continue
+            elif self._batch_is_protected(source, viewport, buffer):
                 continue
             cards = self._batch_cards[source]
             if (
@@ -17767,6 +17906,16 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 and getattr(candidate.viewer, "_is_js_ready", False)
                 and self._batch_fully_rendered(cards)
             ):
+                view = candidate.viewer
+                cover = card.__dict__.get("_history_cover")
+                if cover is not None and view.__dict__.get("_scene_replay") and not view._frames_paused:
+                    cover.prepare_transfer(candidate, card)
+                    view._history_transfer = True
+                    try:
+                        self._unload_batch(source)
+                    finally:
+                        view.__dict__.pop("_history_transfer", None)
+                    return
                 self._unload_batch(source)
                 return
 
@@ -17802,6 +17951,16 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
             if self._is_widget_alive(card) and not getattr(card, "_lazy_rendered", False):
                 attempted = True
                 if scrolling and self.__dict__.get("_history_drag_full") and not self.__dict__.get("_thumb_dragging"):
+                    cover = card.__dict__.get("_history_cover")
+                    if (
+                        cover is not None and cover._frame is not None and not card.__dict__.get("_scene_replayed")
+                        and self.chat_container.__dict__.get("_scene_replay")
+                    ):
+                        from app.widgets.history_scene import replay_while_moving
+
+                        if replay_while_moving(self, card, cover):
+                            card._scene_replayed = True
+                            continue
                     self._reuse_distant_history_page(card)
                 card.ensure_rendered()
                 if not getattr(card, "_lazy_rendered", False) and getattr(card, "_render_deferred", False) is True:
@@ -21822,6 +21981,15 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         if not dy:
             return  # 手势结束的零位移事件不能释放刚建好的阅读锚点
         self._mark_user_scroll_input()
+        self.__dict__.pop("_history_seed_token", None)
+        if not pixel.isNull() and getattr(self.__dict__.get("chat_container"), "_servo_paired_surface", False):
+            # 从真实输入预估下个网页可用之前还会跨过的距离，不把落高补偿计作滚动。
+            now = time.monotonic()
+            last, speed = self.__dict__.get("_history_motion", (0, 0))
+            dt = now - last
+            sample = dy / (dt if 0.008 <= dt <= 0.1 else 0.020)
+            speed = sample if speed * dy <= 0 or dt > 0.1 else speed * 0.6 + sample * 0.4
+            self._history_motion = (now, speed)
         bar = self.chat_scroll_area.verticalScrollBar()
         if dy > 0 and bar.maximum() > bar.minimum():
             # 触控板第一步常只有 1–3px。即使重排暂时把滑块钳到底，也保留上滚意图。
@@ -21867,7 +22035,11 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                 self._insert_history_span(start, min(stop, start + chunk), step, layout_index)
         self._visible_batch_start = 0
         self._history_drag_full = True
+        self.__dict__.pop("_history_motion", None)
         self.chat_layout.activate()
+        from app.widgets.history_prefetch import seed_history
+
+        seed_history(self)
         self._scroll_max_cache = None
         maximum = self._sync_scroll_maximum()
         with self._programmatic_scroll():
@@ -21908,11 +22080,26 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
                     self._split_history_span(first, widget, idx, idx + 1)
                     return
 
+    def _history_lookahead(self, height, direction):
+        last, speed = self.__dict__.get("_history_motion", (0, 0))
+        if direction * speed >= 0 or time.monotonic() - last > 0.1:
+            return 2 * height
+        return min(4 * height, max(2 * height, int(abs(speed) * 0.24)))
+
     def _expand_history_at_viewport(self):
         if not self.__dict__.get("_history_drag_full"):
             return
         top = self.chat_scroll_area.verticalScrollBar().value()
-        bottom = top + self.chat_scroll_area.viewport().height()
+        height = self.chat_scroll_area.viewport().height()
+        bottom = top + height
+        # 预取器只能访问单个槽。将合并占位沿滚动方向提前切开，否则它永远
+        # 只能在内容进入视口之后才开始建页。切分保持总高，滑块拖动不预建。
+        if self.chat_container.__dict__.get("_servo_history_frames") and not self.__dict__.get("_thumb_dragging"):
+            delta = top - self.__dict__.get("_history_prefetch_top", top)
+            if delta < 0:
+                top -= self._history_lookahead(height, -1)
+            elif delta > 0:
+                bottom += self._history_lookahead(height, 1)
         changed = False
         for first, widget in tuple(self._batch_placeholders.items()):
             span = widget.__dict__.get("_history_span")

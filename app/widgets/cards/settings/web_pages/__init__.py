@@ -5,20 +5,34 @@
 自己的行渲染器；base 必须最先加载（el/registerPage/通用控件都在这里）。
 """
 
-from app.widgets.cards.settings.web_pages import base, hooks, mcp, models, personal, plugins, providers
-from app.widgets import web_drag_sort
+def _page_for_row(row_type: str):
+    # 选模浮层也从本包导入文档。仅在设置页用到对应行时才加载脚本与样式。
+    # 显式导入使打包工具仍能发现各页模块。
+    if row_type == "personal":
+        from . import personal
 
-# 行类型 → 模块（同模块的多个类型只加载一次）
-PAGES = {
-    "personal": personal,
-    "plugins": plugins,
-    "groups": plugins,
-    "hooks": hooks,
-    "mcp": mcp,
-    "providers": providers,
-    "input": models,
-    "models": models,
-}
+        return personal
+    if row_type in ("plugins", "groups"):
+        from . import plugins
+
+        return plugins
+    if row_type == "hooks":
+        from . import hooks
+
+        return hooks
+    if row_type == "mcp":
+        from . import mcp
+
+        return mcp
+    if row_type == "providers":
+        from . import providers
+
+        return providers
+    if row_type in ("input", "models"):
+        from . import models
+
+        return models
+    return None
 
 
 def build_document_parts(schema: dict) -> tuple:
@@ -26,6 +40,10 @@ def build_document_parts(schema: dict) -> tuple:
 
     未注册的类型只加载 base（未知类型不渲染，不影响其余行）。
     """
+    from app.widgets import web_drag_sort
+
+    from . import base
+
     types = set()
     for section in schema.get("sections", []) or []:
         for row in section.get("rows", []) or []:
@@ -34,15 +52,16 @@ def build_document_parts(schema: dict) -> tuple:
     scripts = [base.SCRIPT, web_drag_sort.SCRIPT]
     seen = {base.NAME}
     for row_type in sorted(t for t in types if t):
-        module = PAGES.get(row_type)
+        module = _page_for_row(row_type)
         if module is None or module.NAME in seen:
             continue
         seen.add(module.NAME)
         styles.append(module.STYLE)
         scripts.append(module.SCRIPT)
     # 供应商页的添加/编辑表单在同一个文档里动态渲染，复用 input/models 渲染器
-    if providers.NAME in seen and models.NAME not in seen:
-        seen.add(models.NAME)
+    if "providers" in seen and "models" not in seen:
+        from . import models
+
         styles.append(models.STYLE)
         scripts.append(models.SCRIPT)
     return "\n".join(styles), "\n".join(scripts)

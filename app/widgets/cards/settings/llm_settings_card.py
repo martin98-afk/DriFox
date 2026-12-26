@@ -73,14 +73,7 @@ from app.widgets.cards.settings.list_setting_card import (
     discover_skills,
     estimate_enabled_skills_tokens,
 )
-from app.widgets.cards.settings.plugin_settings_page import PluginSettingsPage
-from app.widgets.cards.settings.secret_mode_card import SecretModeSettingCard
-from app.widgets.cards.settings.render_restart_card import RenderRestartCard
-from app.widgets.cards.settings.render_backend_card import RenderBackendCard
-from app.widgets.cards.settings.render_status_card import RenderStatusCard
 from app.widgets.cards.settings.system_card_frame import SystemCardFrame
-from app.widgets.cards.settings.theme_music_card import ThemeMusicCard
-from app.widgets.cards.settings.context_pipeline_page import ContextPipelinePage
 
 
 class _SettingsNavButton(QToolButton):
@@ -2605,6 +2598,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
 
         # ════ 个人信息页 ════
         from app.widgets.cards.settings.personal_info_page import PersonalInfoPage
+        from app.widgets.cards.settings.secret_mode_card import SecretModeSettingCard
 
         self.personalInfoPage = PersonalInfoPage(self)
         self._page_layouts["personal"].addWidget(self.personalInfoPage)
@@ -5060,6 +5054,8 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         """
         if getattr(self, "pluginSettingsPage", None) is not None:
             return
+        from app.widgets.cards.settings.plugin_settings_page import PluginSettingsPage
+
         page = PluginSettingsPage(self)
         self.pluginSettingsPage = page
         self._plugin_cards_widget = page  # 兼容既有可见性控制
@@ -5080,6 +5076,8 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         """构建透明的上下文流水线工作台，配置与运行时注册表共用一份状态。"""
         if self.__dict__.get("_context_pipeline_page") is not None:
             return
+        from app.widgets.cards.settings.context_pipeline_page import ContextPipelinePage
+
         page = ContextPipelinePage(self, self)
         self._context_pipeline_page = page
         layout = self._page_layouts["context"]

@@ -1,7 +1,6 @@
 """回归：左右侧栏手动拖拽时，正文不能切为占位或因中途停顿而落定。"""
 import pytest
 from PyQt5.QtCore import QPoint, Qt
-from PyQt5.QtWidgets import QWidget
 
 from app.widgets.modules.title_bar_module import SessionBar
 
@@ -161,13 +160,14 @@ def test_mac_sidebar_button_reverses_in_place(ui_app, qtbot, monkeypatch):
         qtbot.mouseClick(button, Qt.LeftButton)
         qtbot.waitUntil(lambda: not panel._animating)
     original_width = tm._splitter.sizes()[0]
-    center = button.mapTo(tm, button.rect().center())
     try:
         tm._splitter.setSizes(tm._splitter_sizes_with_left(250))
         expanded_width = tm._splitter.sizes()[0]
-        assert bar._brand_row.isVisible()
-        controls_spacer = tm._tab_panel.findChild(QWidget, "sidebarWindowControlsSpacer")
-        assert controls_spacer is not None and controls_spacer.height() == 24
+        assert bar._titlebar_brand.isVisible()
+        # macOS 品牌与开关共用标题栏首行，页签从标题栏下方开始。
+        qtbot.waitUntil(lambda: bar.width() == panel.width())
+        assert bar._tab_container.mapTo(tm, QPoint()).y() >= bar.height()
+        center = button.mapTo(tm, button.rect().center())
         qtbot.mouseClick(button, Qt.LeftButton)
         anim = tm._sidebar_anim
         anim.setCurrentTime(anim.duration() // 2)
@@ -184,8 +184,9 @@ def test_mac_sidebar_button_reverses_in_place(ui_app, qtbot, monkeypatch):
 
         qtbot.mouseClick(button, Qt.LeftButton)
         qtbot.waitUntil(lambda: not panel._animating)
-        assert tm._splitter.sizes()[0] == compact_width and not bar._brand_row.isVisible()
-        assert button.isVisible() and button.mapTo(tm, button.rect().center()) == center
+        assert tm._splitter.sizes()[0] == compact_width and not bar._titlebar_brand.isVisible()
+        assert button.isVisible() and button.mapTo(tm, button.rect().center()).y() == center.y()
+        assert button.mapTo(bar, QPoint()).x() == bar.MAC_TRAFFIC_LIGHT_PAD
         assert button.geometry().right() < bar.width(), "折叠态侧栏按钮不能被标题栏边界裁掉"
         assert tm._tab_panel._collapsed_min_width <= 56
         assert sum(page.isVisible() for page in bar._tabs.values()) == 3
@@ -198,7 +199,7 @@ def test_mac_sidebar_button_reverses_in_place(ui_app, qtbot, monkeypatch):
         assert button.accessibleName() == "展开侧边栏"
         qtbot.mouseClick(button, Qt.LeftButton)
         qtbot.waitUntil(lambda: not panel._animating)
-        assert bar._brand_row.isVisible() and tm._splitter.sizes()[0] == expanded_width
+        assert bar._titlebar_brand.isVisible() and tm._splitter.sizes()[0] == expanded_width
         assert button.mapTo(tm, button.rect().center()) == center
     finally:
         header.set_welcome_mode(was_welcome)

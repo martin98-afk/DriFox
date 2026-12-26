@@ -622,10 +622,19 @@ class _ChatServoProcess(_ServoProcess):
         self.next_id += 1
         view_id = self.next_id
         self.views[view_id] = ref(view)
-        view.destroyed.connect(partial(self.detach, view_id))
+        # Qt 可能在 Python 包装器回收后才连带析构子控件。用宿主的原生槽
+        # 接收 destroyed，编号保存在 Qt 对象上，不再依赖临时 Python 回调。
+        view.setProperty("_drifoxServoViewId", view_id)
+        view.destroyed.connect(self._view_destroyed)
         if self._diag_timer.interval() and not self._diag_timer.isActive():
             self._diag_timer.start()
         return view_id
+
+    @pyqtSlot(QObject)
+    def _view_destroyed(self, view):
+        view_id = view.property("_drifoxServoViewId")
+        if view_id is not None:
+            self.detach(view_id)
 
     def detach(self, view_id, *_):
         if self.views.pop(view_id, None) is None:
@@ -671,7 +680,10 @@ class _ChatServoProcess(_ServoProcess):
 
     def _on_debug_stats(self, value):
         views = value.get("views") or []
-        readback = sum(int(v.get("readback_bytes") or 0) for v in views) / 1048576
+        # 共享画布的临时读回区由整个进程复用，独立视图仍按页统计。
+        readback = (
+            sum(int(v.get("readback_bytes") or 0) for v in views) + int(value.get("canvas_scratch_bytes") or 0)
+        ) / 1048576
         frame = sum(int(v.get("frame_buffer_bytes") or 0) for v in views) / 1048576
         pid = value.get("pid")
         private = ws = 0.0
@@ -796,6 +808,7 @@ class ServoView(QWidget):
         super().__init__(parent)
         self._executable = executable
         self._remote = remote
+        self._display_signals = []
         self._shared_canvas = False
         self._transparent = transparent
         self._page_zoom = 1.0
@@ -1103,7 +1116,14 @@ class ServoView(QWidget):
             and os.environ.get("DRIFOX_SERVO_SHARED_CANVAS", "1") != "0"
         )
         self._canvas_requested = canvas
-        self._send("create_view", **({"canvas": True} if canvas else {}))
+        options = {"canvas": True} if canvas else {}
+        if canvas and getattr(self, "_compact_canvas", False):
+            options["compact_canvas"] = True
+            if getattr(self, "_dense_canvas", False):
+                options["dense_canvas"] = True
+        elif canvas and getattr(self, "_paired_canvas", False):
+            options["paired_canvas"] = True
+        self._send("create_view", **options)
         self._started()
 
     def _started(self):
@@ -1708,6 +1728,7 @@ class ServoView(QWidget):
             return
         self._release_pointer()
         self._closed = True
+        self._disconnect_display()
         self._reset_controls()
         self._callbacks.clear()
         self._close_surface_stream()
@@ -1765,12 +1786,32 @@ class ServoView(QWidget):
             self._image = QImage()
             self._discard_surface_widget()
 
+    def _disconnect_display(self):
+        for connection in self._display_signals:
+            QObject.disconnect(connection)
+        self._display_signals.clear()
+
+    @pyqtSlot()
+    def _watch_display(self):
+        """跟随当前窗口所在屏幕，切屏后解除旧屏幕的刷新率监听。"""
+        self._disconnect_display()
+        if self._closed or not self.isVisible():
+            return
+        window = self.window().windowHandle()
+        if window is not None:
+            self._display_signals.append(window.screenChanged.connect(self._watch_display))
+            screen = window.screen()
+            if screen is not None:
+                self._display_signals.append(screen.refreshRateChanged.connect(self._watch_display))
+        self._resize_page()
+
     def hideEvent(self, event):
         """隐藏即暂停帧。子类自带延迟冻结策略时用 ``_manage_hidden_frame_pause=False`` 接管。"""
         if self._lock_anchor is not None:
             self._send("focus", focused=False)
         self._release_pointer()
         super().hideEvent(event)
+        self._disconnect_display()
         if self._manage_hidden_frame_pause:
             self.setFramesPaused(True)
 
@@ -1779,6 +1820,8 @@ class ServoView(QWidget):
         if self._manage_hidden_frame_pause:
             self.setFramesPaused(False)
         self._start_surface_stream()
+        if self._remote or self.__dict__.get("_composite_band"):
+            self._watch_display()
         if self._remote and self.hasFocus():
             self._send("focus", focused=True)
 
@@ -1852,9 +1895,13 @@ class ServoView(QWidget):
                           screen.availableSize().width(), screen.availableSize().height(),
                           rect.x(), rect.y(), rect.width(), rect.height())
             pixels = tuple(round(v * scale) for v in dimensions)
-            if pixels != self._last_screen:
-                self._last_screen = pixels
-                self._send("geometry", size=pixels[:2], available=pixels[2:4], rect=pixels[4:])
+            follow_screen = self._remote or self.__dict__.get("_composite_band", False)
+            hz = screen.refreshRate() if follow_screen else 0.0
+            hz = hz if math.isfinite(hz) else 0.0
+            if (pixels, hz) != self._last_screen:
+                self._last_screen = (pixels, hz)
+                timing = {"refresh_hz": hz} if follow_screen else {}
+                self._send("geometry", size=pixels[:2], available=pixels[2:4], rect=pixels[4:], **timing)
         width = max(1, round(self.width() * scale))
         height = max(1, round(self._surface_height() * scale))
         if self._surface_receiver is None:
@@ -1885,6 +1932,9 @@ class ServoView(QWidget):
         if callable(sync_band) and self.__dict__.get("_is_js_ready", False):
             QTimer.singleShot(0, sync_band)
 
+    def _frame_draw_y(self):
+        return self._image_y
+
     def paintEvent(self, event):
         metrics_started = time.perf_counter_ns() if self._frame_metrics_enabled else None
         painter = QPainter(self)
@@ -1893,7 +1943,7 @@ class ServoView(QWidget):
         if self._error:
             painter.drawText(self.rect(), Qt.AlignCenter | Qt.TextWordWrap, self._error)
         elif not self._image.isNull():
-            painter.drawImage(QPoint(0, self._image_y), self._image)
+            painter.drawImage(QPoint(0, self._frame_draw_y()), self._image)
         painter.end()
         if metrics_started is not None:
             self._record_frame_metric("qt_paint", time.perf_counter_ns() - metrics_started)

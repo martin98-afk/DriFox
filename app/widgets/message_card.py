@@ -4940,7 +4940,16 @@ class MessageCard(SimpleCardWidget):
                     # 否则卡片区域是一片空白（viewer 存在但不可见）。
                     # 高度兜底复位：丢弃上一张卡片钉死的高度（长消息可达数千 px），
                     # 避免骨架就绪前的窗口期显示成"巨高空白卡片"。
-                    pooled.setFixedHeight(40)
+                    cover = self.__dict__.get("_history_cover")
+                    if cover is not None and pooled.__dict__.get("_scene_replay"):
+                        # 复用前先提交新卡的真实视口，避免先恢复 40px 再重排整张画布。
+                        container = self._viewer_layout.parentWidget()
+                        if cover.__dict__.get("_reserve_rows"):
+                            pooled._reserve_rows = cover._reserve_rows
+                        pooled.resize(container.width(), pooled.height())
+                        pooled.setFixedHeight(pooled.clamp_surface_height(cover.initial_height()))
+                    else:
+                        pooled.setFixedHeight(40)
                     pooled.resume_geometry_after_reuse()
                     pooled.show()
                     # 🐛 复用卡片空白防护：正常路径下 reset_for_reuse 会**保留骨架**
@@ -5033,6 +5042,13 @@ class MessageCard(SimpleCardWidget):
                 self.set_content(self._pending_welcome_md)
                 self._pending_welcome_md = None
 
+            if (
+                cover is not None and self.viewer.__dict__.get("_scene_replay")
+                and self.viewer._is_js_ready and self.viewer._is_history and not self._streaming
+                and self.viewer._v2_last is None and not self.viewer.__dict__.get("_history_text_job")
+            ):
+                # 占位恢复已持有完整块，复用网页无需再等非流式合并窗。
+                self.viewer._schedule_render(immediate=True)
             # 通知懒渲染完成，让父组件可以修正滚动位置
             self.lazyRenderCompleted.emit()
 
@@ -7173,6 +7189,13 @@ class MessageCard(SimpleCardWidget):
                     self._dock_collapse_until = time.monotonic() + DOCK_COLLAPSE_TRACK_WINDOW_S
             if self.viewer is not None and hasattr(self.viewer, "finish_streaming"):
                 _keep_dock = self._has_active_tools() and not (history or force_dock_off)
+                # 实时首包可能和完成信号一起先于骨架到达。只给当前可见的
+                # 新回复传递一次揭示意图，历史回放和后台恢复直接显示全文。
+                if isinstance(self.viewer, CodeWebViewer):
+                    self.viewer._reveal_first_completion = bool(
+                        self._streaming and not history and not force_dock_off
+                        and self.viewer._v2_last is None and self._is_effectively_visible()
+                    )
                 self.viewer.finish_streaming(keep_dock=_keep_dock, immediate=immediate)
                 if hasattr(self.viewer, "_cleanup_render_cache"):
                     self.viewer._cleanup_render_cache()

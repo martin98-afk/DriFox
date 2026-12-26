@@ -221,6 +221,26 @@ def test_restore_placeholders_only_in_viewport(qapp):
     assert calls == [(5, 7)], "视口内批次按原布局位重建；视口外占位留给防抖路径"
 
 
+def test_prefetch_restores_only_nearest_batch_in_scroll_direction(qapp):
+    win = _make_restore_win((5, 5))
+    win.chat_scroll_area = MagicMock()
+    win.chat_scroll_area.viewport.return_value.height.return_value = 500
+    win.chat_scroll_area.verticalScrollBar.return_value.value.return_value = 1000
+    win._batch_placeholders = {}
+    for idx, y in ((3, 500), (4, 750), (6, 1500), (7, 1750)):
+        widget = MagicMock()
+        widget.y.return_value = y
+        widget.height.return_value = 250
+        win._batch_placeholders[idx] = widget
+    calls = []
+    win._render_message_to_card = lambda batches, batch_offset, anchor_layout_index: calls.append(batch_offset)
+    assert win._restore_placeholders_in_viewport(ahead=-1) == 1
+    assert win._restore_placeholders_in_viewport(ahead=1) == 1
+    assert calls == [4, 6]
+    win._batch_placeholders[6]._history_span = (100, 250)
+    assert win._restore_placeholders_in_viewport(ahead=1) == 0
+
+
 def test_restore_resumes_in_current_viewport(qapp, monkeypatch):
     import app.main_widget as mw_mod
 

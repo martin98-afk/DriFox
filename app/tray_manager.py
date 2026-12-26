@@ -11,7 +11,6 @@ import time
 import uuid
 from pathlib import Path
 
-import keyboard
 from loguru import logger
 from PyQt5.QtCore import QAbstractNativeEventFilter, QObject, Qt, QTimer, QUrl, pyqtSignal
 from PyQt5.QtGui import QDesktopServices, QIcon
@@ -992,6 +991,8 @@ class TrayManager(QObject):
             return
         self._kbd_release()
         try:
+            import keyboard
+
             handle = keyboard.add_hotkey(
                 hotkey_str,
                 self._hotkey_bridge.toggle_all_windows.emit,
@@ -1008,6 +1009,8 @@ class TrayManager(QObject):
         """释放 keyboard 库兜底热键（幂等安全）"""
         if getattr(self, "_hotkey_handle", None) is not None:
             try:
+                import keyboard
+
                 keyboard.remove_hotkey(self._hotkey_handle)
             except Exception:
                 pass
@@ -1264,6 +1267,8 @@ class TrayManager(QObject):
         if getattr(self, "_hotkey_mode", None) != "kbd":
             return
         try:
+            import keyboard
+
             listener = keyboard._listener
             thread = getattr(listener, "listening_thread", None)
             if thread is not None and not thread.is_alive():
@@ -1311,6 +1316,8 @@ class TrayManager(QObject):
             if self._hotkey_retrying:
                 logger.debug("[TrayManager] 热键异步重试进行中，跳过本轮健康检查")
                 return
+
+            import keyboard
 
             old_handle = self._hotkey_handle
             old_hotkey = self._registered_hotkey

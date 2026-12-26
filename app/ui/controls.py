@@ -15,6 +15,7 @@ from PyQt5.QtWidgets import (
     QPushButton,
     QRadioButton,
     QScrollArea,
+    QScrollBar,
     QSizePolicy,
     QSlider,
     QSpinBox,
@@ -351,6 +352,9 @@ class SingleDirectionScrollArea(ScrollArea):
     def __init__(self, parent=None, orient=Qt.Vertical):
         super().__init__(parent)
         if orient == Qt.Vertical:
+            # 对话区拖动滑块时要读取实际握点。PyQt 禁止在 Qt 内部创建的
+            # 滚动条上调用受保护的 initStyleOption，需由 Python 创建。
+            self.setVerticalScrollBar(QScrollBar(Qt.Vertical, self))
             self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         else:
             self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)

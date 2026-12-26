@@ -1,0 +1,121 @@
+"""只在同一个历史占位的交接期复用真实 Servo 像素。"""
+
+from weakref import WeakKeyDictionary
+
+from PyQt5.QtGui import QImage
+
+from app.utils.design_tokens import Colors, chat_font_family, scale_font_size
+from app.widgets.history_scene import RasterScene
+
+try:
+    from compression import zstd as codec
+except ImportError:
+    import zlib as codec
+
+
+# 不在会话对象中保留图片。占位消失后自动释放，跨窗口共享一个压缩字节上限。
+_LIMIT = 8 * 1024 * 1024
+_frames = WeakKeyDictionary()
+
+
+def _style():
+    return Colors.CONTENT_BG, Colors.TEXT_PRIMARY, chat_font_family(), scale_font_size(14)
+
+
+class HistoryFrame:
+    """尺寸、主题和内容都相符时才能在原位置绘制，无缩放、无文字重排。"""
+
+    @classmethod
+    def capture(cls, cards, batch):
+        if not cards or len(cards) != 1 or len(batch) != 1:
+            return None
+        card = cards[0]
+        view = card.__dict__.get("viewer")
+        if view is None or not view.__dict__.get("_shared_script_thread"):
+            return None
+        msg = batch[0]
+        text = msg.get("content")
+        if (
+            msg.get("role") != "assistant" or not isinstance(text, str) or not text
+            or msg.get("tool_calls") or msg.get("reasoning_content") or msg.get("_output_phase")
+            or view._streaming or view._band_pending is not None or view._image_y
+            or not view.__dict__.get("_history_frame_verified", True)
+            or view.__dict__.get("_has_charts") or view.__dict__.get("_exporting_image")
+            or view.page().__dict__.get("_history_cover") is not None
+            or not card.is_layout_height_settled()
+        ):
+            return None
+        # 已停放的真实页面可直接将压缩帧移交给占位，避免解压后再压一次。
+        visibility = view.__dict__.get("_canvas_visibility")
+        frozen = getattr(visibility, "_frozen", None)
+        if frozen is not None and view._image.isNull() and visibility.has_snapshot() and frozen.matches(view):
+            frozen.text = text
+            return frozen
+        image = view._image
+        ratio = view.devicePixelRatioF()
+        height = round(view.height() * ratio)
+        if (
+            image.isNull() or image.sizeInBytes() > 6 * 1024 * 1024
+            or image.format() != QImage.Format_RGBA8888_Premultiplied
+            or image.devicePixelRatioF() != ratio
+            or image.width() != round(view.width() * ratio)
+            or not 0 < height <= image.height()
+            or (height != image.height() and not view.__dict__.get("_reserve_rows"))
+            or (
+                view._image_generation != view._frame_generation
+                and not (view._canvas_visibility and view._canvas_visibility.has_snapshot())
+            )
+        ):
+            return None
+        return cls(image, text, replay=view.__dict__.get("_scene_replay", False), rows=height)
+
+    def __init__(self, image, text, *, replay=False, rows=None):
+        self.ratio = image.devicePixelRatioF()
+        self.size = image.size()
+        # 压缩时直接借用原图的有效行，不复制或保留后台分配的余量。
+        if rows is not None:
+            if not 0 < rows <= image.height():
+                raise ValueError("正文行数超出原图")
+            self.size.setHeight(rows)
+        self.style = _style()
+        self.text = text
+        pixels = image.constBits()
+        pixels.setsize(image.bytesPerLine() * self.size.height())
+        self.data = (
+            RasterScene(memoryview(pixels), image.width(), self.size.height())
+            if replay else codec.compress(memoryview(pixels), level=1)
+        )
+
+    def store(self, slot):
+        if len(self.data) >= _LIMIT:
+            return
+        total = sum(len(item.data) for item in _frames.values())
+        while total + len(self.data) > _LIMIT and _frames:
+            total -= len(_frames.pop(next(iter(_frames))).data)
+        _frames[slot] = self
+
+    @staticmethod
+    def take(slot, message):
+        frame = _frames.pop(slot, None)
+        if frame is not None and frame.text == message.get("content") and frame.style == _style():
+            return frame
+        return None
+
+    def matches(self, target):
+        return (
+            self.ratio == target.devicePixelRatioF() and self.style == _style()
+            and self.size.width() == round(target.width() * self.ratio)
+            and self.size.height() == round(target.height() * self.ratio)
+        )
+
+    def decode(self, target):
+        if not self.matches(target):
+            return None
+        if isinstance(self.data, RasterScene):
+            image = self.data.decode(self.size)
+            image.setDevicePixelRatio(self.ratio)
+            return image
+        data = codec.decompress(self.data)
+        image = QImage(data, self.size.width(), self.size.height(), QImage.Format_RGBA8888_Premultiplied)
+        image.setDevicePixelRatio(self.ratio)
+        return image
