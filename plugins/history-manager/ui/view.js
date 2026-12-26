@@ -1684,7 +1684,7 @@ function placementItems(item) {
     const source = placements.get(entryKey(item));
     const items = dragItems(item);
     const targets = sectionIds().map(customSection).filter(s => s && s.id !== source);
-    const children = targets.map(s => ({label:s.name, action:() => placeItems(items,s.id)}));
+    const children = targets.map(s => ({label:s.name, icon:'layout', action:() => placeItems(items,s.id)}));
     if (children.length) children.push('-');
     children.push(createSectionItem(items));
     const result = [{label:'移至分区',icon:'layout',children}];
@@ -2102,21 +2102,20 @@ function projectChoices() {
 
 function projectMenu(anchor,p) {
     const pinned = prefs.pinned.includes(p);
+    const reads = markReadItems(p);
     menu(anchor,[
-        {label:pinned?'取消置顶':'置顶',icon:'pin',action:() => togglePin({kind:'project',id:p})},
+        {label:pinned?'取消置顶项目':'置顶项目',icon:pinned?'unpin':'pin',action:() => togglePin({kind:'project',id:p})},
+        {label:'本地项目设置',icon:'setting',action:() => projectAction('edit',p)},'-',
         ...placementItems({kind:'project',id:p}),
-        ...markReadItems(p),
-        {label:'聊天排序方式',icon:'sort',children:orderChoices(projectKey(p))},
-        {label:state.filter === p ? '显示全部项目' : '仅看此项目', icon:'filter',
-            action:() => filterProject(state.filter === p ? state.filterAll : p)},
-        {label:'编辑项目…',icon:'edit',action:() => projectAction('edit',p)},
+        ...reads,
+        ...(reads.length ? [] : ['-']),
+        {label:state.finder?'在 Finder 中显示':'打开项目目录',icon:'folder',action:() => projectAction('open_folder',p)},'-',
+        {label:'归档聊天',icon:'archive',action:() => projectAction('archive_chats',p)},
         {label:'更多操作',icon:'more-horizontal',children:[
-            {label:state.finder?'在 Finder 中显示':'打开项目目录',icon:'folder',action:() => projectAction('open_folder',p)},
             {label:'复制项目路径',icon:'copy',action:() => copyProjectPath(p)},
             {label:'导出项目包',icon:'external',action:() => projectAction('export_archive',p)},
-            {label:'归档聊天…',icon:'archive',action:() => projectAction('archive_chats',p)},
-        ]},'-',
-        {label:'删除项目',icon:'trash',danger:true,action:() => projectAction('delete_project',p)},
+        ]},
+        {label:'移除项目',icon:'close',danger:true,action:() => projectAction('delete_project',p)},
     ]);
 }
 

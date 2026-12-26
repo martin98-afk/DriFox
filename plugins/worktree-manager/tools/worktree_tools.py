@@ -130,30 +130,7 @@ def _resolve_main_repo(tool_ctx: dict, path: str = "") -> Tuple[Optional[str], s
 
 
 def _invalidate_info_cache(repo_root: str) -> None:
-    """清掉 get_repo_info/detect_git 等缓存（worktree 增删后必须调用）
-
-    `_info_cache` 用**全清**：键是 `(path, with_counts)` 元组，按 `info.root ==
-    repo_root` 精确匹配会漏两类条目——
-    1. 会话在子工作树里时，以子工作树路径为键探测得到的 `info.root` 是子工作树
-       自身（不是主仓库根），主仓库增删工作树后这条缓存不会失效；
-    2. None 哨兵条目没有 root 属性。
-    漏清的后果是 `get_repo_info` 在 30s TTL 内直接返回旧列表，新建的工作树
-    刷不出来。缓存条目数等于被探测过的路径数（个位数），全清代价可忽略。
-    """
-    GitWorktreeDetector._info_cache.clear()
-    for key in list(GitWorktreeDetector._detect_cache):
-        if os.path.abspath(key) == os.path.abspath(repo_root):
-            GitWorktreeDetector._detect_cache.pop(key, None)
-    # [PERF-close] list_worktrees/get_current_branch 的 30s 结果缓存：
-    # worktree 增删后列表与分支都可能变化，随本函数一并失效（缓存条目少，
-    # 全清后 30s 内自然重建）
-    GitWorktreeDetector._worktrees_cache.clear()
-    GitWorktreeDetector._branch_cache.clear()
-    # ⚠️ 必须清 is_worktree 缓存：它已改用 `_DETECT_CACHE_TTL`（300s），
-    # 若不清，删除 worktree 后 5 分钟内该路径仍被判为 worktree → 会话的
-    # `worktree_path` 落库错误（写进已删除的目录）。
-    # 缓存条目数等于被探测过的路径数（实践中个位数），全清代价可忽略。
-    GitWorktreeDetector._is_worktree_cache.clear()
+    GitWorktreeDetector.invalidate_worktree_caches(repo_root)
 
 
 def _load_get_bridge():

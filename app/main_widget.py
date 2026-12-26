@@ -2093,6 +2093,9 @@ class OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMi
         try:
             self.backend.ui_session_event.connect(self._on_ui_service_event)
             self.backend.session_run_finished.connect(self._on_session_run_finished, Qt.ConnectionType.QueuedConnection)
+            self.backend.background_session_created.connect(
+                self._notify_history_data_changed, Qt.ConnectionType.QueuedConnection
+            )
         except Exception:  # noqa: BLE001 - 信号已连接/缺失不拦回调注册
             pass
         # [并发] 会话级提问生命周期（含后台会话）：转给 question.control 订阅者（超时策略）

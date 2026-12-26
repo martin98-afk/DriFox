@@ -416,3 +416,117 @@ def test_background_session_emits_session_scoped_callback_event(qapp):
     assert ("sess-b", "stream_finished") in got, events
     fin = next(p for sid, name, p in events if sid == "sess-b" and name == "stream_finished")
     assert fin.get("response") == "完成"
+
+
+def test_independent_thread_tools_use_sidebar_session_and_keep_parent_running(qapp, tmp_path, monkeypatch):
+    from importlib import import_module
+    from types import SimpleNamespace
+
+    from app.core.tools.execution_context import activate_tool_context, reset_tool_context
+    from app.plugins.capabilities.bootstrap import ensure_registered
+    from app.plugins.capabilities.registry import CapabilityRegistry
+    from app.plugins.loaders.plugin_tool_loader import _PluginRegistryProxy
+    from app.tools.registry import ToolRegistry
+    from app.utils.history_manager import HistoryManager
+
+    monkeypatch.setattr("app.utils.history_manager.get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr(HistoryManager, "_init_storage", lambda self: None)
+    backend, service, source, other, engines = _make_backend()
+    backend._history_manager = HistoryManager()
+    backend.set_current_session(source)
+    assert backend.send_to_session(source.session_id, "父会话", session=source)
+
+    host = SimpleNamespace(_backend=backend)
+    ensure_registered("tool")
+    capabilities = CapabilityRegistry.get_instance().build_pool(
+        surface="tool", host=host, plugin="system-subagent", declared={"session.thread"}
+    )
+    registry = ToolRegistry()
+    tools = import_module("plugins.system-subagent.tools.session_tools")
+    tools.register(_PluginRegistryProxy(registry, "system-subagent"))
+
+    def invoke(name, owner=source, **kwargs):
+        tool = registry.get(name)
+        assert tool is not None and tool.group == "子代理"
+        token = activate_tool_context({"tool_executor": host, "session_id": owner.session_id})
+        try:
+            return tool.impl({"capabilities": capabilities}, **kwargs)
+        finally:
+            reset_tool_context(token)
+
+    created = invoke("create_thread", title="独立验证", prompt="检查日志")
+    assert created.success
+    target = created.content["thread_id"]
+    assert created.content["status"] == "submitted"
+    assert backend.history_manager.peek_session_record(target)["title"] == "独立验证"
+    assert invoke("wait_threads", thread_ids=[target], timeout=0).content["status"] == "timeout"
+    qapp.processEvents()
+
+    assert backend.get_current_session() is source
+    assert engines[source.session_id].is_streaming
+    assert engines[target].sent == [("检查日志", {})]
+    assert not invoke("read_thread", owner=other, thread_id=target).success
+    with service._lock:
+        assert not service._runtimes[target].subscriptions
+
+    subscribed = threading.Event()
+    original_subscribe = service.subscribe
+
+    def subscribe(sid, sink):
+        subscription = original_subscribe(sid, sink)
+        subscribed.set()
+        return subscription
+
+    monkeypatch.setattr(service, "subscribe", subscribe)
+    result = []
+    waiter = threading.Thread(target=lambda: result.append(invoke("wait_threads", thread_ids=[target])))
+    waiter.start()
+    assert subscribed.wait(2)
+    service.publish(target, ev.QUESTION_REQUESTED, {"question": "验证？"})
+    waiter.join(timeout=2)
+    assert not waiter.is_alive()
+    assert result[0].content["status"] == "needs_attention"
+    engines[target].emit(
+        "stream_finished", "通过", [{"role": "user", "content": "检查日志"}, {"role": "assistant", "content": "通过"}]
+    )
+    finished = invoke("wait_threads", thread_ids=[target])
+    assert finished.content["status"] == "idle"
+    page = invoke("read_thread", thread_id=target, offset=1)
+    assert page.content["messages"] == [{"role": "assistant", "content": "通过"}]
+    service.release_runtime(target)
+    assert invoke("read_thread", thread_id=target, offset=1).content["messages"] == page.content["messages"]
+
+
+def test_independent_worktree_uses_source_head_and_leaves_source_changes(tmp_path):
+    import subprocess
+
+    from app.core.conversation.delegated_threads import _create_worktree
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(tmp_path), *args], text=True).strip()
+
+    git("init", "--quiet")
+    source_file = tmp_path / "input.txt"
+    source_file.write_bytes(b"committed")
+    git("add", "input.txt")
+    git(
+        "-c",
+        "user.name=DriFox",
+        "-c",
+        "user.email=tests@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-qm",
+        "base",
+    )
+    source_file.write_bytes(b"unsaved")
+    source_branch = git("branch", "--show-current")
+
+    from pathlib import Path
+
+    worktree_path = Path(_create_worktree(str(tmp_path), "fixture"))
+    assert (worktree_path / "input.txt").read_bytes() == b"committed"
+    assert source_file.read_bytes() == b"unsaved"
+    assert git("branch", "--show-current") == source_branch
+    assert git("rev-parse", "drifox/session-fixture") == git("rev-parse", "HEAD")

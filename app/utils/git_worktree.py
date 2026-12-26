@@ -35,12 +35,12 @@ _SUBPROCESS_KWARGS = {
 }
 
 
-def _run_git(args: list, cwd: str) -> subprocess.CompletedProcess:
+def _run_git(args: list, cwd: str, *, timeout: float = 5) -> subprocess.CompletedProcess:
     """执行 git 命令（统一处理编码）"""
     return subprocess.run(
         ["git"] + args,
         cwd=cwd,
-        **_SUBPROCESS_KWARGS,
+        **{**_SUBPROCESS_KWARGS, "timeout": timeout},
     )
 
 
@@ -303,6 +303,17 @@ class GitWorktreeDetector:
         import time
 
         cache[key] = (value, time.monotonic())
+
+    @staticmethod
+    def invalidate_worktree_caches(repo_root: str) -> None:
+        """增删工作树后，同时失效主仓库和各工作树视角的缓存。"""
+        GitWorktreeDetector._info_cache.clear()
+        GitWorktreeDetector._worktrees_cache.clear()
+        GitWorktreeDetector._branch_cache.clear()
+        GitWorktreeDetector._is_worktree_cache.clear()
+        for key in list(GitWorktreeDetector._detect_cache):
+            if os.path.abspath(key) == os.path.abspath(repo_root):
+                GitWorktreeDetector._detect_cache.pop(key, None)
 
     @staticmethod
     def detect_git(path: str) -> Optional[str]:

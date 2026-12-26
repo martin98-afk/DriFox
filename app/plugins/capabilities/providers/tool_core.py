@@ -478,6 +478,27 @@ def register(registry) -> None:
     def _session_new(host: Any):
         return _session_control(host)["new"]
 
+    def _session_thread(host: Any):
+        from app.core.conversation import delegated_threads
+        from app.core.tools.execution_context import get_active_tool_context
+
+        def thread(action: str, **kwargs):
+            backend = _backend(host)
+            source_id = _active_tool_session_id(host)
+            if not backend or not source_id or not backend.owns_session(source_id):
+                raise RuntimeError("独立会话工具需要一个已绑定的来源会话")
+            if action == "create":
+                return delegated_threads.create(backend, source_id, **kwargs)
+            if action == "read":
+                return delegated_threads.read(backend, source_id, **kwargs)
+            if action == "wait":
+                return delegated_threads.wait(
+                    backend, source_id, cancelled=get_active_tool_context().get("cancelled"), **kwargs
+                )
+            raise ValueError(f"未知会话动作：{action}")
+
+        return thread
+
     def _session_send(host: Any):
         return _session_control(host)["send"]
 
@@ -806,6 +827,7 @@ def register(registry) -> None:
     registry.register("session.interrupt", _session_interrupt, surface="tool", owner="core:tool")
     registry.register("session.handoff", _session_handoff, surface="tool", owner="core:tool")
     registry.register("session.new", _session_new, surface="tool", owner="core:tool")
+    registry.register("session.thread", _session_thread, surface="tool", owner="core:tool")
     registry.register("session.send", _session_send, surface="tool", owner="core:tool")
     registry.register("workdir.read", _workdir_read, surface="tool", owner="core:tool")
     registry.register("storage.data_dir", _storage_data_dir, surface="tool", owner="core:tool")

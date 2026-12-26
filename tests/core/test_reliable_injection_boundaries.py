@@ -43,6 +43,33 @@ def test_pre_written_interject_is_not_appended_twice_and_pending_is_cleared():
     assert [message["content"] for message in worker._api_cache_calls] == ["插话"]
 
 
+@pytest.mark.parametrize("event", ["PreToolUse", "PostToolUse"])
+def test_worker_merge_keeps_stamped_hook_in_place_after_switch(event):
+    from app.core.conversation.message_content import normalize_message
+    from app.core.conversation.message_merge import merge_worker_messages
+
+    hook = {"role": "user", "_hook_event": event, "content": "本轮改动"}
+    reply = {"role": "assistant", "content": "已完成"}
+    identity = {"name": "用户"}
+    current = [normalize_message(dict(hook, _identity=identity))]
+    # 前台补写身份后切走，后台 worker 快照仍是原始消息。连续提交不能把提醒追加到回复后。
+    for _ in range(2):
+        current = merge_worker_messages([hook, reply], current)
+        assert current == [dict(hook, _identity=identity), reply]
+    assert "_identity" not in hook
+
+
+def test_worker_merge_retains_separate_identical_hook_occurrences():
+    from app.core.conversation.message_merge import merge_worker_messages
+
+    hook = {"role": "user", "_hook_event": "PostToolUse", "content": "相同输出", "ts_ms": 100}
+    first = dict(hook, _identity={"name": "用户"})
+    second = dict(hook, ts_ms=101)
+    reply = {"role": "assistant", "content": "已完成"}
+    merged = merge_worker_messages([hook, hook.copy(), reply], [first, first.copy(), second])
+    assert merged == [first, first, reply, second]
+
+
 def test_two_identical_legacy_user_messages_survive_worker_merge():
     from app.main_widget import OpenAIChatToolWindow
 
@@ -134,4 +161,3 @@ def test_injection_failure_restores_pre_written_message_state():
 
     assert [message["content"] for message in live] == ["原问题"]
     assert session[-1]["_interject_pending"] is True
-

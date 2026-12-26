@@ -1825,6 +1825,7 @@ class OpenAIChatWorker(QThread):
             # 排在 hook 消息之前时被 get_nowait() 当作 hook 输出丢弃 → 消息进了 UI
             # 但 AI 永不响应（"stophook 执行期间发消息无反应"的根因）。
             # 现在从源头不再入队，无需任何事后排出。
+            before_hook_count = len(current_messages)
             results = backend.hook_manager.trigger_event(
                 event_name,
                 context=ctx,
@@ -1867,6 +1868,11 @@ class OpenAIChatWorker(QThread):
                 except ImportError:
                     pass
 
+            if event_name == "Stop":
+                logger.debug(
+                    f"[HookManager] Stop session={_session_id[:8]} reason={ctx.get('reason', 'completed')} "
+                    f"results={len(results)} injected={len(current_messages) - before_hook_count}"
+                )
             return block_reason
 
         except Exception as e:

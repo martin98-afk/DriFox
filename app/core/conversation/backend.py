@@ -275,6 +275,8 @@ class ChatBackend(QObject):
     # 当前 UI 绑定会话的统一服务事件（跨线程 emit，宿主用 QueuedConnection 在主线程刷新 UI）
     ui_session_event = pyqtSignal(str, object)
     session_run_finished = pyqtSignal(str, int)
+    background_session_created = pyqtSignal()
+    _background_session_start = pyqtSignal(object, str, str)
     # 任意会话（含后台）的提问生命周期事件：session_id, {"event": "asked"/"closed", ...}
     # 跨线程 emit，Qt 自动排队投回主线程（提问超时控制器据此对后台会话计时）
     service_question_event = pyqtSignal(str, object)
@@ -419,6 +421,8 @@ class ChatBackend(QObject):
         # 线程池
         self._thread_pool = QThreadPool()
         self._runner_persistence_finished.connect(self._on_runner_persistence_finished)
+        self._background_session_pending: set[str] = set()
+        self._background_session_start.connect(self._start_background_session, Qt.ConnectionType.QueuedConnection)
 
         # 状态
         self._initialized = False
@@ -821,23 +825,13 @@ class ChatBackend(QObject):
             #   消费，AI 下一轮对话可见工具/MCP/插件增减明细）
             # prompt hooks → 主队列
             if event_name == "PreToolUse":
-                hook_output = _format_hook_output(event_name, output, status_message)
-                pre_msg = {
-                    "role": "user",
-                    "content": hook_output,
-                    "_hook_event": event_name,
-                }
+                pre_msg = _make_hook_message(event_name, output, status_message)
                 if source_session_id:
                     pre_msg["_delivery_session_id"] = source_session_id
                 _put_hook_message(self._pre_tool_message_queue, pre_msg)
                 logger.debug("[HookManager] PreToolUse queued to pre-tool queue")
             elif is_prompt_hook or event_name in ("PostToolUse", "PluginChanged"):
-                hook_output = _format_hook_output(event_name, output, status_message)
-                msg = {
-                    "role": "user",
-                    "content": hook_output,
-                    "_hook_event": event_name,
-                }
+                msg = _make_hook_message(event_name, output, status_message)
                 # 结构化 diff 随消息入队：worker 消费时批内合并，开关抵消（净零）整批不注入
                 if event_name == "PluginChanged" and diff:
                     msg["_plugin_diff"] = diff
@@ -2714,6 +2708,7 @@ class ChatBackend(QObject):
             except Exception as e:
                 logger.warning(f"[ChatBackend] cleanup session runner {str(sid)[:8]}: {e}")
         self._session_runners.clear()
+        self._background_session_pending.clear()
         self._owned_session_ids.clear()
         with self._runner_persist_condition:
             self._runner_persist_closing = True
@@ -3390,6 +3385,45 @@ class ChatBackend(QObject):
                 pass
         self._owned_session_ids.add(str(session.session_id or ""))
         return session
+
+    def submit_background_session(self, session: ChatSession, prompt: str, request_id: str) -> None:
+        # 引擎的发送入口会创建 Qt worker，必须从 backend 所在线程调用。
+        self._background_session_pending.add(session.session_id)
+        self._background_session_start.emit(session, prompt, request_id)
+
+    def background_session_starting(self, session_id: str) -> bool:
+        return session_id in self._background_session_pending
+
+    def _start_background_session(self, session: ChatSession, prompt: str, request_id: str) -> None:
+        from app.core.conversation import events as ev
+
+        sid = session.session_id
+        if sid not in self._background_session_pending:
+            return
+        service = self._service_instance()
+        try:
+            if not self.owns_session(sid) or not self.ensure_session_runner(sid, session):
+                raise RuntimeError("会话引擎未就绪")
+            self.trigger_session_start_hook(session)
+            if not self.send_to_session(
+                sid,
+                prompt,
+                session=session,
+                title=session.topic_summary,
+                project=session.originating_project,
+                request_id=request_id,
+            ):
+                raise RuntimeError("首条消息未能提交")
+        except Exception as exc:  # noqa: BLE001 - 队列消费者必须将派发失败反馈给调用者
+            logger.warning(f"[ChatBackend] 后台会话启动失败 {sid[:8]}: {exc}")
+            if self.owns_session(sid):
+                service.publish(
+                    sid,
+                    ev.ERROR,
+                    {"message": str(exc), "title": session.topic_summary, "project": session.originating_project},
+                )
+        finally:
+            self._background_session_pending.discard(sid)
 
     def register_owned_session(self, session: ChatSession) -> None:
         """登记一个外部构造的会话对象（恢复/重建路径）：归属本 backend + 挂重载器。"""
