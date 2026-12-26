@@ -5,7 +5,7 @@ import re
 import time
 
 from PyQt5 import sip
-from PyQt5.QtCore import QObject, Qt, QUrl, pyqtSignal
+from PyQt5.QtCore import QObject, Qt, QTimer, QUrl, pyqtSignal
 from PyQt5.QtWidgets import QVBoxLayout, QWidget
 
 from app.widgets.servo_view import ServoView
@@ -174,6 +174,42 @@ class WebView(QWidget):
         self._history = WebHistory(self)
         self._view = self._create_view(False)
         self._page = WebPage(self)
+        self._layout_check = QTimer(self)
+        self._layout_check.setSingleShot(True)
+        self._layout_check.setInterval(60)
+        self._layout_check.timeout.connect(self._check_local_layout)
+
+    def showEvent(self, a0):
+        super().showEvent(a0)
+        if not self._remote:
+            self._layout_check.start()
+
+    def resizeEvent(self, a0):
+        super().resizeEvent(a0)
+        if not self._remote and self.isVisible():
+            self._layout_check.start()
+
+    def _check_local_layout(self):
+        # Servo 恢复挂载时，页面的 resize 回调若同时改写子节点高度，根盒可能
+        # 仍停在收起动画的 1px。等布局稳定后只校正本地页，不重载或重发 resize。
+        if self._remote or not self.isVisible() or not self._view.url().isValid():
+            return
+        self._view.runJavaScript("""
+            (() => {
+                const root = document.documentElement;
+                if (!root || innerHeight < 2 || innerWidth < 2) return;
+                const box = root.getBoundingClientRect();
+                if (Math.abs(box.height - innerHeight) <= 2 && Math.abs(box.width - innerWidth) <= 2) return;
+                // 临时规则触发整页重排，保留页面的内联样式、输入值和焦点。
+                for (const sheet of document.styleSheets) {
+                    let i;
+                    try { i = sheet.insertRule(':root { min-height: 0.1px }', sheet.cssRules.length); }
+                    catch { continue; }
+                    try { void root.offsetHeight; } finally { sheet.deleteRule(i); }
+                    break;
+                }
+            })()
+        """)
 
     def _create_view(self, remote):
         owner = None

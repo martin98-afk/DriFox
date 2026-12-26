@@ -280,6 +280,83 @@ def test_regular_plugin_drag_to_composer_and_back(ui_app, qtbot, ui_capture):
         qtbot.wait(350)
 
 
+def test_unopened_session_entry_can_dock_directly_and_return(ui_app, qtbot):
+    window, tm = ui_app["chat_window"], ui_app["tm"]
+    qtbot.waitUntil(lambda: not window._initialization_in_progress, timeout=30000)
+    window._create_new_session()
+    reg = UIPluginRegistry.get_instance()
+    owner, key = "test-session-entry", "test-session-entry:panel"
+    reg.register_floating_card(owner, key, _Panel, container="completion", title="草稿")
+
+    def drop(side):
+        assert reg.begin_entry_drag(tm, "card", key, tm.mapToGlobal(QPoint(50, 180)))
+        preview = tm._plugin_entry_drag._preview
+        if side not in preview._areas:
+            _send_drag(tm, QEvent.Type.MouseButtonRelease, tm.mapToGlobal(QPoint(-10, -10)))
+            pytest.fail(f"缺少 {side} 落点")
+        _send_drag(tm, QEvent.Type.MouseButtonRelease, tm.mapToGlobal(preview._areas[side].center()))
+        qtbot.wait(300)
+
+    try:
+        window.input_area.setPlainText("从输入框读取")
+        assert reg.get_floating_card_widget(key, window) is None
+        drop("right")
+        card = reg.get_floating_card_widget(key, window)
+        assert isinstance(card, _Panel) and tm.workbench_panel.isAncestorOf(card) and card.isVisible()
+        assert card.toPlainText() == "从输入框读取"
+        card.setPlainText("保留我的改动")
+        drop("left")
+        assert tm._left_card_container.isAncestorOf(card) and card.isVisible()
+        drop("completion")
+        assert window._completion_container.isAncestorOf(card) and card.isVisible()
+        assert reg.get_floating_card_widget(key, window) is card
+        assert card.toPlainText() == "保留我的改动"
+    finally:
+        reg.unload_plugin(owner)
+        _reset_to_empty_session(window)
+
+
+def test_local_web_panel_lays_out_at_final_height_after_docking(ui_app, qtbot):
+    """窗口尺寸恢复后，百分比高度的 HTML 和底栏不能留在收起动画的 1px。"""
+    from app.widgets.plugin_webview import WebView
+
+    window, tm = ui_app["chat_window"], ui_app["tm"]
+    qtbot.waitUntil(lambda: not window._initialization_in_progress, timeout=30000)
+    window._create_new_session()
+    reg = UIPluginRegistry.get_instance()
+    owner, key = "test-web-dock", "test-web-dock:panel"
+    reg.register_floating_card(owner, key, WebView, container="completion", title="网页草稿")
+    try:
+        assert reg.move_and_reveal_card(key, "right", window)
+        card = reg.get_floating_card_widget(key, window)
+        assert isinstance(card, WebView)
+        with qtbot.waitSignal(card.loadFinished, timeout=10000):
+            card.setHtml(
+                "<!doctype html><style>html,body{height:100%;width:100%;margin:0;overflow:hidden}"
+                "main{position:absolute;inset:0}footer{position:absolute;bottom:0}</style>"
+                "<main><section><input></section><footer>保存</footer></main>"
+                "<script>addEventListener('resize',()=>{document.querySelector('section').style.height="
+                "Math.max(120, innerHeight - 80) + 'px'})</script>"
+            )
+        card.page().runJavaScript("document.querySelector('input').value = '未保存'")
+        for target in ("bottom", "completion", "bottom", "completion"):
+            assert reg.move_and_reveal_card(key, target, window)
+            qtbot.wait(500)
+            result = []
+            card.page().runJavaScript(
+                "[innerHeight,document.querySelector('footer').getBoundingClientRect().bottom,"
+                "document.querySelector('input').value,document.documentElement.getAttribute('style')]",
+                result.append,
+            )
+            qtbot.waitUntil(lambda: bool(result))
+            height, bottom, draft, style = result[0]
+            assert height > 80 and abs(height - bottom) < 2, (target, result[0])
+            assert draft == "未保存" and style is None
+    finally:
+        reg.unload_plugin(owner)
+        _reset_to_empty_session(window)
+
+
 def test_entry_to_composer_without_size_hint(ui_app, qtbot):
     """首页从插件入口直接拖入没有自然高度的页面，放下前不创建，放下后抓手仍可用。"""
     window, tm = ui_app["chat_window"], ui_app["tm"]

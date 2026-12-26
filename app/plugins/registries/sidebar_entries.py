@@ -112,6 +112,7 @@ def _make_entry(
     badge: Any,
     pinned: bool,
     container: str = "",
+    launcher: bool = False,
 ) -> Dict[str, Any]:
     return {
         "kind": kind,
@@ -124,6 +125,7 @@ def _make_entry(
         "badge": badge,
         "pinned": pinned,
         "container": container,
+        "launcher": launcher,
     }
 
 
@@ -135,7 +137,7 @@ def collect_sidebar_entries(pm: Any = None) -> Dict[str, Any]:
     entries 为全量（常驻在前、各自组内已排序），system/custom 为分组切片，
     replacements 为声明接管内置入口的条目（按入口 ID 索引，不进上述分组）。
     条目字段：kind / key / title / plugin_name / group / priority /
-    icon_path / badge / pinned / container（仅卡片有方位）。
+    icon_path / badge / pinned / container（当前停靠位置）/ launcher（每次新建页面）。
     """
     from app.plugins.contracts.ui_slots import parse_sidebar_badge
     from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
@@ -179,6 +181,8 @@ def collect_sidebar_entries(pm: Any = None) -> Dict[str, Any]:
                 plugin_name in pinned,
             )
             continue
+        card_id = registry.sidebar_card_id(info.item_id)
+        bound = cards.get(card_id)
         group = resolve_entry_group(plugin_name, info.group, pm, pinned)
         _append(
             _make_entry(
@@ -191,6 +195,8 @@ def collect_sidebar_entries(pm: Any = None) -> Dict[str, Any]:
                 str(info.icon_path or ""),
                 parse_sidebar_badge(info.metadata),
                 plugin_name in pinned,
+                registry.card_placement(card_id) if bound else "",
+                bool(bound and bound.metadata.get("launcher_command")),
             )
         )
     for info in window_infos:
@@ -211,6 +217,7 @@ def collect_sidebar_entries(pm: Any = None) -> Dict[str, Any]:
                 str(info.icon_path or ""),
                 parse_sidebar_badge(info.metadata),
                 plugin_name in pinned,
+                registry.window_placement(info.window_id),
             )
         )
     for card_id, info in cards.items():
@@ -239,7 +246,8 @@ def collect_sidebar_entries(pm: Any = None) -> Dict[str, Any]:
                     "",
                     parse_sidebar_badge(info.metadata),
                     plugin_name in pinned,
-                    str(getattr(info, "container", "") or ""),
+                    registry.card_placement(card_id),
+                    bool(info.metadata.get("launcher_command")),
                 )
             )
         except Exception as e:  # noqa: BLE001

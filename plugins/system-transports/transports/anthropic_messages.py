@@ -28,6 +28,7 @@ import re
 import socket
 import time
 from typing import Any, Dict, Iterator, List, Optional
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -48,7 +49,7 @@ ANTHROPIC_VERSION = "2023-06-01"
 
 # 提示缓存断点（Anthropic 前缀缓存是 opt-in：不发 cache_control，服务端既不写
 # 也不读，命中率恒 0；新版 automatic caching 仍需顶层一个 cache_control 字段）。
-# 官方上限 4 个断点，本通道只用 2 个，见 create_stream 的断点放置注释。
+# 官方最多 4 个断点，分别留给工具、系统指令、稳定历史和当前输入。
 CACHE_CONTROL_MARKER: Dict[str, str] = {"type": "ephemeral"}
 
 # llm_config["提示缓存"] 显式为假时关闭；未声明默认开启（不支持断点的中转会被
@@ -388,6 +389,35 @@ def mark_last_message_cacheable(messages: List[Dict[str, Any]]) -> bool:
             return True
     return False
 
+
+def _mark_history_cacheable(merged: list[dict], original: list[dict]) -> bool:
+    """在本轮临时提示之前再写一个断点，否则保留上一轮 user（含工具结果）的末块。"""
+    # 序列化会丢弃 _turn_steering、过滤空消息，同角色还会并入同一条消息。
+    # 用宿主标记定位第一条临时提示，只在实际发送的 user 文本块中匹配。
+    note = next(
+        (
+            m.get("content")
+            for m in original or ()
+            if isinstance(m, dict) and m.get("role") == "user" and m.get("_turn_steering") is True
+        ),
+        None,
+    )
+    if isinstance(note, str) and note:
+        previous = None
+        for message in merged:
+            for block in message["content"]:
+                if message["role"] == "user" and block.get("text") == note and previous is not None:
+                    previous["cache_control"] = dict(CACHE_CONTROL_MARKER)
+                    return True
+                previous = block
+
+    # 一次追加 ≥20 个位置时，仅靠末块回看已够不到上次写入的断点。
+    for message in reversed(merged):
+        if message["role"] == "user" and "cache_control" not in message["content"][-1]:
+            return mark_last_message_cacheable([message])
+    return False
+
+
 def strip_cache_markers(body: Dict[str, Any]) -> int:
     """剥除请求体里所有 cache_control（原地），返回剥除个数。
 
@@ -555,7 +585,8 @@ class AnthropicMessagesStream:
                     stop_reason = str(delta.get("stop_reason"))
                 usage = data.get("usage") or {}
                 if isinstance(usage, dict):
-                    raw_usage.update(usage)
+                    # 增量可只给输出量，空值不能抹掉首包的输入和缓存计数。显式 0 仍有效。
+                    raw_usage.update((key, value) for key, value in usage.items() if value is not None)
                 continue
 
             if etype == "error":
@@ -785,23 +816,17 @@ class AnthropicMessagesTransport:
             body["tools"] = anth_tools
         body["stream"] = True
 
-        # 缓存断点：① tools 末项 → 覆盖整段工具定义（system 每轮变动时仍命中）；
-        # ② 最后一条消息末块 → 覆盖 tools+system+历史，多轮对话逐轮累积。
-        # 无 tools 有 system 时退化为 system 单块断点（块数组才能挂 cache_control）。
+        # API Key 和订阅共用官方端点。兼容端点沿用原策略，有工具时保持 system 字符串形态。
         breakpoints = 0
         if cache_on:
-            if anth_tools:
-                breakpoints += 1
+            official = urlsplit(url).hostname == "api.anthropic.com"
+            breakpoints = 1 if anth_tools else 0
             if mark_last_message_cacheable(anth_messages):
                 breakpoints += 1
-            if not anth_tools and system_prompt:
-                body["system"] = [
-                    {
-                        "type": "text",
-                        "text": system_prompt,
-                        "cache_control": dict(CACHE_CONTROL_MARKER),
-                    }
-                ]
+            if system_prompt and (official or not anth_tools):
+                body["system"] = [{"type": "text", "text": system_prompt, "cache_control": dict(CACHE_CONTROL_MARKER)}]
+                breakpoints += 1
+            if official and _mark_history_cacheable(anth_messages, messages):
                 breakpoints += 1
         logger.debug(
             f"[AnthropicCache] model={model} enabled={cache_on} breaks={breakpoints} "

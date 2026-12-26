@@ -48,7 +48,7 @@ const list = kit.list(grid, {
 
 function sameTile(a, b) {
     return Boolean(a && b && a.id === b.id && a.title === b.title && a.plugin === b.plugin &&
-        a.kind === b.kind && a.editable === b.editable && a.container === b.container && a.badge === b.badge && a.pinned === b.pinned && a.icon === b.icon);
+        a.kind === b.kind && a.launcher === b.launcher && a.editable === b.editable && a.container === b.container && a.badge === b.badge && a.pinned === b.pinned && a.icon === b.icon);
 }
 function sameRow(a, b) {
     return Boolean(a && b && a.tiles.length === b.tiles.length &&
@@ -96,8 +96,9 @@ const positions = [
     ['bottom', '下方'], ['left', '左侧'], ['right', '右侧'], ['full', '替换聊天区'],
 ];
 function placement(tile) {
-    if (tile.kind === 'window') return '独立窗口';
-    if (tile.kind !== 'card') return '侧栏操作';
+    if (tile.launcher) return '新标签页';
+    if (tile.kind === 'window' && !tile.container) return '独立窗口';
+    if (tile.kind === 'sidebar' && !tile.container) return '点击执行';
     if (tile.container === 'full') return '聊天区';
     if (tile.container === 'top') return '上方';
     if (tile.container === 'completion') return '输入框上方';
@@ -106,13 +107,17 @@ function placement(tile) {
 function entryActions(tile) {
     const {key, kind} = tile;
     const actions = [];
-    if (kind === 'card') {
+    if (kind === 'card' || kind === 'window' || (kind === 'sidebar' && tile.container)) {
         for (const [container, label] of positions) {
             actions.push({
                 icon:container, label:container === 'full' ? label : '移到' + label, checked:tile.container === container,
-                hint:container === 'full' ? '替换' : '', action:() => call('move', {key, container}),
+                hint:container === 'full' ? '替换' : '', action:() => call('move', {key, kind, container}),
             });
         }
+        actions.push({
+            icon:'inbox', label:'移到输入框上方', checked:tile.container === 'completion', menuOnly:true,
+            action:() => call('move', {key, kind, container:'completion'}),
+        });
         actions.push('-');
     }
     if (kind === 'card' || kind === 'window') {
@@ -144,7 +149,7 @@ function appendActions(card, open, tile) {
     const controls = el('div', 'hub-actions');
     const hint = el('span', 'hub-intent');
     hint.setAttribute('aria-hidden', 'true');
-    const home = tile.kind === 'window' ? 'external' : tile.container;
+    const home = tile.container || (tile.kind === 'window' ? 'external' : '');
     if (home) {
         const diagram = el('span', 'hub-diagram');
         diagram.setAttribute('aria-hidden', 'true');
@@ -250,6 +255,8 @@ function renderTile(tile) {
     const open = el('button', 'hub-open');
     open.type = 'button';
     open.title = tile.title;
+    if (tile.launcher) open.title += ' · 拖动新建标签页，移动已有网页请拖页面顶部的抓手';
+    else if (tile.kind === 'sidebar' && !tile.container) open.title += ' · 仅执行操作，没有可移动的页面';
     open.setAttribute('aria-label', tile.title);
     let holdTimer = 0;
     let held = false;

@@ -773,6 +773,122 @@ def test_docked_preview_can_veto_close_and_return_when_displaced(qtbot):
     tm.set_workbench_visible(False)
 
 
+def _drop_entry(tm, reg, kind, key, side):
+    assert reg.begin_entry_drag(tm, kind, key, tm.mapToGlobal(QPoint(10, 28)))
+    drag = getattr(tm, "_plugin_entry_drag")
+    areas = drag._preview._areas
+    if side not in areas:
+        _drag_event(tm, QEvent.Type.MouseButtonRelease, tm.mapToGlobal(QPoint(-10, -10)))
+        pytest.fail(f"{key} 缺少 {side} 落点，只有 {list(areas)}")
+    point = tm.mapToGlobal(areas[side].center())
+    _drag_event(tm, QEvent.Type.MouseMove, point)
+    _drag_event(tm, QEvent.Type.MouseButtonRelease, point)
+    _pump()
+
+
+def test_sidebar_custom_click_keeps_card_binding_and_does_not_toggle_right_closed(qtbot):
+    tm, reg = _make_env("full", "editor", _EditorCard)
+    clicks = []
+    reg.register_sidebar_item("test-plugin", "shortcut", "编辑器", card_id="editor", on_click=clicks.append)
+    _drop_entry(tm, reg, "sidebar", "shortcut", "left")
+    card = reg.get_floating_card_widget("editor")
+    assert isinstance(card, _EditorCard)
+    qtbot.waitUntil(card.isVisible)
+    card.editor.setText("未保存")
+    _drop_entry(tm, reg, "sidebar", "shortcut", "right")
+    qtbot.waitUntil(lambda: tm.workbench_panel.isAncestorOf(card) and card.isVisible())
+    _drop_entry(tm, reg, "sidebar", "shortcut", "right")
+    assert card.isVisible() and card.opens == 1 and card.editor.text() == "未保存"
+    assert clicks == []
+    callback = next(item.on_click for item in reg.get_sidebar_items() if item.item_id == "shortcut")
+    assert callback is not None
+    callback({})
+    assert clicks == [{}]
+    tm.set_workbench_visible(False)
+
+
+def test_launcher_entry_creates_one_owned_tab_at_drop_and_preserves_other_pages(qtbot):
+    owner = "test-plugin"
+    tm, reg = _make_env("left", "unused")
+    pages = []
+
+    def launch(_):
+        page = _EditorCard()
+        pages.append(page)
+        assert reg.open_workbench_plugin_tab(owner, f"page-{len(pages)}", "新标签页", page)
+
+    reg.register_ui_command("open-test-page", "新建标签页", launch, owner=owner)
+    reg.register_floating_card(
+        owner,
+        "new-page",
+        QWidget,
+        container="right",
+        title="启动器",
+        metadata={"primary_entry": {"kind": "sidebar"}, "launcher_command": "open-test-page"},
+    )
+    launch("")
+    tm.set_workbench_visible(False, animate=False)
+    _drop_entry(tm, reg, "sidebar", "new-page", "left")
+    assert len(pages) == 2 and not tm.is_workbench_visible()
+    page = pages[1]
+    qtbot.waitUntil(lambda: tm._left_card_container.isAncestorOf(page) and page.isVisible())
+    assert tm.workbench_panel.isAncestorOf(pages[0])
+    assert reg.get_floating_card_widget("new-page") is None
+    assert reg.get_floating_cards()["new-page"].container == "right"
+    page.editor.setText("页面状态")
+    grip = page.findChild(CardDockHandle)
+    assert grip is not None
+    grip.moveRequested.emit("right")
+    qtbot.waitUntil(lambda: tm.workbench_panel.isAncestorOf(page) and page.isVisible())
+    assert page.editor.text() == "页面状态" and page.opens == 1
+    reg.toggle_floating_card("new-page")
+    assert len(pages) == 3 and tm.workbench_panel.isAncestorOf(pages[-1])
+    tm.set_workbench_visible(False)
+
+
+def test_unopened_window_entry_docks_without_showing_shell(qtbot, monkeypatch):
+    """列表里的独立窗口入口从未打开时，直接拖入主窗，不能把对话 QWidget 当字典。"""
+    from app.widgets.plugin_window import PluginWindow
+
+    tm, reg = _make_env("left", "unused")
+    chat = tm._windows[0]
+    monkeypatch.setattr(tm, "get_current_window", lambda: chat)
+    shown = []
+    original = PluginWindow.showEvent
+
+    def record(win, event):
+        shown.append(win)
+        original(win, event)
+
+    monkeypatch.setattr(PluginWindow, "showEvent", record)
+    reg.register_window("test-plugin", "viewer", _EditorCard, title="独立窗口")
+
+    def drop(side):
+        _drop_entry(tm, reg, "window", "viewer", side)
+
+    drop("right")
+    win = reg.get_open_windows().get("viewer")
+    assert win is not None and not shown
+    card = win._content
+    qtbot.waitUntil(lambda: tm.workbench_panel.isAncestorOf(card) and card.isVisible())
+    card.editor.setText("保留进度")
+    drop("left")
+    qtbot.waitUntil(lambda: tm._left_card_container.isAncestorOf(card) and card.isVisible())
+    assert win.isHidden() and not shown
+    assert reg.window_placement("viewer") == "left"
+    assert reg.move_window_to("viewer", "right")
+    qtbot.waitUntil(lambda: tm.workbench_panel.isAncestorOf(card) and card.isVisible())
+    assert reg.window_placement("viewer") == "right"
+    drop("window")
+    assert not reg.window_placement("viewer")
+    qtbot.waitUntil(lambda: win.isVisible() and card.window() is win)
+    assert card.editor.text() == "保留进度" and card.opens == 1
+    assert reg.close_window("viewer")
+    assert reg.open_window("viewer", main_widget=chat) is not None
+    assert reg.close_window("viewer")
+    tm.set_workbench_visible(False)
+
+
 def test_plugin_window_can_dock_and_return_to_original_shell(qtbot):
     tm, reg = _make_env("left", "unused")
     reg.register_window("test-plugin", "viewer", _EditorCard, title="独立窗口")

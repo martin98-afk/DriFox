@@ -129,9 +129,19 @@ def test_review_reload_cancel_and_delete_annotations(studio, qtbot):
     qtbot.mouseClick(marker, LEFT, pos=card.buttons[2].mapTo(card, card.buttons[2].rect().center()))
     marker.editor.input.setText("文字对齐")
     bar.input.setText("统一颜色")
-    panel.install.click()
+    install_point = panel.install.mapTo(panel, panel.install.rect().center())
+    qtbot.mouseClick(panel.install, LEFT)
     assert bar.overlay is None and panel.reviewing
+    qtbot.waitUntil(panel.edit.isVisible)
+    assert panel.childAt(install_point) is panel.install
+    assert panel.edit.mapTo(panel, QPoint()).y() < panel.top.height()
+    assert panel.notice.y() < panel.content.y() and panel.notice.isVisible()
+    assert not panel.track.session.installed
+    assert panel.track.placement in panel.notice.text()
+    assert panel.track.session.plugin in panel.notice.toolTip()
     panel.edit.click()
+    assert not panel.reviewing and not panel.notice.toolTip()
+    assert panel.childAt(install_point) is panel.install
     panel.reload.click()
     qtbot.waitUntil(lambda: panel.widget is not card and bar.isVisible())
     assert len(bar.notes) == 2 and "框选区域" in bar.annotation and bar.input.text() == "统一颜色"

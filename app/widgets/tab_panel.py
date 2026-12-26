@@ -2270,13 +2270,19 @@ def _build_plugin_context_menu(parent, kind: str, card_id: str, plugin_name: str
         if handler[0] != "pin":
             action.triggered.connect(lambda checked=False, h=handler: dispatch(h))
 
-    if kind == "card":
+    bound_card = ""
+    if kind == "sidebar":
+        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+        bound_card = UIPluginRegistry.get_instance().sidebar_card_id(card_id)
+    if kind in ("card", "window") or bound_card:
         # 图标：2x2 方块，黑=卡片显示位置（下/左/右为半黑，替换=全黑）
         positions = (
             ("下", "bottom", {(0, 1), (1, 1)}),
             ("左", "left", {(0, 0), (0, 1)}),
             ("右", "right", {(1, 0), (1, 1)}),
             ("替换", "full", {(0, 0), (1, 0), (0, 1), (1, 1)}),
+            ("输入框上方", "completion", {(0, 0), (1, 0)}),
         )
         for label, container, black_cells in positions:
             _bind(menu.addAction(_make_position_icon(black_cells), label), ("position", container))
@@ -3476,9 +3482,14 @@ class TabPanel(QWidget):
         kind, key, _title, plugin_name = entry
         name, value = handler
         if name == "position":
-            self._on_ui_plugin_position_requested(key, value)
+            if kind == "sidebar":
+                from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+                key = UIPluginRegistry.get_instance().sidebar_card_id(key)
+            if key:
+                self._on_ui_plugin_position_requested(key, value, kind=kind)
         elif name == "popout":
-            self._on_ui_plugin_popout_requested(key)
+            self._on_ui_plugin_popout_requested(key, kind)
         elif name == "pin":
             self._on_ui_plugin_pin_toggled(value)
 
@@ -3582,13 +3593,13 @@ class TabPanel(QWidget):
         except Exception as e:
             logger.error(f"[TabPanel] 插件弹窗 {window_id} 切换失败：{e}")
 
-    def _on_ui_plugin_popout_requested(self, key: str):
+    def _on_ui_plugin_popout_requested(self, key: str, kind: str):
         """右键「弹出为独立窗口」：card → popout_card；window → open_window"""
         try:
             from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
 
             registry = UIPluginRegistry.get_instance()
-            if key in registry.get_floating_cards():
+            if kind == "card":
                 registry.popout_card(key)
             else:
                 registry.open_window(key)
@@ -3602,7 +3613,7 @@ class TabPanel(QWidget):
         _set_plugin_pinned(plugin_name, plugin_name not in _get_pinned())
         self.refresh_ui_plugins()
 
-    def _on_ui_plugin_position_requested(self, card_id: str, container: str):
+    def _on_ui_plugin_position_requested(self, card_id: str, container: str, *, kind: str = "card"):
         """按指定方位移动 UI 插件卡片（仅内存生效，不持久化）"""
         parent = self.parent()
         while parent is not None and not hasattr(parent, "get_current_window"):
@@ -3618,25 +3629,10 @@ class TabPanel(QWidget):
             from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
 
             registry = UIPluginRegistry.get_instance()
-            if not registry.move_floating_card(card_id, container, main_widget=current_window):
-                return
-            # 右侧工作台不在 CardManager 中记账，不能再 toggle 已迁入的当前页。
-            host = parent
-            workbench = getattr(host, "workbench_panel", None)
-            if container == "right" and workbench is not None:
-                shown = getattr(host, "is_workbench_shown", None)
-                if not (
-                    workbench.has_card_tab(card_id)
-                    and workbench.current_tab_id() == card_id
-                    and callable(shown)
-                    and shown()
-                ):
-                    registry.toggle_floating_card(card_id, main_widget=current_window)
-                return
-            cm = getattr(host, "_card_manager", None)
-            wid = getattr(host, "_window_id", None)
-            if cm is not None and wid is not None and not cm.is_card_visible(card_id, wid):
-                registry.toggle_floating_card(card_id, main_widget=current_window)
+            if kind == "window":
+                registry.move_window_to(card_id, container, main_widget=current_window)
+            else:
+                registry.move_and_reveal_card(card_id, container, main_widget=current_window)
         except Exception as e:
             logger.error(f"[TabPanel] UI 插件 {card_id} 定位失败：{e}")
 

@@ -143,6 +143,7 @@ def test_context_menu_and_search_blur_outside_without_swallowing_click(hub, qtbo
         "移到左侧",
         "移到右侧",
         "替换聊天区",
+        "移到输入框上方",
         "弹出",
         "固定到常驻区",
     ]
@@ -161,20 +162,26 @@ def test_context_menu_and_search_blur_outside_without_swallowing_click(hub, qtbo
     assert not hub.page._watching
 
 
-def test_hover_move_then_left_click_opens_once(hub, qtbot):
+def test_hover_move_then_left_click_opens_once(hub, qtbot, monkeypatch):
+    show = Mock()
+    monkeypatch.setattr(hub.reg, "_resolve_global_host", lambda: hub.host)
+    monkeypatch.setattr(hub.reg, "_show_floating_card", show)
     hub.point(".hub-open .hub-title")
     qtbot.waitUntil(lambda: hub.js("document.querySelector('.hub-position').offsetWidth") > 0)
     hub.point('.hub-position[title="移到右侧"]', Qt.MouseButton.LeftButton)
     qtbot.waitUntil(hub.page.isHidden)
-    hub.reg.toggle_floating_card.assert_called_once_with("same")
+    show.assert_called_once_with("same", main_widget=hub.host)
+    hub.reg.toggle_floating_card.assert_not_called()
     assert hub.reg.get_floating_cards()["same"].container == "right"
     hub.page.show_card()
     qtbot.waitUntil(lambda: hub.js("document.querySelector('.hub-place').textContent") == "右侧")
-    hub.reg.toggle_floating_card.reset_mock()
+    show.reset_mock()
+    hub.reg._workbench_card_tabs["same"] = "global"
     hub.host.workbench_panel.has_card_tab.return_value = True
     hub.host.workbench_panel.current_tab_id.return_value = "same"
     hub.host.is_workbench_shown.return_value = True
     assert hub.api["move"]("card", "same", "right")
+    show.assert_not_called()
     hub.reg.toggle_floating_card.assert_not_called()
     hub.point(".hub-open .hub-title", Qt.MouseButton.LeftButton)
     qtbot.waitUntil(hub.page.isHidden)
@@ -193,8 +200,9 @@ def test_quick_popout_opens_real_window_and_only_offers_valid_actions(hub, qtbot
     hub.page.show_card()
     qtbot.waitUntil(lambda: js("window.innerWidth") == 300)
     hub.point(".hub-row:nth-child(3) .hub-open", Qt.MouseButton.RightButton)
-    qtbot.waitUntil(lambda: js("document.querySelector('.menu')?.textContent") == "弹出固定到常驻区")
-    hub.point(".menu li", Qt.MouseButton.LeftButton)
+    qtbot.waitUntil(lambda: js("document.querySelector('.menu li:nth-of-type(6)')?.textContent") == "弹出")
+    assert js("document.querySelector('.menu li:nth-of-type(5)').textContent") == "移到输入框上方"
+    hub.point(".menu li:nth-of-type(6)", Qt.MouseButton.LeftButton)
     qtbot.waitUntil(hub.page.isHidden)
     assert set(hub.reg.get_open_windows()) == {"popout:same", "same"}
     hub.page.show_card()
@@ -205,6 +213,35 @@ def test_quick_popout_opens_real_window_and_only_offers_valid_actions(hub, qtbot
     assert not hub.page.rpc_popout("missing", "card")["ok"]
     assert not hub.page.rpc_move("action", "left")["ok"]
     assert not hub.page.isHidden()
+
+
+def test_window_hover_uses_window_not_card_with_same_id(hub, qtbot, monkeypatch):
+    move = Mock(return_value=True)
+    monkeypatch.setattr(hub.reg, "move_window_to", move)
+    row = ".hub-row:nth-child(3)"
+    hub.point(row + " .hub-title")
+    qtbot.waitUntil(lambda: hub.js(f"document.querySelector('{row} .hub-position').offsetWidth") > 0)
+    hub.point(row + ' .hub-position[title="移到右侧"]', Qt.MouseButton.LeftButton)
+    qtbot.waitUntil(hub.page.isHidden)
+    move.assert_called_once_with("same", "right")
+    assert hub.reg.get_floating_cards()["same"].container == "left"
+
+
+def test_sidebar_bound_entry_menu_moves_its_card_without_invoking_click(hub, qtbot, monkeypatch):
+    click = Mock()
+    hub.reg.register_floating_card("test-bind", "editor", QWidget, container="right", title="草稿")
+    hub.reg.register_sidebar_item("test-bind", "shortcut", "草稿", card_id="editor", on_click=click)
+    move = Mock(return_value=True)
+    monkeypatch.setattr(hub.reg, "move_and_reveal_card", move)
+    hub.page.refresh()
+    selector = '.hub-open[aria-label="草稿"]'
+    qtbot.waitUntil(lambda: hub.js(f"""document.querySelector('{selector} .hub-place')?.textContent""") == "右侧")
+    hub.point(selector, Qt.MouseButton.RightButton)
+    qtbot.waitUntil(lambda: hub.js("document.querySelector('.menu li:nth-of-type(5)')?.textContent") == "移到输入框上方")
+    hub.point(".menu li:nth-of-type(5)", Qt.MouseButton.LeftButton)
+    qtbot.waitUntil(hub.page.isHidden)
+    move.assert_called_once_with("editor", "completion")
+    click.assert_not_called()
 
 
 def test_menu_keyboard_and_hide_resume(hub, qtbot):
@@ -233,11 +270,13 @@ def test_menu_keyboard_and_hide_resume(hub, qtbot):
     qtbot.waitUntil(lambda: hub.js("!document.querySelector('.menu')") is True)
 
 
-def test_menu_move_rejects_stale_entries_and_keeps_failures_visible(hub, qtbot):
+def test_menu_move_rejects_stale_entries_and_keeps_failures_visible(hub, qtbot, monkeypatch):
+    reveal = Mock()
+    monkeypatch.setattr(hub.reg, "reveal_floating_card", reveal)
     hub.point(".hub-open", Qt.MouseButton.RightButton)
     qtbot.waitUntil(lambda: hub.js("!!document.querySelector('.menu')") is True)
     hub.api["popout"] = Mock(return_value=False)
-    hub.point(".menu li:nth-of-type(5)", Qt.MouseButton.LeftButton)
+    hub.point(".menu li:nth-of-type(6)", Qt.MouseButton.LeftButton)
     qtbot.waitUntil(lambda: hub.api["popout"].called)
     assert hub.page.isVisible()
     hub.api["popout"].assert_called_once_with("card", "same")
@@ -246,7 +285,8 @@ def test_menu_move_rejects_stale_entries_and_keeps_failures_visible(hub, qtbot):
     hub.point(".menu li", Qt.MouseButton.LeftButton)
     qtbot.waitUntil(hub.page.isHidden)
     assert hub.reg.get_floating_cards()["same"].container == "bottom"
-    hub.reg.toggle_floating_card.assert_called_once_with("same")
+    reveal.assert_called_once_with("same", main_widget=None)
+    hub.reg.toggle_floating_card.assert_not_called()
     hub.api["grouped"] = lambda: {"custom": []}
     assert not hub.page.rpc_popout("same", "card")["ok"]
     assert not hub.page.rpc_move("same", "right")["ok"]

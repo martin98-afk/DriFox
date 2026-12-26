@@ -416,6 +416,7 @@ class TrialPanel(QWidget):
         self.controls = QHBoxLayout()
         self.edit = QPushButton("更多调整", self)
         self.install = QPushButton("安装", self)
+        self.install.setFixedSize(76, 30)
         self.top_row.addWidget(self.install)
         self.edit.hide()
         self.like.hide()
@@ -486,22 +487,16 @@ class TrialPanel(QWidget):
             f"QPushButton:hover, QPushButton:focus {{border-color:{accent};}}"
             "QPushButton:checked {color:white;background:#295ed5; font-weight:600;}"
         )
-        self.notice.setStyleSheet(
-            f"color:{text}; background:transparent; padding:2px; border-radius:10px; font-size:13px;"
+        self._style_notice()
+        self.edit.setStyleSheet(
+            f"QPushButton {{color:{text}; background:rgba(120,140,175,24);border:1px solid transparent;"
+            "border-radius:9px; padding:6px 9px; font-size:13px; font-weight:500;}"
+            f"QPushButton:hover, QPushButton:focus {{border-color:{accent};}}"
         )
-        for button in (self.edit, self.install):
-            fg, bg = ("#fff", "#295ed5") if button is self.install else (text, "rgba(120,140,175,24)")
-            button.setStyleSheet(
-                f"QPushButton {{color:{fg}; background:{bg}; border:1px solid transparent;"
-                "border-radius:9px; padding:6px 9px; font-size:13px; font-weight:500;}"
-                f"QPushButton:hover, QPushButton:focus {{border-color:{accent};}}"
-                f"QPushButton:disabled {{color:{accent}; background:rgba(110,135,180,22);}}"
-            )
-        if not self.reviewing:
-            self.install.setStyleSheet(
-                "QPushButton{color:white;background:#2563eb;border-radius:9px;font-size:13px;font-weight:600;padding:6px 13px;}"
-                "QPushButton:hover{background:#1b51c7;} QPushButton:disabled{background:rgba(74,129,244,106);color:white;}"
-            )
+        self.install.setStyleSheet(
+            "QPushButton{color:white;background:#2563eb;border-radius:9px;font-size:13px;font-weight:600;padding:0;}"
+            "QPushButton:hover{background:#1b51c7;} QPushButton:disabled{background:rgba(74,129,244,106);color:white;}"
+        )
         if self.error and self.content and self.track and self.track.failed:
             self.content.setStyleSheet(
                 f"color:{text}; background:rgba(220,90,68,12); padding:12px;"
@@ -868,8 +863,17 @@ class TrialPanel(QWidget):
         self.render_choices()
         self.show_hint()
 
+    def _style_notice(self):
+        fg = "#1b2942" if theme_manager.is_light_theme() else "#eff1f6"
+        surface = (
+            "background:rgba(78,133,250,20);padding:8px 10px;"
+            if self.reviewing
+            else "background:transparent;padding:2px;"
+        )
+        self.notice.setStyleSheet(f"color:{fg};border-radius:10px;font-size:13px;{surface}")
+
     def show_hint(self):
-        if self.track is None:
+        if self.track is None or self.reviewing:
             return
         texts = [
             self._state_notice,
@@ -965,22 +969,21 @@ class TrialPanel(QWidget):
             self.feedback.toggle(False)
             self.choice_panel.hide()
             action = "更新" if session.baseline is not None else "安装"
-            self.notice.setText(
-                f"{action}「{revision.title}」到{self.track.placement}？\n"
-                + (f"保留效果  {revision.choice.selected}\n" if revision.choice else "")
-                + f"{revision.describe_access()}\n"
-                f"插件标识  {session.plugin}"
-            )
-            self.notice.setToolTip("、".join(revision.capabilities))
+            destination = f"{action}到{self.track.placement}"
+            if revision.choice:
+                destination += f"  ·  {revision.choice.selected}"
+            if self.track.alias or self.track.session.baseline is not None:
+                destination = f"「{revision.title}」{destination}"
+            self.notice.setText(f"{destination}\n{revision.describe_access()}")
+            self.notice.setToolTip("\n".join((f"插件标识  {session.plugin}", *revision.capabilities)))
+            self._style_notice()
+            # 确认和取消都紧邻原安装入口，权限说明放在其下。保留预览与标注草稿。
+            self._layout.insertWidget(1, self.notice)
             self.notice.show()
             self.toolbar.hide()
+            self.top_row.insertWidget(self.top_row.indexOf(self.install), self.edit)
             self.edit.show()
-            self.controls.addWidget(self.install, 1)
-            self.install.setStyleSheet(
-                "QPushButton{color:white;background:#295ed5;border-radius:9px;padding:8px;font-size:13px;}"
-            )
-            self.install.show()
-            self.install.setText("确认安装")
+            self.install.setText("确认" + action)
             self.edit.setText("取消")
             self.like.hide()
             return
@@ -1013,11 +1016,12 @@ class TrialPanel(QWidget):
         if self.track.session.ready and self.track.session.ready.choice:
             self.render_choices()
         self.notice.setToolTip("")
-        self.top_row.addWidget(self.install)
-        self.install.show()
-        self.refresh_style()
-        self.toolbar.show()
+        self._style_notice()
+        self._layout.removeWidget(self.notice)
+        self._layout.insertWidget(self._layout.indexOf(self.feedback), self.notice)
         self.edit.hide()
+        self.controls.addWidget(self.edit, 1)
+        self.toolbar.show()
         self.feedback.setVisible(not self.track.session.installed)
         self.show_hint()
         self.edit.setText("更多调整")

@@ -260,30 +260,86 @@ _CACHE_TOOLS = [
     }
 ]
 
-def test_create_stream_marks_tools_and_last_message(transport, monkeypatch):
+
+def test_create_stream_marks_tools_system_and_last_message(transport, monkeypatch):
     calls = _capture_post(monkeypatch, [_FakeResp()])
     transport.create_stream(_CACHE_CFG, _CACHE_MESSAGES, tools=_CACHE_TOOLS)
     body = calls[0]["json"]
     assert body["tools"][-1]["cache_control"] == {"type": "ephemeral"}
     assert body["messages"][-1]["content"][-1]["cache_control"] == {"type": "ephemeral"}
-    assert body["system"] == "系统提示"  # 有 tools 时不改 system 形态
+    assert body["system"] == [{"type": "text", "text": "系统提示", "cache_control": {"type": "ephemeral"}}]
+
+
+def test_relay_keeps_string_system_with_tools(transport, monkeypatch):
+    calls = _capture_post(monkeypatch, [_FakeResp()])
+    cfg = {**_CACHE_CFG, "API_URL": "https://api.anthropic.com.example.org"}
+    transport.create_stream(cfg, _CACHE_MESSAGES, tools=_CACHE_TOOLS).close()
+    assert calls[0]["json"]["system"] == "系统提示"
+
+
+def test_steering_removal_reuses_the_user_prefix(transport, monkeypatch):
+    from importlib import import_module
+
+    from app.plugins.contracts.message_serializer import SerializeContext
+    from app.plugins.contracts.model_adapter import ProtocolFlags
+    from app.plugins.session_events import context_messages
+
+    serializer = import_module("plugins.system-serializers.serializers.openai").OpenAIChatSerializer()
+    ctx = SerializeContext(flags=ProtocolFlags())
+    notes = context_messages("capability-discovery", "本轮提示", {"name": "read"})
+    first = [*_CACHE_MESSAGES, *[{**note, "_turn_steering": True} for note in notes]]
+    second = [*_CACHE_MESSAGES, {"role": "assistant", "content": "答复"}, {"role": "user", "content": "继续"}]
+    calls = _capture_post(monkeypatch, [_FakeResp(), _FakeResp()])
+    for messages in (first, second):
+        api = serializer.serialize(messages, ctx).messages
+        transport.create_stream(_CACHE_CFG, messages, tools=_CACHE_TOOLS, api_messages=api).close()
+        assert "cache_control" not in repr((api, messages, _CACHE_TOOLS))
+    before, after = [call["json"]["messages"] for call in calls]
+    assert [b.get("cache_control") for b in before[0]["content"]] == [
+        {"type": "ephemeral"},
+        None,
+        {"type": "ephemeral"},
+    ]
+    assert after[0]["content"] == before[0]["content"][:1]
+    assert after[-1]["content"][-1]["cache_control"] == {"type": "ephemeral"}
+    assert all(call["raw"].count(b'"cache_control"') == 4 and b"_turn_steering" not in call["raw"] for call in calls)
+
+
+def test_large_append_keeps_previous_tool_result_breakpoint(transport, monkeypatch):
+    calls = _capture_post(monkeypatch, [_FakeResp(), _FakeResp()])
+    call = {"id": "call", "function": {"name": "read_file", "arguments": "{}"}}
+    prior = [
+        *_CACHE_MESSAGES,
+        {"role": "assistant", "tool_calls": [call]},
+        {"role": "tool", "tool_call_id": "call", "content": "文件内容"},
+    ]
+    # 1 个 assistant 文本和 19 个 user 文本把上轮写入点推到回看范围外。
+    more = [{"role": "assistant", "content": "已读取"}] + [{"role": "user", "content": str(i)} for i in range(19)]
+    for messages in (prior, prior + more):
+        transport.create_stream(_CACHE_CFG, messages, tools=_CACHE_TOOLS).close()
+    old = calls[0]["json"]["messages"][-1]
+    new = calls[1]["json"]["messages"]
+    assert old == new[-3] and old["content"][-1]["cache_control"] == {"type": "ephemeral"}
+    assert new[-1]["content"][-1]["cache_control"] == {"type": "ephemeral"}
+    assert calls[1]["raw"].count(b'"cache_control"') == 4
+
 
 def test_create_stream_system_breakpoint_without_tools(transport, monkeypatch):
     calls = _capture_post(monkeypatch, [_FakeResp()])
     transport.create_stream(_CACHE_CFG, _CACHE_MESSAGES)
     body = calls[0]["json"]
-    assert body["system"] == [
-        {"type": "text", "text": "系统提示", "cache_control": {"type": "ephemeral"}}
-    ]
+    assert body["system"] == [{"type": "text", "text": "系统提示", "cache_control": {"type": "ephemeral"}}]
+
 
 def test_create_stream_cache_off_sends_no_marker(transport, monkeypatch):
     calls = _capture_post(monkeypatch, [_FakeResp()])
-    transport.create_stream(
-        {**_CACHE_CFG, "提示缓存": False}, _CACHE_MESSAGES, tools=_CACHE_TOOLS
-    )
+    transport.create_stream({**_CACHE_CFG, "提示缓存": False}, _CACHE_MESSAGES, tools=_CACHE_TOOLS)
     body = calls[0]["json"]
+    assert body["system"] == "系统提示"
+    assert b"cache_control" not in calls[0]["raw"]
     assert "cache_control" not in body["tools"][-1]
     assert "cache_control" not in body["messages"][-1]["content"][-1]
+
 
 def test_create_stream_retries_without_markers_on_400(transport, monkeypatch):
     calls = _capture_post(
@@ -296,8 +352,10 @@ def test_create_stream_retries_without_markers_on_400(transport, monkeypatch):
     transport.create_stream(_CACHE_CFG, _CACHE_MESSAGES, tools=_CACHE_TOOLS)
     assert len(calls) == 2
     assert "cache_control" in calls[0]["json"]["tools"][-1]
+    assert b"cache_control" not in calls[1]["raw"]
     assert "cache_control" not in calls[1]["json"]["tools"][-1]
     assert "cache_control" not in calls[1]["json"]["messages"][-1]["content"][-1]
+
 
 def test_mark_last_message_cacheable_skips_empty_text(mod):
     messages = [
@@ -426,6 +484,21 @@ def test_normalized_anthropic_writes_are_not_double_counted(mod, extra, expected
     assert (usage["cache_write_5m"], usage["cache_write_1h"]) == expected
     assert _cache_totals(usage, usage["input"]) == (8000, 500, 1000, 0)
     assert stats.hit_rate == tracker.get_current_hit_rate() == 8000 / 9500
+
+
+def test_null_delta_preserves_initial_usage(transport, monkeypatch):
+    start = {"input_tokens": 1000, "cache_read_input_tokens": 8000, "cache_creation_input_tokens": 500}
+    records = [
+        {"type": "message_start", "message": {"usage": start}},
+        {"type": "message_delta", "usage": {**dict.fromkeys(start), "output_tokens": 21}},
+        {"type": "message_stop"},
+    ]
+    _capture_post(monkeypatch, [_FakeResp(text="".join(f"data: {json.dumps(r)}\n\n" for r in records))])
+    events = list(transport.create_stream(_CACHE_CFG, _CACHE_MESSAGES))
+    (usage,) = [event.usage for event in events if event.type == "usage"]
+    assert usage["prompt_tokens"] == 9500 and usage["completion_tokens"] == 21
+    assert usage["prompt_tokens_details"]["cached_tokens"] == 8000
+    assert usage["cache_creation_tokens"] == 500
 
 
 def test_anthropic_missing_cache_read_is_not_reported_zero(mod):

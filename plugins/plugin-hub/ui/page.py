@@ -25,7 +25,7 @@ _CREATE_PROMPT = (
     "/plugin-creator 帮我制作一个插件，先问清用途。按安装版流程使用 plugin_workspace 和随包接口说明，"
     "只在独立草稿目录制作和检查。不要读取当前项目或宿主源码，等我确认再安装。"
 )
-_POSITIONS = ("bottom", "left", "right", "full")
+_POSITIONS = ("bottom", "left", "right", "full", "completion")
 
 
 class PluginHubPage(WebUIPage):
@@ -155,6 +155,7 @@ class PluginHubPage(WebUIPage):
                     "key": key,
                     "kind": kind,
                     "container": entry.get("container") or "",
+                    "launcher": bool(entry.get("launcher")),
                     "plugin": str(entry.get("plugin_name") or ""),
                     "title": str(entry.get("title") or key),
                     "badge": "•" if getattr(badge, "dot", False) else str(getattr(badge, "text", badge) or ""),
@@ -476,10 +477,10 @@ class PluginHubPage(WebUIPage):
     def rpc_popout(self, key: str = "", kind: str = "") -> dict:
         return self._open_entry("popout", key, kind)
 
-    def rpc_move(self, key: str = "", container: str = "") -> dict:
-        if container not in _POSITIONS:
+    def rpc_move(self, key: str = "", container: str = "", kind: str = "card") -> dict:
+        if container not in _POSITIONS or kind not in ("card", "sidebar", "window"):
             return {"ok": False}
-        return self._open_entry("move", key, "card", container)
+        return self._open_entry("move", key, kind, container)
 
     def rpc_pin(self, key: str = "", pinned: bool = False, kind: str = "") -> dict:
         api = self._api()

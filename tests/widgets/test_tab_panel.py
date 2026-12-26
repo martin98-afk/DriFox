@@ -401,84 +401,47 @@ class TestUIPluginRow:
         assert len(panel._system_plugin_buttons) == 1
         assert len(panel._custom_plugin_entries) == 1
 
-        assert fake_registry.move_floating_card.call_args_list == [
+        assert fake_registry.move_and_reveal_card.call_args_list == [
             (("custom_card", "right"), {"main_widget": fake_win}),
         ]
 
-    def test_position_requested_moves_and_shows_hidden_card(self, panel, qtbot):
-        """选位后调用 move_floating_card；卡片原本隐藏时再 toggle 确保显示"""
-        cm = MagicMock()
-        cm.is_card_visible.return_value = False
+    @pytest.mark.parametrize(
+        ("target", "visible", "expected_show"),
+        [("right", False, True), ("full", True, False), ("invalid", False, False)],
+    )
+    def test_position_requested_only_opens_a_hidden_card_at_a_valid_target(self, panel, target, visible, expected_show):
+        """通过真实注册表选择位置。已可见不关闭，非法位置不改动。"""
+        from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
+
+        registry = UIPluginRegistry()
+        registry.register_floating_card("test", "card_1", QWidget, container="left")
         fake_win = MagicMock()
-        registry = MagicMock()
-        registry.move_floating_card.return_value = True
 
         class FakeHost(QWidget):
-            _card_manager = cm
+            _card_manager = MagicMock()
             _window_id = "w1"
 
             def get_current_window(self):
                 return fake_win
 
         host = FakeHost()
+        host._card_manager.is_card_visible.side_effect = lambda key, _wid: key == "card_1" and visible
         panel._test_host = host
         panel.setParent(host)
-
-        with patch("app.plugins.registries.ui_plugin_registry.UIPluginRegistry.get_instance", return_value=registry):
-            panel._on_ui_plugin_position_requested("card_1", "right")
-
-        registry.move_floating_card.assert_called_once_with("card_1", "right", main_widget=fake_win)
-        registry.toggle_floating_card.assert_called_once_with("card_1", main_widget=fake_win)
-
-    def test_position_requested_visible_card_no_toggle(self, panel, qtbot):
-        """卡片原本可见时只 move，不重复 toggle（避免隐藏已显示的卡片）"""
-        cm = MagicMock()
-        cm.is_card_visible.return_value = True
-        fake_win = MagicMock()
-        registry = MagicMock()
-        registry.move_floating_card.return_value = True
-
-        class FakeHost(QWidget):
-            _card_manager = cm
-            _window_id = "w1"
-
-            def get_current_window(self):
-                return fake_win
-
-        host = FakeHost()
-        panel._test_host = host
-        panel.setParent(host)
-
-        with patch("app.plugins.registries.ui_plugin_registry.UIPluginRegistry.get_instance", return_value=registry):
-            panel._on_ui_plugin_position_requested("card_1", "full")
-
-        registry.move_floating_card.assert_called_once_with("card_1", "full", main_widget=fake_win)
-        registry.toggle_floating_card.assert_not_called()
-
-    def test_position_requested_move_failed_no_toggle(self, panel, qtbot):
-        """move_floating_card 失败（未注册/非法方位）时不继续 toggle"""
-        cm = MagicMock()
-        cm.is_card_visible.return_value = False
-        fake_win = MagicMock()
-        registry = MagicMock()
-        registry.move_floating_card.return_value = False
-
-        class FakeHost(QWidget):
-            _card_manager = cm
-            _window_id = "w1"
-
-            def get_current_window(self):
-                return fake_win
-
-        host = FakeHost()
-        panel._test_host = host
-        panel.setParent(host)
-
-        with patch("app.plugins.registries.ui_plugin_registry.UIPluginRegistry.get_instance", return_value=registry):
-            panel._on_ui_plugin_position_requested("card_1", "invalid")
-
-        registry.move_floating_card.assert_called_once_with("card_1", "invalid", main_widget=fake_win)
-        registry.toggle_floating_card.assert_not_called()
+        try:
+            with (
+                patch.object(UIPluginRegistry, "get_instance", return_value=registry),
+                patch.object(registry, "_resolve_global_host", return_value=host),
+                patch.object(registry, "_show_floating_card") as show,
+            ):
+                panel._on_ui_plugin_position_requested("card_1", target)
+                assert registry.card_placement("card_1") == ("left" if target == "invalid" else target)
+                if expected_show:
+                    show.assert_called_once_with("card_1", main_widget=host)
+                else:
+                    show.assert_not_called()
+        finally:
+            registry.reset()
 
 
 class TestRefreshUIPluginsPoisonIsolation:

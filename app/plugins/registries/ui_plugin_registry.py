@@ -502,6 +502,9 @@ class MessageFactoryInfo:
     priority: int = 0
 
 
+_CARD_POSITIONS = ("top", "bottom", "left", "right", "full", "completion")
+
+
 @dataclass(frozen=True)
 class FloatingCardInfo:
     """浮动卡片注册信息
@@ -1045,6 +1048,8 @@ class UIPluginRegistry:
         # 动态页签 per-tab 打开集合（有序，恢复时保持打开顺序）：{scope: [key, ...]}
         self._plugin_tab_scopes: Dict[str, list] = {}
         self._plugin_tabs_mounted: set = set()
+        # 只在启动命令同步创建首个前台页签时使用，不改变启动器的默认位置。
+        self._launcher_drop: tuple[str, str, Any] | None = None
         # 工作区页面槽（Phase G）：{page_id: WorkspacePageInfo}，页面级扩展
         self._workspace_pages: Dict[str, Any] = {}
         # 通用区域挂载模型（Phase E）：宿主声明区域 → 插件挂载条目
@@ -1943,7 +1948,7 @@ class UIPluginRegistry:
         """
         if container == "completion" and card_id in {"command", "file_mention"}:
             raise ValueError(f"Reserved completion card id: {card_id}")
-        if container not in ("top", "bottom", "left", "right", "full", "completion"):
+        if container not in _CARD_POSITIONS:
             raise ValueError(f"Unsupported floating card container: {container!r}")
         if metadata is None:
             metadata = {}
@@ -2030,12 +2035,8 @@ class UIPluginRegistry:
         """
         if metadata is None:
             metadata = {}
-        if card_id and on_click is not None:
-            logger.warning(
-                f"[UIPluginRegistry] sidebar {item_id}: on_click 与 card_id 同传，on_click 优先"
-            )
-            card_id = ""
-        elif card_id:
+        # 自定义点击仍优先。保留显式绑定，拖放时移动页面，无须模拟点击。
+        if card_id and on_click is None:
             on_click = self._make_card_sidebar_callback(card_id)
         info = SidebarItemInfo(
             card_id=card_id,
@@ -2069,6 +2070,14 @@ class UIPluginRegistry:
             self.toggle_floating_card(card_id)
 
         return _on_item_click
+
+    def sidebar_card_id(self, item_id: str) -> str:
+        """只允许移动入口明确绑定且仍归同一插件的卡片。"""
+        item = self._sidebar_items.get(item_id)
+        if item is None or not item.card_id:
+            return ""
+        card = self._floating_cards.get(item.card_id)
+        return item.card_id if card and card.plugin_name == item.plugin_name else ""
 
     def get_sidebar_items(self) -> List[SidebarItemInfo]:
         """获取全部侧边栏插件项（group 排序：system 在前，custom 在后；同组按 priority 降序 → 注册序）
@@ -2262,6 +2271,11 @@ class UIPluginRegistry:
             return self.reveal_floating_card(key)
         if mw is None:
             return
+        container = getattr(self._floating_cards.get(card_id), "container", None)
+        if container == "right" and card_id in self._workbench_card_tabs:
+            panel = getattr(mw, "workbench_panel", None)
+            if panel is not None and panel.current_tab_id() == card_id and mw.is_workbench_shown():
+                return
         card_manager = getattr(mw, "_card_manager", None)
         window_id = getattr(mw, "_window_id", None)
 
@@ -2283,7 +2297,7 @@ class UIPluginRegistry:
             self._show_floating_card(card_id, main_widget=mw)
             return
 
-        if getattr(self._floating_cards.get(card_id), "container", None) == "completion":
+        if container not in ("top", "full"):
             return
 
         # 已可见：卡片记账在前台，但用户可能停在对话页（切页后容器被隐藏而
@@ -2998,17 +3012,27 @@ class UIPluginRegistry:
                 # 窗口已被 C++ 侧销毁但摘除失败（极端路径）：重建
                 self._open_windows.pop(window_id, None)
                 win = None
-        if win is None:
-            try:
-                from app.widgets.plugin_window import PluginWindow
-
-                win = PluginWindow(info, context=main_widget, registry=self)
-            except Exception as e:
-                logger.warning(f"[UIPluginRegistry] 创建插件窗口 {window_id} 失败: {e}")
-                return None
-            self._open_windows[window_id] = win
-            self.bind_plugin_handle(getattr(win, "_content", None), "window", window_id, title=info.title)
+        win = self._create_plugin_window(info, main_widget)
+        if win is not None:
             win.show()
+        return win
+
+    def _create_plugin_window(self, info: WindowInfo, main_widget=None):
+        """只创建窗口壳。入口拖到主窗时直接挂载内容，不弹出独立窗口再隐藏。"""
+        from collections.abc import Mapping
+
+        window_id = info.window_id
+        try:
+            from app.widgets.plugin_window import PluginWindow
+
+            # 调用方可能传入当前对话 QWidget。窗口壳只接受上下文字典。
+            context = dict(main_widget) if isinstance(main_widget, Mapping) else None
+            win = PluginWindow(info, context=context, registry=self)
+        except Exception as exc:
+            logger.warning(f"[UIPluginRegistry] 创建插件窗口 {window_id} 失败: {exc}")
+            return None
+        self._open_windows[window_id] = win
+        self.bind_plugin_handle(getattr(win, "_content", None), "window", window_id, title=info.title)
         return win
 
     def get_window_infos(self) -> List[WindowInfo]:
@@ -3860,22 +3884,20 @@ class UIPluginRegistry:
             return False
         card_id = key if kind == "card" else ""
         if kind == "sidebar":
-            card_id = registered.card_id
+            card_id = self.sidebar_card_id(key)
         card = self._floating_cards.get(card_id)
-        allow_move = kind in ("window", "workbench") or bool(
-            card is not None and not card.session_bound and not (card.metadata or {}).get("launcher_command")
-        )
-        title = getattr(registered, "title", None) or getattr(registered, "label", None) or key
         plugin = registered.plugin_name
-        current_window = getattr(host, "get_current_window", lambda: None)()
+        allow_move = kind in ("window", "workbench") or card is not None
+        title = getattr(registered, "title", None) or getattr(registered, "label", None) or key
 
         def drop(target):
-            current = catalog.get(key)
-            if current is None or current.plugin_name != plugin:
+            if catalog.get(key) is not registered:
                 return
+            current_window = getattr(host, "get_current_window", lambda: None)()
             if target == "modify":
-                current_card = self._floating_cards.get(card_id)
-                position = "right" if kind == "workbench" else getattr(current_card, "container", "")
+                position = "right" if kind == "workbench" else self.card_placement(card_id)
+                if kind == "window":
+                    position = self.window_placement(key) or "window"
                 self.draft_plugin_edit(plugin, title, key, position, host=host)
             elif kind == "workbench":
                 if target == "right":
@@ -3889,7 +3911,7 @@ class UIPluginRegistry:
                         panel.close_plugin_page(key)
                     return
                 if widget is not None:
-                    self.move_floating_card(self._dock_key(widget), target, main_widget=current_window)
+                    self.move_and_reveal_card(self._dock_key(widget), target, main_widget=current_window)
                     return
                 already_open = panel.get_plugin_page(key) is not None
                 if panel.open_plugin_page(key, activate=False):
@@ -3902,23 +3924,67 @@ class UIPluginRegistry:
                 if target == "destroy":
                     if key in self._open_windows:
                         self.close_window(key)
-                elif target == "window":
-                    self.open_window(key, main_widget=current_window)
                 else:
-                    win = self._open_windows.get(key) or self.open_window(key, main_widget=current_window)
-                    widget = getattr(win, "_content", None)
-                    if widget is not None:
-                        dock_key = self._dock_key(widget)
-                        if dock_key in self._floating_cards:
-                            self.move_floating_card(dock_key, target, main_widget=current_window)
-                        else:
-                            self._dock_plugin_widget(widget, dock_key, target, "window", key)
-            elif target == "destroy":
-                self.destroy_floating_card(card_id, main_widget=current_window)
-            elif self.move_floating_card(card_id, target, main_widget=current_window):
-                self.reveal_floating_card(card_id, main_widget=current_window)
+                    self.move_window_to(key, target, main_widget=current_window)
+            elif card is not None and self._floating_cards.get(card_id) is card:
+                if target == "destroy":
+                    self.destroy_floating_card(card_id, main_widget=current_window)
+                else:
+                    self.move_and_reveal_card(card_id, target, main_widget=current_window)
 
         dock.PluginEntryDrag(host, start, title, drop, home="window" if kind == "window" else "", allow_move=allow_move)
+        return True
+
+    def window_placement(self, window_id: str) -> str:
+        widget = getattr(self._open_windows.get(window_id), "_content", None)
+        if widget is None:
+            return ""
+        return self.card_placement(self._dock_key(widget))
+
+    def move_window_to(self, window_id: str, target: str, main_widget=None) -> bool:
+        """独立窗口从菜单和拖放均可直接进入停靠区，已有页面沿用原窗口壳。"""
+        info = self._windows.get(window_id)
+        if info is None:
+            return False
+        if target == "window":
+            return self.open_window(window_id) is not None
+        if target not in _CARD_POSITIONS:
+            return False
+        win = self._open_windows.get(window_id)
+        created = win is None
+        if created:
+            win = self._create_plugin_window(info)
+        widget = getattr(win, "_content", None)
+        if widget is not None:
+            key = self._dock_key(widget)
+            if key in self._floating_cards:
+                return self.move_and_reveal_card(key, target, main_widget)
+            if self._dock_plugin_widget(widget, key, target, "window", window_id, main_widget):
+                return True
+        if created:
+            self.close_window(window_id)
+        return False
+
+    def move_and_reveal_card(self, card_id: str, target: str, main_widget=None) -> bool:
+        """拖放或选择菜单位置后只打开一次。启动器的落点只作用于本次新页。"""
+        card = self._floating_cards.get(card_id)
+        if card is None or target not in _CARD_POSITIONS:
+            return False
+        launcher = (card.metadata or {}).get("launcher_command")
+        if launcher:
+            command = self._ui_commands.get(launcher)
+            if not command or command[2] != card.plugin_name:
+                return False
+            previous = self._launcher_drop
+            self._launcher_drop = (card.plugin_name, target, main_widget)
+            try:
+                self._show_floating_card(card_id, main_widget=main_widget)
+                return self._launcher_drop is None
+            finally:
+                self._launcher_drop = previous
+        if not self.move_floating_card(card_id, target, main_widget=main_widget):
+            return False
+        self.reveal_floating_card(card_id, main_widget=main_widget)
         return True
 
     def bind_plugin_handle(
@@ -4075,7 +4141,7 @@ class UIPluginRegistry:
         self._card_tab_titles.pop(card_id, None)
         return True
 
-    def _dock_plugin_widget(self, widget, key, side, origin, source_id, mw=None) -> bool:
+    def _dock_plugin_widget(self, widget, key, side, origin, source_id, mw=None, *, new_tab=False) -> bool:
         """摘下原页面并交给主窗口的卡片容器。保留原实例、作用域和信号。"""
         host = self._resolve_global_host()
         panel = getattr(host, "workbench_panel", None)
@@ -4088,17 +4154,26 @@ class UIPluginRegistry:
             return False
         scope = self._resolve_tab_scope()
         owner_window = ""
+        fresh_completion = origin == "completion" and widget is None
         if origin == "completion":
-            if mw is None:
+            if mw is None or getattr(mw, "_completion_container", None) is None:
                 return False
             info = self._floating_cards[source_id]
             owner, title = info.plugin_name, info.title
             owner_window = mw._window_id
             scope = self._completion_session_id(mw) or scope
-            self._card_widget_instances[owner_window].pop(source_id)
-            self._unmount_card(mw, owner_window, source_id, widget)
-            if hasattr(widget, "set_completion_budget"):
-                widget.set_completion_budget(None)
+            if fresh_completion:
+                # 初次从入口拖出时直接挂到目标，不闪开输入框，也不挤掉另一份补全。
+                self._window_main_widgets[owner_window] = mw
+                self._completion_scope[owner_window] = self._completion_session_id(mw)
+                self._card_widget_instances.setdefault(owner_window, {})
+                widget = self._create_plugin_card(info, mw._completion_container, owner_window)
+                key = self._dock_key(widget)
+            else:
+                self._card_widget_instances[owner_window].pop(source_id)
+                self._unmount_card(mw, owner_window, source_id, widget)
+                if hasattr(widget, "set_completion_budget"):
+                    widget.set_completion_budget(None)
         elif origin == "window":
             win = self._open_windows.get(source_id)
             if win is None or win._content is not widget or side == "window":
@@ -4124,12 +4199,13 @@ class UIPluginRegistry:
                 side == "right"
                 or entry is None
                 or entry["widget"] is not widget
-                or key not in self._plugin_tabs_mounted
+                or (not new_tab and key not in self._plugin_tabs_mounted)
             ):
                 return False
             owner, title = entry["plugin"], entry["title"]
-            self._plugin_tabs_mounted.discard(key)
-            panel.close_card_tab(key, user=True)
+            if not new_tab:
+                self._plugin_tabs_mounted.discard(key)
+                panel.close_card_tab(key, user=True)
         if side in ("full", "top", "bottom") and host.is_workbench_fullscreen():
             host.set_workbench_fullscreen(False)
         self._floating_cards[key] = _DockedPlugin(
@@ -4147,6 +4223,11 @@ class UIPluginRegistry:
         self._card_widget_instances.setdefault(destination._window_id, {})[key] = widget
         widget._drifox_pending_mount = True
         self._show_floating_card(key, main_widget=destination, resume=True)
+        if fresh_completion and callable(getattr(widget, "show_card", None)):
+            try:
+                widget.show_card()
+            except Exception:
+                logger.exception("[UIPluginRegistry] 输入框插件 %s 初始化失败", source_id)
         return True
 
     def _completion_key(self, card_id, mw) -> str:
@@ -4288,6 +4369,8 @@ class UIPluginRegistry:
         if info is None:
             return False
         if info.session_bound:
+            if container not in _CARD_POSITIONS:
+                return False
             _, mw = self._floating_card_hosts(card_id, main_widget)
             key = self._completion_key(card_id, mw)
             if key != card_id:
@@ -4295,9 +4378,8 @@ class UIPluginRegistry:
             if container == "completion":
                 return True
             widget = self.get_floating_card_widget(card_id, mw)
-            if widget is None or container not in ("top", "bottom", "left", "right", "full"):
-                return False
-            return self._dock_plugin_widget(widget, self._dock_key(widget), container, "completion", card_id, mw)
+            key = self._dock_key(widget) if widget is not None else card_id
+            return self._dock_plugin_widget(widget, key, container, "completion", card_id, mw)
         if info.container == container:
             return True
 
@@ -4323,7 +4405,7 @@ class UIPluginRegistry:
             if info.origin == "tab" and container == "right":
                 entry = self._plugin_tabs.get(card_id)
                 return bool(entry and self.open_workbench_plugin_tab(entry["plugin"], entry["tab_id"], entry["title"]))
-        if container not in ("top", "bottom", "left", "right", "full", "completion"):
+        if container not in _CARD_POSITIONS:
             return False
         destination = self._composer_host(main_widget) if container == "completion" else host
         if container == "completion" and not self._can_dock_at_composer(destination, card_id):
@@ -5060,7 +5142,12 @@ class UIPluginRegistry:
             self._dispose_plugin_tab(key)
         if widget is None or not self._widget_alive(widget):
             return False
-        if activate:
+        drop = self._launcher_drop
+        if drop is not None and activate and drop[0] == plugin_name:
+            self._launcher_drop = None
+        else:
+            drop = None
+        if activate and (drop is None or drop[1] == "right"):
             panel = self._show_workbench_for_plugin_tab()
         else:
             panel = self._workbench_panel()
@@ -5085,16 +5172,22 @@ class UIPluginRegistry:
             scoped = self._plugin_tab_scopes.setdefault(scope, [])
             if key not in scoped:
                 scoped.append(key)
-        panel.open_card_tab(
-            key,
-            entry["title"],
-            widget,
-            activate=activate,
-            on_close=close_cb,
-            plugin_name=plugin_name,
-            opener_id=self._plugin_tab_key(plugin_name, opener_tab_id) if opener_tab_id else None,
-        )
-        self._plugin_tabs_mounted.add(key)
+        # 直接把新页面交给目标容器。跨插件、后台页和原有页面不受此次拖放影响。
+        if drop is None or drop[1] == "right" or not self._dock_plugin_widget(
+            widget, key, drop[1], "tab", key, drop[2], new_tab=True
+        ):
+            if drop is not None and drop[1] != "right":
+                self._show_workbench_for_plugin_tab()
+            panel.open_card_tab(
+                key,
+                entry["title"],
+                widget,
+                activate=activate,
+                on_close=close_cb,
+                plugin_name=plugin_name,
+                opener_id=self._plugin_tab_key(plugin_name, opener_tab_id) if opener_tab_id else None,
+            )
+            self._plugin_tabs_mounted.add(key)
         if activate:
             show_card = getattr(widget, "show_card", None)
             if callable(show_card):
@@ -6154,6 +6247,16 @@ class UIPluginRegistry:
     def get_message_factories(self) -> List[MessageFactoryInfo]:
         """按 priority 降序返回"""
         return sorted(self._message_factories, key=lambda f: -f.priority)
+
+    def card_placement(self, card_id: str) -> str:
+        """读取当前会话的位置，不唤起插件或切换输入框会话。"""
+        info = self._floating_cards.get(card_id)
+        if info is None:
+            return ""
+        if info.session_bound:
+            key = self._completion_key(card_id, self._composer_host())
+            return self._floating_cards[key].container
+        return info.container
 
     def get_floating_cards(self) -> Dict[str, FloatingCardInfo]:
         return dict(self._floating_cards)

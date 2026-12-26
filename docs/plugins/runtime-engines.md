@@ -356,6 +356,10 @@ def preview_sample(self, stage):
 
 支持请求观察的通道在同一进程内按会话对比最近两次有用量回执的请求。可在 `token_usage.cache_prefix` 或 `[PromptCache]` 日志中查看变化。`append` 表示只追加内容，`route`、`tools`、`system`、`history` 分别标记模型或服务配置、工具、系统指令、历史内容的变化。`first` 表示本次没有比较基准，`partial` 表示超过了 4096 条历史的比较上限。指纹只在进程内保留，诊断字段不含提示词正文和认证信息。前缀一致也可能因服务端缓存状态而未命中。
 
+Anthropic 官方 API 和 Claude 订阅直连 `api.anthropic.com` 时，默认使用 5 分钟提示缓存。工具定义、系统提示和当前输入末尾分别设置断点。若本轮有临时提示（如工具推荐），还会在第一条临时提示前设置断点，便于下一轮移除提示后复用历史。其他情况优先保留上一条 user 消息的末块，包括工具结果。兼容端点沿用原有策略，显式关闭「提示缓存」后不发断点。
+
+排查时先看 `token_usage.cache_prefix.breakpoints`。它记录 Anthropic 最后一次实际发送的显式断点数，0 表示未发送断点（例如端点拒绝后降级重试）。超过 4096 条历史时省略这个字段。`change` 中的 `thinking` 表示思考配置或强度发生变化。再对照 `interval_s`、`cache_read` 和 `cache_write_5m`，判断是否间隔过长、输入有变化，或本次新增内容较多。首轮写入和后续读取分开计数。断点可匹配的范围、最短前缀和有效期见 [Anthropic 提示缓存说明](https://platform.claude.com/docs/en/build-with-claude/prompt-caching)。
+
 SQLite 用量统计升级到第 3 版时，首次读取个人信息页会在后台根据本机会话重算。会话保存、删除时在同一事务登记变更，下次读取时核对尚未处理的记录。回填失败会保留已提交的结果，重新打开页面可重试。
 
 ## 热更新与失败恢复

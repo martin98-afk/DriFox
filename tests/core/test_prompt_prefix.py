@@ -87,6 +87,52 @@ def test_observer_works_without_debug_window(monkeypatch):
         assert worker._cache_tracker.record_usage_dict({"prompt_tokens": 10}).prefix["change"] == change
 
 
+def test_anthropic_breakpoints_follow_the_final_attempt_without_changing_content():
+    marker = {"type": "ephemeral"}
+    tool = {"name": "read", "input_schema": {"properties": {"cache_control": {"type": "string"}}}}
+    system = {"type": "text", "text": "private instructions"}
+    blocks = [{"type": "text", "text": "question"}, {"type": "text", "text": "hint"}]
+
+    def request(marked):
+        def block(item):
+            return {**item, "cache_control": marker} if marked else item
+
+        return {
+            "tools": [block(tool)],
+            "system": [block(system)],
+            "messages": [{"role": "user", "content": [block(b) for b in blocks]}],
+        }
+
+    body = request(True)
+    assert record("s", body, "anthropic_messages") == {"change": "first", "breakpoints": 4}
+    tracker = CacheHitRateTracker()
+    tracker.observe_request("s", "anthropic_messages", {}, body)
+    tracker.observe_request("s", "anthropic_messages", {}, request(False))
+    prefix = tracker.record_usage_dict({"prompt_tokens": 5000}).prefix
+    assert prefix["breakpoints"] == 0 and prefix["change"] == "same"
+    assert body == request(True)
+    assert "private" not in repr(prompt_prefix._recent)
+    body["thinking"] = {"type": "adaptive"}
+    assert record("s", body, "anthropic_messages")["change"] == "thinking"
+    body["output_config"] = {"effort": "high"}
+    assert record("s", body, "anthropic_messages")["change"] == "thinking"
+
+
+def test_truncated_anthropic_sample_does_not_report_zero_breakpoints(monkeypatch):
+    monkeypatch.setattr(prompt_prefix, "_MAX_ITEMS", 1)
+    body = {
+        "messages": [
+            {"role": "user", "content": [{"type": "text", "text": "first"}]},
+            {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "last", "cache_control": {"type": "ephemeral"}}],
+            },
+        ]
+    }
+    assert "breakpoints" not in record("s", body, "anthropic_messages")
+    assert record("s", body, "anthropic_messages")["change"] == "partial"
+
+
 def test_moving_anthropic_marker_is_append_but_tool_input_changes_count():
     marker = {"type": "ephemeral"}
     tool = {"type": "tool_use", "input": {"cache_control": "keep"}}

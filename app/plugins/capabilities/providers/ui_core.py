@@ -2231,31 +2231,17 @@ def _plugin_entries(host: Any):
                 return False
 
         def move(kind: str, key: str, container: str) -> bool:
-            """按条目迁移卡片方位（仅 card 类；container=top/bottom/left/right/full）
-
-            移动即打开：move_floating_card 仅在卡片原本可见时自动恢复显示，
-            原本隐藏的卡片只更新方位注册；这里补一次显示，与内置弹窗一致。
-            """
-            if kind != "card":
+            """位置菜单和拖放使用同一路径，侧栏项按明确的绑定查卡片。"""
+            if kind not in ("card", "sidebar", "window"):
                 return False
             try:
                 from app.plugins.registries.ui_plugin_registry import UIPluginRegistry
 
                 registry = UIPluginRegistry.get_instance()
-                if not registry.move_floating_card(key, container):
-                    return False
-                host_win = _resolve_tab_window() or host
-                # 右侧页签不在 CardManager 中。迁移已展示的卡片后再 toggle 会把它关掉。
-                panel = getattr(host_win, "workbench_panel", None)
-                if container == "right" and panel is not None:
-                    if not (panel.has_card_tab(key) and panel.current_tab_id() == key and host_win.is_workbench_shown()):
-                        registry.toggle_floating_card(key)
-                    return True
-                cm = getattr(host_win, "_card_manager", None)
-                wid = getattr(host_win, "_window_id", None)
-                if cm is not None and wid is not None and not cm.is_card_visible(key, wid):
-                    registry.toggle_floating_card(key)
-                return True
+                if kind == "window":
+                    return registry.move_window_to(key, container)
+                card_id = registry.sidebar_card_id(key) if kind == "sidebar" else key
+                return bool(card_id and registry.move_and_reveal_card(card_id, container))
             except Exception as e:  # noqa: BLE001
                 logger.warning(f"[plugin.entries] 条目 {key} 迁移方位失败：{e}")
                 return False

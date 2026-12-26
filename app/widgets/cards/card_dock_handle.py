@@ -154,6 +154,15 @@ class _DockPreview(QWidget):
         font.setWeight(font.Medium)
         painter.setFont(font)
         metrics = painter.fontMetrics()
+        if not self._allow_move:
+            hint = "此入口仅执行操作，没有可移动的页面"
+            box = QRect(0, 0, metrics.horizontalAdvance(hint) + 32, 36)
+            box.moveCenter(self.rect().center())
+            painter.setBrush(QColor(20, 30, 48, 240))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawRoundedRect(box, 12, 12)
+            painter.setPen(Qt.GlobalColor.white)
+            painter.drawText(box, Qt.AlignmentFlag.AlignCenter, hint)
         for name, zone in self._areas.items():
             if a0 is not None and not a0.region().intersects(zone):
                 continue
